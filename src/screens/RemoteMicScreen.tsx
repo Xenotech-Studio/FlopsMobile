@@ -29,6 +29,15 @@
  * 在 handleSendMessage 里，手机不重复判断，故提示语只说「已发送」而非「已发出消息」。
  * 打断路径的顺序要点（先 POST 再 cancel）与迟到帧处理见 handleSend 注释。
  *
+ * 手柄键（PTT 左侧）：POST /invite/{id}/navigate → SSE(event=navigate, axis, delta) →
+ * 左右推切换电脑上已打开的对话（等同 Cmd+←/→，由 ChatTab 执行）、上下推滚当前对话消息区
+ * （由活跃的 ChatConversationPanel 执行）。**时间驱动步进**：推过死区先走一格，之后按住不放
+ * 持续走，推得越远间隔越短（见 NAV_* 常量），不是「位移映射格数」。每格一次轻震当节拍器 ——
+ * 手机是触摸板，用户眼睛在电脑上，不看屏幕靠震动感知节奏，因此手机端不做任何预览/HUD。
+ *
+ * 录音/定稿中左右两个钮整个隐藏（见 showSlotButtons）：那会儿拇指在 PTT 上够不着，且空出的
+ * 槽位正是将来「按住 PTT 左滑取消 / 右滑发送」的提示位。槽位本身仍渲染，PTT 不会位移。
+ *
  * 结束方式：本页左上角关闭（POST bye 清电脑 chip）、电脑断开（服务端广播 SSE bye 经
  * remoteMicInviteBus 即时结束本页；在录时另有 remote_stop 打断在录的一次；按住前的
  * GET 轮询兜底 SSE 断线）。手势返回/卸载：取消在录的一次 + 补发 bye（幂等，只发一次）。
@@ -47,6 +56,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   AppState,
+  PanResponder,
   Pressable,
   ScrollView,
   StatusBar,
@@ -54,6 +64,7 @@ import {
   Text,
   View,
 } from 'react-native';
+import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 import { useSafeAreaInsets, type EdgeInsets } from 'react-native-safe-area-context';
 import { useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
 import type { StackNavigationProp } from '@react-navigation/stack';
@@ -80,6 +91,20 @@ import type { RootStackParamList } from '../navigation/types';
 
 type Phase = 'checking' | 'idle' | 'recording' | 'finalizing' | 'ending' | 'bye' | 'done' | 'invalid';
 
+// ── 左侧手柄键的时间驱动步进参数 ──────────────────────────────────────────────
+// 位移**不**直接映射格数：推过死区先走一格，之后只要还按着就按间隔持续走，推得越远只是
+// 走得越快（速度-位移曲线，像游戏摇杆）。这样「推着不动」也能一路滚过去，不用反复搓。
+const NAV_DEAD_ZONE = 14; // 过这个位移才算推动了摇杆（挡住点按抖动）
+const NAV_INTERVAL_MAX = 420; // 刚过死区时的步进间隔（ms）
+const NAV_INTERVAL_MIN = 90; // 推到底的最快间隔（ms）
+const NAV_SPEED_K = 2.6; // 每多推 1px 缩短的毫秒数：约 127px 到顶速
+const NAV_NUB_MAX = 20; // 钮跟手位移的视觉上限（px）
+
+/** 每走一格的触觉节拍器：用户眼睛盯着电脑，靠震动感知步进节奏（拖得快震得快）。 */
+function triggerNavStepHaptic(): void {
+  ReactNativeHapticFeedback.trigger('impactLight', { enableVibrateFallback: true });
+}
+
 export function RemoteMicScreen() {
   const navigation = useNavigation<StackNavigationProp<RootStackParamList>>();
   const route = useRoute<RouteProp<RootStackParamList, 'RemoteMic'>>();
@@ -100,6 +125,7 @@ export function RemoteMicScreen() {
   // 跨多次按住累计（每次按住的文字都追加进同一个 composer），发送成功后归零。
   const [dictatedAny, setDictatedAny] = useState(false);
   const [sending, setSending] = useState(false);
+  const [navActive, setNavActive] = useState(false); // 手柄按住中（点亮态）
 
   const dictationRef = useRef<VoiceDictationSession | null>(null);
   const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -108,6 +134,10 @@ export function RemoteMicScreen() {
   const acceptedRef = useRef(false); // accept 成功过才需要 bye
   const byeSentRef = useRef(false); // bye 只发一次（关闭按钮与卸载清理竞态）
   const sendingRef = useRef(false); // 发送请求在途（防连点：state 更新是异步的，按钮 disabled 慢半拍）
+  // 手柄键：null = 未推过死区/已松手（兼作步进循环的存活标志）；锁定后整段手势只走这一个轴
+  const navAxisRef = useRef<'x' | 'y' | null>(null);
+  const navOffsetRef = useRef(0); // 锁定轴上的当前位移（带符号），每拍据此重算间隔
+  const navTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const phaseRef = useRef<Phase>('checking');
   phaseRef.current = phase;
   const scrollRef = useRef<ScrollView>(null);
@@ -118,6 +148,9 @@ export function RemoteMicScreen() {
   const doneScale = useSharedValue(0.4);
   // bye/invalid 终止态的淡入：从录音态瞬切会像 crash，短 fade 让结束看起来是收尾
   const endFade = useSharedValue(0);
+  // 手柄钮跟手位移（限幅），纯视觉
+  const navX = useSharedValue(0);
+  const navY = useSharedValue(0);
 
   const deviceLabel = desktopName || '电脑';
   const displayText = segmentText || lastText;
@@ -264,6 +297,98 @@ export function RemoteMicScreen() {
     // 内容门槛（说过话 / 这一段已识别出字）在 canSend 里，不在此重复；这里只守相位与并发
   }, [session, inviteId, deviceLabel, amp, flashNotice, endDisconnected, endAsInvalid]);
 
+  /** 手柄的一步：把方向发给电脑（x=切对话 / y=滚消息区）。fire-and-forget —— 用户盯着电脑看
+   *  结果，手机这边不等回包也不做提示，失败就是少走一格，下一拍自然重试。 */
+  const postNavigate = useCallback(
+    (axis: 'x' | 'y', delta: number) => {
+      if (!session) return;
+      const base = session.server_base_url.replace(/\/+$/, '');
+      void fetch(`${base}/api/remote_mic/invite/${encodeURIComponent(inviteId)}/navigate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ axis, delta }),
+      }).catch(() => {});
+    },
+    [session, inviteId],
+  );
+
+  /** 走一格 + 触觉节拍。方向取当前位移的正负：x 左负右正、y 上负下正（推杆方向即移动方向）。 */
+  const navStep = useCallback(() => {
+    const axis = navAxisRef.current;
+    if (!axis) return;
+    const offset = navOffsetRef.current;
+    if (Math.abs(offset) < NAV_DEAD_ZONE) return; // 推回死区内就停走（不松手也能暂停）
+    postNavigate(axis, offset < 0 ? -1 : 1);
+    triggerNavStepHaptic();
+  }, [postNavigate]);
+
+  /** 递归 setTimeout（不用 setInterval）：每一拍都按**最新**位移重算间隔，于是推得越远越快、
+   *  中途推回来又变慢，速度实时跟手。navAxisRef 兼作存活标志，松手置 null 即自然终止。 */
+  const navScheduleNext = useCallback(() => {
+    const past = Math.max(0, Math.abs(navOffsetRef.current) - NAV_DEAD_ZONE);
+    const interval = Math.max(NAV_INTERVAL_MIN, NAV_INTERVAL_MAX - past * NAV_SPEED_K);
+    navTimerRef.current = setTimeout(() => {
+      if (navAxisRef.current === null) return; // 已松手
+      navStep();
+      navScheduleNext();
+    }, interval);
+  }, [navStep]);
+
+  /** 松手/中断：停循环、清状态、钮弹回中心。 */
+  const navEnd = useCallback(() => {
+    navAxisRef.current = null;
+    navOffsetRef.current = 0;
+    if (navTimerRef.current) {
+      clearTimeout(navTimerRef.current);
+      navTimerRef.current = null;
+    }
+    setNavActive(false);
+    navX.value = withTiming(0, { duration: 160 });
+    navY.value = withTiming(0, { duration: 160 });
+  }, [navX, navY]);
+
+  const navPan = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderGrant: () => {
+          navAxisRef.current = null;
+          navOffsetRef.current = 0;
+          setNavActive(true);
+          triggerNavStepHaptic(); // 按下就有反馈，告诉用户手柄已接管
+        },
+        onPanResponderMove: (_e, g) => {
+          const { dx, dy } = g;
+          if (navAxisRef.current === null) {
+            // 还没锁轴：死区内只跟手不触发
+            if (Math.abs(dx) < NAV_DEAD_ZONE && Math.abs(dy) < NAV_DEAD_ZONE) {
+              navX.value = dx;
+              navY.value = dy;
+              return;
+            }
+            // 先过死区的方向锁定整段手势 —— 斜着拖时不会在切对话/滚动之间来回抖
+            navAxisRef.current = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';
+            navOffsetRef.current = navAxisRef.current === 'x' ? dx : dy;
+            navStep(); // 过死区立刻走第一格，手感不拖沓
+            navScheduleNext(); // 之后按间隔持续走
+          } else {
+            navOffsetRef.current = navAxisRef.current === 'x' ? dx : dy;
+          }
+          const clamp = (v: number) => Math.max(-NAV_NUB_MAX, Math.min(NAV_NUB_MAX, v));
+          // 锁轴后只沿该轴跟手，另一轴归零 —— 视觉上明确「现在在切对话」还是「在滚动」
+          navX.value = navAxisRef.current === 'y' ? 0 : clamp(dx);
+          navY.value = navAxisRef.current === 'x' ? 0 : clamp(dy);
+        },
+        onPanResponderRelease: navEnd,
+        onPanResponderTerminate: navEnd,
+      }),
+    [navStep, navScheduleNext, navEnd, navX, navY],
+  );
+
   /** 结束整个会话（左上角关闭或电脑端 remote_stop）：等在途的一次收尾后 bye + done。 */
   const handleStop = useCallback(() => {
     const p = phaseRef.current;
@@ -360,6 +485,21 @@ export function RemoteMicScreen() {
     acquireKeepScreenOn('remote-mic-screen');
     return () => releaseKeepScreenOn('remote-mic-screen');
   }, []);
+
+  // 相位离开 idle（开始录音、会话结束等）时手柄已从界面上撤掉；若此刻正按着，PanResponder 收不到
+  // release，步进循环会一直空转往电脑发指令 —— 这里显式收尾。
+  useEffect(() => {
+    if (phase !== 'idle') navEnd();
+  }, [phase, navEnd]);
+
+  // 卸载兜底：清掉可能还在跑的步进定时器（navAxisRef 置空让循环下一拍自然退出）
+  useEffect(
+    () => () => {
+      navAxisRef.current = null;
+      if (navTimerRef.current) clearTimeout(navTimerRef.current);
+    },
+    [],
+  );
 
   // 进页 accept：标记已连接（电脑 chip 亮起、清 60s 定时器）；非 accepted 状态进失效页
   useEffect(() => {
@@ -464,6 +604,10 @@ export function RemoteMicScreen() {
       sendByeRef.current();
       if (exitTimerRef.current) clearTimeout(exitTimerRef.current);
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+      // 手柄步进循环：正常松手由 navEnd 收掉，但「手指还按着时本页被卸载」（电脑断开自动退出、
+      // 手势返回）走不到 navEnd —— 递归 setTimeout 会继续发 navigate。置空轴兼作存活标志。
+      navAxisRef.current = null;
+      if (navTimerRef.current) clearTimeout(navTimerRef.current);
     };
   }, []);
 
@@ -525,6 +669,9 @@ export function RemoteMicScreen() {
   const endStyle = useAnimatedStyle(() => ({
     opacity: endFade.value,
   }));
+  const navNubStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: navX.value }, { translateY: navY.value }],
+  }));
 
   const showMain =
     phase === 'idle' || phase === 'recording' || phase === 'finalizing' || phase === 'ending';
@@ -540,6 +687,10 @@ export function RemoteMicScreen() {
       ? dictatedAny
       : (phase === 'recording' || phase === 'finalizing') &&
         (Boolean(segmentText.trim()) || dictatedAny));
+  // 录音/定稿中把左右两个钮**整个藏起来**（不是置灰）：那会儿拇指压在 PTT 上，两侧按钮既够不着
+  // 又分散注意力。空出来的槽位正是将来「按住 PTT 左滑取消 / 右滑发送」提示要占的位置。
+  // 槽位本身仍然渲染（flex:1），所以 PTT 不会因为按钮消失而位移。
+  const showSlotButtons = phase === 'idle';
 
   return (
     <View style={styles.root}>
@@ -629,8 +780,25 @@ export function RemoteMicScreen() {
         {showPtt ? (
           <>
             <View style={styles.pttRow}>
-              {/* 左侧等宽占位：右边挂了发送键，靠它让 PTT 在整行里仍然视觉居中 */}
-              <View style={styles.pttSideSlot} />
+              <View style={styles.pttSideSlot}>
+                {/* 手柄键：按住后左右推 = 切换已打开对话（等同电脑 Cmd+←/→）、上下推 = 滚当前
+                    对话消息区。推过死区先走一格，之后按住不放持续走、推得越远越快，每格一次
+                    轻震 —— 用户把手机当触摸板，眼睛盯着电脑，靠震动感知节奏。 */}
+                {showSlotButtons ? (
+                  <Animated.View
+                    {...navPan.panHandlers}
+                    accessibilityRole="adjustable"
+                    accessibilityLabel="对话手柄：左右切换对话，上下滚动"
+                    style={[styles.slotButton, navActive && styles.navButtonActive, navNubStyle]}
+                  >
+                    <Ionicons
+                      name="move"
+                      size={24}
+                      color={navActive ? '#fff' : 'rgba(255,255,255,0.55)'}
+                    />
+                  </Animated.View>
+                ) : null}
+              </View>
               <Pressable
                 onPressIn={handlePressIn}
                 onPressOut={handlePressOut}
@@ -648,7 +816,9 @@ export function RemoteMicScreen() {
                 />
               </Pressable>
               <View style={styles.pttSideSlot}>
-                {/* 常驻渲染（不可用时置灰）：藏起来会让按钮忽隐忽现、也少了「还能发送」的提示 */}
+                {/* 录音/定稿中随手柄一起隐藏（见 showSlotButtons）；idle 下不可发时置灰常驻，
+                    藏起来会让按钮忽隐忽现、也少了「还能发送」的提示 */}
+                {showSlotButtons ? (
                 <Pressable
                   onPress={handleSend}
                   disabled={!canSend}
@@ -656,7 +826,7 @@ export function RemoteMicScreen() {
                   accessibilityRole="button"
                   accessibilityLabel={`发送到 ${deviceLabel}`}
                   style={({ pressed }) => [
-                    styles.sendButton,
+                    styles.slotButton,
                     canSend && styles.sendButtonActive,
                     (!canSend || pressed) && styles.dimmed,
                   ]}
@@ -671,6 +841,7 @@ export function RemoteMicScreen() {
                     />
                   )}
                 </Pressable>
+                ) : null}
               </View>
             </View>
             <Text style={styles.pttCaption}>
@@ -679,10 +850,7 @@ export function RemoteMicScreen() {
                 : recording
                   ? '松开结束'
                   : phase === 'finalizing'
-                    ? // 定稿等待期也能发（点了即打断），这里明说，别让用户以为还得等
-                      canSend
-                      ? '正在识别 · 可直接发送'
-                      : '正在识别…'
+                    ? '正在识别…'
                     : canSend
                       ? '按住继续说 · 或点右侧发送'
                       : '按住说话'}
@@ -841,15 +1009,18 @@ function createStyles(insets: EdgeInsets) {
     pttRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      justifyContent: 'center',
+      alignSelf: 'stretch', // 撑满整行，下面两个 flex:1 槽位才有空间可分
     },
-    // 两侧等宽槽位（右侧放发送键、左侧空着配平），PTT 因此仍落在屏幕水平中线上
+    // 左右两个槽位各占剩余空间的一半，按钮在各自槽位内居中 —— 于是
+    // 「按钮↔PTT」与「按钮↔屏幕边缘」的间距天然相等（(槽宽-钮宽)/2），且与屏幕宽度无关。
+    // 不写死 width：写死的话这两段间距只在某个特定屏宽下才相等。
     pttSideSlot: {
-      width: 88,
+      flex: 1,
       alignItems: 'center',
       justifyContent: 'center',
     },
-    sendButton: {
+    // 左右槽位按钮共用的底座（56 圆钮）：右 = 发送，左 = 对话切换（暂占位禁用）
+    slotButton: {
       width: 56,
       height: 56,
       borderRadius: 28,
@@ -863,6 +1034,11 @@ function createStyles(insets: EdgeInsets) {
     sendButtonActive: {
       backgroundColor: '#0a84ff',
       borderColor: '#0a84ff',
+    },
+    // 手柄按住中：中性灰白点亮（不抢发送蓝/录音红的语义色，它只是个方向控件）
+    navButtonActive: {
+      backgroundColor: 'rgba(255,255,255,0.22)',
+      borderColor: 'rgba(255,255,255,0.45)',
     },
     pttButton: {
       width: 96,
