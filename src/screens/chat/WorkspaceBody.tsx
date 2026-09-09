@@ -67,6 +67,12 @@ import {
 export type WorkspaceBodyProps = {
   layout: CollabLayoutState;
   /**
+   * 协同数据还没到，但布局已经按本地记录乐观展开了 —— 先摆 loading，别用走马灯里那两个
+   * 常驻占位 tab（cocoder / cobrowser）冒充内容：它们恒存在，不摆 loading 的话用户看到的
+   * 是"两个空模式"，比转圈更像出错。
+   */
+  pending?: boolean;
+  /**
    * 工作区里任何一次触摸开始时调一下（调用方用来收键盘）。
    *
    * 实现挂在根 View 的 **onStartShouldSetResponderCapture** 上：它在捕获阶段被逐层问到，
@@ -82,15 +88,6 @@ export type WorkspaceBodyProps = {
    * **不发** —— 否则会把桌面端的切换原样回弹给服务端，变成一次无意义的写、还平白 +1 seq。
    */
   onSelectTab?: (tab: CollabTabRef) => void;
-  /**
-   * 当前停在哪一页 —— **状态镜像**，选中项一变就报一次，含跟随服务端的被动切换；
-   * 序列里找不到（布局还空着）时给 null。
-   *
-   * 跟 onSelectTab 的分工：那个是「用户表达了切换意图」的事件（要回写服务端），这个是
-   * 「此刻停在哪」的事实。调用方拿它做与当前页相关的行为判断 —— 目前是 ChatScreen 的
-   * 「过顶关闭抽屉只对 cowriter 文档页开放」。
-   */
-  onSelectionChange?: (tab: CollabTabRef | null) => void;
   /** 顶部 header 高度：内容从它下方开始（header 是绝对定位浮层）。 */
   topInset: number;
   /**
@@ -151,9 +148,9 @@ const MODE_LABEL: Record<MobileCollabMode, string> = {
 
 export function WorkspaceBody({
   layout,
+  pending,
   onUserTouch,
   onSelectTab,
-  onSelectionChange,
   topInset,
   bottomInset,
   viewportBottomInset,
@@ -188,12 +185,6 @@ export function WorkspaceBody({
     0,
     tabs.findIndex((t) => t.key === selectedKey),
   );
-  /* 停在哪一页往上报（含被动跟随）。挂 selectedKey 而不是 tabs：增删文档不改"停在哪"，
-     不该白报一次；而 key 一变必然是真的换页了。 */
-  useEffect(() => {
-    onSelectionChange?.(tabsRef.current.find((t) => t.key === selectedKey) ?? null);
-  }, [selectedKey, onSelectionChange]);
-
   /* ── 文档名解析：胶囊标签与正文大标题共用一份 ──
      树缓存（DocsScreen 加载后写进去的进程级单例）优先；缺项拉一次全树；仍拿不到的
      （内嵌 subdoc 等不在侧栏树上的项）逐个问服务端要名字。 */
@@ -455,6 +446,34 @@ export function WorkspaceBody({
     onUserTouch?.();
     return false;
   }, [onUserTouch]);
+
+  /* 数据没到就只画 loading + 那条底部渐变：走马灯、指示器一概不挂 —— 挂了就得先按
+     EMPTY_COLLAB_LAYOUT 铺出两个占位 tab，等数据到了再整个换掉，闪一次。 */
+  if (pending) {
+    return (
+      <View style={styles.body} onStartShouldSetResponderCapture={handleUserTouch}>
+        <View
+          style={[
+            styles.pendingWrap,
+            { paddingTop: contentTopInset, paddingBottom: viewportBottomInset },
+          ]}
+          pointerEvents="none"
+        >
+          <ActivityIndicator size="small" color={colors.textSecondary} />
+        </View>
+        <Reanimated.View style={[styles.bottomFadeOverhang, fadeAnimStyle]} pointerEvents="none" />
+        <Reanimated.View style={[styles.bottomFade, fadeAnimStyle]} pointerEvents="none">
+          <LinearGradient
+            colors={fadeColors}
+            locations={FADE_LOCATIONS}
+            style={StyleSheet.absoluteFill}
+            start={{ x: 0.5, y: 0 }}
+            end={{ x: 0.5, y: 1 }}
+          />
+        </Reanimated.View>
+      </View>
+    );
+  }
 
   return (
     <View style={styles.body} onStartShouldSetResponderCapture={handleUserTouch}>
@@ -836,6 +855,7 @@ function createStyles(c: AppColors) {
     page: { height: '100%' },
     /** 「乐观展开但数据没到」那一屏：转圈居中在 header 下沿与 sheet 上沿之间，
      *  padding 跟占位页取同一套 inset，数据到了换成走马灯时视觉重心不跳。 */
+    pendingWrap: { flex: 1, alignItems: 'center', justifyContent: 'center' },
     /** 底部渐变遮罩：同样贴原点 + translateY 跟随 sheet；在正文之上、指示器之下。 */
     bottomFade: {
       position: 'absolute',

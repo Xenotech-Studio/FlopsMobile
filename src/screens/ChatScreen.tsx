@@ -170,11 +170,13 @@ import {
   type CollabTabRef,
 } from '../utils/collabLayout';
 import { subscribeCollabLayoutFrame } from '../utils/collabLayoutBus';
-/* 只用写入侧：默认态不再按记忆恢复（见 collabDismissed），但档位仍在记 —— 模块保留，
-   读取侧（readCollabSheetPref / nearestCollabDetent / 预热那两个）暂时用不上。 */
 import {
   collabDetentPosition,
+  collabSheetPrefsReady,
+  ensureCollabSheetPrefs,
   flushCollabSheetPrefs,
+  nearestCollabDetent,
+  readCollabSheetPref,
   saveCollabSheetPref,
 } from '../utils/collabSheetPrefs';
 import { ThinkingBlockView } from './chat/ThinkingBlockView';
@@ -1104,6 +1106,13 @@ export function ChatScreen({
   /** 布局态镜像：seq 守卫要在 setState 之外先算完（updater 必须是纯函数），
    *  且流式期间每秒几十帧都要读最新值，进不了 onEvent 那个长寿闭包的依赖。 */
   const collabLayoutRef = useRef<CollabLayoutState>(EMPTY_COLLAB_LAYOUT);
+  /**
+   * 会话详情**到没到**（不管到了之后有没有协同内容）。
+   *
+   * 它跟 collabAvailable 是两件事：后者为 false 有两种含义 ——「还没加载」和「加载完了、
+   * 这个会话没有协同内容」。乐观布局（按本地记录先摆成展开）必须能分辨这两者，否则要么
+   * 永远不敢乐观、要么错了也不知道回退。 */
+  const [collabLayoutHydrated, setCollabLayoutHydrated] = useState(false);
   /** SSE 布局帧 → 归一化 → 只有「可见形状真的变了」才写 state。
    *  seq 光往前走（同一篇文档被连改十次）不该把这棵 5000 行的聊天页推着重渲染。 */
   const applyCollabLayoutEvent = useCallback((payload: unknown) => {
@@ -1115,6 +1124,9 @@ export function ChatScreen({
   }, []);
   /** 会话 meta 里的整桶快照 → 布局态。会话没有该字段 = 非协同，归零。 */
   const hydrateCollabLayout = useCallback((conversation: Conversation) => {
+    /* 放在 seq 守卫**之前**：守卫命中说明我们手上已经有更新的数据，那更是「到了」。
+       这一位一旦立起来，collabAvailable=false 就从"还不知道"变成"确实没有"。 */
+    setCollabLayoutHydrated(true);
     const seq = Math.floor(Number(conversation.cowriter_layout_seq)) || 0;
     const prev = collabLayoutRef.current;
     /* 同一会话内会反复 hydrate（history_revision、回前台 resync 都走同一个 funnel），
@@ -1129,33 +1141,16 @@ export function ChatScreen({
    *  换会话的复位 effect 要把它列进依赖 —— 依赖数组在渲染期求值，声明晚了会踩 TDZ。
    *
    *  它不只驱动溶解动画，还驱动右上角胶囊的宽度（0 = 收成一格圆钮、1 = 两格露出协同入口），
-   *  所以**初值必须跟首帧的布局一致**。协同布局默认展开（collabDismissed 初值 false），
-   *  所以这里是 0；留 1 的话会出现「sheet 已经开着、胶囊却还是关闭态的两格」。 */
-  const collabDismissProgress = useSharedValue(0);
+   *  所以**初值必须跟首帧的布局一致**：
+   *   - 本地记录说上次开着 → 0（首帧就是展开态，胶囊收成一格）；
+   *   - 其余情况 → 1（收起态，胶囊张开两格、协同入口点得到）。
+   *  留死 1 的话，乐观展开那条路首帧会「sheet 已经开着、胶囊却还是关闭态的两格」；
+   *  留死 0 则反过来：有协同数据的会话一进去协同入口就被裁在胶囊外面、点都点不到。 */
+  const collabDismissProgress = useSharedValue(
+    readCollabSheetPref(conversationId)?.opened ? 0 : 1,
+  );
   /** 松手已判定为「要关」：补完动画接管进度，逐帧那条 reaction 不再插手。 */
   const collabDismissCommitted = useSharedValue(false);
-  /**
-   * 当前停留的走马灯页支不支持「过顶关闭」—— 只有 cowriter（文档）页支持。
-   *
-   * 其余页（coplanner 流程图、cocoder / cobrowser 占位）往上推到顶**不关抽屉**，按普通
-   * 档位拖拽自然回落。流程图那页尤其明显：它整幅都是可拖的画布，用户在上面做纵向拖拽是
-   * 常态，再让"推到顶就关掉工作区"叠在同一个方向上，误触代价太大（工作区没了）。
-   *
-   * 判据用**走马灯的本地选中项**（WorkspaceBody 经 onSelectionChange 报上来的 mode），
-   * 不是服务端 activeMode：用户在本地划到哪一页，此刻看到的就是哪一页，行为该跟眼睛一致；
-   * 服务端焦点可能还停在别处（本地划动是先切显示、松手才回写的）。
-   *
-   * 存成 shared value 而不是 state：读它的是 UI 线程那条逐帧 reaction，走 state 的话每次
-   * 换页都要让 ChatScreen 整棵树白重渲一轮。写入是 JS 侧的异步排队（Reanimated 4 语义），
-   * 但换页与"用户开始拖 sheet"之间隔着好几帧，读到的必然是新值。
-   */
-  const collabOverTopDismissible = useSharedValue(false);
-  const handleCollabSelectionChange = useCallback(
-    (tab: CollabTabRef | null) => {
-      collabOverTopDismissible.value = tab?.mode === 'cowriter';
-    },
-    [collabOverTopDismissible],
-  );
   /**
    * 「从关闭态点入口重开」的那一帧：sheet 要无动画地直接落在最高档（= 用户此刻看到的全屏），
    * 下一帧再把 index 改回 mid，靠那次 prop 变化收下来 —— 倒放。
@@ -1258,7 +1253,10 @@ export function ChatScreen({
    */
   /** 落盘用的随手快照：setCollabDismissedSettled 必须保持 useCallback([])（worklet 闭包依赖它
    *  恒定），所以会话 id 与最后驻留档位只能走 ref 带进去。 */
-  const collabPrefRef = useRef({ convId: conversationId, position: 0 });
+  const collabPrefRef = useRef({
+    convId: conversationId,
+    position: readCollabSheetPref(conversationId)?.position ?? 0,
+  });
   collabPrefRef.current.convId = conversationId;
   const setCollabDismissedSettled = useCallback((next: boolean) => {
     messageAreaRef.current?.armForOpen();
@@ -1358,27 +1356,104 @@ export function ChatScreen({
       if (next.seq < prev.seq) return;
       collabLayoutRef.current = next;
       if (!collabLayoutEqual(prev, next)) setCollabLayout(next);
+      /* 帧到了就等于"这个会话的协同状态已知"，跟 hydrate 同权 —— 否则乐观展开那条链会一直
+         停在"还没加载"，对账 effect 也就永远不会去纠正猜错的情况。 */
+      setCollabLayoutHydrated(true);
     });
   }, []);
-  /** 这个会话有没有协同内容（**数据侧**判定）。要不要真画 sheet 还要看用户有没有把它关掉。 */
+  /** 这个会话有没有协同内容（**数据侧**判定）。注意 false 有两种含义，见 collabLayoutHydrated。 */
   const collabAvailable = useMemo(() => collabLayoutActive(collabLayout), [collabLayout]);
   /**
    * 协同抽屉此刻是不是收着 —— **纯本地视图状态**：不回写 /cowriter_layout、不动会话里的
    * 协同数据，桌面端毫无感知。收起时 header 上留一个入口，点一下展开。
    *
-   * **初值 false = 有协同数据就直接展开**（collabActive 即整页走马灯布局）。中间试过一版
-   * 「默认收起 + 每对话记忆开没开/开到哪档」，实测不如直接展开：多一次手动展开的门槛，
-   * 而"这个会话是协同会话"本来就该一眼看见。记忆模块（utils/collabSheetPrefs）留着 ——
-   * 档位仍在往里记（见下面 onChange），只是不再拿它决定默认态。
+   * **默认全关**：有协同数据不等于自动展开，只让右上角胶囊张开提示"这里有东西"。于是 SSE
+   * 首次把协同数据推进来时页面不会自己跳成分屏 —— 那个行为在桌面端一边编辑时会反复把手机
+   * 这边的聊天挤走。**例外是本地记录说上次是展开的**，那就一进来直接展开到记下的那一档
+   * （初值就从 prefs 同步读，见 utils/collabSheetPrefs）。
    */
-  const [collabDismissed, setCollabDismissed] = useState(false);
+  const [collabDismissed, setCollabDismissed] = useState(
+    () => !readCollabSheetPref(conversationId)?.opened,
+  );
+  /**
+   * 【乐观展开】本地记录说这个会话上次开着抽屉 —— 在协同数据到达之前就先按展开布局。
+   *
+   * 解决的是"回到对话要经历三段式"：加载中(全屏无入口) → 数据到了(有入口但还是全屏) →
+   * 才出 sheet。根子在于"按记忆恢复"若挂在 collabAvailable 上，那是**异步**的；而 prefs
+   * 是同步可读的内存镜像（模块 import 时就预热），conversationId 一定就能查。
+   * 所以布局决策提前到 prefs：第一帧就是展开态，数据到了再校验。
+   *
+   * 数据到达后若发现这个会话其实已经没有协同内容了，由下面那条对账 effect 撤销。
+   */
+  const [collabOptimisticOpen, setCollabOptimisticOpen] = useState(
+    () => !!readCollabSheetPref(conversationId)?.opened,
+  );
+  /**
+   * 【按记忆恢复的那次挂载不要入场动画】sheet 直接出现在目标档，不从屏底升起。
+   *
+   * 理由：这不是"有新东西出现"，而是"你上次就把它开在这儿" —— 升起动画在这里是多余的
+   * 一段等待。用户主动点入口开（openCollabWorkspace）那条路仍有动画，而且是特意设计的
+   * "从全屏收下来"的倒放，两者不冲突（下面 animationConfigs 里 placing/settling 优先级更高）。
+   *
+   * 做法只能是 `animationConfigs={{duration:0}}`：**animateOnMount={false} 在 v5.2.8 是坏的**
+   * —— isAnimatedOnMount 初值 `!animateOnMount || index === -1`，传 false 时它一上来就是 true，
+   * 于是那条唯一会调 setToPosition 的分支被整个跳过，sheet 永远停在 INITIAL_POSITION（屏外）。
+   * 而 mount 分支确实消费这个 prop：`animateToPosition(pos, MOUNT, undefined, animationConfigs)`，
+   * 且 animateToPosition 内部 `configs || _providedAnimationConfigs` 会兜到 prop 上。
+   *
+   * **但这个 prop 是"所有动画的默认配置"，不是只在 mount 用**（就是上面那句 fallback）。
+   * 一直传 duration:0 的话，之后用户拖拽松手的回弹 snap 也会变成瞬时 —— 所以它是 state，
+   * 落位后立刻收回（见下面 onChange 与兜底 effect）。
+   */
+  const [collabSheetInstantMount, setCollabSheetInstantMount] = useState(
+    () => !!readCollabSheetPref(conversationId)?.opened,
+  );
+  /** 展开时落在哪个高度（0..1 百分比，null = 用默认 mid）。存百分比而不是下标，见 collabSheetPrefs。 */
+  const [collabOpenPosition, setCollabOpenPosition] = useState<number | null>(
+    () => readCollabSheetPref(conversationId)?.position ?? null,
+  );
+  /**
+   * 展开时 sheet 落在哪一档（gorhom 的 index prop）。由百分比 + 当前档位表**推导**出来，
+   * 不是另一份 state —— 少一处要同步的东西。
+   *
+   * 首帧 collabHostHeight 还是 0、三档退化成 [peek, peek+1, peek+2]，但 collabDetentPosition
+   * 是**归一化**的（除以 max-peek），所以百分比→下标的映射在退化档位表下依然正确，
+   * 不必等量完布局。
+   *
+   * **不要拿它去跟用户拖拽同步**：它一变就是给 gorhom 下一次 snap 指令。用户自己拖出来的
+   * 档位记在 collabSheetIndex 里，两者分工不同。
+   */
+  const collabOpenIndex = useMemo(
+    () =>
+      collabOpenPosition == null
+        ? COLLAB_SHEET_HALF_INDEX
+        : nearestCollabDetent(collabSheetSnapHeights, collabOpenPosition),
+    [collabOpenPosition, collabSheetSnapHeights],
+  );
+  /**
+   * 「按此刻所知，这个会话该不该有协同 UI」。数据说有 → 有；数据还没到但本地记录说上次开着
+   * → 也按有算。header 胶囊与布局分叉都看它，两者因此在同一帧一起立起来，不会再出现
+   * 「入口先冒出来、sheet 半秒后才跟上」。
+   */
+  const collabPresumedAvailable = collabAvailable || collabOptimisticOpen;
   /** 手机端此刻要不要进协同布局；false = 普通聊天页原样。停在哪个 tab 归 WorkspaceBody 管。 */
-  const collabActive = collabAvailable && !collabDismissed;
+  const collabActive = collabPresumedAvailable && !collabDismissed;
+  /** 乐观展开了、但协同数据还没到：工作区先摆一个 loading，别拿两个占位 tab 冒充内容。 */
+  const collabWorkspacePending = collabActive && !collabAvailable;
+  /** 挂载那一次：乐观展开时把档位 state 也对齐到目标档 —— 否则首帧聊天区仍按 mid 的高度算，
+   *  而 sheet 已经瞬时落在 max，底下会露出一条没有内容的 sheet 面。用 layout effect 是为了
+   *  赶在上屏之前改掉。onAnimate 随后也会报同一个值，重复设置是幂等的。 */
+  const collabMountAlignedRef = useRef(false);
+  useLayoutEffect(() => {
+    if (collabMountAlignedRef.current) return;
+    collabMountAlignedRef.current = true;
+    if (collabOptimisticOpen) setCollabSheetIndex(collabOpenIndex);
+  }, [collabOptimisticOpen, collabOpenIndex]);
   const prevCollabConvIdRef = useRef(conversationId);
   /**
    * 换会话：**用 useLayoutEffect**，在这一帧提交后、上屏前就把协同布局定死。
-   * 用 useEffect 的话会先画出一帧旧布局（上一个会话开着、新会话该是收起的，或反过来），
-   * 正是用户看到的那种中间态。
+   * 用 useEffect 的话会先画出一帧旧布局（上一个会话展开着、新会话该收起，或反过来），
+   * 正是用户看到的那种中间态。prefs 是同步读的，所以这里能一次性把结论算完。
    */
   useLayoutEffect(() => {
     const prev = prevCollabConvIdRef.current;
@@ -1389,15 +1464,76 @@ export function ChatScreen({
     flushCollabSheetPrefs();
     collabLayoutRef.current = EMPTY_COLLAB_LAYOUT;
     setCollabLayout(EMPTY_COLLAB_LAYOUT);
-    /* 换会话回到默认展开：关掉是「这次看这个会话时不想被挡着」，不该跟着人跑到下一个会话。 */
-    setCollabDismissed(false);
-    collabPrefRef.current.position = 0;
-    /* 进度是溶解动画的量，同时驱动胶囊宽度：展开态 0（胶囊收成一格）。 */
-    collabDismissProgress.value = 0;
+    setCollabLayoutHydrated(false);
+    /* 新会话的开合程度**当场**按它自己的本地记录定，不再等数据：
+       没记录 / 记的是关着 → 全关（普通聊天页 + 入口胶囊）；记的是开着 → 展开到记下的那一档。 */
+    const pref = readCollabSheetPref(conversationId);
+    const open = !!pref?.opened;
+    setCollabOptimisticOpen(open);
+    setCollabSheetInstantMount(open);
+    setCollabOpenPosition(pref?.position ?? null);
+    setCollabDismissed(!open);
+    collabPrefRef.current.position = pref?.position ?? 0;
+    if (open) setCollabSheetIndex(nearestCollabDetent(collabSheetSnapHeights, pref!.position));
+    /* 进度是溶解动画的量，同时驱动胶囊宽度：展开态 0（胶囊收成一格），收起态 1（张开两格）。 */
+    collabDismissProgress.value = open ? 0 : 1;
     collabDismissCommitted.value = false;
-  }, [conversationId, collabDismissProgress, collabDismissCommitted]);
+  }, [conversationId, collabSheetSnapHeights, collabDismissProgress, collabDismissCommitted]);
   /* 组件卸载（退出对话）时把最后一次改动落盘。 */
   useEffect(() => () => flushCollabSheetPrefs(), []);
+  /**
+   * 「瞬时挂载」配置的兜底回收。正常由 onChange 收回（sheet 一落位就发），这里只防
+   * onChange 因故没来 —— 万一收不回去，用户之后每一次拖拽松手都会变成没有回弹的瞬移，
+   * 那是个不容易联想到源头的怪 bug，值得多这一道保险。
+   */
+  useEffect(() => {
+    if (!collabSheetInstantMount) return;
+    const t = setTimeout(() => setCollabSheetInstantMount(false), 400);
+    return () => clearTimeout(t);
+  }, [collabSheetInstantMount]);
+  /**
+   * prefs 预热没赶上首帧时的兜底（模块 import 就排队了，正常轮不到这条）。读到再补一次决策。
+   */
+  const collabPrefsAppliedRef = useRef(collabSheetPrefsReady());
+  useEffect(() => {
+    if (collabPrefsAppliedRef.current) return;
+    let cancelled = false;
+    void ensureCollabSheetPrefs().then(() => {
+      if (cancelled || collabPrefsAppliedRef.current) return;
+      collabPrefsAppliedRef.current = true;
+      const pref = readCollabSheetPref(conversationId);
+      if (!pref?.opened) return;
+      setCollabOptimisticOpen(true);
+      setCollabSheetInstantMount(true);
+      setCollabOpenPosition(pref.position);
+      collabPrefRef.current.position = pref.position;
+      collabDismissProgress.value = 0;
+      setCollabDismissedSettled(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [conversationId, collabDismissProgress, setCollabDismissedSettled]);
+  /**
+   * 对账：数据到了，但这个会话**其实已经没有协同内容**（桌面端关完了 / 换了会话性质）。
+   * 撤销乐观展开，并把本地记录改成收起 —— 否则每次进来都会先错误地展开一下。
+   *
+   * 直接切而不做收起动画：这是"我们猜错了"的纠正，越快越好；拖一段动画反而像是内容被抽走。
+   */
+  useEffect(() => {
+    if (!collabLayoutHydrated || !collabOptimisticOpen || collabAvailable) return;
+    setCollabOptimisticOpen(false);
+    setCollabDismissed(true);
+    setCollabOpenPosition(null);
+    collabDismissProgress.value = 1;
+    saveCollabSheetPref(conversationId, { opened: false, position: 0 });
+  }, [
+    collabLayoutHydrated,
+    collabOptimisticOpen,
+    collabAvailable,
+    conversationId,
+    collabDismissProgress,
+  ]);
   /**
    * 【键盘弹起时 sheet 跟着 composer 上移同样的距离】
    *
@@ -1460,12 +1596,6 @@ export function ChatScreen({
       if (!collabActive || collabSheetHighestTopY < 0) return;
       /* 松手已判定关闭：进度交给补完动画，别再被位置带跑。 */
       if (collabDismissCommitted.value) return;
-      /* 这一页不支持过顶关闭（见 collabOverTopDismissible）：进度钳死 0，于是既不会有
-         溶解观感，松手时 handleOnEnd 也够不到 COMMIT 阈值，自然交回 gorhom 弹回档位。 */
-      if (!collabOverTopDismissible.value) {
-        collabDismissProgress.value = 0;
-        return;
-      }
       /* 键盘弹起时 interactive 会把 sheet 抬到「最高档 - 键盘高」，那不是用户在拖。
          用键盘的动画量而不是 React 那份 state：后者在 Android 上落后一两帧，够误判一次。 */
       if (kbAnimHeight.value !== 0) {
@@ -5971,7 +6101,7 @@ export function ChatScreen({
    * 挂载条件若还挂在 collabDismissed 上，胶囊只会在状态翻转那一刻才挂出来，而那时
    * progress 已经是 1 —— 只能补一段定时动画，跟手是做不到的。
    */
-  const headerCapsuleMode = collabAvailable;
+  const headerCapsuleMode = collabPresumedAvailable;
   /** 玻璃胶囊那条路：按压反馈交给整颗胶囊（系统 interactive glass 带着 children 一起形变），
    *  各格因此**不再自己缩**。自绘胶囊没有这个整体动画，仍由各格自己做 bouncy。 */
   const capsuleUsesSystemPress = IS_IOS_LIQUID_GLASS && headerCapsuleMode;
@@ -6043,6 +6173,12 @@ export function ChatScreen({
     /* 档位 state 先跟到最高档：sheet 这次是「从全屏收下来」，聊天区高度得按最高档起算，
        否则第一帧会用半屏档的高度。收下来后 onAnimate/onChange 会把它带回去。 */
     setCollabSheetIndex(COLLAB_SHEET_MAX_INDEX);
+    /* 收下来的落点固定是 mid（position 置 null）：这条路是"从全屏倒放回抽屉"，落点若是
+       记录里的最高档，placing 与 settling 同档、整段位移动画就没了。
+       会话级记忆只管进对话时那一次恢复。 */
+    setCollabOpenPosition(null);
+    /* 这条路有自己的一套动画（placing → settling），别让"瞬时挂载"那档配置插进来。 */
+    setCollabSheetInstantMount(false);
     /* placing：sheet 无动画直接出现在最高档（index=max + 入场动画 duration:0）。
        此刻视觉上跟用户看到的全屏几乎重合，所以「什么都还没发生」。
        两帧后转 settling，那时才同时开跑「sheet 收下来」和「progress 退回 0」。 */
@@ -6157,7 +6293,7 @@ export function ChatScreen({
           topSolidHeight={insets.top + 8}
           gradientBaseHex={colors.chatScreenBackground}
         />
-        {collabAvailable ? (
+        {collabPresumedAvailable ? (
           <Reanimated.View
             style={[StyleSheet.absoluteFill, collabHeaderBaseStyle]}
             pointerEvents="none"
@@ -6208,6 +6344,8 @@ export function ChatScreen({
           <Reanimated.View style={[styles.collabWorkspaceInner, collabWorkspaceContentStyle]}>
             <WorkspaceBody
               layout={collabLayout}
+              /* 乐观展开、数据还没到：先转圈。见 collabWorkspacePending。 */
+              pending={collabWorkspacePending}
               /**
                * 碰工作区也收键盘 —— 跟下半部分消息区同一个行为。实现细节见 WorkspaceBody
                * 的 onUserTouch：捕获阶段旁听、恒不认领 responder，所以走马灯 tab 的点击、
@@ -6222,8 +6360,6 @@ export function ChatScreen({
               onUserTouch={dismissComposer}
               /* 用户主动切走马灯 → 回写服务端（见 handleCollabSelectTab）。 */
               onSelectTab={handleCollabSelectTab}
-              /* 停在哪一页（含被动跟随）→ 决定这一页支不支持过顶关闭抽屉。 */
-              onSelectionChange={handleCollabSelectionChange}
               topInset={headerHeight}
               bottomInset={collabSheetPeekHeight}
               /* 当前档真正占掉的高度：居中类页面按它算可视区（sheet 一展开就得往上让） */
@@ -6250,7 +6386,8 @@ export function ChatScreen({
         <BottomSheet
           ref={collabSheetRef}
           snapPoints={collabSheetSnapPoints}
-          /* 常态是 mid。从关闭态重开时先给最高档、并把**入场动画时长设为 0**，于是 sheet
+          /* 常态是 collabOpenIndex（默认 mid；按本地记录恢复时是记下来的那档）。
+             从关闭态重开时先给最高档、并把**入场动画时长设为 0**，于是 sheet
              无声地直接出现在用户此刻看到的「全屏」位置；两帧后转 settling，index 变回半屏档、
              动画配置换成跟 progress 同时长的 timing —— 那次 prop 变化就是「从全屏收下来」的
              动画本体，正好是关闭的倒放。
@@ -6260,8 +6397,9 @@ export function ChatScreen({
              sheet 永远停在 INITIAL_POSITION（屏幕底外），实测就是「sheet 根本不出现、
              走马灯被钳在 peek 顶沿」。改走 animationConfigs 是因为 animate() 只看 configs
              里有没有 duration 来决定走 timing 还是 spring，duration:0 即瞬时落位。 */
-          index={collabReopenPhase === 'placing' ? COLLAB_SHEET_MAX_INDEX : COLLAB_SHEET_HALF_INDEX}
+          index={collabReopenPhase === 'placing' ? COLLAB_SHEET_MAX_INDEX : collabOpenIndex}
           /* placing：0ms 瞬时落位；settling：跟 progress 同时长的 timing，两条动画同步；
+             instantMount：按记忆恢复的那次挂载，同样 0ms —— 直接出现在目标档，不从屏底升起。
              其余一律 undefined，交还 gorhom 默认弹簧 —— **这个 prop 是所有动画的默认配置**
              （animateToPosition 内 `configs || _providedAnimationConfigs`），赖着不还的话
              用户拖拽松手的回弹也会变瞬时。 */
@@ -6270,7 +6408,9 @@ export function ChatScreen({
               ? COLLAB_SHEET_INSTANT_ANIM
               : collabReopenPhase === 'settling'
                 ? COLLAB_SHEET_REOPEN_ANIM
-                : undefined
+                : collabSheetInstantMount
+                  ? COLLAB_SHEET_INSTANT_ANIM
+                  : undefined
           }
           /* 档位变化 → 聊天区高度要跟着变（见 collabSheetChatHeight）。
              onAnimate 给的是**目标**档，动画一开始就把 ScrollView 调到位（展开时新露出来的
@@ -6281,12 +6421,12 @@ export function ChatScreen({
           onChange={(index) => {
             if (index < 0) return;
             setCollabSheetIndex(index);
+            /* 落位了 → 交还默认弹簧。onChange 由 animateToPositionCompleted 触发，
+               此刻那次 0ms 动画早已把 configs 取走用完，收回是安全的。 */
+            setCollabSheetInstantMount(false);
             /* onChange = **驻留档位已经稳定**（拖拽甩动结束、动画收尾），这才是记账的时机；
                onAnimate 给的只是目标，拖到一半松手回弹也会触发，记下去会记成没停过的档。
-               档位换算成百分比再存，理由见 collabSheetPrefs 文件头。
-               **这份记录目前没有读端**：默认态已改回"有协同数据就展开、落 mid"，不再按记忆
-               恢复。保留写入是为了别把这条链删干净 —— 数据一直是热的，将来要恢复"记住上次
-               拉到哪一档"只需在挂载处读回来。 */
+               档位换算成百分比再存，理由见 collabSheetPrefs 文件头。 */
             const position = collabDetentPosition(collabSheetSnapHeights, index);
             collabPrefRef.current.position = position;
             saveCollabSheetPref(collabPrefRef.current.convId, { opened: true, position });
