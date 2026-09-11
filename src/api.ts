@@ -2605,11 +2605,10 @@ async function buildResumeKeyWire(
   conversationId: string
 ): Promise<{ k_conv_wire?: string; k_agent_wire?: string }> {
   const kConv = getCachedKConv(conversationId);
-  if (!kConv) return {};
   try {
     const pub = await getTransportPubkeyMobile(session.server_base_url);
     const out: { k_conv_wire?: string; k_agent_wire?: string } = {
-      k_conv_wire: wrapKConvForWire(kConv, pub),
+      ...(kConv ? { k_conv_wire: wrapKConvForWire(kConv, pub) } : {}),
     };
     // 绑定加密 agent 的对话：续起 run 入口还需 k_agent_wire 才能解 agent 绑定，缺则 server unwrap 400、
     // 续起 run 静默不执行 —— 正是 Mobile 点选择题(ask_user_question)/安全确认提交后对话不继续的根因

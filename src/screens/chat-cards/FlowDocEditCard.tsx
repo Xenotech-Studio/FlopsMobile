@@ -14,6 +14,7 @@ type ToolBlock = {
   status: string;
   arguments?: string;
   review_id?: string;
+  conversation_id?: string;
 };
 
 type Props = {
@@ -24,7 +25,7 @@ type Props = {
   styles: Record<string, object>;
   getToolStatusLabel: (status: string) => string;
   setToolCardMode: (key: string, mode: 'collapsed' | 'preview' | 'full') => void;
-  renderToolCardSafetyActions: (reviewId: string, isSubmitting: boolean) => React.ReactNode;
+  renderToolCardSafetyActions: (reviewId: string, isSubmitting: boolean, cardConversationId?: string) => React.ReactNode;
   wrapFileToolPreviewBody: (
     isFull: boolean,
     isStreaming: boolean,
@@ -118,7 +119,7 @@ function FlowDocEditCardImpl({
         <Text style={styles.toolCardBodyMuted}>{args.docId ? '参数解析中…' : '等待参数…'}</Text>
       ) : null}
 
-      {isAwaiting && block.review_id ? renderToolCardSafetyActions(block.review_id, isSubmitting) : null}
+      {isAwaiting && block.review_id ? renderToolCardSafetyActions(block.review_id, isSubmitting, block.conversation_id) : null}
     </ToolCardFrame>
   );
 }

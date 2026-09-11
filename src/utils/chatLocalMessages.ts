@@ -443,8 +443,37 @@ export function rawMessagesToLocalWithUsageMap(raw: ConversationMessage[]): RawM
   return { messages, rawToLocalAssistantIndex };
 }
 
-export function rawMessagesToLocal(raw: ConversationMessage[]): ChatMessage[] {
-  return rawMessagesToLocalWithUsageMap(raw).messages;
+export type PendingSafetyReview = {
+  review_id?: string;
+  tool_call_id?: string;
+  conversation_id?: string;
+  review?: Record<string, unknown>;
+  command?: string;
+  cwd?: string;
+};
+
+export function rawMessagesToLocal(
+  raw: ConversationMessage[],
+  pendingSafety?: PendingSafetyReview | null,
+): ChatMessage[] {
+  const messages = rawMessagesToLocalWithUsageMap(raw).messages;
+  if (!pendingSafety?.review_id || !pendingSafety.tool_call_id) return messages;
+  return messages.map((msg) => ({
+    ...msg,
+    blocks: ('blocks' in msg ? msg.blocks : undefined)?.map((block) =>
+      block.type === 'tool' && block.tool_call_id === String(pendingSafety.tool_call_id)
+        ? {
+            ...block,
+            status: 'awaiting_confirmation',
+            review_id: pendingSafety.review_id,
+            conversation_id: pendingSafety.conversation_id,
+            review: pendingSafety.review,
+            command: pendingSafety.command ?? block.command,
+            cwd: pendingSafety.cwd ?? block.cwd,
+          }
+        : block,
+    ),
+  }));
 }
 
 export function resolveLocalAssistantIndexFromRawUsageIndex(

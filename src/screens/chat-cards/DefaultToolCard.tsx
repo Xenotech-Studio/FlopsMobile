@@ -21,6 +21,7 @@ type ToolBlock = {
   result?: unknown;
   streaming_content?: string;
   review_id?: string;
+  conversation_id?: string;
   auth_request?: AuthRequest;
   authorization_error?: string;
 };
@@ -32,7 +33,7 @@ type Props = {
   styles: Record<string, object>;
   getToolStatusLabel: (status: string) => string;
   setToolCardMode: (key: string, mode: 'collapsed' | 'preview' | 'full') => void;
-  renderToolCardSafetyActions: (reviewId: string, isSubmitting: boolean) => React.ReactNode;
+  renderToolCardSafetyActions: (reviewId: string, isSubmitting: boolean, cardConversationId?: string) => React.ReactNode;
   isSubmitting: boolean;
   renderToolCardAuthorizationActions?: (authReq: AuthRequest, isSubmitting: boolean, error?: string) => React.ReactNode;
   authSubmitting?: boolean;
@@ -52,10 +53,6 @@ function DefaultToolCardImpl({
 }: Props) {
   const isAwaiting = block.status === 'awaiting_confirmation' && Boolean(block.review_id);
   const isAwaitingAuth = block.status === 'awaiting_authorization' && Boolean(block.auth_request);
-  // 挂起等用户决策（安全确认 / 工具授权）时：允许/拒绝按钮只在展开态渲染，卡片默认折叠用户就看不到、
-  // 必须先手动展开——很反直觉。故此类卡强制展开（collapsed→preview），保证按钮直接可见。
-  const effViewMode: 'collapsed' | 'preview' | 'full' =
-    (isAwaiting || isAwaitingAuth) && viewMode === 'collapsed' ? 'preview' : viewMode;
   // 会话编排类授权工具（子 agent 用 list_conversations / request_conversation_access 定位·访问对话）：
   // 参数对用户无意义，裸显示 {"limit":50,...} 反而干扰。给友好标题+说明，不显示参数/结果 JSON。
   const CONVERSATION_TOOL_LABELS: Record<string, { title: string; desc: string }> = {
@@ -64,7 +61,7 @@ function DefaultToolCardImpl({
   };
   const friendly = CONVERSATION_TOOL_LABELS[block.tool_name] || null;
   const displayName = friendly ? friendly.title : block.tool_name;
-  const isFull = effViewMode === 'full';
+  const isFull = viewMode === 'full';
   const statusLabel =
     block.status === 'completed'
       ? '成功'
@@ -87,7 +84,7 @@ function DefaultToolCardImpl({
   return (
     <ToolCardFrame
       cardKey={cardKey}
-      viewMode={effViewMode}
+      viewMode={viewMode}
       styles={styles}
       status={block.status}
       collapsedName={displayName}
@@ -110,7 +107,7 @@ function DefaultToolCardImpl({
             args: {String(block.arguments)}
           </Text>
         ) : null}
-        {isAwaiting && block.review_id ? renderToolCardSafetyActions(block.review_id, isSubmitting) : null}
+        {isAwaiting && block.review_id ? renderToolCardSafetyActions(block.review_id, isSubmitting, block.conversation_id) : null}
         {isAwaitingAuth && block.auth_request && renderToolCardAuthorizationActions
           ? renderToolCardAuthorizationActions(block.auth_request, Boolean(authSubmitting), block.authorization_error)
           : null}

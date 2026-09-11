@@ -21,6 +21,7 @@ type ToolBlock = {
   arguments?: string;
   result?: unknown;
   review_id?: string;
+  conversation_id?: string;
 };
 
 type Props = {
@@ -28,7 +29,7 @@ type Props = {
   cardKey: string;
   styles: Record<string, object>;
   setToolCardMode: (key: string, mode: 'collapsed' | 'preview' | 'full') => void;
-  renderToolCardSafetyActions: (reviewId: string, isSubmitting: boolean) => React.ReactNode;
+  renderToolCardSafetyActions: (reviewId: string, isSubmitting: boolean, cardConversationId?: string) => React.ReactNode;
   onOpenEntry: (entryKey: string, entry: Record<string, unknown>) => void;
   getToolStatusLabel: (status: string) => string;
   viewMode: 'collapsed' | 'preview' | 'full';
@@ -263,7 +264,7 @@ function ReadPagesCardImpl({
           </Text>
         )}
 
-        {isAwaiting && block.review_id ? renderToolCardSafetyActions(block.review_id, isSubmitting) : null}
+        {isAwaiting && block.review_id ? renderToolCardSafetyActions(block.review_id, isSubmitting, block.conversation_id) : null}
     </ToolCardFrame>
   );
 }

@@ -29,6 +29,7 @@ export function ToolCardFrame({
   children,
   hideExpandRow = false,
 }: Props) {
+  const requiresDecision = status === 'awaiting_confirmation' || status === 'awaiting_authorization';
   const isFull = viewMode === 'full';
   const collapsedBadgeStyle =
     collapsedSuccessStyle === 'ok' && status === 'completed'
@@ -37,7 +38,7 @@ export function ToolCardFrame({
         ? styles.toolCardBadgeSuccess
         : undefined;
 
-  if (viewMode === 'collapsed') {
+  if (viewMode === 'collapsed' && !requiresDecision) {
     return (
       <Pressable
         key={cardKey}
@@ -74,10 +75,10 @@ export function ToolCardFrame({
     <View key={cardKey} style={styles.toolCard}>
       <Pressable
         onPress={() => {
-          if (!isFull) setToolCardMode(cardKey, 'collapsed');
+          if (!isFull && !requiresDecision) setToolCardMode(cardKey, 'collapsed');
         }}
-        style={({ pressed }) => (pressed && !isFull ? styles.toolCardContentPressed : undefined)}
-        accessibilityLabel={isFull ? undefined : '点击收起'}
+        style={({ pressed }) => (pressed && !isFull && !requiresDecision ? styles.toolCardContentPressed : undefined)}
+        accessibilityLabel={isFull || requiresDecision ? undefined : '点击收起'}
       >
         {children}
       </Pressable>

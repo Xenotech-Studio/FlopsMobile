@@ -55,7 +55,7 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
 
   const result = block.result as { status?: string; success?: boolean; answers?: AnswerItem[] } | null;
   const resolvedAnswers =
-    result && result.status === 'answered' && Array.isArray(result.answers) ? result.answers : null;
+    result && Array.isArray(result.answers) ? result.answers : null;
   const resolvedFailed =
     result && result.success === false && ['timeout', 'cancelled', 'expired'].includes(String(result.status))
       ? String(result.status)

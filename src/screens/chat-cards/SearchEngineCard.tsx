@@ -13,6 +13,7 @@ type ToolBlock = {
   streaming_content?: string;
   result?: unknown;
   review_id?: string;
+  conversation_id?: string;
 };
 
 type CardStyles = Record<string, StyleProp<ViewStyle | TextStyle>>;
@@ -24,7 +25,7 @@ type Props = {
   styles: CardStyles;
   getToolStatusLabel: (status: string) => string;
   setToolCardMode: (key: string, mode: 'collapsed' | 'preview' | 'full') => void;
-  onSafetyDecision: (reviewId: string, decision: 'approve' | 'reject') => void;
+  onSafetyDecision: (reviewId: string, decision: 'approve' | 'reject', cardConversationId?: string) => void;
   submittingReviewId: string;
 };
 
@@ -211,10 +212,10 @@ function SearchEngineCardImpl({
 
         {isAwaiting && block.review_id ? (
           <View style={styles.safetyActions}>
-            <Pressable style={styles.safetyBtn} onPress={() => onSafetyDecision(block.review_id!, 'reject')} disabled={Boolean(isSubmitting)}>
+            <Pressable style={styles.safetyBtn} onPress={() => onSafetyDecision(block.review_id!, 'reject', block.conversation_id)} disabled={Boolean(isSubmitting)}>
               <Text style={styles.safetyBtnText}>拒绝</Text>
             </Pressable>
-            <Pressable style={[styles.safetyBtn, styles.safetyBtnPrimary]} onPress={() => onSafetyDecision(block.review_id!, 'approve')} disabled={Boolean(isSubmitting)}>
+            <Pressable style={[styles.safetyBtn, styles.safetyBtnPrimary]} onPress={() => onSafetyDecision(block.review_id!, 'approve', block.conversation_id)} disabled={Boolean(isSubmitting)}>
               <Text style={styles.safetyBtnPrimaryText}>{isSubmitting ? '提交中...' : '确认执行'}</Text>
             </Pressable>
           </View>

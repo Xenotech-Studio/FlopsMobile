@@ -108,6 +108,7 @@ import {
   rawMessagesToLocal,
   rawMessagesToLocalWithUsageMap,
   resolveLocalAssistantIndexFromRawUsageIndex,
+  type PendingSafetyReview,
   type StreamBlock,
   type ChatMessage,
   type ToolResult,
@@ -726,6 +727,7 @@ export function ChatScreen({
    *  DefaultToolCard 的 awaiting_authorization 分支）。live 走 stream 的 tool_authorization_required 标记
    *  工具 block；刷新/重启走 GET 投影（applyConversationUsageState 记下 pendingAuthProjection）→ 下面的
    *  effect 按 tool_call_id 幂等标记该 block。提交决策时清 pendingAuthProjection，避免又把 block 翻回待授权。 */
+  const pendingSafetyProjectionRef = useRef<PendingSafetyReview | null>(null);
   const [submittingAuthorizationId, setSubmittingAuthorizationId] = useState('');
   const [pendingAuthProjection, setPendingAuthProjection] = useState<{
     tcid: string;
@@ -1802,6 +1804,10 @@ export function ChatScreen({
     if (messagesWindow !== undefined) {
       setMessageWindowMeta(messagesWindow);
     }
+    const safety = (conversation as Conversation & { pending_safety_review?: PendingSafetyReview }).pending_safety_review;
+    pendingSafetyProjectionRef.current = safety?.review_id && safety.tool_call_id
+      ? { ...safety, conversation_id: safety.conversation_id || conversation.id }
+      : null;
     setConvLockedReason(conversation.locked_reason === 'need_parent' ? 'need_parent' : null);
     /* 档 B 对话访问 / 批量标题解密授权（刷新/重启续恢复）：GET 附带 pending_conversation_access /
      * pending_titles_authorization（含 tool_call_id）→ 记下投影，由 effect 按 tool_call_id 把触发它的
@@ -1826,6 +1832,8 @@ export function ChatScreen({
           reason: String(p.reason || ''),
         },
       });
+    } else {
+      setPendingAuthProjection(null);
     }
     /* 协同布局：所有「拉会话 → 应用到 state」的入口都经这里，hydrate 也就只挂这一处。 */
     hydrateCollabLayout(conversation);
@@ -2929,7 +2937,7 @@ export function ChatScreen({
                   applyConversationUsageState(conversation, messagesWindow);
                   const raw =
                     conversation?.messages && Array.isArray(conversation.messages) ? conversation.messages : [];
-                  let synced = rawMessagesToLocal(raw);
+                  let synced = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
                   const stillRunning =
                     typeof conversation?.active_chat_v2_run_id === 'string' &&
                     conversation.active_chat_v2_run_id.trim();
@@ -3586,7 +3594,7 @@ export function ChatScreen({
           applyConversationUsageState(conversation, messagesWindow);
           const raw =
             conversation?.messages && Array.isArray(conversation.messages) ? conversation.messages : [];
-          let synced = rawMessagesToLocal(raw);
+          let synced = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
           const stillRunning =
             typeof conversation?.active_chat_v2_run_id === 'string' &&
             conversation.active_chat_v2_run_id.trim();
@@ -3887,7 +3895,7 @@ export function ChatScreen({
           applyConversationUsageState(conversation, messagesWindow);
           const raw =
             conversation?.messages && Array.isArray(conversation.messages) ? conversation.messages : [];
-          let synced = rawMessagesToLocal(raw);
+          let synced = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
           const stillRunning =
             typeof conversation?.active_chat_v2_run_id === 'string' &&
             conversation.active_chat_v2_run_id.trim();
@@ -3930,7 +3938,7 @@ export function ChatScreen({
                 conversation?.messages && Array.isArray(conversation.messages)
                   ? conversation.messages
                   : [];
-              setMessages(rawMessagesToLocal(raw));
+              setMessages(rawMessagesToLocal(raw, pendingSafetyProjectionRef.current));
             })
             .catch(() => {});
         };
@@ -4534,7 +4542,7 @@ export function ChatScreen({
           const { conversation, messagesWindow } = await getConversation(session, lastConvId, CHAT_MESSAGES_INITIAL_LIMIT);
           applyConversationUsageState(conversation, messagesWindow);
           const raw = conversation?.messages && Array.isArray(conversation.messages) ? conversation.messages : [];
-          let synced = rawMessagesToLocal(raw);
+          let synced = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
           const stillRunning = typeof conversation?.active_chat_v2_run_id === 'string' && conversation.active_chat_v2_run_id.trim();
           if (stillRunning) {
             synced = truncateMessagesAfterLastUser(synced);
@@ -4578,7 +4586,7 @@ export function ChatScreen({
           const { conversation, messagesWindow } = await getConversation(session, cid, CHAT_MESSAGES_INITIAL_LIMIT);
           applyConversationUsageState(conversation, messagesWindow);
           const raw = conversation?.messages && Array.isArray(conversation.messages) ? conversation.messages : [];
-          let synced = rawMessagesToLocal(raw);
+          let synced = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
           const stillRunning = typeof conversation?.active_chat_v2_run_id === 'string' && conversation.active_chat_v2_run_id.trim();
           if (stillRunning) {
             synced = truncateMessagesAfterLastUser(synced);
@@ -4656,7 +4664,7 @@ export function ChatScreen({
                    armOnce —— 这批消息里的图片/附件同样是随后才量出高度的，需要窗口兜住。
                    用户切后台前手动上翻过的话 isAtBottom() 是 false，这里不动，不把人拽回去。 */
                 if (messageAreaRef.current?.isAtBottom()) messageAreaRef.current.armForOpen();
-                setMessages(rawMessagesToLocal(raw));
+                setMessages(rawMessagesToLocal(raw, pendingSafetyProjectionRef.current));
                 /* run 已经跑完，这份回复此刻已在 messages 里了 —— 把切后台时保留下来的那半截
                    流式内容清掉，跟 setMessages 落在同一批里，不会闪出「气泡 + 正式消息」两份。
                    （保留是给「回来还要续流」用的，这条路不续流。） */
@@ -4690,7 +4698,7 @@ export function ChatScreen({
               if (!willResumeIncrementally) {
                 // 走全量回放：内容会整段重来，按需贴底
                 if (messageAreaRef.current?.isAtBottom()) messageAreaRef.current.armForOpen();
-                setMessages(truncateMessagesAfterLastUser(rawMessagesToLocal(raw)));
+                setMessages(truncateMessagesAfterLastUser(rawMessagesToLocal(raw, pendingSafetyProjectionRef.current)));
               }
               /* 同步跑到第一个 await 前：setLoading(true) 会在这个 then 结束前落下，
                  下面 finally 解除门控时不会露出空窗。 */
@@ -4819,7 +4827,7 @@ export function ChatScreen({
       /* prepend 后保持可见位置交给 ScrollView 的 maintainVisibleContentPosition（原生帧级维持），
        * 无需手动 scrollTo —— 顶部插入更早消息时，当前可见消息自动稳在原位。 */
       setServerRawMessages(combined);
-      setMessages(rawMessagesToLocal(combined));
+      setMessages(rawMessagesToLocal(combined, pendingSafetyProjectionRef.current));
       setMessageWindowMeta(newWindow ?? meta);
     } catch (e) {
       // eslint-disable-next-line no-console
@@ -4859,7 +4867,7 @@ export function ChatScreen({
         const runId = typeof rid === 'string' ? rid.trim() : '';
         const tMap0 = perfNowMs();
         applyConversationUsageState(conversation, messagesWindow);
-        let localMsgs = rawMessagesToLocal(raw);
+        let localMsgs = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
         if (runId) {
           localMsgs = truncateMessagesAfterLastUser(localMsgs);
         }
@@ -4980,18 +4988,20 @@ export function ChatScreen({
   );
 
   const handleSafetyDecision = useCallback(
-    async (reviewId: string, decision: 'approve' | 'reject') => {
-      if (!session || !conversationId) return;
+    async (reviewId: string, decision: 'approve' | 'reject', cardConversationId?: string) => {
+      const targetConversationId = cardConversationId || conversationId;
+      if (!session || !targetConversationId) return;
       const optimisticStatus: ToolBlock['status'] =
         decision === 'approve' ? 'confirming' : 'rejected_by_user';
       setSubmittingReviewId(reviewId);
       patchToolBlocksByReviewId(reviewId, { status: optimisticStatus });
       try {
-        await submitSafetyDecision(session, conversationId, reviewId, decision);
+        await submitSafetyDecision(session, targetConversationId, reviewId, decision);
+        if (pendingSafetyProjectionRef.current?.review_id === reviewId) pendingSafetyProjectionRef.current = null;
         if (decision === 'approve') setStreamStatus('tool_running');
         // 决策成功 → 服务端起新续起 run（approve/reject 都续跑，reject 也要把结果喂回 agent 收尾），
         // 主动轮询接上它的流（否则续跑内容不实时展示、用户以为卡死）。
-        pollResumeRunAfterDecision(conversationId);
+        pollResumeRunAfterDecision(targetConversationId);
       } catch (e) {
         // 回滚乐观更新，让安全卡片再出现一次让用户重试
         patchToolBlocksByReviewId(reviewId, { status: 'awaiting_confirmation' });
@@ -5076,19 +5086,19 @@ export function ChatScreen({
   /* ── 渲染链的叶子 helper ────────────────────────────────────────────────
      统一上移到卡片渲染器之前：下面每个渲染器都被包成 useCallback，这几个会出现在
      它们的依赖数组里，声明必须在前，否则依赖数组求值时踩 TDZ。 */
-  const renderToolCardSafetyActions = useCallback((reviewId: string, isSubmitting: boolean) => {
+  const renderToolCardSafetyActions = useCallback((reviewId: string, isSubmitting: boolean, cardConversationId?: string) => {
     return (
       <View style={styles.safetyActions}>
         <TouchableOpacity
           style={styles.safetyBtn}
-          onPress={() => handleSafetyDecision(reviewId, 'reject')}
+          onPress={() => handleSafetyDecision(reviewId, 'reject', cardConversationId)}
           disabled={isSubmitting}
         >
           <Text style={styles.safetyBtnText}>拒绝</Text>
         </TouchableOpacity>
         <TouchableOpacity
           style={[styles.safetyBtn, styles.safetyBtnPrimary]}
-          onPress={() => handleSafetyDecision(reviewId, 'approve')}
+          onPress={() => handleSafetyDecision(reviewId, 'approve', cardConversationId)}
           disabled={isSubmitting}
         >
           <Text style={styles.safetyBtnPrimaryText}>{isSubmitting ? '提交中...' : '确认执行'}</Text>
@@ -5281,9 +5291,17 @@ export function ChatScreen({
 
   // ask_user_question：用户点选 → POST /ask/answer 解阻塞正在等待的本轮 run（卡片自管 submitted 乐观态）
   const handleAskUserAnswer = useCallback(
-    async (answers: { header?: string; question?: string; answer: string }[]) => {
+    async (block: ToolBlock, answers: { header?: string; question?: string; answer: string }[]) => {
       if (!session || !conversationId) return;
       await answerAskUserQuestion(session, conversationId, answers);
+      const patch = (b: StreamBlock): StreamBlock => {
+        if (b.type !== 'tool' || (b !== block && (!block.tool_call_id || b.tool_call_id !== block.tool_call_id))) return b;
+        const result = b.result && typeof b.result === 'object' ? b.result : {};
+        return { ...b, status: 'completed', result: { ...result, status: 'answered', answers } };
+      };
+      setCurrentAssistantBlocks((prev) => prev.map(patch));
+      setMessages((prev) => prev.map((msg) => msg.role === 'assistant'
+        ? { ...msg, blocks: msg.blocks?.map(patch) } : msg));
       // 回答成功 → 服务端起新续起 run，主动轮询接上它的流（否则续跑内容不实时展示、用户以为卡死）。
       pollResumeRunAfterDecision(conversationId);
     },
@@ -5297,7 +5315,7 @@ export function ChatScreen({
         cardKey={key}
         styles={styles as unknown as Record<string, object>}
         placeholderColor={colors.textMuted}
-        onSubmit={handleAskUserAnswer}
+        onSubmit={(answers) => handleAskUserAnswer(block, answers)}
       />
     );
   }, [colors.textMuted, handleAskUserAnswer, styles]);

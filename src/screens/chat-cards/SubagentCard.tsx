@@ -70,6 +70,7 @@ type AnyBlock = {
   content?: string;
   result?: unknown;
   review_id?: string;
+  conversation_id?: string;
   review?: Record<string, unknown>;
   cwd?: string;
   index?: number;
@@ -83,7 +84,7 @@ type Props = {
   colors: Record<string, any>;
   iconColor: string;
   getToolStatusLabel: (status: string) => string;
-  renderToolCardSafetyActions: (reviewId: string, isSubmitting: boolean) => React.ReactNode;
+  renderToolCardSafetyActions: (reviewId: string, isSubmitting: boolean, cardConversationId?: string) => React.ReactNode;
   isSubmitting: boolean;
   renderToolCardAuthorizationActions?: (authReq: AuthRequest, isSubmitting: boolean, error?: string) => React.ReactNode;
   authSubmitting?: boolean;
@@ -381,7 +382,7 @@ function SubagentCardImpl({
             {review.advice}
           </Text>
         ) : null}
-        {renderToolCardSafetyActions(block.review_id!, isSubmitting)}
+        {renderToolCardSafetyActions(block.review_id!, isSubmitting, block.conversation_id)}
       </View>
     );
   }
