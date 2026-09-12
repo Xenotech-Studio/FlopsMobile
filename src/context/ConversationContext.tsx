@@ -44,6 +44,7 @@ import React, {
 } from 'react';
 import { AppState, type AppStateStatus } from 'react-native';
 import {
+  conversationPins,
   CONV_LIST_PAGE_SIZE,
   listConversations,
   runInboxStream,
@@ -51,6 +52,7 @@ import {
   autoMintPreMintChildren,
   type ConversationListItem,
 } from '../api';
+import { createPinSync } from '../utils/conversationPins';
 import { useSession } from './SessionContext';
 import { getOrCreateClientInstanceId } from '../utils/clientInstanceId';
 import { notifyRemoteMicBye, notifyRemoteMicInvite } from '../utils/remoteMicInviteBus';
@@ -86,6 +88,8 @@ type LoadOpts = {
 };
 
 type ConversationContextValue = {
+  pinnedConversations: ConversationListItem[];
+  unpinConversation: (id: string) => void;
   convList: ConversationListItem[];
   runningMap: BoolMap;
   unreadMap: BoolMap;
@@ -175,6 +179,9 @@ function snapshotToTaskIds(obj: unknown): TaskIdMap {
 
 export function ConversationProvider({ children }: { children: React.ReactNode }) {
   const { session } = useSession();
+  const [pinIds, setPinIds] = useState<string[]>([]);
+  const [pinRows, setPinRows] = useState<ConversationListItem[]>([]);
+  const pinSyncRef = useRef<ReturnType<typeof createPinSync> | null>(null);
   const [convList, setConvList] = useState<ConversationListItem[]>([]);
   const [runningMap, setRunningMap] = useState<BoolMap>({});
   const [unreadMap, setUnreadMap] = useState<BoolMap>({});
@@ -235,6 +242,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   const activeConversationIdRef = useRef<string | null>(null);
   const setActiveConversation = useCallback((id: string | null) => {
     const norm = id ? String(id) : null;
+    if (norm && norm !== activeConversationIdRef.current) pinSyncRef.current?.mutate([{ op: 'add', id: norm }]);
     activeConversationIdRef.current = norm;
     setActiveConversationIdState(norm);
   }, []);
@@ -463,6 +471,21 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     );
   }, [session, convList, runningMap, unreadMap]);
 
+  useEffect(() => {
+    setPinIds([]);
+    setPinRows([]);
+    if (!session) return;
+    const sync = createPinSync({
+      request: operations => conversationPins(session, operations),
+      onChange: ids => setPinIds(previous =>
+        previous.length === ids.length && previous.every((id, i) => id === ids[i]) ? previous : ids),
+      onError: e => setError(e instanceof Error ? e.message : String(e)),
+    });
+    pinSyncRef.current = sync;
+    void sync.start();
+    return () => { sync.dispose(); if (pinSyncRef.current === sync) pinSyncRef.current = null; };
+  }, [session]);
+
   /** inbox SSE 单例：保活 + 断线退避重连 + AppState 前后台适配。 */
   useEffect(() => {
     if (!session) return undefined;
@@ -537,6 +560,10 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
           else delete next[id];
           return next;
         });
+        return;
+      }
+      if (type === 'conversation_pins') {
+        pinSyncRef.current?.receive(msg);
         return;
       }
       if (type === 'cowriter_layout' && msg.conversation_id != null) {
@@ -762,6 +789,25 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     });
   }, []);
 
+  // Pins can reference older conversations outside the paged Today feed. Fetch list metadata
+  // (with the existing title decryption) without opening a chat or clearing its unread flag.
+  useEffect(() => {
+    if (!session || !pinIds.length) return;
+    let cancelled = false;
+    void listConversations(session).then(page => {
+      if (!cancelled) setPinRows(page.conversations.filter(c => pinIds.includes(c.id)));
+    }).catch(e => { if (!cancelled) setError(e instanceof Error ? e.message : String(e)); });
+    return () => { cancelled = true; };
+  }, [session, pinIds]);
+
+  const pinnedConversations = useMemo(() => {
+    const rows = new Map([...pinRows, ...convList].map(c => [c.id, c]));
+    return pinIds.map(id => rows.get(id) || { id, title: '新对话' } as ConversationListItem);
+  }, [pinIds, pinRows, convList]);
+  const unpinConversation = useCallback((id: string) => {
+    pinSyncRef.current?.mutate([{ op: 'remove', id }]);
+  }, []);
+
   /** `{cid: {taskId: true}}` → `{cid: true}`，给行渲染直接用（有 key 即有在跑的任务）。 */
   const bgTaskRunningMap = useMemo<BoolMap>(() => {
     const out: BoolMap = {};
@@ -772,6 +818,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   }, [bgTaskIdsByConv]);
 
   const value: ConversationContextValue = {
+    pinnedConversations,
+    unpinConversation,
     convList,
     runningMap,
     unreadMap,
@@ -914,4 +962,9 @@ export function useConversationActions(): Pick<
     addConversationOptimistic,
     removeConversationOptimistic,
   };
+}
+
+export function usePinnedConversations() {
+  const { pinnedConversations, unpinConversation } = useConversationContext();
+  return { pinnedConversations, unpinConversation };
 }

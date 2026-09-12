@@ -986,6 +986,20 @@ export async function placeConversation(
  * seq 由**服务端**自增并回传，客户端不发；并发就是到达顺序 last-write-wins。
  * 返回值直接就是新布局，调用方可以拿去更新本地状态，不必等下一次 hydrate。
  */
+export async function conversationPins(
+  session: Session,
+  operations?: import('./utils/conversationPins').PinOperation[]
+): Promise<import('./utils/conversationPins').PinFrame> {
+  const base = session.server_base_url.replace(/\/$/, '');
+  const res = await fetchWithDebugLog(`${base}/api/user/conversation-pins`, {
+    method: operations ? 'POST' : 'GET',
+    headers: authHeaders(session.access_token),
+    ...(operations ? { body: JSON.stringify({ operations }) } : {}),
+  });
+  if (!res.ok) throw new Error(`Pin 同步失败: ${res.status}`);
+  return res.json();
+}
+
 export async function postCowriterLayout(
   session: Session,
   conversationId: string,

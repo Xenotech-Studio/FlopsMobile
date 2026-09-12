@@ -68,6 +68,7 @@ import {
   type ConversationListItem,
 } from '../api';
 import {
+  usePinnedConversations,
   useConversations,
   useConversationPaging,
   useRunningConvMap,
@@ -231,6 +232,7 @@ export function TodayScreen() {
 
   /* ---------- 对话段（数据源为全局 ConversationContext）---------- */
   const convList = useConversations();
+  const { pinnedConversations, unpinConversation } = usePinnedConversations();
   const chatV2RunningByConv = useRunningConvMap();
   /** agent 没跑但后台任务在跑的会话（只有 inbox SSE 有这份，列表接口没这个字段） */
   const bgTaskRunningByConv = useBgTaskRunningConvMap();
@@ -719,6 +721,34 @@ export function TodayScreen() {
   /** 列表头：filter 段头 */
   const ListHeader = (
     <View style={styles.taskHeaderWrap}>
+      {pinnedConversations.length > 0 ? (
+        <View>
+          <View style={styles.sectionRow}>
+            <Text style={styles.sectionTitle}>Pin 的对话</Text>
+          </View>
+          {pinnedConversations.map(c => (
+            <View key={c.id} style={styles.pinRow}>
+              <View style={styles.pinConversation}>
+                <ConversationRow
+                  title={c.title?.trim() || '新对话'}
+                  running={chatV2RunningByConv[c.id]}
+                  bgRunning={bgTaskRunningByConv[c.id]}
+                  unread={chatV2UnreadByConv[c.id]}
+                  onPress={() => onConvPress(c)}
+                />
+              </View>
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={`取消 Pin：${c.title || '新对话'}`}
+                onPress={() => unpinConversation(c.id)}
+                style={styles.unpinButton}
+              >
+                <Ionicons name="close-outline" size={20} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+          ))}
+        </View>
+      ) : null}
       <View style={styles.sectionRow}>
         <Text style={styles.sectionTitle}>
           今日 {filteredTodayTasks.length} 个任务
@@ -974,7 +1004,7 @@ export function TodayScreen() {
           ListFooterComponent 里的对话段）都换掉了，对话骨架根本没机会挂载——冷启动看到的
           就是「header + 全屏菊花 → 直接真内容」。骨架 paddingTop 跟下面 list 的
           contentContainerStyle 对齐，替换时第一行不跳。 */}
-      {taskLoading ? (
+      {taskLoading && pinnedConversations.length === 0 ? (
         <TodayContentSkeleton paddingTop={headerHeight + 8} />
       ) : (
         <DraggableFlatList<ListRow>
@@ -1401,6 +1431,9 @@ function createStyles(c: AppColors) {
       borderWidth: 1,
       borderColor: c.borderMuted,
     },
+    pinRow: { flexDirection: 'row', alignItems: 'center' },
+    pinConversation: { flex: 1 },
+    unpinButton: { padding: 12 },
     taskHeaderWrap: { paddingTop: 8, paddingBottom: 4 },
     sectionRow: {
       flexDirection: 'row',
