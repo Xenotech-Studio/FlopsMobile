@@ -482,6 +482,10 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       onError: e => setError(e instanceof Error ? e.message : String(e)),
     });
     pinSyncRef.current = sync;
+    // A child ChatScreen can report focus before the provider's mount effect runs.
+    if (activeConversationIdRef.current) {
+      sync.mutate([{ op: 'add', id: activeConversationIdRef.current }]);
+    }
     void sync.start();
     return () => { sync.dispose(); if (pinSyncRef.current === sync) pinSyncRef.current = null; };
   }, [session]);
@@ -600,7 +604,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         // 自己 echo 的 refresh 跳过（本机刚做过的改动，convList 已本地更新过）
         const origin = msg.origin_client_instance_id;
         if (origin && localInstanceIdRef.current && origin === localInstanceIdRef.current) return;
-        loadConvsRef.current({ silent: true });
+        loadConvsRef.current({ silent: true, force: true });
         return;
       }
       if (type === 'conversation_access_request' && typeof msg.request_id === 'string' && msg.request_id) {
@@ -798,7 +802,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       if (!cancelled) setPinRows(page.conversations.filter(c => pinIds.includes(c.id)));
     }).catch(e => { if (!cancelled) setError(e instanceof Error ? e.message : String(e)); });
     return () => { cancelled = true; };
-  }, [session, pinIds]);
+  }, [session, pinIds, convList]);
 
   const pinnedConversations = useMemo(() => {
     const rows = new Map([...pinRows, ...convList].map(c => [c.id, c]));
