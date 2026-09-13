@@ -727,25 +727,19 @@ export function TodayScreen() {
             <Text style={styles.sectionTitle}>Pin 的对话</Text>
           </View>
           {pinnedConversations.map(c => (
-            <View key={c.id} style={styles.pinRow}>
-              <View style={styles.pinConversation}>
-                <ConversationRow
-                  title={c.title?.trim() || '新对话'}
-                  running={chatV2RunningByConv[c.id]}
-                  bgRunning={bgTaskRunningByConv[c.id]}
-                  unread={chatV2UnreadByConv[c.id]}
-                  onPress={() => onConvPress(c)}
-                />
-              </View>
-              <TouchableOpacity
-                accessibilityRole="button"
-                accessibilityLabel={`取消 Pin：${c.title || '新对话'}`}
-                onPress={() => unpinConversation(c.id)}
-                style={styles.unpinButton}
-              >
-                <Ionicons name="close-outline" size={20} color={colors.textSecondary} />
-              </TouchableOpacity>
-            </View>
+            <ConversationRow
+              key={c.id}
+              title={c.title?.trim() || '新对话'}
+              timeLabel={c.updated_at ? formatTime(c.updated_at) : null}
+              running={chatV2RunningByConv[c.id]}
+              bgRunning={bgTaskRunningByConv[c.id]}
+              unread={chatV2UnreadByConv[c.id]}
+              onPress={() => onConvPress(c)}
+              onLongPress={() => Alert.alert(c.title?.trim() || '新对话', undefined, [
+                { text: '取消', style: 'cancel' },
+                { text: '取消 Pin', onPress: () => unpinConversation(c.id) },
+              ])}
+            />
           ))}
         </View>
       ) : null}
@@ -1431,9 +1425,6 @@ function createStyles(c: AppColors) {
       borderWidth: 1,
       borderColor: c.borderMuted,
     },
-    pinRow: { flexDirection: 'row', alignItems: 'center' },
-    pinConversation: { flex: 1 },
-    unpinButton: { padding: 12 },
     taskHeaderWrap: { paddingTop: 8, paddingBottom: 4 },
     sectionRow: {
       flexDirection: 'row',

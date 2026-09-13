@@ -179,6 +179,7 @@ function snapshotToTaskIds(obj: unknown): TaskIdMap {
 
 export function ConversationProvider({ children }: { children: React.ReactNode }) {
   const { session } = useSession();
+  const [collapsedPinIds, setCollapsedPinIds] = useState<string[]>([]);
   const [pinIds, setPinIds] = useState<string[]>([]);
   const [pinRows, setPinRows] = useState<ConversationListItem[]>([]);
   const pinSyncRef = useRef<ReturnType<typeof createPinSync> | null>(null);
@@ -473,12 +474,16 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
 
   useEffect(() => {
     setPinIds([]);
+    setCollapsedPinIds([]);
     setPinRows([]);
     if (!session) return;
     const sync = createPinSync({
       request: operations => conversationPins(session, operations),
-      onChange: ids => setPinIds(previous =>
-        previous.length === ids.length && previous.every((id, i) => id === ids[i]) ? previous : ids),
+      onChange: (ids, _seq, collapsedIds) => {
+        setPinIds(previous =>
+          previous.length === ids.length && previous.every((id, i) => id === ids[i]) ? previous : ids);
+        setCollapsedPinIds(collapsedIds);
+      },
       onError: e => setError(e instanceof Error ? e.message : String(e)),
     });
     pinSyncRef.current = sync;
@@ -806,8 +811,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
 
   const pinnedConversations = useMemo(() => {
     const rows = new Map([...pinRows, ...convList].map(c => [c.id, c]));
-    return pinIds.map(id => rows.get(id) || { id, title: '新对话' } as ConversationListItem);
-  }, [pinIds, pinRows, convList]);
+    return pinIds.filter(id => !collapsedPinIds.includes(id)).map(id => rows.get(id) || { id, title: '新对话' } as ConversationListItem);
+  }, [pinIds, pinRows, convList, collapsedPinIds]);
   const unpinConversation = useCallback((id: string) => {
     pinSyncRef.current?.mutate([{ op: 'remove', id }]);
   }, []);

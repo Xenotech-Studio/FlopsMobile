@@ -2,7 +2,7 @@ import React from 'react';
 import { AppState } from 'react-native';
 import { act, create } from 'react-test-renderer';
 import {
-  ConversationProvider, usePinnedConversations, useSetActiveConversation,
+  ConversationProvider, usePinnedConversations, useSetActiveConversation, useConversations,
 } from '../src/context/ConversationContext';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
@@ -35,7 +35,7 @@ jest.mock('../src/api', () => ({
 
 let probe, tree;
 function Capture() {
-  probe = { ...usePinnedConversations(), activate: useSetActiveConversation() };
+  probe = { ...usePinnedConversations(), conversations: useConversations(), activate: useSetActiveConversation() };
   return null;
 }
 beforeEach(async () => {
@@ -87,4 +87,18 @@ test('chat focus reported before provider initialization still enters the pin qu
   await act(async () => { tree = create(<ConversationProvider><FocusedChat /></ConversationProvider>); });
   expect(mockWrites).toEqual([[{ op: 'add', id: 'old' }]]);
   expect(probe.pinnedConversations.map(c => c.id)).toEqual(['old']);
+});
+
+test('remote collapse hides only the Pin section and leaves the ordinary feed unchanged', async () => {
+  const feed = probe.conversations;
+  await act(async () => { mockInbox({ type: 'conversation_pins', seq: 2,
+    conversation_ids: ['recent', 'old'], collapsed_ids: ['recent', 'old'] }); });
+  expect(probe.pinnedConversations).toEqual([]);
+  expect(probe.conversations).toBe(feed);
+  expect(probe.conversations.map(c => c.id)).toContain('recent');
+  await act(async () => { mockInbox({ type: 'conversation_pins', seq: 3,
+    conversation_ids: ['recent', 'old'], collapsed_ids: ['old'] }); });
+  expect(probe.pinnedConversations.map(c => c.id)).toEqual(['recent']);
+  expect(probe.conversations).toBe(feed);
+  expect(mockWrites).toHaveLength(0);
 });
