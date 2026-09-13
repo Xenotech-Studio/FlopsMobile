@@ -117,7 +117,7 @@ export type ChatMessageAreaProps = {
   onOpenSubagentView?: (args: {
     sessionId: string;
     title?: string;
-    agentType?: 'flops' | 'claude' | 'cursor';
+    agentType?: 'flops' | 'claude' | 'cursor' | 'codex';
     deviceId?: string;
     cwd?: string;
   }) => void;

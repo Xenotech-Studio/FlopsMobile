@@ -20,6 +20,7 @@ const SUBAGENT_KIND_LABEL: Record<string, string> = {
   flops: 'Flops 对话',
   claude: 'Claude Code',
   cursor: 'Cursor',
+  codex: 'Codex CLI',
 };
 
 function formatRuntime(sec?: number): string | null {
@@ -72,7 +73,7 @@ function TaskEventCardViewImpl({
   onOpenSubagentView?: (args: {
     sessionId: string;
     title?: string;
-    agentType?: 'flops' | 'claude' | 'cursor';
+    agentType?: 'flops' | 'claude' | 'cursor' | 'codex';
     deviceId?: string;
     cwd?: string;
   }) => void;
@@ -302,7 +303,7 @@ function TaskEventCardViewImpl({
           sessionId: saSession,
           title: saLabel,
           // canOpenView 已保证 saKind ∈ SUBAGENT_KIND_LABEL（flops/claude/cursor）
-          agentType: saKind as 'flops' | 'claude' | 'cursor',
+          agentType: saKind as 'flops' | 'claude' | 'cursor' | 'codex',
           deviceId: String(ev.device_id || ''),
           cwd: String(ev.agent_cwd || ev.cwd || ''),
         })

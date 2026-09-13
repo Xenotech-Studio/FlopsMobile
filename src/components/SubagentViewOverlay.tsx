@@ -51,8 +51,8 @@ type Props = {
   parentConversationId: string;
   targetSessionId: string;
   title?: string;
-  /** 子agent 类型：flops 走 subagent_view；claude/cursor 走 executor_subagent_view。 */
-  agentType?: 'flops' | 'claude' | 'cursor';
+  /** 子agent 类型：flops 走 subagent_view；claude/cursor/codex 走 executor_subagent_view。 */
+  agentType?: 'flops' | 'claude' | 'cursor' | 'codex';
   deviceId?: string;
   cwd?: string;
   onClose: () => void;
@@ -136,7 +136,7 @@ export function SubagentViewOverlay({
     setError('');
     void (async () => {
       try {
-        if (agentType === 'claude' || agentType === 'cursor') {
+        if (agentType === 'claude' || agentType === 'cursor' || agentType === 'codex') {
           const result = await getExecutorSubagentView(session, {
             parentConversationId,
             sessionId: targetSessionId,
@@ -241,15 +241,23 @@ export function SubagentViewOverlay({
 
   if (!visible) return null;
 
-  const isExecutor = agentType === 'claude' || agentType === 'cursor';
+  const isExecutor = agentType === 'claude' || agentType === 'cursor' || agentType === 'codex';
   const locked = !isExecutor && data?.status === 'needs_authorization';
   const hasContent = isExecutor
     ? Boolean(blockOverride)
     : Boolean(data && data.success !== false && !locked);
-  const cardAgentLabel = agentType === 'claude' ? 'Claude 对话' : agentType === 'cursor' ? 'Cursor 对话' : 'Flops 对话';
+  const cardAgentLabel =
+    agentType === 'claude'
+      ? 'Claude 对话'
+      : agentType === 'cursor'
+        ? 'Cursor 对话'
+        : agentType === 'codex'
+          ? 'Codex 对话'
+          : 'Flops 对话';
 
   // 标题：${agentLabel} 子对话；副标题：会话 ${8位} · 运行中/已完成（有数据时才带状态）。
-  const agentLabel = agentType === 'claude' ? 'Claude' : agentType === 'cursor' ? 'Cursor' : 'Flops';
+  const agentLabel =
+    agentType === 'claude' ? 'Claude' : agentType === 'cursor' ? 'Cursor' : agentType === 'codex' ? 'Codex' : 'Flops';
   const running = isExecutor
     ? Boolean((blockOverride as any)?.status === 'running')
     : Boolean(data?.is_running);

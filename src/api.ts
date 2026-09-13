@@ -1400,12 +1400,12 @@ export async function getSubagentView(
 }
 
 /**
- * 查看 claude/cursor CLI 子agent 的子对话内容（executor_subagent_view）。执行端本地会话，
+ * 查看 claude/cursor/codex CLI 子agent 的子对话内容（executor_subagent_view）。执行端本地会话，
  * 服务端无 K_conv（不加密），故不需 k_conv_wire。返回 {ok, agent_blocks, title, running, ...}。
  */
 export async function getExecutorSubagentView(
   session: Session,
-  opts: { parentConversationId: string; sessionId: string; agentType: 'claude' | 'cursor'; deviceId?: string; cwd?: string }
+  opts: { parentConversationId: string; sessionId: string; agentType: 'claude' | 'cursor' | 'codex'; deviceId?: string; cwd?: string }
 ): Promise<any> {
   const base = session.server_base_url;
   const parentId = String(opts.parentConversationId || '').trim();

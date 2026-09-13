@@ -499,15 +499,17 @@ export type ChatScreenProps = {
  * 它们以前是 ChatScreen 组件体内的裸函数，每次 render 都是新标识，往下传给十几张
  * 工具卡时会打穿任何按引用做的 memo。提上来之后标识天然恒定，工具卡的比较器不必
  * 再为它们破例。行为逐字不变。 */
-// 统一子 agent 卡：agent_type → 标签；复用同一张卡渲染 claude / cursor / subagent_start / subagent_continue
+// 统一子 agent 卡：agent_type → 标签；复用同一张卡渲染 claude / cursor / codex / subagent_start / subagent_continue
 function subagentAgentLabel(block: Extract<StreamBlock, { type: 'tool' }>): string {
   if (block.tool_name === 'local_claude_agent') return 'Claude Code';
   if (block.tool_name === 'local_cursor_agent') return 'Cursor';
+  if (block.tool_name === 'local_codex_agent') return 'Codex CLI';
   try {
     const obj = JSON.parse(block.arguments || '{}') as { agent_type?: string };
     const at = String(obj.agent_type || '').trim().toLowerCase();
     if (at === 'claude') return 'Claude Code';
     if (at === 'cursor') return 'Cursor';
+    if (at === 'codex') return 'Codex CLI';
   } catch {
     /* ignore */
   }
@@ -823,11 +825,11 @@ export function ChatScreen({
   const [subagentViewVisible, setSubagentViewVisible] = useState(false);
   const [subagentViewTarget, setSubagentViewTarget] = useState('');
   const [subagentViewTitle, setSubagentViewTitle] = useState<string | undefined>(undefined);
-  const [subagentViewAgentType, setSubagentViewAgentType] = useState<'flops' | 'claude' | 'cursor'>('flops');
+  const [subagentViewAgentType, setSubagentViewAgentType] = useState<'flops' | 'claude' | 'cursor' | 'codex'>('flops');
   const [subagentViewDeviceId, setSubagentViewDeviceId] = useState('');
   const [subagentViewCwd, setSubagentViewCwd] = useState('');
   const openSubagentView = useCallback(
-    (args: { sessionId: string; title?: string; agentType?: 'flops' | 'claude' | 'cursor'; deviceId?: string; cwd?: string }) => {
+    (args: { sessionId: string; title?: string; agentType?: 'flops' | 'claude' | 'cursor' | 'codex'; deviceId?: string; cwd?: string }) => {
       const sid = String(args?.sessionId || '').trim();
       if (!sid) return;
       setSubagentViewTarget(sid);
@@ -5550,6 +5552,7 @@ export function ChatScreen({
     if (
       block.tool_name === 'local_cursor_agent' ||
       block.tool_name === 'local_claude_agent' ||
+      block.tool_name === 'local_codex_agent' ||
       block.tool_name === 'subagent_start' ||
       block.tool_name === 'subagent_continue'
     ) {

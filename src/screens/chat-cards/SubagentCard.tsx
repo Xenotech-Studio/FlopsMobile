@@ -88,11 +88,11 @@ type Props = {
   isSubmitting: boolean;
   renderToolCardAuthorizationActions?: (authReq: AuthRequest, isSubmitting: boolean, error?: string) => React.ReactNode;
   authSubmitting?: boolean;
-  /** flops/claude/cursor 型子agent：点「查看对话」时用子会话 id 打开 SubagentViewOverlay（由 ChatScreen 注入）。 */
+  /** flops/claude/cursor/codex 型子agent：点「查看对话」时用子会话 id 打开 SubagentViewOverlay（由 ChatScreen 注入）。 */
   onOpenSubagentView?: (args: {
     sessionId: string;
     title?: string;
-    agentType?: 'flops' | 'claude' | 'cursor';
+    agentType?: 'flops' | 'claude' | 'cursor' | 'codex';
     deviceId?: string;
     cwd?: string;
   }) => void;
@@ -390,25 +390,29 @@ function SubagentCardImpl({
   const sid = isResumed ? resumeSid : String((res?.session_id as string) || '').trim();
   const sidShort = sid ? sid.slice(0, 8) : '';
 
-  // 有效 agent 类型：local_claude/cursor_agent → claude/cursor；否则取 agent_type 参数，缺省 flops。
-  // flops / claude / cursor 三种均可查看其子对话（各走不同后端端点）。
+  // 有效 agent 类型：local_claude/cursor/codex_agent → claude/cursor/codex；否则取 agent_type 参数，缺省 flops。
+  // flops / claude / cursor / codex 四种均可查看其子对话（各走不同后端端点）。
   const agentTypeArg = String((args.agent_type ?? '') as string).trim().toLowerCase();
-  const effectiveType: 'flops' | 'claude' | 'cursor' =
+  const effectiveType: 'flops' | 'claude' | 'cursor' | 'codex' =
     block.tool_name === 'local_claude_agent'
       ? 'claude'
       : block.tool_name === 'local_cursor_agent'
         ? 'cursor'
-        : agentTypeArg === 'claude'
-          ? 'claude'
-          : agentTypeArg === 'cursor'
-            ? 'cursor'
-            : 'flops';
+        : block.tool_name === 'local_codex_agent'
+          ? 'codex'
+          : agentTypeArg === 'claude'
+            ? 'claude'
+            : agentTypeArg === 'cursor'
+              ? 'cursor'
+              : agentTypeArg === 'codex'
+                ? 'codex'
+                : 'flops';
   const childSessionId = String(
     (res?.session_id as string) || (res?.child_conversation_id as string) || sid || ''
   ).trim();
   // 「查看对话」显示条件（只要有子会话 id 就显示——父 run 进行中拿到 id 就能点开看已落库内容）：
   //  - flops：子对话工作**永远在独立 child 会话里**，无论 track/进行中都需弹窗；
-  //  - claude/cursor：只有后台跑(notify/none)的才需要——sync 型父卡内联 agent_blocks 已完整可见。
+  //  - claude/cursor/codex：只有后台跑(notify/none)的才需要——sync 型父卡内联 agent_blocks 已完整可见。
   // track 取自 arguments（subagent_start 必填），回落 result.track（继续会话 / local CLI 型）。
   const trackArg = String((args.track ?? '') as string).trim().toLowerCase();
   const resTrack = String((res?.track as string) || '').trim().toLowerCase();
@@ -418,7 +422,8 @@ function SubagentCardImpl({
     childSessionId &&
       onOpenSubagentView &&
       (effectiveType === 'flops' ||
-        ((effectiveType === 'claude' || effectiveType === 'cursor') && isBackgroundTrack)),
+        ((effectiveType === 'claude' || effectiveType === 'cursor' || effectiveType === 'codex') &&
+          isBackgroundTrack)),
   );
   const verb = isResumed ? '继续会话' : '新建会话';
   const deviceName = String((res?.device_name as string) || (res?.device_id as string) || '').trim();
