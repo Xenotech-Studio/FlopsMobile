@@ -1043,10 +1043,8 @@ export function TodayScreen() {
           )}
           onScroll={Platform.OS === 'ios' ? handleScroll : undefined}
           scrollEventThrottle={16}
-          /* 首次触底加载后才显示滚动进度条（首屏条目少时滚动条突兀）。
-             运行时透传给内部 FlatList 有效；库的类型定义较旧缺此 prop，故 @ts-ignore。 */
-          // @ts-ignore
-          scrollIndicatorProps={{ showsVerticalScrollIndicator: hasEverPagedMore }}
+          /* 首次触底加载后才显示滚动进度条；下拉刷新时重置。 */
+          showsVerticalScrollIndicator={hasEverPagedMore}
           /* 滚到底放出下一页对话（footer 里的对话段分页）。0.5 = 距底半屏即触发，提前补充更顺滑。 */
           onEndReached={loadMoreConvs}
           onEndReachedThreshold={0.5}
