@@ -252,6 +252,8 @@ export function TodayScreen() {
    *  客户端页(10) < 服务端页(20)，所以多数上滑只是切片，两次才摸一次网络。 */
   const CONV_PAGE_SIZE = 10;
   const [convVisibleCount, setConvVisibleCount] = useState(CONV_PAGE_SIZE);
+  /** 首次触底加载后才显示滚动进度条（首屏条目少时滚动条突兀） */
+  const [hasEverPagedMore, setHasEverPagedMore] = useState(false);
   const [deleteConvTarget, setDeleteConvTarget] = useState<ConversationListItem | null>(null);
 
   /* ---------- 键盘避让（react-native-keyboard-controller frame-perfect 路径）----------
@@ -324,6 +326,7 @@ export function TodayScreen() {
       // 下拉刷新：可见数回到首页大小，服务端窗口也重置回第一页（reset）。
       // 只有这里 reset —— 静默刷新（SSE / 回前台 catchup）要保持已加载窗口，否则滚了几页会缩回去。
       setConvVisibleCount(CONV_PAGE_SIZE);
+      setHasEverPagedMore(false);
       await Promise.all([loadTasks(true), loadProjects(true), refreshConversations({ reset: true })]);
     } finally {
       const elapsed = Date.now() - startedAt;
@@ -821,6 +824,8 @@ export function TodayScreen() {
   const visibleConvs = filteredConvList.slice(0, convVisibleCount);
   const hasMoreConvs = convVisibleCount < filteredConvList.length || serverHasMoreConvs;
   const loadMoreConvs = useCallback(() => {
+    // 首次触底加载后才开始显示滚动进度条（之前首屏只有几条时滚动条很突兀）
+    setHasEverPagedMore(true);
     // 先放本地切片（纯 slice，瞬时）
     setConvVisibleCount((n) => (n < filteredConvList.length ? n + CONV_PAGE_SIZE : n));
     // 手上剩余不足一屏 → 顺手从服务端补下一页（context 内部有并发闸 + hasMore 守卫，重复调用无害）
@@ -1038,6 +1043,10 @@ export function TodayScreen() {
           )}
           onScroll={Platform.OS === 'ios' ? handleScroll : undefined}
           scrollEventThrottle={16}
+          /* 首次触底加载后才显示滚动进度条（首屏条目少时滚动条突兀）。
+             运行时透传给内部 FlatList 有效；库的类型定义较旧缺此 prop，故 @ts-ignore。 */
+          // @ts-ignore
+          scrollIndicatorProps={{ showsVerticalScrollIndicator: hasEverPagedMore }}
           /* 滚到底放出下一页对话（footer 里的对话段分页）。0.5 = 距底半屏即触发，提前补充更顺滑。 */
           onEndReached={loadMoreConvs}
           onEndReachedThreshold={0.5}
