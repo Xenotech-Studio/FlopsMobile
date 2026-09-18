@@ -223,6 +223,7 @@ export type DocsSidebarProps = {
   items: FlowDocTreeItem[];
   /** 当前主区在看的 item id；用于高亮 */
   selectedId: string | null;
+  emptyText?: string;
   /** 列表加载中（首次） */
   loading: boolean;
   /** 顶部刷新中 */
@@ -244,6 +245,7 @@ export type DocsSidebarProps = {
 };
 
 export function DocsSidebar({
+  emptyText = '暂无文档',
   items,
   selectedId,
   loading,
@@ -386,6 +388,7 @@ export function DocsSidebar({
         </View>
       ) : (
         <FlatList
+          keyboardShouldPersistTaps="handled"
           data={visibleItems}
           keyExtractor={(it) => it.id}
           renderItem={renderItem}
@@ -407,7 +410,7 @@ export function DocsSidebar({
           }
           ListEmptyComponent={
             <View style={styles.emptyBox}>
-              <Text style={styles.emptyText}>暂无文档</Text>
+              <Text style={styles.emptyText}>{emptyText}</Text>
             </View>
           }
         />

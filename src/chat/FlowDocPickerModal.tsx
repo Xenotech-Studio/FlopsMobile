@@ -2,15 +2,16 @@
  * FlowDocPickerModal
  *
  * 在 chat composer 里点 "+" 时弹出的 FlowDoc 文档选择器。Modal 全屏，复用 DocsSidebar
- * 的折叠树渲染；选中 document 类型时 onPickDoc(docId, name) 回调（其它类型只能展开
- * 折叠，不选）。
+ * 的折叠树渲染；搜索时平铺全树中匹配的可引用文档，选中后回调 onPickDoc。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  KeyboardAvoidingView,
   Modal,
   Platform,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
@@ -51,10 +52,27 @@ export function FlowDocPickerModal({
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
 
+  const searchInputRef = useRef<TextInput>(null);
+  const [query, setQuery] = useState('');
   const [tree, setTree] = useState<FlowDocTreeItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const normalizedQuery = query.trim().toLowerCase();
+  // 与桌面一致：在完整 /api/flowdoc/tx/tree 上本地按标题包含匹配。
+  // 搜索结果平铺，深层文档不受原树折叠状态影响。
+  const searchResults = useMemo(
+    () => tree
+      .filter(item => SELECTABLE_DOC_TYPES.has(item.type)
+        && (item.name?.trim() || item.id).toLowerCase().includes(normalizedQuery))
+      .map(item => ({ ...item, level: 1, children: [] })),
+    [tree, normalizedQuery],
+  );
+
+  useEffect(() => {
+    if (!visible) setQuery('');
+  }, [visible]);
 
   const load = useCallback(
     async (isRefresh: boolean) => {
@@ -113,9 +131,13 @@ export function FlowDocPickerModal({
       animationType="slide"
       onRequestClose={onClose}
       onDismiss={onAfterDismiss}
+      onShow={() => searchInputRef.current?.focus()}
       transparent={false}
     >
-      <View style={[styles.container, { paddingTop: insets.top }]}>
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={[styles.container, { paddingTop: insets.top }]}
+      >
         <View style={styles.header}>
           <Text style={styles.title}>选择 FlowDoc 文档</Text>
           <TouchableOpacity
@@ -125,8 +147,35 @@ export function FlowDocPickerModal({
             <Ionicons name="close" size={22} color={colors.textPrimary} />
           </TouchableOpacity>
         </View>
+        <View style={styles.searchBar}>
+          <Ionicons name="search" size={18} color={colors.textMuted} />
+          <TextInput
+            ref={searchInputRef}
+            style={styles.searchInput}
+            value={query}
+            onChangeText={setQuery}
+            placeholder="搜索文档"
+            placeholderTextColor={colors.textMuted}
+            accessibilityLabel="搜索文档"
+            autoFocus
+            autoCorrect={false}
+            autoCapitalize="none"
+            returnKeyType="search"
+          />
+          {query ? (
+            <TouchableOpacity
+              onPress={() => { setQuery(''); searchInputRef.current?.focus(); }}
+              accessibilityRole="button"
+              accessibilityLabel="清空搜索"
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            >
+              <Ionicons name="close-circle" size={18} color={colors.textMuted} />
+            </TouchableOpacity>
+          ) : null}
+        </View>
         <DocsSidebar
-          items={tree}
+          items={normalizedQuery ? searchResults : tree}
+          emptyText={normalizedQuery ? '无匹配文档' : '暂无文档'}
           selectedId={null}
           loading={loading}
           refreshing={refreshing}
@@ -134,7 +183,7 @@ export function FlowDocPickerModal({
           onRefresh={() => load(true)}
           onSelect={onSelect}
         />
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -151,6 +200,23 @@ function createStyles(c: AppColors) {
       paddingBottom: 12,
       borderBottomWidth: StyleSheet.hairlineWidth,
       borderBottomColor: c.borderMuted,
+    },
+    searchBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginHorizontal: 16,
+      marginVertical: 10,
+      paddingHorizontal: 10,
+      borderRadius: 10,
+      backgroundColor: c.surfaceMuted,
+    },
+    searchInput: {
+      flex: 1,
+      minWidth: 0,
+      paddingHorizontal: 8,
+      paddingVertical: 10,
+      fontSize: 16,
+      color: c.textPrimary,
     },
     title: { fontSize: 18, fontWeight: '700', color: c.textHeader },
   });
