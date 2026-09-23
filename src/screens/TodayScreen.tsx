@@ -1038,7 +1038,7 @@ export function TodayScreen() {
           keyboardDismissMode="on-drag"
           ListHeaderComponent={ListHeader}
           ListFooterComponent={ListFooter}
-          ListEmptyComponent={
+          ListEmptyComponent={search.searching ? null : (
             <View style={styles.taskEmpty}>
               <Ionicons
                 name="checkmark-done-outline"
@@ -1047,7 +1047,7 @@ export function TodayScreen() {
               />
               <Text style={styles.taskEmptyText}>今日无任务</Text>
             </View>
-          }
+          )}
           renderItem={({ item, drag }) => (
             <TaskRow
               task={item}
