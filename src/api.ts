@@ -3144,3 +3144,24 @@ export async function getFlowDocSnapshot(
   const buf = await res.arrayBuffer();
   return new Uint8Array(buf);
 }
+
+/** 服务端标题搜索。mode 预留搜索能力扩展；当前不搜索加密标题。 */
+export async function searchConversations(
+  session: Session,
+  query: string,
+  signal?: AbortSignal,
+): Promise<ConversationListItem[]> {
+  const qs = new URLSearchParams({ query: query.trim(), mode: 'simple' });
+  const res = await fetchWithDebugLog(`${session.server_base_url}api/conversations?${qs}`, {
+    method: 'GET',
+    headers: authHeaders(session.access_token),
+    signal,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || `搜索失败: ${res.status}`);
+  }
+  const list = (await res.json()) as ConversationListItem[];
+  await decryptConvListTitles(list);
+  return list;
+}

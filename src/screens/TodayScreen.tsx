@@ -5,7 +5,7 @@
  *  1. 顶部 header：左 = 汉堡按钮（开抽屉）、中 = 今日日期/任务数、右 = 跨项目日历按钮
  *  2. 「今日 tasks」段头 + filter 按钮（右）+ 任务列表（拖拽排序，沿用 TasksHomeScreen 的状态/AsyncStorage key）
  *  3. 「对话」段头 + 历史对话列表（沿用 ConversationListScreen 的拉取、SSE running/unread 指示、长按删除）
- *  4. 底部 sticky 搜索框（UI 占位，后续接搜索 API）
+ *  4. 底部 sticky 搜索框（服务端标题搜索）
  *
  * 注意：
  *  - 旧 TasksHomeScreen 内的「左缘右滑开 ProjectList」手势 + 「项目入口圆钮」**移除**，由抽屉接管。
@@ -61,6 +61,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useTask } from '../context/TaskContext';
 import { PRESS_SPRING_CONFIG } from '../constants/animation';
+import { useConversationSearch } from '../hooks/useConversationSearch';
 import { useSession } from '../context/SessionContext';
 import {
   createConversation,
@@ -232,6 +233,9 @@ export function TodayScreen() {
 
   /* ---------- 对话段（数据源为全局 ConversationContext）---------- */
   const convList = useConversations();
+  const [searchQuery, setSearchQuery] = useState('');
+  const search = useConversationSearch(session, searchQuery);
+  const { removeResult: removeSearchResult } = search;
   const { pinnedConversations, unpinConversation } = usePinnedConversations();
   const chatV2RunningByConv = useRunningConvMap();
   /** agent 没跑但后台任务在跑的会话（只有 inbox SSE 有这份，列表接口没这个字段） */
@@ -700,10 +704,11 @@ export function TodayScreen() {
     try {
       await deleteConversation(session, conv.id);
       removeConversationOptimistic(conv.id);
+      removeSearchResult(conv.id);
     } catch (e) {
       Alert.alert('删除失败', e instanceof Error ? e.message : '请稍后重试');
     }
-  }, [session, deleteConvTarget, removeConversationOptimistic]);
+  }, [session, deleteConvTarget, removeConversationOptimistic, removeSearchResult]);
 
   /* ---------- 渲染 ---------- */
   if (!session) {
@@ -724,7 +729,7 @@ export function TodayScreen() {
   /** 列表头：filter 段头 */
   const ListHeader = (
     <View style={styles.taskHeaderWrap}>
-      {pinnedConversations.length > 0 ? (
+      {!search.searching && pinnedConversations.length > 0 ? (
         <View>
           <View style={styles.sectionRow}>
             <Text style={styles.sectionTitle}>Pin 的对话</Text>
@@ -821,9 +826,10 @@ export function TodayScreen() {
 
   /** 当前可见对话切片 + 是否还有更多（本地未渲染的 或 服务端还没拉的） */
   const filteredConvList = showUnreadOnly ? convList.filter((c) => chatV2UnreadByConv[c.id]) : convList;
-  const visibleConvs = filteredConvList.slice(0, convVisibleCount);
-  const hasMoreConvs = convVisibleCount < filteredConvList.length || serverHasMoreConvs;
+  const visibleConvs = search.searching ? search.rows : filteredConvList.slice(0, convVisibleCount);
+  const hasMoreConvs = !search.searching && (convVisibleCount < filteredConvList.length || serverHasMoreConvs);
   const loadMoreConvs = useCallback(() => {
+    if (search.searching) return;
     // 首次触底加载后才开始显示滚动进度条（之前首屏只有几条时滚动条很突兀）
     setHasEverPagedMore(true);
     // 先放本地切片（纯 slice，瞬时）
@@ -832,7 +838,7 @@ export function TodayScreen() {
     if (filteredConvList.length - convVisibleCount <= CONV_PAGE_SIZE) {
       void loadMoreConvsFromServer();
     }
-  }, [filteredConvList.length, convVisibleCount, loadMoreConvsFromServer]);
+  }, [search.searching, filteredConvList.length, convVisibleCount, loadMoreConvsFromServer]);
 
   /** 列表尾：[结束今天]（新建任务已去掉，走右下角 FAB）+ 对话段 */
   const ListFooter = (
@@ -851,7 +857,9 @@ export function TodayScreen() {
         {/* filter 菜单键 ↔ "×"清除键 条件渲染：任一时刻只有一个挂载，无叠层、无裁剪父节点，
          *  命中区就是按钮自身（内层 filterBtn padding 撑出 ≈40x40，不再被小框裁掉）。
          *  切换用 FadeIn/FadeOut 做交叉出现/消失动画。iOS 仍走原生 MenuView。 */}
-        {showUnreadOnly ? (
+        {search.searching ? (
+          <Text style={styles.convEmptyText}>{search.loading ? '搜索中…' : search.error ? '搜索失败' : `${search.rows.length} 个结果`}</Text>
+        ) : showUnreadOnly ? (
           <Animated.View key="filter-clear" entering={FadeIn.duration(300)} exiting={FadeOut.duration(300)}>
             <TouchableOpacity
               onPress={() => { setShowUnreadOnly(false); filterMenuOpenSV.value = 0; }}
@@ -897,18 +905,23 @@ export function TodayScreen() {
         )}
       </View>
 
-      {convPending && convList.length === 0 ? (
+      {search.searching ? (
+        <View style={styles.sectionRow}><Text style={styles.convEmptyText}>仅搜索未加密对话的标题</Text></View>
+      ) : null}
+      {search.searching && search.error ? (
+        <View style={styles.errorBar}><Text style={styles.errorText}>{search.error}</Text></View>
+      ) : (search.searching ? search.loading : convPending && convList.length === 0) ? (
         /* 冷启动没快照可秒开时的加载态：骨架行而非居中菊花——预告内容形状，且行几何与
            ConversationRow 一致，真列表到位时页面不跳。有快照的路径走不到这里。 */
         <ConversationListSkeleton count={CONV_PAGE_SIZE} />
-      ) : convList.length === 0 ? (
+      ) : (search.searching ? search.rows.length === 0 : convList.length === 0) ? (
         <View style={styles.convEmpty}>
           <Ionicons
             name="chatbubbles-outline"
             size={48}
             color={colors.border}
           />
-          <Text style={styles.convEmptyText}>暂无历史对话</Text>
+          <Text style={styles.convEmptyText}>{search.searching ? '没有匹配的对话' : '暂无历史对话'}</Text>
         </View>
       ) : (
         <>
@@ -1141,7 +1154,10 @@ export function TodayScreen() {
                   <TextInput
                     ref={searchInputRef}
                     style={styles.searchInput}
-                    placeholder="搜索任务或对话"
+                    value={searchQuery}
+                    onChangeText={setSearchQuery}
+                    onSubmitEditing={Keyboard.dismiss}
+                    placeholder="搜索对话"
                     placeholderTextColor={colors.placeholder}
                     returnKeyType="search"
                     editable={!fabMenuOpen}
@@ -1167,7 +1183,10 @@ export function TodayScreen() {
                   <TextInput
                     ref={searchInputRef}
                     style={styles.searchInput}
-                    placeholder="搜索任务或对话"
+                    value={searchQuery}
+                    onChangeText={setSearchQuery}
+                    onSubmitEditing={Keyboard.dismiss}
+                    placeholder="搜索对话"
                     placeholderTextColor={colors.placeholder}
                     returnKeyType="search"
                     editable={!fabMenuOpen}
