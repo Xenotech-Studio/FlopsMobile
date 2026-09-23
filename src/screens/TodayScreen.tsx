@@ -752,23 +752,27 @@ export function TodayScreen() {
           ))}
         </View>
       ) : null}
-      <View style={styles.sectionRow}>
-        <Text style={styles.sectionTitle}>
-          今日 {filteredTodayTasks.length} 个任务
-        </Text>
-        <TouchableOpacity
-          onPress={() => setFilterVisible(true)}
-          activeOpacity={0.7}
-        >
-          <View style={styles.filterBtn}>
-            <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+      {!search.searching ? (
+        <>
+          <View style={styles.sectionRow}>
+            <Text style={styles.sectionTitle}>
+              今日 {filteredTodayTasks.length} 个任务
+            </Text>
+            <TouchableOpacity
+              onPress={() => setFilterVisible(true)}
+              activeOpacity={0.7}
+            >
+              <View style={styles.filterBtn}>
+                <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+              </View>
+            </TouchableOpacity>
           </View>
-        </TouchableOpacity>
-      </View>
-      {errorMessage ? (
-        <View style={styles.errorBar}>
-          <Text style={styles.errorText}>{errorMessage}</Text>
-        </View>
+          {errorMessage ? (
+            <View style={styles.errorBar}>
+              <Text style={styles.errorText}>{errorMessage}</Text>
+            </View>
+          ) : null}
+        </>
       ) : null}
     </View>
   );
@@ -1024,7 +1028,7 @@ export function TodayScreen() {
       ) : (
         <DraggableFlatList<ListRow>
           containerStyle={{ flex: 1 }}
-          data={localTaskOrder}
+          data={search.searching ? [] : localTaskOrder}
           keyExtractor={(item) => item.id}
           onDragEnd={({ data }) => setLocalTaskOrder(data)}
           /* 任何 list 区域的 touchStart 都让输入框失焦 —— tap 跟滚动都从 touchStart 起步,
