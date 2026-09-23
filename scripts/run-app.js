@@ -539,7 +539,14 @@ function run() {
       const nameLabel = nameFilter ? `（名字含 "${nameFilter}"）` : '';
       if (device) {
         acquireDeviceLock(device.udid); // 占用本机，让后续 dev 自动避让到下一台
-        args.push('--udid', device.udid);
+        /* 真机专用 --device（按 udid 精确匹配），不用 --udid：cli-platform-apple 的 createRun
+         * 在检查 args.udid/--device 之前，会无条件跑一次 getFallbackSimulator(args) 兜底模拟器。
+         * args.udid 命中时走的是严格「必须 simulator.udid 匹配」分支，没有通用兜底；这台机器的
+         * 模拟器全是全新的（从没 boot 过、也没有 iPhone 11~14 这些兜底机型名），会直接抛
+         * `No simulator available with udid "..."` 而根本走不到真机匹配逻辑。--device 不设
+         * args.udid/args.simulator，getFallbackSimulator 会走默认分支随便挑一台模拟器兜底
+         * （挑到的值反正真机分支用不到），再往下靠 --device 的 udid 兜底匹配正确落到真机。 */
+        args.push('--device', device.udid);
         console.log(`[ios:real] 使用真机: ${device.name} (${device.udid})`);
       } else if (deviceKind) {
         /* yarn dev ipad real：没连真机 → 回退到 iPad 模拟器（纯 ios real 才严格只用真机）。 */
