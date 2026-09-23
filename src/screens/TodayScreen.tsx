@@ -234,6 +234,9 @@ export function TodayScreen() {
   /* ---------- 对话段（数据源为全局 ConversationContext）---------- */
   const convList = useConversations();
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
+  const searchFocusedRef = useRef(false);
+  const searchActive = searchFocused || searchQuery.trim().length > 0;
   const search = useConversationSearch(session, searchQuery);
   const { removeResult: removeSearchResult } = search;
   const { pinnedConversations, unpinConversation } = usePinnedConversations();
@@ -525,9 +528,7 @@ export function TodayScreen() {
    *  就是关 menu 那一下（swizzle touchBegan dismiss + recognizer touchEnd onPress 是同一次
    *  tap 的两端）。 */
   const searchInputRef = useRef<TextInput>(null);
-  /* focusedProgress：scale + pointerEvents 双驱动量，跟键盘 frame 逐帧同步。UI 线程 worklet,
-   * 完全不走 React render。Fab 的视觉切换与 hit-test 路由都在 animated style 里读取这条
-   * SharedValue（详见 fabPlus/CloseAnimStyle 定义）—— 跟键盘升起严格同帧，无 React state 延迟。 */
+  /* focusedProgress 只负责键盘联动的胶囊宽度和边距；搜索态独立于键盘是否可见。 */
   const focusedProgress = useSharedValue(0);
   useKeyboardHandler({
     onMove: (e) => {
@@ -539,24 +540,15 @@ export function TodayScreen() {
    * 实测背景没正常初始化 (close 圆不出来)。两个 Fab 永远 opacity:1，glass 材质从 mount
    * 第一帧就完整渲染；通过 scale 0↔1 控制可见性（CALayer compose 顺序：contents → bounds
    * → transform，glass 在 scale 之前已完整光栅化，transform 只是把整层缩放到 0 也无副作用）。 */
-  /* scale: 视觉切换；pointerEvents: hit-test 路由——两者都吃 focusedProgress（键盘 progress)。
-   * Android 必需把 pointerEvents 也走 UI 线程：Yoga 用 layout bounds 做 hit-test，scale=0 的
-   * 隐形 View 仍能截到 tap；React state 驱动的 pointerEvents 在 IME 弹起期间 render 延迟,
-   * tap 落点会跑到老状态的 pe=auto plus → 误触 openFabMenu。这里用 animated style 让
-   * pointerEvents 跟 scale 逐帧同步。iOS hit-test 已经用 transform 后 bounds，scale=0 即无
-   * 命中区域，pointerEvents 切换是冗余但无害。 */
+  /* 保留双层常驻的 glass 按钮；搜索态同时控制 scale 和 hit-test，收键盘后有词仍显示 X。 */
   const fabPlusAnimStyle = useAnimatedStyle(() => ({
-    /* fabMenuShow > 0 时把 + FAB 略缩到 0.8 + 淡出到 0，视觉上"被菜单吸收"。菜单卡片
-     * 从 bottom-right 长出来时正好覆盖 FAB 原位，过渡上 FAB 顺着 scale 1→0.8 退场,
-     * 看不到 FAB 露在菜单外。 */
-    transform: [{ scale: (1 - focusedProgress.value) * (1 - fabMenuShow.value * 0.2) }],
+    transform: [{ scale: searchActive ? 0 : 1 - fabMenuShow.value * 0.2 }],
     opacity: 1 - fabMenuShow.value,
-    pointerEvents:
-      focusedProgress.value > 0.5 || fabMenuShow.value > 0.1 ? 'none' : 'auto',
+    pointerEvents: searchActive || fabMenuShow.value > 0.1 ? 'none' : 'auto',
   }));
   const fabCloseAnimStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: focusedProgress.value }],
-    pointerEvents: focusedProgress.value > 0.5 ? 'auto' : 'none',
+    transform: [{ scale: searchActive ? 1 : 0 }],
+    pointerEvents: searchActive ? 'auto' : 'none',
   }));
   /* searchWrap 左右 padding：focused 时由 26 收到 12（每边各让出 14pt 给搜索框扩宽）。
    * 单独一个 animated style 而不是合进 kbSearchWrapStyle —— 因为 focusedProgress 必须在
@@ -610,15 +602,23 @@ export function TodayScreen() {
   const onSearchBoxTouchCancel = useCallback(() => {
     searchBoxPressScale.value = withSpring(1, { mass: 1, stiffness: 220, damping: 14 });
   }, [searchBoxPressScale]);
-  /* close Fab 的 onPress 必须 useCallback 稳定引用 —— Android 路径的 AnimatedCircleButton
-   * 用 RNGH `Gesture.Tap()` 包在 useMemo 里，依赖列表包含 onPress；inline 箭头函数每次 parent
-   * re-render 都是新引用 → useMemo 失效 → Gesture.Tap 实例重建 → RNGH 内部状态被重置,
-   * 正在跟踪的 tap 被取消。键盘动画期间 setSearchFocused 触发多次 re-render，tap 反复被
-   * 重置导致用户感觉"点了之后过一会儿才有效"。iOS 路径走 BouncyButtonNative 不受影响。 */
+  const onSearchFocus = useCallback(() => {
+    searchFocusedRef.current = true;
+    setSearchFocused(true);
+  }, []);
+  const onSearchBlur = useCallback(() => {
+    if (!searchFocusedRef.current) return;
+    searchFocusedRef.current = false;
+    setSearchFocused(false);
+    // 有词时 searchActive 仍成立；无词时恢复 header。
+  }, []);
+  /* 稳定回调避免重建 Android Tap gesture。先主动退出，再 blur，ref 防止重复处理。 */
   const onCloseFabPress = useCallback(() => {
+    setSearchQuery('');
+    onSearchBlur();
     searchInputRef.current?.blur();
     Keyboard.dismiss();
-  }, []);
+  }, [onSearchBlur]);
 
   const searchBoxAnimatedStyle = useAnimatedStyle(() => {
     const c = searchCollapsed.value;
@@ -720,6 +720,7 @@ export function TodayScreen() {
   }
 
   const headerHeight = insets.top + 8 + 12 + HEADER_CIRCLE_BTN_SIZE;
+  const listTopInset = searchActive ? insets.top : headerHeight;
   /** 内容区该画骨架：手上没任务，且首次加载还没跑完（含还没起步）。
    *  只看 isLoadingTasks 不行——它初始 false，要等本屏 effect 调 loadTasks 才变 true，
    *  中间那一帧会露出「今日无任务」空态。 */
@@ -988,36 +989,38 @@ export function TodayScreen() {
        *  一层 flex:1 让 padding 通过 flex 链 propagate 给它，absolute children 才能跟着上浮。 */}
       <View style={styles.kavInner}>
       {/* 顶部 header（绝对定位，blur 背景） */}
-      <View style={[styles.topBar, { paddingTop: insets.top + 8 }]} pointerEvents="box-none">
-        <BlurHeaderBackground
-          style={StyleSheet.absoluteFill}
-          topSolidHeight={insets.top + 8}
-          gradientBaseHex={colors.chatScreenBackground}
-        />
-        <HamburgerButton />
-        <View style={styles.topBarCenter} pointerEvents="none">
-          <Text style={styles.todayTitle}>{formatTodayDate(todayDate)}</Text>
-          {isAheadOfToday ? (
-            <TouchableOpacity onPress={cancelAheadOfToday} activeOpacity={0.7}>
-              <Text style={styles.aheadHint}>预览明日 · 点取消</Text>
-            </TouchableOpacity>
-          ) : null}
+      {!searchActive && (
+        <View style={[styles.topBar, { paddingTop: insets.top + 8 }]} pointerEvents="box-none">
+          <BlurHeaderBackground
+            style={StyleSheet.absoluteFill}
+            topSolidHeight={insets.top + 8}
+            gradientBaseHex={colors.chatScreenBackground}
+          />
+          <HamburgerButton />
+          <View style={styles.topBarCenter} pointerEvents="none">
+            <Text style={styles.todayTitle}>{formatTodayDate(todayDate)}</Text>
+            {isAheadOfToday ? (
+              <TouchableOpacity onPress={cancelAheadOfToday} activeOpacity={0.7}>
+                <Text style={styles.aheadHint}>预览明日 · 点取消</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+          <AnimatedCircleButton
+            style={styles.headerCircleBtn}
+            onPress={onCalendarPress}
+            iosSfSymbol={{ name: 'calendar', size: HEADER_CIRCLE_SF_ICON_SIZE, color: colors.textSecondary }}
+          >
+            <Ionicons name="calendar-outline" size={HEADER_CIRCLE_IONICON_SIZE} color={colors.textSecondary} />
+          </AnimatedCircleButton>
         </View>
-        <AnimatedCircleButton
-          style={styles.headerCircleBtn}
-          onPress={onCalendarPress}
-          iosSfSymbol={{ name: 'calendar', size: HEADER_CIRCLE_SF_ICON_SIZE, color: colors.textSecondary }}
-        >
-          <Ionicons name="calendar-outline" size={HEADER_CIRCLE_IONICON_SIZE} color={colors.textSecondary} />
-        </AnimatedCircleButton>
-      </View>
+      )}
 
       {/* 主列表。加载态是**整页骨架**而不是居中大菊花：菊花那条路把整个内容区（含
           ListFooterComponent 里的对话段）都换掉了，对话骨架根本没机会挂载——冷启动看到的
           就是「header + 全屏菊花 → 直接真内容」。骨架 paddingTop 跟下面 list 的
           contentContainerStyle 对齐，替换时第一行不跳。 */}
       {taskLoading && pinnedConversations.length === 0 ? (
-        <TodayContentSkeleton paddingTop={headerHeight + 8} />
+        <TodayContentSkeleton paddingTop={listTopInset + 8} />
       ) : (
         <DraggableFlatList<ListRow>
           containerStyle={{ flex: 1 }}
@@ -1067,19 +1070,19 @@ export function TodayScreen() {
               onRefresh={onRefresh}
               colors={[colors.primary]}
               tintColor={colors.primary}
-              progressViewOffset={Platform.OS === 'android' ? headerHeight : undefined}
+              progressViewOffset={Platform.OS === 'android' ? listTopInset : undefined}
             />
           }
           contentContainerStyle={[
             styles.listContent,
-            { paddingTop: headerHeight + 8 },
+            { paddingTop: listTopInset + 8 },
           ]}
         />
       )}
 
       {Platform.OS === 'ios' ? (
         <View
-          style={[styles.refreshIndicatorFixed, { top: headerHeight }]}
+          style={[styles.refreshIndicatorFixed, { top: listTopInset }]}
           pointerEvents="none"
         >
           <PullToRefreshRing
@@ -1156,6 +1159,8 @@ export function TodayScreen() {
                     style={styles.searchInput}
                     value={searchQuery}
                     onChangeText={setSearchQuery}
+                    onFocus={onSearchFocus}
+                    onBlur={onSearchBlur}
                     onSubmitEditing={Keyboard.dismiss}
                     placeholder="搜索对话"
                     placeholderTextColor={colors.placeholder}
@@ -1185,6 +1190,8 @@ export function TodayScreen() {
                     style={styles.searchInput}
                     value={searchQuery}
                     onChangeText={setSearchQuery}
+                    onFocus={onSearchFocus}
+                    onBlur={onSearchBlur}
                     onSubmitEditing={Keyboard.dismiss}
                     placeholder="搜索对话"
                     placeholderTextColor={colors.placeholder}
@@ -1195,20 +1202,8 @@ export function TodayScreen() {
               </Animated.View>
             )}
           </Animated.View>
-          {/* Fab + 菜单 —— dual Fab 叠放，按 searchFocused 切 wrapper opacity + pointerEvents：
-           *  - 非输入态：visible Fab 是 +（带 menuActions native UIMenu / 其它平台 onPress
-           *    openFabMenu）。
-           *  - 输入态：visible Fab 是 ×（onPress blur TextInput）。
-           *  关键：两个 Fab 各自的 prop 永远不变，所以底层 BouncyButton native 不会 diff
-           *  sfSymbolName / menuActionsJson → UIButton.configuration 不重算 → 无 layout
-           *  re-pass。state 切换只影响 wrapper View 的 opacity (CALayer.opacity，纯视觉，
-           *  不触发 layout)，所以输入框这一行不会再"跳"。 */}
+          {/* 两个圆钮常驻，避免重建原生 glass/menu；X 与搜索胶囊同高、占用原 FAB 位置。 */}
           <View style={styles.fabSwapWrap}>
-            {/* 两端统一 dual stack + scale crossfade。视觉跟 hit-test 路由都吃 focusedProgress
-                (UI 线程 SharedValue) —— scale 跟 pointerEvents 由 fab*AnimStyle 在 animated
-                style 里逐帧同步驱动（详见上面 fabPlus/CloseAnimStyle 注释）。close 在 z 底层、
-                plus 顶层覆盖（避开 iOS UIGlassEffect 子树 opacity:0 mount 的背景渲染 bug；
-                Android 无影响）。 */}
             <Animated.View style={[StyleSheet.absoluteFill, fabCloseAnimStyle]}>
               <Fab
                 ionicon="close"
