@@ -237,8 +237,7 @@ export function TodayScreen() {
   const [searchFocused, setSearchFocused] = useState(false);
   const searchFocusedRef = useRef(false);
   const searchActive = searchFocused || searchQuery.trim().length > 0;
-  const search = useConversationSearch(session, searchQuery);
-  const { removeResult: removeSearchResult } = search;
+  const search = useConversationSearch(convList, searchQuery);
   const { pinnedConversations, unpinConversation } = usePinnedConversations();
   const chatV2RunningByConv = useRunningConvMap();
   /** agent 没跑但后台任务在跑的会话（只有 inbox SSE 有这份，列表接口没这个字段） */
@@ -704,11 +703,10 @@ export function TodayScreen() {
     try {
       await deleteConversation(session, conv.id);
       removeConversationOptimistic(conv.id);
-      removeSearchResult(conv.id);
     } catch (e) {
       Alert.alert('删除失败', e instanceof Error ? e.message : '请稍后重试');
     }
-  }, [session, deleteConvTarget, removeConversationOptimistic, removeSearchResult]);
+  }, [session, deleteConvTarget, removeConversationOptimistic]);
 
   /* ---------- 渲染 ---------- */
   if (!session) {
@@ -910,9 +908,6 @@ export function TodayScreen() {
         )}
       </View>
 
-      {search.searching ? (
-        <View style={styles.sectionRow}><Text style={styles.convEmptyText}>仅搜索未加密对话的标题</Text></View>
-      ) : null}
       {search.searching && search.error ? (
         <View style={styles.errorBar}><Text style={styles.errorText}>{search.error}</Text></View>
       ) : (search.searching ? search.loading : convPending && convList.length === 0) ? (
