@@ -1,0 +1,111 @@
+import React from 'react';
+import TestRenderer, { act } from 'react-test-renderer';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { fetchConversationIndex, fetchConversationsByIds, type Session } from '../src/api';
+import { useConversationSearchIndex } from '../src/hooks/useConversationSearchIndex';
+import { clearSnapshot, readSnapshotSync, STALE_MS } from '../src/utils/searchIndexSnapshot';
+
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
+jest.mock('../src/api', () => ({ fetchConversationIndex: jest.fn(), fetchConversationsByIds: jest.fn() }));
+const index = fetchConversationIndex as jest.MockedFunction<typeof fetchConversationIndex>;
+const cards = fetchConversationsByIds as jest.MockedFunction<typeof fetchConversationsByIds>;
+const session = { user_id: 'u' } as Session;
+let state: ReturnType<typeof useConversationSearchIndex>;
+let renderer: TestRenderer.ReactTestRenderer;
+function Probe({ account }: { account: Session | null }) {
+  state = useConversationSearchIndex(account);
+  return null;
+}
+async function mount(account: Session | null = session) {
+  await act(async () => { renderer = TestRenderer.create(<Probe account={account} />); });
+}
+beforeEach(() => {
+  jest.useFakeTimers();
+  jest.clearAllMocks();
+  clearSnapshot();
+  index.mockResolvedValue([{ id: 'a', updated_at: 1 }]);
+  cards.mockResolvedValue([{ id: 'a', title: 'Decrypted', encrypted: true }]);
+});
+afterEach(async () => {
+  await act(async () => { renderer?.unmount(); });
+  clearSnapshot();
+  jest.useRealTimers();
+});
+
+test('startup builds all titles; clean focus is cached and TTL checks only the index', async () => {
+  await mount();
+  expect(state.rows[0].title).toBe('Decrypted');
+  await act(async () => { await state.ensureFresh(); });
+  expect(index).toHaveBeenCalledTimes(1);
+  jest.setSystemTime(Date.now() + STALE_MS + 1);
+  await act(async () => { await state.ensureFresh(); });
+  expect(index).toHaveBeenCalledTimes(2);
+  expect(cards).toHaveBeenCalledTimes(1);
+});
+
+test('dirty is lazy; delta adds, changes and removes missing batch responses', async () => {
+  await mount();
+  index.mockResolvedValue([{ id: 'a', updated_at: 2 }, { id: 'b', updated_at: 3 }]);
+  cards.mockResolvedValue([{ id: 'b', title: 'new' }]);
+  await act(async () => { state.markDirty(); });
+  expect(index).toHaveBeenCalledTimes(1);
+  await act(async () => { await state.ensureFresh(); });
+  expect(state.rows.map(row => row.id)).toEqual(['b']);
+  index.mockResolvedValue([]);
+  await act(async () => { state.markDirty(); await state.ensureFresh(); });
+  expect(state.rows).toEqual([]);
+  expect(cards).toHaveBeenCalledTimes(2);
+});
+
+test('concurrent refreshes share a lock and preserve dirty events during a request', async () => {
+  await mount();
+  let resolve!: (rows: Array<{ id: string; updated_at: number }>) => void;
+  index.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  await act(async () => {
+    state.markDirty();
+    const first = state.ensureFresh();
+    expect(state.ensureFresh()).toBe(first);
+    state.markDirty();
+    resolve([{ id: 'a', updated_at: 1 }]);
+    await first;
+  });
+  expect(state.dirty).toBe(true);
+  expect(index).toHaveBeenCalledTimes(2);
+});
+
+test('over 500 rows are batched, uncapped, and persisted with only allowed fields', async () => {
+  index.mockResolvedValue(Array.from({ length: 501 }, (_, i) => ({ id: String(i), updated_at: i })));
+  cards.mockImplementation(async (_, ids) => ids.map(id => ({ id, title: id,
+    cowriter_layout: { private: true }, title_ciphertext: 'secret', k_conv_blob: 'key' })));
+  await mount();
+  expect(cards.mock.calls.map(call => call[1].length)).toEqual([500, 1]);
+  expect(state.rows).toHaveLength(501);
+  expect(readSnapshotSync('other')).toBeNull();
+  await act(async () => { jest.advanceTimersByTime(800); });
+  const raw = await AsyncStorage.getItem('@FlopsMobile/searchIndexSnapshot.v1');
+  expect(raw).not.toMatch(/cowriter_layout|title_ciphertext|k_conv_blob/);
+  expect(JSON.parse(raw!).rows).toHaveLength(501);
+});
+
+test('logout invalidates in-flight responses and clears plaintext cache', async () => {
+  await mount();
+  let resolve!: (rows: Array<{ id: string; updated_at: number }>) => void;
+  index.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  let pending!: Promise<void>;
+  await act(async () => { state.markDirty(); pending = state.ensureFresh(); });
+  await act(async () => { renderer.update(<Probe account={null} />); });
+  await act(async () => { resolve([{ id: 'a', updated_at: 4 }]); await pending; });
+  expect(state.rows).toEqual([]);
+  expect(readSnapshotSync('u')).toBeNull();
+});
+
+test('offline failure keeps cached titles and permits retry', async () => {
+  await mount();
+  index.mockRejectedValueOnce(new Error('offline'));
+  await act(async () => { state.markDirty(); await state.ensureFresh(); });
+  expect(state.rows[0].title).toBe('Decrypted');
+  expect(state.dirty).toBe(true);
+  await act(async () => { await state.ensureFresh(); });
+  expect(state.dirty).toBe(false);
+});

@@ -33,6 +33,7 @@
  * loadMoreConversations / refreshProjectConversations /
  * addConversationOptimistic / removeConversationOptimistic。
  */
+import { useConversationSearchIndex } from '../hooks/useConversationSearchIndex';
 import React, {
   createContext,
   useCallback,
@@ -88,6 +89,7 @@ type LoadOpts = {
 };
 
 type ConversationContextValue = {
+  searchIndex: ReturnType<typeof useConversationSearchIndex>;
   pinnedConversations: ConversationListItem[];
   unpinConversation: (id: string) => void;
   convList: ConversationListItem[];
@@ -179,6 +181,8 @@ function snapshotToTaskIds(obj: unknown): TaskIdMap {
 
 export function ConversationProvider({ children }: { children: React.ReactNode }) {
   const { session } = useSession();
+  const searchIndex = useConversationSearchIndex(session);
+  const markSearchIndexDirty = searchIndex.markDirty;
   const [collapsedPinIds, setCollapsedPinIds] = useState<string[]>([]);
   const [pinIds, setPinIds] = useState<string[]>([]);
   const [pinRows, setPinRows] = useState<ConversationListItem[]>([]);
@@ -606,6 +610,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         return;
       }
       if (type === 'sidebar_refresh') {
+        markSearchIndexDirty();
         // 自己 echo 的 refresh 跳过（本机刚做过的改动，convList 已本地更新过）
         const origin = msg.origin_client_instance_id;
         if (origin && localInstanceIdRef.current && origin === localInstanceIdRef.current) return;
@@ -729,7 +734,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       ac = null;
       sub.remove();
     };
-  }, [session]);
+  }, [session, markSearchIndexDirty]);
 
   /** 活动会话未读兜底清点：只要「正打开着的对话」出现在 unreadMap 里就地灭点。
    *  覆盖 SSE 守卫吞不掉的入口——inbox_snapshot 整表 / loadConvs 的 mergeFlag（列表 chat_v2_unread）
@@ -827,6 +832,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   }, [bgTaskIdsByConv]);
 
   const value: ConversationContextValue = {
+    searchIndex,
     pinnedConversations,
     unpinConversation,
     convList,
@@ -976,4 +982,8 @@ export function useConversationActions(): Pick<
 export function usePinnedConversations() {
   const { pinnedConversations, unpinConversation } = useConversationContext();
   return { pinnedConversations, unpinConversation };
+}
+
+export function useSearchIndex() {
+  return useConversationContext().searchIndex;
 }

@@ -3165,3 +3165,28 @@ export async function searchConversations(
   await decryptConvListTitles(list);
   return list;
 }
+
+/** Minimal freshness index; timestamps are SQLite epoch seconds. */
+export async function fetchConversationIndex(
+  session: Session,
+): Promise<Array<{ id: string; updated_at: number }>> {
+  const res = await fetchWithDebugLog(`${session.server_base_url}api/conversations/index`, {
+    method: 'GET', headers: authHeaders(session.access_token),
+  });
+  if (!res.ok) throw new Error(`获取搜索索引失败: ${res.status}`);
+  return res.json();
+}
+
+/** Fetch only changed cards. Title decryption shares the existing K_conv cache. */
+export async function fetchConversationsByIds(
+  session: Session, ids: string[],
+): Promise<Array<ConversationListItem & { encrypted?: boolean }>> {
+  const res = await fetchWithDebugLog(
+    `${session.server_base_url}api/conversations?ids=${encodeURIComponent(ids.join(','))}`,
+    { method: 'GET', headers: authHeaders(session.access_token) },
+  );
+  if (!res.ok) throw new Error(`获取搜索卡片失败: ${res.status}`);
+  const rows = await res.json();
+  await decryptConvListTitles(rows);
+  return rows;
+}

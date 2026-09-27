@@ -1,17 +1,17 @@
 import { useMemo } from 'react';
 import type { ConversationListItem } from '../api';
 
-/** 搜索内存中已加载、已解密的完整列表，不受今日页展示分页影响。 */
-export function useConversationSearch(convList: ConversationListItem[], searchQuery: string) {
+/** 搜索全量标题索引，不受今日页已加载的分页窗口影响。 */
+export function useConversationSearch(searchIndexRows: ConversationListItem[], searchQuery: string) {
   const query = searchQuery.trim().toLowerCase();
   const rows = useMemo(() => {
     if (!query) return [];
-    return convList.filter(conversation => {
+    return searchIndexRows.filter(conversation => {
       if (conversation.locked_reason) return false;
       const title = String(conversation.title || '新对话').toLowerCase();
       return title.includes(query) || String(conversation.id).toLowerCase().includes(query);
     });
-  }, [convList, query]);
+  }, [searchIndexRows, query]);
 
   return {
     searching: Boolean(query),

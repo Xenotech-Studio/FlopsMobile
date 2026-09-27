@@ -14,6 +14,7 @@
  *  - DraggableFlatList 作为外层滚动容器；conv 段渲染在 ListFooterComponent 里。
  *  - 项目名仍然显示（沿用 showProjectName 偏好）。
  */
+import { useSearchIndex } from '../context/ConversationContext';
 import React, {
   useCallback,
   useEffect,
@@ -237,7 +238,8 @@ export function TodayScreen() {
   const [searchFocused, setSearchFocused] = useState(false);
   const searchFocusedRef = useRef(false);
   const searchActive = searchFocused || searchQuery.trim().length > 0;
-  const search = useConversationSearch(convList, searchQuery);
+  const { rows: searchIndexRows, ensureFresh } = useSearchIndex();
+  const search = useConversationSearch(searchIndexRows, searchQuery);
   const { pinnedConversations, unpinConversation } = usePinnedConversations();
   const chatV2RunningByConv = useRunningConvMap();
   /** agent 没跑但后台任务在跑的会话（只有 inbox SSE 有这份，列表接口没这个字段） */
@@ -604,7 +606,8 @@ export function TodayScreen() {
   const onSearchFocus = useCallback(() => {
     searchFocusedRef.current = true;
     setSearchFocused(true);
-  }, []);
+    ensureFresh();
+  }, [ensureFresh]);
   const onSearchBlur = useCallback(() => {
     if (!searchFocusedRef.current) return;
     searchFocusedRef.current = false;
