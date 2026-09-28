@@ -2,9 +2,10 @@
  * CustomAppWebView —— 自定义 App（P3）。
  *
  * 一个 app = Agent 写的自包含 HTML+CSS+JS（config.source）。与 Web/Desktop 的沙箱 iframe 一致，
- * 移动端用**受控 WebView** 跑同一份 source：CSP 封网 + 注入只读 `window.FlowBaseSDK`，App 内不
- * 直连后端——所有取数走 `ReactNativeWebView.postMessage` RPC，由**原生侧**（持有 session token）
- * 校验后调 REST 再 `injectJavaScript` 回传。token 绝不进 WebView；base_id 锁死；默认只读。
+ * 移动端用**受控 WebView** 跑同一份 source：CSP 封网 + 注入受控 `window.FlowBaseSDK`，App 内不
+ * 直连后端——所有数据走 `ReactNativeWebView.postMessage` RPC，由**原生侧**（持有 session token）
+ * 校验后调 REST 再 `injectJavaScript` 回传。token 绝不进 WebView；base_id 锁死；写操作仅限
+ * config.tables_declared 中声明的表。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from 'react-native';
@@ -175,7 +176,10 @@ const SDK_SHIM = `(function(){
   function tableHandle(name){return{
     list:function(){return rpc('table.list',{name:name});},
     query:function(opts){return rpc('table.query',{name:name,opts:opts||{}});},
-    getRow:function(rowId){return rpc('table.getRow',{name:name,row_id:rowId});}
+    getRow:function(rowId){return rpc('table.getRow',{name:name,row_id:rowId});},
+    insert:function(rows){return rpc('table.insert',{name:name,rows:rows});},
+    update:function(rowId,values,opts){return rpc('table.update',{name:name,row_id:rowId,values:values,opts:opts||{}});},
+    delete:function(rowIds){return rpc('table.delete',{name:name,row_ids:rowIds});}
   };}
   function dashboardHandle(name){return{
     list:function(){return rpc('dashboard.list',{});},
@@ -354,6 +358,16 @@ export function CustomAppWebView({
     return hit;
   }, []);
 
+  // 表名/id 先锁定到本 Base，再核对 app 的显式声明。旧 app 没有声明时仍可读，不能写。
+  const resolveWritableTable = useCallback((name: unknown): Table => {
+    const t = resolveTable(name);
+    const declared = app?.config?.tables_declared;
+    if (!Array.isArray(declared) || !declared.some((x) => String(x) === t.id || String(x) === t.name)) {
+      throw new Error(`table is not declared for write: ${t.name}`);
+    }
+    return t;
+  }, [app, resolveTable]);
+
   const ensureDashboards = useCallback(async () => {
     if (dashboardsRef.current) return dashboardsRef.current;
     const dl = await listDashboards(session!, baseId);
@@ -361,7 +375,8 @@ export function CustomAppWebView({
     return dashboardsRef.current;
   }, [session, baseId]);
 
-  // RPC 分发（原生侧策略执行点）：只读白名单；未知/写方法一律拒绝；base_id 恒为本组件 prop。
+  // RPC 分发（原生侧策略执行点）：base_id 恒为本组件 prop；写操作仅允许 app
+  // config.tables_declared 内的当前 Base 表，未知方法一律拒绝。
   const handleRpc = useCallback(
     async (method: string, args: Record<string, unknown>): Promise<unknown> => {
       const a = args || {};
@@ -410,6 +425,49 @@ export function CustomAppWebView({
           );
           return (data.rows && data.rows[0]) || null;
         }
+        case 'table.insert': {
+          const t = resolveWritableTable(a.name);
+          if (!Array.isArray(a.rows) || a.rows.length === 0 || !a.rows.every((row) => row && typeof row === 'object' && !Array.isArray(row))) {
+            throw new Error('rows must be a non-empty array of objects');
+          }
+          return flowbaseRequest<Record<string, unknown>>(
+            s,
+            'POST',
+            `/bases/${encodeURIComponent(baseId)}/tables/${encodeURIComponent(t.id)}/rows`,
+            { rows: a.rows },
+          );
+        }
+        case 'table.update': {
+          const t = resolveWritableTable(a.name);
+          const rowId = String(a.row_id || '');
+          if (!rowId) throw new Error('row_id is required');
+          if (!a.values || typeof a.values !== 'object' || Array.isArray(a.values)) {
+            throw new Error('values must be an object');
+          }
+          const opts = a.opts && typeof a.opts === 'object' && !Array.isArray(a.opts)
+            ? a.opts as Record<string, unknown>
+            : {};
+          const body: Record<string, unknown> = { values: a.values };
+          if (opts.base_version != null) body.base_version = opts.base_version;
+          return flowbaseRequest<Record<string, unknown>>(
+            s,
+            'PATCH',
+            `/bases/${encodeURIComponent(baseId)}/tables/${encodeURIComponent(t.id)}/rows/${encodeURIComponent(rowId)}`,
+            body,
+          );
+        }
+        case 'table.delete': {
+          const t = resolveWritableTable(a.name);
+          if (!Array.isArray(a.row_ids) || a.row_ids.length === 0 || !a.row_ids.every((id) => typeof id === 'string' && id)) {
+            throw new Error('row_ids must be a non-empty array of strings');
+          }
+          return flowbaseRequest<Record<string, unknown>>(
+            s,
+            'DELETE',
+            `/bases/${encodeURIComponent(baseId)}/tables/${encodeURIComponent(t.id)}/rows`,
+            { row_ids: a.row_ids },
+          );
+        }
         case 'dashboard.list': {
           const dl = await ensureDashboards();
           return { dashboards: dl };
@@ -429,7 +487,7 @@ export function CustomAppWebView({
           throw new Error(`method not permitted: ${method}`);
       }
     },
-    [session, baseId, resolveTable, ensureDashboards],
+    [session, baseId, resolveTable, resolveWritableTable, ensureDashboards],
   );
 
   const onMessage = useCallback(

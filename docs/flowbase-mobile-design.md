@@ -59,7 +59,7 @@ FlopsMobile 目前没有 FlowBase 支持——用户在手机上只能看 FlowDo
 - 表格是**手写 `<table>`**（非 ag-grid），支持列拖拽/冻结/隐藏、单元格点击内联编辑；一次只拉 200 行、无虚拟化。
 - 看板：拖拽卡片、按 select/text 字段分组；日历：月视图 + 每天最多 4 个卡片。
 - 仪表盘：`react-grid-layout` 12 列网格；图表用 **Apache ECharts**（bar/line/pie）+ 4 种组件类型 + 4 种时间序列 transform（streak/growth_rate/running_total/cumulative_goal）。
-- 自定义 App：`srcdoc` + `sandbox="allow-scripts"`（不给 same-origin）沙箱 iframe，注入 `window.FlowBaseSDK`，所有取数走 postMessage RPC 代理到 REST，**MVP 阶段只读**。
+- 自定义 App：`srcdoc` + `sandbox="allow-scripts"`（不给 same-origin）沙箱 iframe，注入 `window.FlowBaseSDK`，所有数据走 postMessage RPC 代理到 REST；写仅限该 app `tables_declared` 声明的本 Base 表。
 - 鉴权：`flowBaseAuth.js` 的 `setFlowBaseAuthProvider(fn)` 依赖注入，每次请求带 `Authorization: Bearer`。
 
 **结论**：Web 端是很好的功能参照，但其表格库/`react-grid-layout`/ECharts/iframe 都是 Web-only，移动端要重做渲染层——这正是本方案的核心。
@@ -190,8 +190,8 @@ SessionContext(token, baseURL)
 
 1. **加载 source**：把 `config.source` 通过 WebView 的 `source={{ html }}` 注入（等价于 Web 的 `srcdoc`）。
 2. **沙箱收紧**：`originWhitelist={[]}`（禁止导航外链）、`javaScriptEnabled` 仅对本 App、`setSupportMultipleWindows(false)`、注入与 Web 一致的 CSP（`default-src 'none'`；仅允许 inline script 与 data: 图片）；iOS 用 `WKWebView`（默认）、Android 关闭文件/内容访问。
-3. **数据桥（`flowBaseSdkBridge.ts`）**：`injectedJavaScriptBeforeContentLoaded` 注入 `window.FlowBaseSDK`（`table().list/query/getRow`、`dashboard().list/results`），内部用 `window.ReactNativeWebView.postMessage` 发 RPC；原生侧 `onMessage` 收到后**在原生层校验 base_id 锁定 + 读写权限**，再调 `flowbase/api.ts` 的 REST，把结果 `injectJavaScript` 回传。**取数不在 WebView 里直连后端**——token 只留在原生侧，WebView 永远拿不到 `Authorization`，与 Web 端"父页面代理"同构。
-4. **权限**：沿用 Web 的 MVP 策略——默认只读，写方法在原生 bridge 处拒绝（除非 `config.permissions` 显式放开）。
+3. **数据桥（`flowBaseSdkBridge.ts`）**：`injectedJavaScriptBeforeContentLoaded` 注入 `window.FlowBaseSDK`（`table().list/query/getRow/insert/update/delete`、`dashboard().list/results`），内部用 `window.ReactNativeWebView.postMessage` 发 RPC；原生侧 `onMessage` 收到后**在原生层校验 base_id 锁定 + tables_declared 表白名单**，再调 `flowbase/api.ts` 的 REST，把结果 `injectJavaScript` 回传。**取数/写入不在 WebView 里直连后端**——token 只留在原生侧，WebView 永远拿不到 `Authorization`，与 Web 端"父页面代理"同构。
+4. **权限**：写方法由 bridge 全局开放，但只能操作该 app `tables_declared` 声明且属于当前 Base 的表；未声明的既有 app 保持只读。
 5. **自适应高度**：App 内 `postMessage('__flowbase_resize', scrollHeight)`，原生调整 WebView 高度（min 80 / max 8000），与 Web 一致。
 
 **排期**：放在 **P3**（与仪表盘同期），因为它依赖 §4 的 REST client 与权限校验已就绪。
@@ -386,8 +386,8 @@ MVP（P0+P1）后即可交付"手机看/改多维表格"，约 2~3 周；结构�
 - `DashboardView.tsx` —— 拉 `getDashboard(config.components)` + `queryDashboard`（并行）+ 各组件来源表 schema；纵向卡片流按 `component.type` 渲染：metric 大数字（优先 `transform.value`）/ chart（归一 groups→categories+series/slices）/ pivot 交叉表（横滚）/ view 原始行表（横滚）。结果 shape 完全对齐 Web ChartRenderer。下拉刷新。移动端**不做自由网格**（Desktop 的 react-grid-layout 无原生版且小屏无意义）。
 
 **自定义 App（`app/CustomAppWebView.tsx`）**：与 Web/Desktop 沙箱 iframe **同构**，移动端用 `react-native-webview`：
-- srcdoc = CSP（`default-src 'none'`…封网）+ 注入只读 `window.FlowBaseSDK`（`table(name).list/query/getRow`、`dashboard(name).list/results`）+ App 源码。
-- SDK 走 `window.ReactNativeWebView.postMessage` 发 RPC，原生 `onMessage` 收到后**在原生侧**（持 session token）校验+调 REST，再 `injectJavaScript(window.__flowbaseDeliver(...))` 回传。**token 绝不进 WebView**；base_id 锁死；只读白名单（写/未知方法拒绝）；表名→id 仅在本 Base 内解析。
+- srcdoc = CSP（`default-src 'none'`…封网）+ 注入受控 `window.FlowBaseSDK`（`table(name).list/query/getRow/insert/update/delete`、`dashboard(name).list/results`）+ App 源码。
+- SDK 走 `window.ReactNativeWebView.postMessage` 发 RPC，原生 `onMessage` 收到后**在原生侧**（持 session token）校验+调 REST，再 `injectJavaScript(window.__flowbaseDeliver(...))` 回传。**token 绝不进 WebView**；base_id 锁死；读白名单加 insert/update/delete，写前还须校验 tables_declared；表名→id 仅在本 Base 内解析。
 - 自适应高度（`__flowbase_resize` → 80~8000，外层 ScrollView 承滚，WebView `scrollEnabled=false`）；`onShouldStartLoadWithRequest` 拒绝 http(s)/file 导航；关多窗口/文件访问。
 
 **待跟进**：真机验证图表渲染与交互、App 沙箱双向 RPC（尤其 dashboard.results / grouped table.query）、大数据集性能；仪表盘/视图/App 的移动端**编辑**仍为后续（当前只读）。看板拖拽换列未做。
