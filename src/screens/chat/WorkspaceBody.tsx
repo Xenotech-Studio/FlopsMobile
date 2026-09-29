@@ -513,6 +513,9 @@ export function WorkspaceBody({
                       meta={docItems[tab.id]?.meta}
                       contentTopInset={contentTopInset}
                       contentBottomInset={bottomInset}
+                      /* 居中类内容（flowbase 的空/加载态、手机版小应用引导卡）按**当前档**算
+                         可视区，跟占位页 / 流程图同一个值；滚动类正文仍吃上面那份最低档。 */
+                      contentViewportBottomInset={viewportBottomInset + INDICATOR_RESERVE}
                       /* 排版向聊天正文对齐，见 DOC_* 常量。 */
                       baseFontSize={DOC_BASE_FONT_SIZE}
                       bodyLineHeightRatio={DOC_BODY_LH_RATIO}

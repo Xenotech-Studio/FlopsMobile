@@ -93,6 +93,13 @@ export type DocBodyViewProps = {
   contentTopInset?: number;
   contentBottomInset?: number;
   /**
+   * 居中类内容用的底部 inset = 聊天 sheet **当前档**实际占掉的高度（+ 走马灯），只透给
+   * FlowBaseScreen 的居中态。contentBottomInset 取的是 sheet **最低档**（滚动类页面要能继续
+   * 滚到 sheet 底下去），拿它算居中会把被 sheet 盖住的那块也算进可视区。不传则退回
+   * contentBottomInset —— 全屏读文档那条路没有分栏，两者等价。
+   */
+  contentViewportBottomInset?: number;
+  /**
    * 正文基准字号（透传给 FlowDocBlocks，默认 16）。协同工作区传 14 跟聊天正文对齐；
    * 全屏读文档（DocPreviewScreen）不传，保持 16。六级标题按它等比缩放。
    */
@@ -117,6 +124,7 @@ export const DocBodyView = React.forwardRef<DocBodyViewHandle, DocBodyViewProps>
       paperViewMode,
       contentTopInset,
       contentBottomInset,
+      contentViewportBottomInset,
       baseFontSize,
       bodyLineHeightRatio,
       maxContentWidth,
@@ -215,6 +223,7 @@ export const DocBodyView = React.forwardRef<DocBodyViewHandle, DocBodyViewProps>
           baseId={baseId}
           contentTopInset={contentTopInset}
           contentBottomInset={contentBottomInset}
+          contentViewportBottomInset={contentViewportBottomInset}
         />
       );
     }

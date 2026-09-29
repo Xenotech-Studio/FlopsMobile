@@ -31,6 +31,13 @@ import { RecordSheet } from './views/RecordSheet';
 import { DashboardView } from './dashboard/DashboardView';
 import { CustomAppWebView } from './app/CustomAppWebView';
 import { FB_ROW_HEIGHT, FB_ROW_RADIUS } from './constants';
+import {
+  ensureFlowBasePagePrefs,
+  flowBasePagePrefsReady,
+  flushFlowBasePagePrefs,
+  readFlowBasePage,
+  saveFlowBasePage,
+} from '../utils/flowBasePagePrefs';
 import { useNavigation } from '@react-navigation/native';
 import type { StackNavigationProp } from '@react-navigation/stack';
 import type { RootStackParamList } from '../navigation/types';
@@ -47,6 +54,13 @@ export type FlowBaseScreenProps = {
   baseId: string | null;
   contentTopInset?: number;
   contentBottomInset?: number;
+  /**
+   * 居中类内容（加载/出错/空态、手机版 app 引导卡）用的底部 inset：sheet **当前档**实际占掉
+   * 的高度（+ 走马灯）。contentBottomInset 是滚动类的 sheet **最低档**，拿它算居中会把被 sheet
+   * 盖住的那块也算进可视区 —— 内容于是居中到 sheet 后面。不传则退回 contentBottomInset
+   * （全屏读文档那条路没有分栏，两者等价）。
+   */
+  contentViewportBottomInset?: number;
 };
 
 const VIEW_TYPE_LABEL: Record<string, string> = {
@@ -73,11 +87,27 @@ export function FlowBaseScreen({
   baseId,
   contentTopInset,
   contentBottomInset,
+  contentViewportBottomInset,
 }: FlowBaseScreenProps) {
   const { session } = useSession();
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const navigation = useNavigation<StackNavigationProp<RootStackParamList>>();
+
+  /* 居中类内容（加载/出错/空态、手机版 app 引导卡）得居中在**本视图实际占到的那条带**里，
+     不是整屏：上下分栏时下半屏压着聊天 sheet，按整屏高度居中会落到 sheet 后面被挡住。
+     做法与 WorkspaceBody 的占位页 / 流程图空态一致 —— flex:1 居中 + 垫掉上下 inset。 */
+  const centeredBottomInset = contentViewportBottomInset ?? contentBottomInset ?? 0;
+  /** 整屏态（还没画 head 就 return 的加载/出错）：上下 inset 都得自己让开。 */
+  const fullCenteredInset = useMemo(
+    () => ({ paddingTop: contentTopInset ?? 0, paddingBottom: centeredBottomInset }),
+    [contentTopInset, centeredBottomInset],
+  );
+  /** head 之后的兄弟节点：顶部 inset 已经由 head 的 paddingTop 吃掉了，只让开底部。 */
+  const bodyCenteredInset = useMemo(
+    () => ({ paddingBottom: centeredBottomInset }),
+    [centeredBottomInset],
+  );
 
   const [base, setBase] = useState<Base | null>(null);
   const [tables, setTables] = useState<Table[]>([]);
@@ -87,7 +117,46 @@ export function FlowBaseScreen({
   // Base 级别的仪表盘 / 应用（与表平级，混排成 pages，按 base.config.entry_order 排序）
   const [dashboards, setDashboards] = useState<Dashboard[]>([]);
   const [apps, setApps] = useState<App[]>([]);
-  const [activePageKey, setActivePageKey] = useState<string | null>(null);
+  /* 上次选中的页签按 Base 记在本地（utils/flowBasePagePrefs）：FlowBase 在走马灯里翻走就被
+     卸载，纯内存 state 回来永远落回第一张表。同步读得到就直接当初值，没有首帧闪第一张表。 */
+  const [activePageKey, setActivePageKey] = useState<string | null>(() =>
+    baseId ? readFlowBasePage(baseId) : null,
+  );
+
+  /* baseId 首帧可能还是 null（它从 flowdoc 节点 meta 来，父级异步补齐），所以恢复挂在 baseId
+     上而不是只吃一次 useState 初值 —— 否则真值到达时记忆已经错过了。 */
+  useEffect(() => {
+    if (!baseId) return;
+    if (flowBasePagePrefsReady()) {
+      setActivePageKey(readFlowBasePage(baseId));
+      return;
+    }
+    /* 预热（模块 import 时发起的那次读）没赶上：回来再补一次，期间用户已经点过页签就不动他的
+       选择 —— 与 TaskFlowChartView 等预热的兜底同一条路子。 */
+    let cancelled = false;
+    void ensureFlowBasePagePrefs().then(() => {
+      if (!cancelled) setActivePageKey((prev) => prev ?? readFlowBasePage(baseId));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [baseId]);
+
+  /* 卸载（翻走 / 换 Base）时立刻落盘，别把最后一次切换留在防抖窗口里丢掉。 */
+  useEffect(() => {
+    return () => {
+      flushFlowBasePagePrefs();
+    };
+  }, [baseId]);
+
+  /** 用户主动切页签：记忆只由这里写 —— 兜底落到第一项不写盘（见 saveFlowBasePage 注释）。 */
+  const selectPage = useCallback(
+    (key: string) => {
+      setActivePageKey(key);
+      if (baseId) saveFlowBasePage(baseId, key);
+    },
+    [baseId],
+  );
 
   const [schema, setSchema] = useState<Field[]>([]);
   const [views, setViews] = useState<FbView[]>([]);
@@ -248,7 +317,7 @@ export function FlowBaseScreen({
 
   if (loading) {
     return (
-      <View style={styles.centered}>
+      <View style={[styles.centered, fullCenteredInset]}>
         <ActivityIndicator color={colors.textMuted} />
       </View>
     );
@@ -256,7 +325,7 @@ export function FlowBaseScreen({
 
   if (error) {
     return (
-      <View style={styles.centered}>
+      <View style={[styles.centered, fullCenteredInset]}>
         <Text style={styles.errorText}>{error}</Text>
         <TouchableOpacity style={styles.retryBtn} onPress={loadBase}>
           <Text style={styles.retryText}>重试</Text>
@@ -284,7 +353,7 @@ export function FlowBaseScreen({
                 <TouchableOpacity
                   key={entryKey(e)}
                   style={[styles.pageChip, active && styles.chipActive]}
-                  onPress={() => setActivePageKey(entryKey(e))}
+                  onPress={() => selectPage(entryKey(e))}
                   activeOpacity={0.7}
                 >
                   <Ionicons
@@ -343,7 +412,7 @@ export function FlowBaseScreen({
       ) : activePage?.kind === 'app' && activeAppId ? (
         activeApp?.config?.platform === 'mobile' ? (
           // 手机版 app：不页内嵌入，改引导到全屏 Applet（类小程序体验）
-          <View style={styles.appletCard}>
+          <View style={[styles.appletCard, bodyCenteredInset]}>
             <Ionicons name="phone-portrait-outline" size={34} color={colors.textMuted} />
             <Text style={styles.appletCardText}>该应用是手机版，点击全屏打开</Text>
             <TouchableOpacity
@@ -369,15 +438,15 @@ export function FlowBaseScreen({
           />
         )
       ) : tables.length === 0 ? (
-        <View style={styles.centered}>
+        <View style={[styles.centered, bodyCenteredInset]}>
           <Text style={styles.hint}>这个 Base 还没有数据表</Text>
         </View>
       ) : tableLoading ? (
-        <View style={styles.centered}>
+        <View style={[styles.centered, bodyCenteredInset]}>
           <ActivityIndicator color={colors.textMuted} />
         </View>
       ) : tableError ? (
-        <View style={styles.centered}>
+        <View style={[styles.centered, bodyCenteredInset]}>
           <Text style={styles.errorText}>{tableError}</Text>
           <TouchableOpacity style={styles.retryBtn} onPress={loadTable}>
             <Text style={styles.retryText}>重试</Text>
@@ -420,7 +489,7 @@ export function FlowBaseScreen({
           />
         )
       ) : (
-        <View style={styles.centered}>
+        <View style={[styles.centered, bodyCenteredInset]}>
           <ActivityIndicator color={colors.textMuted} />
         </View>
       )}
