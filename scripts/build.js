@@ -13,7 +13,11 @@
  * - yarn build ios testflight        -> ios ipa (app-store export) + 上传 App Store Connect → TestFlight
  *
  * iOS testflight 模式说明：
- * - 强制 exportMethod=app-store（覆盖 FLOPS_IOS_EXPORT_METHOD）
+ * - 强制 exportMethod=app-store-connect（覆盖 FLOPS_IOS_EXPORT_METHOD）
+ * - archive 与 export 两步都透传 ios-upload-config.json 里的 ASC API 凭据
+ *   （-authenticationKeyPath / -authenticationKeyID / -authenticationKeyIssuerID）。
+ *   没有凭据时 -allowProvisioningUpdates 在非交互环境里是空转：xcodebuild 连不上
+ *   App Store Connect，就拿不到本 team 的 cloud managed 分发身份和 App Store 描述文件。
  * - marketing version（MARKETING_VERSION）默认取自 package.json 的 version；
  *   可用环境变量 FLOPS_IOS_MARKETING_VERSION 覆盖（必须符合 CFBundleShortVersionString 格式：
  *   只能是非空的「数字 + 小数点」，例如 0.0.11）；传给 Xcode 后 ASC/TestFlight 里的版本号与该字段对齐。
@@ -385,7 +389,7 @@ function copyArtifactToBuildRoot(projectRoot, sourcePath, targetBasename) {
   return targetPath;
 }
 
-function writeIosExportOptionsPlist(plistPath, method) {
+function writeIosExportOptionsPlist(plistPath, method, teamId) {
   const content =
     `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` +
@@ -395,6 +399,7 @@ function writeIosExportOptionsPlist(plistPath, method) {
     `  <string>${method}</string>\n` +
     `  <key>signingStyle</key>\n` +
     `  <string>automatic</string>\n` +
+    (teamId ? `  <key>teamID</key>\n  <string>${teamId}</string>\n` : '') +
     `  <key>stripSwiftSymbols</key>\n` +
     `  <true/>\n` +
     `  <key>compileBitcode</key>\n` +
@@ -402,6 +407,50 @@ function writeIosExportOptionsPlist(plistPath, method) {
     `</dict>\n` +
     `</plist>\n`;
   fs.writeFileSync(plistPath, content, 'utf8');
+}
+
+/**
+ * signingStyle=automatic 的 export 要让 Xcode 用 team 的 Apple Distribution 身份签名。
+ * 本 team 走 cloud managed signing（私钥在 Apple 侧，本地钥匙串里看不到分发证书，
+ * `security find-identity` 也列不出来，这是正常的）。
+ *
+ * 但如果钥匙串里残留一张**已吊销**的 Apple / iPhone Distribution 证书，
+ * xcodebuild -exportArchive 会优先抓它、然后直接报
+ *   `error: exportArchive Signing certificate is invalid. ... It may have been revoked or expired.`
+ * 而**不会**回退到 cloud signing —— 即使传了 -allowProvisioningUpdates + ASC 凭据也一样。
+ * 这种失败发生在 archive 之后（十几分钟白跑），所以在 archive 之前先探测并给出修复命令。
+ */
+function assertNoRevokedDistributionIdentity() {
+  const res = spawnSync('security', ['find-identity', '-v', '-p', 'codesigning'], {
+    encoding: 'utf8',
+  });
+  if (res.status !== 0 || !res.stdout) return; // 探测失败不阻断，交给 xcodebuild 自己报
+  const revoked = [];
+  let hasValidDistribution = false;
+  for (const line of res.stdout.split('\n')) {
+    const m = line.match(/^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(.+?)"(.*)$/);
+    if (!m) continue;
+    const [, sha1, name, rest] = m;
+    if (!/^(Apple|iPhone) Distribution:/.test(name)) continue;
+    if (/CSSMERR_TP_CERT_REVOKED/.test(rest)) revoked.push({ sha1, name });
+    else hasValidDistribution = true;
+  }
+  if (revoked.length === 0 || hasValidDistribution) return;
+
+  fail(
+    `钥匙串里的分发证书已被吊销，会让 xcodebuild -exportArchive 必然失败：\n` +
+      revoked.map((r) => `  - "${r.name}"  SHA-1 ${r.sha1}`).join('\n') +
+      `\n\n这张证书在 Apple 侧已经作废，留在本地只会遮挡 cloud managed signing。\n` +
+      `先备份（可选）再删掉证书本体（私钥保留，不影响其他钥匙串条目）：\n` +
+      revoked
+        .map(
+          (r) =>
+            `  security find-certificate -c "${r.name}" -p > ~/revoked-${r.sha1}.pem\n` +
+            `  security delete-certificate -Z ${r.sha1} ~/Library/Keychains/login.keychain-db`
+        )
+        .join('\n') +
+      `\n\n删完重跑本命令即可：Xcode 会用 team 的 cloud managed 分发身份重新签名。`
+  );
 }
 
 function computeBuildNumberUTC() {
@@ -513,9 +562,11 @@ function runIosBuild(artifact, target) {
   const scheme = process.env.FLOPS_IOS_SCHEME || 'FlopsMobile';
   const configuration = process.env.FLOPS_IOS_CONFIGURATION || 'Release';
   const isTestFlight = target === 'testflight';
-  // testflight 强制 app-store export，因为只有 app-store profile 才能上 ASC。
+  /* testflight 强制 app-store export，因为只有 app-store profile 才能上 ASC。
+     Xcode 15.3+ 把 method 名 'app-store' 改成 'app-store-connect'；旧名还认但每次都打
+     deprecation warning。RN 0.84 要求的 Xcode 早已过这条线，直接用新名。 */
   const exportMethod = isTestFlight
-    ? 'app-store'
+    ? 'app-store-connect'
     : (process.env.FLOPS_IOS_EXPORT_METHOD || 'development');
   const pbxprojPath = path.join(iosDir, 'FlopsMobile.xcodeproj', 'project.pbxproj');
   const archivePath = path.join(projectRoot, 'build', 'ios', `${scheme}.xcarchive`);
@@ -532,7 +583,34 @@ function runIosBuild(artifact, target) {
 
   fs.mkdirSync(path.dirname(archivePath), { recursive: true });
   fs.mkdirSync(exportPath, { recursive: true });
-  writeIosExportOptionsPlist(plistPath, exportMethod);
+  const teamIdMatch = pbxprojText.match(/DEVELOPMENT_TEAM\s*=\s*([A-Z0-9]+)\s*;/);
+  const teamId = teamIdMatch ? teamIdMatch[1] : null;
+  writeIosExportOptionsPlist(plistPath, exportMethod, teamId);
+
+  /* ASC API 凭据。没有它们，xcodebuild 在非交互环境下无法与 App Store Connect 通信，
+     -allowProvisioningUpdates 等于空转：既不能创建/刷新描述文件，也拿不到 team 的
+     cloud managed 分发身份，只能拿钥匙串里现成的证书硬签。app-store export 必须有。 */
+  const asc = require('./build-and-upload-ios.js').tryLoadConfig();
+  if (isTestFlight && !asc) {
+    fail(
+      'testflight 需要 App Store Connect API 凭据（archive/export 阶段要用它取分发身份与描述文件）。\n' +
+        '请按 ios-upload-config.example.json 填好 ios-upload-config.json，并放好对应的 .p8。'
+    );
+  }
+  const ascArgs = asc
+    ? [
+        '-authenticationKeyPath',
+        asc.keyPath,
+        '-authenticationKeyID',
+        asc.keyId,
+        '-authenticationKeyIssuerID',
+        asc.issuerId,
+      ]
+    : [];
+
+  if (isTestFlight) {
+    assertNoRevokedDistributionIdentity();
+  }
 
   const buildNumber = isTestFlight ? computeBuildNumberUTC() : null;
   const marketingVersionEnv = (process.env.FLOPS_IOS_MARKETING_VERSION || '').trim();
@@ -567,6 +645,7 @@ function runIosBuild(artifact, target) {
     '-archivePath',
     archivePath,
     '-allowProvisioningUpdates',
+    ...ascArgs,
     'archive',
   ];
   if (isTestFlight) {
@@ -591,6 +670,7 @@ function runIosBuild(artifact, target) {
       '-exportOptionsPlist',
       plistPath,
       '-allowProvisioningUpdates',
+      ...ascArgs,
     ],
     iosDir
   );

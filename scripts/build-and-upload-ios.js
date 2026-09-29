@@ -68,6 +68,29 @@ function loadConfig() {
 }
 
 /**
+ * loadConfig 的非致命版本：配置缺失 / 占位符 / .p8 不存在时返回 null 而不是退出进程。
+ * 给 build.js 的 xcodebuild 阶段用——那里 ASC 凭据是「有则透传」而非硬性要求
+ * （development export 不需要联 ASC）。
+ */
+function tryLoadConfig() {
+  try {
+    if (!fs.existsSync(configPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const keyId = (raw.ASC_API_KEY_ID || '').trim();
+    const issuerId = (raw.ASC_ISSUER_ID || '').trim();
+    const keyPathRel = (raw.ASC_API_KEY_PATH || '').trim();
+    if (!keyId || keyId.startsWith('REPLACE_ME')) return null;
+    if (!issuerId || issuerId.startsWith('REPLACE_ME')) return null;
+    if (!keyPathRel || keyPathRel.includes('REPLACE_ME')) return null;
+    const keyPath = path.resolve(rootDir, keyPathRel);
+    if (!fs.existsSync(keyPath)) return null;
+    return { keyId, issuerId, keyPath };
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
  * 在 ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8 建立到源 .p8 的软链。
  *
  * 这是 xcrun altool 的默认查找路径之一。直接软链而非复制，可在更新源文件时
@@ -224,5 +247,5 @@ if (require.main === module) {
       process.exit(1);
     });
 } else {
-  module.exports = { run };
+  module.exports = { run, loadConfig, tryLoadConfig };
 }
