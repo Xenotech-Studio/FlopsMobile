@@ -134,6 +134,28 @@ type ImageBlock = {
   indent?: number;
 };
 
+/** 示意图 void block（web `visual` 节点）：children 是 [{text:''}] 占位。
+ *
+ *  **只有 PNG 镜像，没有 code 字段**——这是故意的，不是漏了。桌面端编辑态会把节点里的
+ *  SVG/HTML 源码塞进沙箱 iframe 跑（live 态），移动端这条链路是纯阅读：文档是外部数据，
+ *  不拿它当可执行代码。解码层（yjsToDocument）就不往这个块里搬 code，渲染层因此没有
+ *  任何可执行的东西。对齐 canonical 注释给移动端指定的路径：`<img src={png}>`。
+ *  - png：PNG 镜像 URL（缺失时出占位，不回落执行源码）
+ *  - title：无障碍标签 / 占位文案用（web 也只拿它当 img alt，不单独显示一行标题）
+ *  - caption：图下说明，显示出来（对齐 web .flowdoc-visual-caption）
+ *  - width：显示宽**上限** px（对齐 web maxWidth），不是自然像素宽
+ *  - hasCode：节点有源码但没 PNG 时用来区分"预览图没生成"与"空块" */
+type VisualBlock = {
+  type: 'visual';
+  png?: string;
+  title?: string;
+  caption?: string;
+  width?: number;
+  hasCode?: boolean;
+  children: [{ text: '' }];
+  indent?: number;
+};
+
 /* 表格：table > tableRow > tableCell > block[]（cell 是 mini-doc）。对齐 web flowdoc-editor-core schema。
    - align：每列对齐 'left'|'center'|'right'|null（null=默认左）
    - colWidths：每列宽度 px（null=该列用默认宽）；整字段可为 null
@@ -181,6 +203,7 @@ export type FlowDocBlock =
   | DividerBlock
   | ListBlock
   | ImageBlock
+  | VisualBlock
   | FileAttachmentBlock
   | TableBlock;
 
@@ -659,6 +682,7 @@ function mergeBackwardInDoc(
     const prevIsVoid =
       prevBlock.type === 'divider' ||
       prevBlock.type === 'image' ||
+      prevBlock.type === 'visual' ||
       prevBlock.type === 'file_attachment';
     const next = [...children];
     if (prevIsVoid) {
@@ -936,6 +960,8 @@ function BlockRenderer(ctx: RendererCtx) {
       return <View style={ctx.styles.divider} />;
     case 'image':
       return <ImageBlockRenderer ctx={ctx} block={block as ImageBlock} />;
+    case 'visual':
+      return <VisualBlockRenderer ctx={ctx} block={block as VisualBlock} />;
     case 'file_attachment': {
       const fb = block as FileAttachmentBlock;
       // display='preview' → 块级原比例媒体预览；card/inline 走原渲染器（拆开是为各自 hooks 稳定）
@@ -1077,6 +1103,101 @@ function ImageBlockRenderer({ ctx, block }: { ctx: RendererCtx; block: ImageBloc
       >
         {imageNode}
       </TouchableOpacity>
+      {captionNode}
+    </View>
+  );
+}
+
+/** visual void block（示意图）：渲染节点自带的 PNG 镜像，**不执行任何文档内携带的代码**。
+ *
+ *  与 ImageBlockRenderer 同一套宽度/比例做法（实测父容器宽 + Image.getSize 取真实宽高比），
+ *  不复用它是因为语义不同：visual 没有 url/alt/crop，width 是显示宽**上限**而非自然宽，
+ *  且缺图时的兜底文案要区分"预览图没生成"和"空块"。
+ *
+ *  三种兜底（都不会去跑 code）：
+ *    - 有 PNG 但加载失败 → 占位 + 文案（png 换了（rev 变）则重置失败态，重新试）
+ *    - 没 PNG 但有源码   → "示意图预览图未生成"，提示去桌面端/Web 打开
+ *    - 既没 PNG 也没源码 → "空的可视化块"（对齐 web 只读态文案）
+ */
+function VisualBlockRenderer({ ctx, block }: { ctx: RendererCtx; block: VisualBlock }) {
+  const png = (block.png ?? '').trim();
+  const title = (block.title ?? '').trim();
+  const caption = (block.caption ?? '').trim();
+
+  // 实测父容器可用宽（缩进 / 表格单元格 / iPad 分栏各不相同，不能用屏宽猜）——同 ImageBlockRenderer
+  const [availW, setAvailW] = React.useState(0);
+  const onLayout = React.useCallback((e: LayoutChangeEvent) => {
+    const w = e.nativeEvent.layout.width;
+    if (w > 0) setAvailW((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
+  }, []);
+
+  const [natural, setNatural] = React.useState<{ w: number; h: number } | null>(null);
+  const [failed, setFailed] = React.useState(false);
+  // png 变了说明换了 rev = 另一张图，之前"加载失败/旧尺寸"的结论作废（对齐 web pngFailed 重置）
+  React.useEffect(() => {
+    setFailed(false);
+    setNatural(null);
+    if (!png) return;
+    let cancelled = false;
+    Image.getSize(
+      png,
+      (w, h) => {
+        if (!cancelled && w > 0 && h > 0) setNatural({ w, h });
+      },
+      () => {
+        if (!cancelled) setFailed(true);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [png]);
+
+  const captionNode = caption ? (
+    <Text style={ctx.styles.visualCaption}>{caption}</Text>
+  ) : null;
+
+  const placeholder = (text: string) => (
+    <View onLayout={onLayout}>
+      <View style={[ctx.styles.imagePlaceholder, { height: 80 }]}>
+        <Text style={ctx.styles.imagePlaceholderText}>{text}</Text>
+      </View>
+      {captionNode}
+    </View>
+  );
+
+  if (!png) {
+    return placeholder(
+      block.hasCode ? '（示意图预览图未生成，请在桌面端 / Web 打开）' : '（空的可视化块）',
+    );
+  }
+  if (failed) return placeholder('（示意图预览图加载失败）');
+
+  // 显示宽 = 实测可用宽，再被 block.width（web maxWidth 语义）压一道，绝不放大
+  const displayW = block.width && block.width > 0 ? Math.min(availW, block.width) : availW;
+  // 示意图多为宽幅图；取不到真实比例前先用 16:9 占位，getSize 回来再纠正
+  const aspect = natural ? natural.w / natural.h : 16 / 9;
+
+  return (
+    <View onLayout={onLayout}>
+      {availW > 0 ? (
+        <TouchableOpacity
+          activeOpacity={0.85}
+          onPress={() => Linking.openURL(png).catch(() => {})}
+        >
+          <Image
+            source={{ uri: png }}
+            style={[ctx.styles.image, { width: displayW, height: displayW / aspect }]}
+            // contain：示意图的留白/文字是内容的一部分，cover 裁掉边缘会把图注和轴标裁没
+            resizeMode="contain"
+            onError={() => setFailed(true)}
+            accessible
+            accessibilityLabel={title || '示意图'}
+          />
+        </TouchableOpacity>
+      ) : (
+        <View style={[ctx.styles.imagePlaceholder, { height: 120 }]} />
+      )}
       {captionNode}
     </View>
   );
@@ -2791,6 +2912,7 @@ function isBlockType(t: string | undefined): boolean {
     t === 'bulletlistblock' ||
     t === 'numberedlistblock' ||
     t === 'image' ||
+    t === 'visual' ||
     t === 'file_attachment' ||
     t === 'table'
   );
@@ -2971,6 +3093,15 @@ function createStyles(c: AppColors) {
     /* 结构性嵌套缩进（对齐 web textblock-nested-blocks 的 marginLeft），独立于 indent 字段 */
     textblockNested: { marginLeft: 20 } as ViewStyle,
     imageCaptionWrap: { marginTop: -2, marginBottom: 8 } as ViewStyle,
+    /* 示意图说明：对齐 web .flowdoc-visual-caption（12px / tertiary / 居中）。
+       图片块的 caption 走 FlowDocInput 斜体那套，visual 这边 web 本身就是普通居中小字，不套斜体。 */
+    visualCaption: {
+      marginTop: -2,
+      marginBottom: 8,
+      fontSize: 12,
+      color: c.textMuted,
+      textAlign: 'center',
+    } as TextStyle,
     tableScroll: { marginVertical: 8 } as ViewStyle,
     /* 网格边框：外层补 top+left，每个 cell 补 right+bottom，避免相邻边框叠加变粗 */
     tableWrap: {

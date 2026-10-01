@@ -98,6 +98,18 @@ function blockToMarkdown(block: FlowDocBlock, depth: number): string[] {
       const b = block as { type: 'image'; url?: string; alt?: string };
       return [`![${escapeMd(b.alt ?? '')}](${b.url ?? ''})`];
     }
+    /* visual（示意图）→ 退化成指向 PNG 镜像的 markdown 图片。
+       注意这**不是** canonical 的 ```flowdoc-visual 围栏：那个协议要求序列化吐出完整形态
+       （mode + 元数据 + 源码），而移动端解码时故意没搬 code（不把文档内容当代码执行），
+       这里凑不出完整形态。吐半截围栏会让粘回文档的块带着 rev/png 却没源码，比退化成图片更糟。
+       移动端只读、这个函数只喂剪贴板（DocBodyView 的 copyMarkdown），退化是可接受的；
+       缺 png 时返回 [] —— 与改动前"整块丢掉"一致，不新增空图片语法。 */
+    case 'visual': {
+      const b = block as { type: 'visual'; png?: string; title?: string };
+      const png = (b.png ?? '').trim();
+      if (!png) return [];
+      return [`![${escapeMd(b.title ?? '')}](${png})`];
+    }
     case 'file_attachment': {
       const b = block as {
         type: 'file_attachment';
