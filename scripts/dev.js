@@ -4,6 +4,7 @@
  * --quick: 跳过清理 cache（不传 --reset-cache）。
  * 端口被占用时自动递增到下一可用端口，不再交互确认。
  * 说明：ios 即代表 iPhone（iOS），ipad 代表 iPadOS。没有单独的 iphone 指令——用 ios 即可。
+ * yarn dev ios real devices：仅查询设备及本次目标，退出码有目标 0 / 无目标 1。
  * real (空格分隔，跟在 platform 后)：
  *   - android real：优先选第一台 USB/wifi 真机（adb，排除 emulator-*），未找到报错
  *   - ios real：找连接的 iOS 真机（xcrun xctrace），优先 iPhone、没 iPhone 才用 iPad，未找到报错
@@ -134,6 +135,7 @@ function getPlatformFromConfig() {
 
 const argv = process.argv.slice(2);
 const quick = argv.includes('--quick');
+const devicesOnly = argv.includes('devices');
 /* 入参形式：
  *   yarn dev ios
  *   yarn dev android
@@ -161,6 +163,7 @@ const simulatorName =
     (a) =>
       !a.startsWith('-') &&
       a !== 'real' &&
+      a !== 'devices' &&
       a !== platformArg &&
       a !== deviceKindArg &&
       a !== 'ipad' &&
@@ -186,6 +189,11 @@ if (deviceKindArg) {
   target = wantReal ? `${platform}:real` : platform;
 }
 
+if (devicesOnly && target !== 'ios:real') {
+  console.error('[dev] 设备查询用法：yarn dev ios real devices（也支持 ipad real devices）');
+  process.exit(1);
+}
+
 if (target === 'android' || target === 'android:real') {
   ensureAndroidSdkConfigured();
 }
@@ -202,6 +210,14 @@ if (deviceKindArg) {
  * run-app 是短命进程（装完 app 就退出），不能用它的 pid 当锁主——它退出锁就失效、设备被误判空闲。
  * dev.js 活整个会话（Metro 在跑），用它的 pid 当锁主：会话活着 = 设备被占；会话死 = 锁自动失效。 */
 process.env.FLOPS_DEV_SESSION_PID = String(process.pid);
+
+if (target === 'ios:real') {
+  const { prepareIosRealTarget } = require('./run-app');
+  const selected = prepareIosRealTarget(simulatorName, devicesOnly);
+  if (devicesOnly || !selected) process.exit(selected ? 0 : 1);
+  // 固定本会话目标，避免等待 Metro/构建期间再次排序选到另一台。
+  process.env.FLOPS_IOS_TARGET = JSON.stringify(selected);
+}
 
 resolveMetroPort().then((port) => {
   const cacheFlag = quick ? '' : ' --reset-cache';

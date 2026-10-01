@@ -74,32 +74,18 @@ function resolveSimulatorUdid(name) {
   }
 }
 
-/**
- * 用 devicectl 拿每台设备的连接方式（USB 插线 vs WiFi）。
- * xctrace 不区分 transport，但 devicectl 的 JSON 有 connectionProperties.transportType
- * （'wired' = 插线、'localNetwork' = WiFi）。返回「插线设备 UDID 集合」，选设备时插线优先。
- * @returns {Set<string>} 插线设备的 UDID（大写）集合；拿不到则空集（退化为不区分）。
- */
-function getWiredUdidSet() {
-  const wired = new Set();
+/** devicectl 补全连接/配对信息；--quiet 保证 stdout 只有 JSON。 */
+function getCoreDevices(warnings) {
   try {
-    /* --json-output - 直接输出到 stdout，避免写临时文件的竞态（之前用临时文件时，首次 devicectl
-       冷启动文件可能还没落地就被读 → 拿到空集 → 插线优先失效）。execSync 同步拿全 stdout。 */
-    const stdout = execSync('xcrun devicectl list devices --json-output -', {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const data = JSON.parse(stdout);
-    const devs = (data && data.result && data.result.devices) || [];
-    for (const d of devs) {
-      const tp = d.connectionProperties && d.connectionProperties.transportType;
-      const udid = d.hardwareProperties && d.hardwareProperties.udid;
-      if (tp === 'wired' && typeof udid === 'string') wired.add(udid.toUpperCase());
-    }
-  } catch (_) {
-    /* devicectl 不可用 / 解析失败 → 空集，调用方退化为「不区分插线」的原有顺序 */
+    const data = JSON.parse(execSync('xcrun devicectl list devices --quiet --json-output -', {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000,
+    }));
+    if (!Array.isArray(data.result?.devices)) throw new Error('缺少 result.devices');
+    return data.result.devices;
+  } catch (e) {
+    warnings.push(`devicectl 检测失败，回退 xctrace（连接方式未知）：${e.message}`);
+    return [];
   }
-  return wired;
 }
 
 /* ── 设备占用锁（让多个 yarn dev 自动避让，各占一台真机）──
@@ -130,7 +116,7 @@ function lockOwnerPid() {
 }
 
 /** 该 udid 是否被「别的活着的 dev 会话」占用。陈旧锁（owner pid 死）顺手删掉。 */
-function isDeviceLockedByOther(udid) {
+function isDeviceLockedByOther(udid, readOnly = false) {
   const lp = lockPathFor(udid);
   let raw;
   try {
@@ -142,7 +128,7 @@ function isDeviceLockedByOther(udid) {
   if (pid === lockOwnerPid()) return false; // 自己会话的锁
   if (pidAlive(pid)) return true; // 别的活会话占着
   /* 陈旧锁（owner 会话已死）→ 清掉，视为空闲 */
-  try { fs.unlinkSync(lp); } catch (_) {}
+  if (!readOnly) { try { fs.unlinkSync(lp); } catch (_) {} }
   return false;
 }
 
@@ -228,74 +214,112 @@ async function waitForBuildLock() {
   process.on('SIGHUP', () => { releaseBuildLock(); process.exit(129); });
 }
 
-/**
- * 找一台连接的 iOS 真机。用 `xcrun xctrace list devices` 解析候选；
- * 真机行格式 `Name (Version) (UDID)`（两组括号），Mac 行只有 `Name (UDID)`（一组括号），
- * 模拟器在 "== Simulators ==" 段，过滤掉。
- * 选择优先级：**先按 kind（类型）+ nameFilter（名字子串）筛，再插线(wired) 优先于 WiFi，最后才看列出顺序**。
- * @param {'ipad'|'iphone'|null} kind 'ipad' 只挑 iPad、'iphone' 只挑 iPhone、
- *   null（默认 = `yarn dev ios real`）iPhone/iPad 都接受，但**优先 iPhone**，没 iPhone 才退回 iPad。
- * @param {string|null} nameFilter 设备名子串（大小写无关）。非空时只保留名字含它的设备
- *   —— 用来区分同类型多台真机（如两台 iPhone 用 "Steven" / "Haowen" 各选一台）。
- * @returns {{ name: string, udid: string } | null}
- */
-function getFirstRealIosDevice(kind = null, nameFilter = null) {
+/** 共用检测快照：保留 xctrace 顺序，合并 CoreDevice 的真机状态。无需构建产物。 */
+function inspectIosDevices(kind = null, nameFilter = null) {
+  const warnings = [];
+  const devices = new Map();
+  const coreDevices = getCoreDevices(warnings);
   try {
-    const wiredSet = getWiredUdidSet();
-    const out = execSync('xcrun xctrace list devices', { encoding: 'utf8' });
-    const lines = out.split(/\r?\n/);
-    const nf = nameFilter ? nameFilter.toLowerCase() : null;
-    let inDevicesSection = false;
-    /* 收集全部匹配候选（带 isIpad/isIphone/wired 标记），最后统一按优先级挑。 */
-    const candidates = [];
-    for (const line of lines) {
-      if (line.startsWith('== Devices ==')) {
-        inDevicesSection = true;
-        continue;
-      }
-      if (line.startsWith('== ')) {
-        inDevicesSection = false;
-        continue;
-      }
-      if (!inDevicesSection) continue;
-      const m = line.match(/^(.+?) \([\d.]+\) \(([0-9A-Fa-f-]+)\)\s*$/);
+    const out = execSync('xcrun xctrace list devices', {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000,
+    });
+    let section = '';
+    for (const line of out.split(/\r?\n/)) {
+      if (line.startsWith('== ')) { section = line.trim(); continue; }
+      if (!['== Devices ==', '== Devices Offline =='].includes(section)) continue;
+      const m = line.match(/^(.+?) \(([\d.]+)\) \(([0-9A-Fa-f-]+)\)\s*$/);
       if (!m) continue;
-      const name = m[1].trim();
-      const udid = m[2];
-      /* 白名单：name 必须含 iPhone 或 iPad（RN run-ios 不支持 Apple Watch / TV / Vision Pro）。 */
-      const isIpad = /iPad/i.test(name);
-      const isIphone = /iPhone/i.test(name);
-      if (!isIphone && !isIpad) continue;
-      if (kind === 'ipad' && !isIpad) continue;
-      if (kind === 'iphone' && !isIphone) continue;
-      if (nf && !name.toLowerCase().includes(nf)) continue;
-      candidates.push({
-        name,
-        udid,
-        isIpad,
-        isIphone,
-        wired: wiredSet.has(udid.toUpperCase()),
-        locked: isDeviceLockedByOther(udid), // 已被别的 dev 占用
+      const [, name, version, udid] = m;
+      devices.set(udid.toUpperCase(), {
+        name: name.trim(), version, udid, available: section === '== Devices ==',
+        source: 'xctrace', transport: '未知',
       });
     }
-    if (candidates.length === 0) return null;
-    /* 排序优先级：
-       1. 未被占用(locked=false) 优先 —— 多个 dev 自动避让，各占一台。
-       2. kind=null 时 iPhone 优先于 iPad（isIphone 在前）；kind 指定时此项无差别。
-       3. 插线(wired) 优先于 WiFi。
-       4. 其余保持 xctrace 列出顺序（稳定）。
-       注：全被占用时仍返回第一台（不硬阻塞——比如只有一台设备、反复 dev 同一台是合理的）。 */
-    candidates.sort((a, b) => {
-      if (a.locked !== b.locked) return a.locked ? 1 : -1;
-      if (kind == null && a.isIphone !== b.isIphone) return a.isIphone ? -1 : 1;
-      if (a.wired !== b.wired) return a.wired ? -1 : 1;
-      return 0;
-    });
-    const chosen = candidates[0];
-    return { name: chosen.name, udid: chosen.udid };
-  } catch (_) {
-    /* xctrace 不可用或解析失败 → 返回 null，调用方报错给用户 */
+  } catch (e) {
+    warnings.push(`xctrace 检测失败：${e.message}`);
   }
+  for (const d of coreDevices) {
+    const h = d.properties?.hardware || d.hardwareProperties || {};
+    const c = d.properties?.connection || d.connectionProperties || {};
+    const p = d.deviceProperties || {};
+    if (!h.udid || h.reality === 'simulated' || c.transportType === 'sameMachine') continue;
+    if (!/^(iPhone|iPad)$/i.test(h.deviceType || '')) continue;
+    const key = h.udid.toUpperCase();
+    const dev = devices.get(key) || { udid: h.udid, available: false, transport: '未知' };
+    dev.name = d.properties?.state?.name || p.name || dev.name || h.udid;
+    dev.version = d.properties?.software?.osVersionNumber?.stringValue || p.osVersionNumber || dev.version;
+    dev.deviceType = h.deviceType;
+    dev.pairing = c.pairingState;
+    dev.state = c.state || c.tunnelState;
+    dev.transport = c.transportType === 'wired' ? 'USB' : c.transportType === 'localNetwork' ? '网络' : '未知';
+    dev.source = dev.source ? 'xctrace + devicectl' : 'devicectl';
+    // 只用明确 connected 纠正 xctrace 离线；paired 本身不代表在线。
+    if (dev.state === 'connected' && dev.pairing === 'paired') dev.available = true;
+    if (dev.pairing && dev.pairing !== 'paired') {
+      dev.available = false;
+      dev.reason = `未配对/未信任（${dev.pairing}），请解锁设备并信任此电脑，在 Xcode 中完成配对`;
+    }
+    if (p.developerModeStatus === 'disabled' || d.properties?.state?.developerModeStatus?.disabled) {
+      dev.available = false;
+      dev.reason = '开发者模式未启用，请在设备设置 → 隐私与安全性中开启';
+    }
+    devices.set(key, dev);
+  }
+  const nf = nameFilter?.toLowerCase();
+  const rows = [...devices.values()].filter((d) => /iPhone|iPad/i.test(d.deviceType || d.name));
+  for (const d of rows) {
+    d.isIphone = /iPhone/i.test(d.deviceType || d.name);
+    d.isIpad = /iPad/i.test(d.deviceType || d.name);
+    d.wired = d.transport === 'USB';
+    d.locked = isDeviceLockedByOther(d.udid, true);
+    d.matches = !(kind === 'ipad' && !d.isIpad) && !(kind === 'iphone' && !d.isIphone) &&
+      (!nf || d.name.toLowerCase().includes(nf));
+    if (!d.available && !d.reason) d.reason = '离线/未连接，请接上 USB、解锁设备并检查 Xcode Devices；仅凭列表不能确定是否未信任';
+  }
+  const candidates = rows.filter((d) => d.available && d.matches);
+  // 保持原规则：空闲 > iPhone > USB > 列出顺序；全占用时仍允许复用。
+  candidates.sort((a, b) => {
+    if (a.locked !== b.locked) return a.locked ? 1 : -1;
+    if (kind == null && a.isIphone !== b.isIphone) return a.isIphone ? -1 : 1;
+    if (a.wired !== b.wired) return a.wired ? -1 : 1;
+    return 0;
+  });
+  return { rows, warnings, device: candidates[0] || null };
+}
+
+function printIosDevices(snapshot, kind, nameFilter) {
+  console.log('[ios:real] 设备检测（不启动 Metro / 构建）');
+  console.log(`[ios:real] 偏好来源：类型=${kind || 'iPhone 优先'}（命令行 / FLOPS_IOS_DEVICE_KIND）；名字=${nameFilter || '不限'}（命令行）`);
+  console.log(`[ios:real] 无上次设备记忆；rn-dev.config.json 的 ios.simulator 仅用于模拟器。占用来源：${DEVICE_LOCK_DIR}`);
+  console.log('[ios:real] 选择顺序：空闲 > iPhone（未指定类型时）> USB > 列出顺序；全占用时允许复用。');
+  for (const d of snapshot.rows) {
+    console.log(`  ${d.name} | ${d.udid} | iOS ${d.version || '未知'} | ${d.transport} | ${d.available ? '可用' : '不可用'}${d.locked ? '（其他 dev 会话占用）' : ''}${d.matches ? '' : '（不匹配筛选）'}`);
+    console.log(`    来源：${d.source}；配对：${d.pairing || '未知'}；连接状态：${d.state || '未知'}${d.reason ? `；${d.reason}` : ''}`);
+  }
+  for (const warning of snapshot.warnings) console.warn(`[ios:real] ${warning}`);
+  if (!snapshot.rows.length) console.log('[ios:real] 未发现 iOS 真机：请用 USB 连接、解锁并信任此电脑，再检查 Xcode Devices。');
+  if (snapshot.device) console.log(`[ios:real] 本次会使用：${snapshot.device.name} (${snapshot.device.udid})`);
+  else console.log('[ios:real] 无可用的匹配真机；请检查上方原因及类型/名字筛选。');
+}
+
+/** 由 dev.js 在 Metro 前调用；直接运行 run-app.js 时也在等待 Metro 前调用。 */
+function prepareIosRealTarget(nameFilter = null, devicesOnly = false) {
+  const kind = (process.env.FLOPS_IOS_DEVICE_KIND || '').toLowerCase() || null;
+  const snapshot = inspectIosDevices(kind, nameFilter);
+  if (devicesOnly || !snapshot.device) printIosDevices(snapshot, kind, nameFilter);
+  if (snapshot.device) {
+    if (!devicesOnly) acquireDeviceLock(snapshot.device.udid);
+    return { device: snapshot.device };
+  }
+  // 保留 ipad real 原有的模拟器回退；查询只枚举真机，但报告实际目标。
+  if (kind) {
+    const sim = getFirstSimulatorOfKind(kind, nameFilter);
+    if (sim) {
+      if (devicesOnly) console.log(`[ios:real] 本次会使用（回退模拟器）：${sim.name} (${sim.udid})`);
+      return { sim };
+    }
+  }
+  console.error('[ios:real] 未检测到可用目标。用 `yarn dev ios real devices` 查看详情。');
   return null;
 }
 
@@ -529,54 +553,17 @@ function run() {
     args.push('--port', String(METRO_PORT), '--no-packager');
     args.push('--extra-params', `FLOPS_METRO_PORT=${METRO_PORT}`);
     if (target === 'ios:real') {
-      /** 设备类型过滤（yarn dev ipad real → 'ipad'；纯 ios real → null=iPhone 优先）。dev.js 经环境变量传入。 */
-      const deviceKind = (process.env.FLOPS_IOS_DEVICE_KIND || '').toLowerCase() || null;
-      /** 真机名过滤：real 模式下命令行的引号参数当「设备名子串」用，区分同类型多台真机
-       *  （如两台 iPhone：yarn dev ios real "Steven" / yarn dev ios real "Haowen"）。 */
-      const nameFilter = SIMULATOR_OVERRIDE;
-      const device = getFirstRealIosDevice(deviceKind, nameFilter);
-      const kindLabel = deviceKind === 'ipad' ? ' iPad' : deviceKind === 'iphone' ? ' iPhone' : '';
-      const nameLabel = nameFilter ? `（名字含 "${nameFilter}"）` : '';
+      const { device, sim } = preparedIosTarget;
       if (device) {
-        acquireDeviceLock(device.udid); // 占用本机，让后续 dev 自动避让到下一台
-        /* 真机专用 --device（按 udid 精确匹配），不用 --udid：cli-platform-apple 的 createRun
-         * 在检查 args.udid/--device 之前，会无条件跑一次 getFallbackSimulator(args) 兜底模拟器。
-         * args.udid 命中时走的是严格「必须 simulator.udid 匹配」分支，没有通用兜底；这台机器的
-         * 模拟器全是全新的（从没 boot 过、也没有 iPhone 11~14 这些兜底机型名），会直接抛
-         * `No simulator available with udid "..."` 而根本走不到真机匹配逻辑。--device 不设
-         * args.udid/args.simulator，getFallbackSimulator 会走默认分支随便挑一台模拟器兜底
-         * （挑到的值反正真机分支用不到），再往下靠 --device 的 udid 兜底匹配正确落到真机。 */
+        // 使用 --device UDID，避免 RN CLI 将 --udid 当作模拟器筛选。
         args.push('--device', device.udid);
         console.log(`[ios:real] 使用真机: ${device.name} (${device.udid})`);
-      } else if (deviceKind) {
-        /* yarn dev ipad real：没连真机 → 回退到 iPad 模拟器（纯 ios real 才严格只用真机）。 */
-        const sim = getFirstSimulatorOfKind(deviceKind, nameFilter);
-        if (!sim) {
-          console.error(
-            `\n[ios:real] 既没连${kindLabel}真机${nameLabel}，也没找到可用的${kindLabel}模拟器。请确认：\n` +
-              `  1) 接上${kindLabel}真机（USB + 设备上「信任此电脑」+ Xcode signing），或\n` +
-              `  2) 在 Xcode / \`xcrun simctl list devices available\` 里有一台${kindLabel}模拟器\n` +
-              (nameFilter ? `  3) 名字确实含 "${nameFilter}"（大小写无关）\n` : '')
-          );
-          process.exit(1);
-        }
-        args.push('--udid', sim.udid);
-        console.log(
-          `[ios:real] 未连接${kindLabel}真机${nameLabel}，回退模拟器: ${sim.name} (${sim.udid})${
-            sim.booted ? ' (已 Booted)' : ''
-          }`
-        );
       } else {
-        /* 纯 `yarn dev ios real`（无类型别名）：保持严格——只用真机，不回退模拟器。 */
-        console.error(
-          `\n[ios:real] 未检测到已连接的 iOS 真机${nameLabel}。请确认：\n` +
-            '  1) iPhone/iPad 通过 USB 连上 Mac，且已在设备上「信任此电脑」\n' +
-            '  2) Xcode 里已设过 development team / signing\n' +
-            '  3) `xcrun xctrace list devices` 能列出该设备\n' +
-            (nameFilter ? `  4) 名字确实含 "${nameFilter}"（区分大小写无关）\n` : '') +
-            '或者用 yarn dev ios 跑模拟器、yarn dev ipad 跑 iPad（默认模拟器、real 才用真机）。'
-        );
-        process.exit(1);
+        const kind = process.env.FLOPS_IOS_DEVICE_KIND;
+        const kindLabel = kind === 'ipad' ? ' iPad' : kind === 'iphone' ? ' iPhone' : '';
+        const nameLabel = SIMULATOR_OVERRIDE ? `（名字含 "${SIMULATOR_OVERRIDE}"）` : '';
+        args.push('--udid', sim.udid);
+        console.log(`[ios:real] 未连接${kindLabel}真机${nameLabel}，回退模拟器: ${sim.name} (${sim.udid})${sim.booted ? ' (已 Booted)' : ''}`);
       }
     } else if ((process.env.FLOPS_IOS_DEVICE_KIND || '').toLowerCase()) {
       /* yarn dev ipad（不带 real）：按设备类型挑一台模拟器，不优先真机。
@@ -662,7 +649,16 @@ function run() {
   }
 }
 
-(async () => {
+let preparedIosTarget;
+module.exports = { prepareIosRealTarget };
+
+if (require.main === module) (async () => {
+  if (target === 'ios:real') {
+    preparedIosTarget = process.env.FLOPS_IOS_TARGET
+      ? JSON.parse(process.env.FLOPS_IOS_TARGET)
+      : prepareIosRealTarget(SIMULATOR_OVERRIDE);
+    if (!preparedIosTarget) process.exit(1);
+  }
   process.stdout.write(`[${target}] 等待 Metro 就绪 (${METRO_PORT})...`);
   const ready = await waitForMetro();
   if (!ready) {
