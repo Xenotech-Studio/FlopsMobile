@@ -238,7 +238,7 @@ export function TodayScreen() {
   const [searchFocused, setSearchFocused] = useState(false);
   const searchFocusedRef = useRef(false);
   const searchActive = searchFocused || searchQuery.trim().length > 0;
-  const { rows: searchIndexRows, ensureFresh } = useSearchIndex();
+  const { rows: searchIndexRows, ensureFresh, error: searchIndexError } = useSearchIndex();
   const search = useConversationSearch(searchIndexRows, searchQuery);
   const { pinnedConversations, unpinConversation } = usePinnedConversations();
   const chatV2RunningByConv = useRunningConvMap();
@@ -731,6 +731,11 @@ export function TodayScreen() {
   /** 列表头：filter 段头 */
   const ListHeader = (
     <View style={styles.taskHeaderWrap}>
+      {searchActive && searchIndexError ? (
+        <Text style={{ color: colors.textMuted, fontSize: 12 }} accessibilityLiveRegion="polite">
+          索引同步失败，重新聚焦搜索时重试
+        </Text>
+      ) : null}
       {!search.searching && pinnedConversations.length > 0 ? (
         <View>
           <View style={styles.sectionRow}>

@@ -15,8 +15,10 @@ let mockInbox, mockPins, mockTitle;
 const mockWrites = [];
 jest.mock('../src/api', () => ({
   CONV_LIST_PAGE_SIZE: 20,
+  fetchConversationIndex: async () => [],
+  fetchConversationsByIds: async (_session, ids) => ids.includes('old') ? [{ id: 'old', title: mockTitle }] : [],
   listConversations: async (_session, opts) => ({
-    conversations: opts?.limit ? [{ id: 'recent', title: 'Recent' }] : [{ id: 'old', title: mockTitle }],
+    conversations: opts?.limit ? [{ id: 'recent', title: 'Recent' }] : (() => { throw new Error('Unexpected full list fetch'); })(),
     hasMore: false,
   }),
   conversationPins: async (_session, ops) => {

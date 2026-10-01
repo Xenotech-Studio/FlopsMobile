@@ -3182,8 +3182,8 @@ export async function fetchConversationsByIds(
   session: Session, ids: string[],
 ): Promise<Array<ConversationListItem & { encrypted?: boolean }>> {
   const res = await fetchWithDebugLog(
-    `${session.server_base_url}api/conversations?ids=${encodeURIComponent(ids.join(','))}`,
-    { method: 'GET', headers: authHeaders(session.access_token) },
+    `${session.server_base_url}api/conversations/by_ids`,
+    { method: 'POST', headers: authHeaders(session.access_token), body: JSON.stringify({ ids }) },
   );
   if (!res.ok) throw new Error(`获取搜索卡片失败: ${res.status}`);
   const rows = await res.json();

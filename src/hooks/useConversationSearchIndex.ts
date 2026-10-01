@@ -6,6 +6,7 @@ import {
 } from '../utils/searchIndexSnapshot';
 
 export function useConversationSearchIndex(session: Session | null) {
+  const [failure, setFailure] = useState<{ session: Session; message: string } | null>(null);
   const [snapshot, setSnapshot] = useState(() => session ? readSnapshotSync(session.user_id) : null);
   const state = useRef({ session, dirtyVersion: 0, dirty: true,
     pending: null as Promise<void> | null });
@@ -61,10 +62,14 @@ export function useConversationSearchIndex(session: Session | null) {
         lastCheckedAt: Date.now(), dirty: current.dirty };
       schedulePersistSnapshot(next);
       setSnapshot(next);
-    })().catch(() => {
+      setFailure(null);
+    })().catch((cause: unknown) => {
       // Keep offline titles and allow the next focus to retry.
       current.dirty = true;
       if (state.current === current) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        console.warn('[ConversationSearchIndex] Sync failed:', message, cause);
+        setFailure({ session, message });
         const cached = readSnapshotSync(session.user_id);
         if (cached) {
           const next = { ...cached, dirty: true };
@@ -78,6 +83,7 @@ export function useConversationSearchIndex(session: Session | null) {
 
   useEffect(() => {
     if (!session) {
+      setFailure(null);
       clearSnapshot();
       setSnapshot(null);
     } else {
@@ -90,6 +96,6 @@ export function useConversationSearchIndex(session: Session | null) {
   const rows = useMemo(() => Array.from(owned?.rows.values() ?? [])
     .sort((a, b) => b.updated_at - a.updated_at)
     .map(row => ({ ...row, updated_at: new Date(row.updated_at * 1000).toISOString() })), [owned]);
-  return { rows, dirty: state.current.dirty || Boolean(owned?.dirty),
+  return { rows, error: failure?.session === session ? failure.message : null, dirty: state.current.dirty || Boolean(owned?.dirty),
     lastCheckedAt: owned?.lastCheckedAt ?? 0, ensureFresh, markDirty };
 }

@@ -48,6 +48,7 @@ import {
   conversationPins,
   CONV_LIST_PAGE_SIZE,
   listConversations,
+  fetchConversationsByIds,
   runInboxStream,
   mintChildKConvDirect,
   autoMintPreMintChildren,
@@ -808,8 +809,15 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   useEffect(() => {
     if (!session || !pinIds.length) return;
     let cancelled = false;
-    void listConversations(session).then(page => {
-      if (!cancelled) setPinRows(page.conversations.filter(c => pinIds.includes(c.id)));
+    void (async () => {
+      const rows: ConversationListItem[] = [];
+      for (let offset = 0; offset < pinIds.length; offset += 500) {
+        rows.push(...await fetchConversationsByIds(session, pinIds.slice(offset, offset + 500)));
+        if (cancelled) return rows;
+      }
+      return rows;
+    })().then(rows => {
+      if (!cancelled) setPinRows(rows);
     }).catch(e => { if (!cancelled) setError(e instanceof Error ? e.message : String(e)); });
     return () => { cancelled = true; };
   }, [session, pinIds, convList]);

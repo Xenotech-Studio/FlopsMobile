@@ -102,10 +102,35 @@ test('logout invalidates in-flight responses and clears plaintext cache', async 
 
 test('offline failure keeps cached titles and permits retry', async () => {
   await mount();
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
   index.mockRejectedValueOnce(new Error('offline'));
   await act(async () => { state.markDirty(); await state.ensureFresh(); });
   expect(state.rows[0].title).toBe('Decrypted');
   expect(state.dirty).toBe(true);
+  expect(state.error).toBe('offline');
+  expect(warn).toHaveBeenCalledWith('[ConversationSearchIndex] Sync failed:', 'offline', expect.any(Error));
   await act(async () => { await state.ensureFresh(); });
   expect(state.dirty).toBe(false);
+  expect(state.error).toBeNull();
+  warn.mockRestore();
+});
+
+
+test('failed second batch leaves the snapshot intact and a retry rebuilds all 800 rows', async () => {
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  await mount();
+  index.mockResolvedValue(Array.from({ length: 800 }, (_, i) => ({ id: String(i), updated_at: i })));
+  cards.mockImplementation(async (_, ids) => ids.map(id => ({ id, title: id })));
+  cards.mockResolvedValueOnce([{ id: '0', title: 'partial' }]);
+  cards.mockRejectedValueOnce(new Error('获取搜索卡片失败: 503'));
+  await act(async () => { state.markDirty(); await state.ensureFresh(); });
+  expect(state.rows.map(row => row.id)).toEqual(['a']);
+  expect(state.error).toContain('503');
+  expect(state.dirty).toBe(true);
+  await act(async () => { await state.ensureFresh(); });
+  expect(state.rows).toHaveLength(800);
+  expect(state.error).toBeNull();
+  expect(state.dirty).toBe(false);
+  expect(cards.mock.calls.slice(1).map(call => call[1].length)).toEqual([500, 300, 500, 300]);
+  warn.mockRestore();
 });
