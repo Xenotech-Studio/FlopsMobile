@@ -41,18 +41,21 @@ export function useConversationSearchIndex(session: Session | null) {
       const nextRows = new Map(cached?.rows);
       const present = new Set(index.map(row => row.id));
       nextRows.forEach((_, id) => { if (!present.has(id)) nextRows.delete(id); });
-      const delta = index.filter(row => nextRows.get(row.id)?.updated_at !== row.updated_at);
+      const delta = index.filter(row => {
+        const previous = nextRows.get(row.id);
+        return previous?.updated_at !== row.updated_at || previous?.title_rev !== row.title_rev;
+      });
       for (let offset = 0; offset < delta.length; offset += 500) {
         const batch = delta.slice(offset, offset + 500);
         const rows = await fetchConversationsByIds(session, batch.map(row => row.id));
         if (state.current !== current) return;
         // Missing between index and card fetch means deleted, including changed cached cards.
         batch.forEach(row => nextRows.delete(row.id));
-        const timestamps = new Map(batch.map(row => [row.id, row.updated_at]));
+        const revisions = new Map(batch.map(row => [row.id, row]));
         rows.forEach(row => {
-          const updatedAt = timestamps.get(row.id);
-          if (updatedAt !== undefined) nextRows.set(row.id, pickRow({
-            id: row.id, title: row.title, updated_at: updatedAt,
+          const revision = revisions.get(row.id);
+          if (revision !== undefined) nextRows.set(row.id, pickRow({
+            id: row.id, title: row.title, updated_at: revision.updated_at, title_rev: revision.title_rev,
             encrypted: Boolean(row.encrypted), locked_reason: row.locked_reason,
           }));
         });

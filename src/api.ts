@@ -3169,7 +3169,7 @@ export async function searchConversations(
 /** Minimal freshness index; timestamps are SQLite epoch seconds. */
 export async function fetchConversationIndex(
   session: Session,
-): Promise<Array<{ id: string; updated_at: number }>> {
+): Promise<Array<{ id: string; updated_at: number; title_rev?: number }>> {
   const res = await fetchWithDebugLog(`${session.server_base_url}api/conversations/index`, {
     method: 'GET', headers: authHeaders(session.access_token),
   });

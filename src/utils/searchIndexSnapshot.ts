@@ -5,6 +5,8 @@ const SNAPSHOT_KEY = '@FlopsMobile/searchIndexSnapshot.v1';
 export const STALE_MS = 24 * 60 * 60 * 1000;
 export type SearchIndexRow = Pick<ConversationListItem, 'id' | 'title' | 'locked_reason'> & {
   updated_at: number;
+  // Missing in legacy snapshots/servers: preserve absence so revision 0 triggers a refresh.
+  title_rev?: number;
   encrypted: boolean;
 };
 export type SearchIndexSnapshot = {
@@ -36,7 +38,7 @@ const warmup = (async () => {
 
 /** Explicit allowlist: no ciphertext, keys or layout survives in memory or on disk. */
 export function pickRow(row: SearchIndexRow): SearchIndexRow {
-  return { id: row.id, updated_at: row.updated_at, encrypted: Boolean(row.encrypted),
+  return { id: row.id, updated_at: row.updated_at, title_rev: row.title_rev, encrypted: Boolean(row.encrypted),
     title: row.title, locked_reason: row.locked_reason };
 }
 export function readSnapshotSync(userId: string): SearchIndexSnapshot | null {

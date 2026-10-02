@@ -134,3 +134,34 @@ test('failed second batch leaves the snapshot intact and a retry rebuilds all 80
   expect(cards.mock.calls.slice(1).map(call => call[1].length)).toEqual([500, 300, 500, 300]);
   warn.mockRestore();
 });
+
+test('same updated_at with a new title_rev refreshes the cached title and persists the revision', async () => {
+  index.mockResolvedValue([{ id: 'a', updated_at: 1, title_rev: 0 }]);
+  await mount();
+  index.mockResolvedValue([{ id: 'a', updated_at: 1, title_rev: 1 }]);
+  cards.mockResolvedValue([{ id: 'a', title: 'Renamed' }]);
+  await act(async () => { state.markDirty(); await state.ensureFresh(); });
+  expect(state.rows[0].title).toBe('Renamed');
+  expect(readSnapshotSync('u')?.rows.get('a')).toMatchObject({ updated_at: 1, title_rev: 1 });
+  await act(async () => { jest.advanceTimersByTime(800); });
+  const raw = await AsyncStorage.getItem('@FlopsMobile/searchIndexSnapshot.v1');
+  expect(JSON.parse(raw!).rows[0].title_rev).toBe(1);
+  await act(async () => { state.markDirty(); await state.ensureFresh(); });
+  expect(cards).toHaveBeenCalledTimes(2);
+});
+
+test('TTL catches a rename without a dirty event, including legacy cached rows without title_rev', async () => {
+  await mount();
+  index.mockResolvedValue([{ id: 'a', updated_at: 1, title_rev: 0 }]);
+  cards.mockResolvedValue([{ id: 'a', title: 'Previously renamed' }]);
+  jest.setSystemTime(Date.now() + STALE_MS + 1);
+  await act(async () => { await state.ensureFresh(); });
+  expect(state.rows[0].title).toBe('Previously renamed');
+  expect(readSnapshotSync('u')?.rows.get('a')?.title_rev).toBe(0);
+  index.mockResolvedValue([{ id: 'a', updated_at: 1, title_rev: 1 }]);
+  cards.mockResolvedValue([{ id: 'a', title: 'Renamed again' }]);
+  jest.setSystemTime(Date.now() + STALE_MS + 1);
+  await act(async () => { await state.ensureFresh(); });
+  expect(state.rows[0].title).toBe('Renamed again');
+  expect(cards).toHaveBeenCalledTimes(3);
+});
