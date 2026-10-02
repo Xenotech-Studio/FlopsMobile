@@ -116,22 +116,23 @@ test('offline failure keeps cached titles and permits retry', async () => {
 });
 
 
-test('failed second batch leaves the snapshot intact and a retry rebuilds all 800 rows', async () => {
+test('failed second batch retains successful rows and retries only outstanding cards', async () => {
   const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
   await mount();
   index.mockResolvedValue(Array.from({ length: 800 }, (_, i) => ({ id: String(i), updated_at: i })));
   cards.mockImplementation(async (_, ids) => ids.map(id => ({ id, title: id })));
-  cards.mockResolvedValueOnce([{ id: '0', title: 'partial' }]);
+  cards.mockResolvedValueOnce(Array.from({ length: 500 }, (_, i) => ({ id: String(i), title: 'partial' })));
   cards.mockRejectedValueOnce(new Error('获取搜索卡片失败: 503'));
   await act(async () => { state.markDirty(); await state.ensureFresh(); });
-  expect(state.rows.map(row => row.id)).toEqual(['a']);
+  expect(state.rows).toHaveLength(500);
+  expect(state.rows.every(row => row.title === 'partial')).toBe(true);
   expect(state.error).toContain('503');
   expect(state.dirty).toBe(true);
   await act(async () => { await state.ensureFresh(); });
   expect(state.rows).toHaveLength(800);
   expect(state.error).toBeNull();
   expect(state.dirty).toBe(false);
-  expect(cards.mock.calls.slice(1).map(call => call[1].length)).toEqual([500, 300, 500, 300]);
+  expect(cards.mock.calls.slice(1).map(call => call[1].length)).toEqual([500, 300, 300]);
   warn.mockRestore();
 });
 
@@ -202,4 +203,75 @@ test('an obsolete request cannot clear syncing for a new session', async () => {
   expect(state.syncing).toBe(true);
   await act(async () => { resolveNew([]); });
   expect(state.syncing).toBe(false);
+});
+
+
+test('two concurrent batches publish out of order, preserve snapshots, and bound new requests', async () => {
+  const all = Array.from({ length: 1201 }, (_, i) => ({ id: String(i), updated_at: 1 }));
+  index.mockResolvedValue(all);
+  const releases = new Map<string, () => void>();
+  cards.mockImplementation((_, ids) => new Promise(resolve => {
+    releases.set(ids[0], () => resolve(ids.filter(id => id !== '0').map(id => ({ id, title: id }))));
+  }));
+  await mount();
+  expect(cards).toHaveBeenCalledTimes(2);
+  expect(state.rows).toHaveLength(0);
+  expect(state.syncing).toBe(true);
+  await act(async () => { releases.get('500')!(); });
+  expect(state.rows).toHaveLength(500);
+  expect(state.dirty).toBe(true);
+  expect(cards).toHaveBeenCalledTimes(3);
+  const partial = readSnapshotSync('u');
+  await act(async () => { releases.get('1000')!(); });
+  expect(state.rows).toHaveLength(701);
+  expect(partial?.rows.size).toBe(500);
+  expect(state.syncing).toBe(true);
+  await act(async () => { releases.get('0')!(); });
+  expect(state.rows).toHaveLength(1200);
+  expect(state.rows.some(row => row.id === '0')).toBe(false);
+  expect(state.rows.some(row => row.id === '500')).toBe(true);
+  expect(state.syncing).toBe(false);
+  expect(state.dirty).toBe(false);
+});
+
+test('a failed batch keeps old rows while a concurrent success deletes only its missing ids', async () => {
+  const all = Array.from({ length: 501 }, (_, i) => ({ id: String(i), updated_at: 1 }));
+  index.mockResolvedValue(all);
+  cards.mockImplementation(async (_, ids) => ids.map(id => ({ id, title: 'old' })));
+  await mount();
+  index.mockResolvedValue(all.map(row => ({ ...row, updated_at: 2 })));
+  let rejectFirst!: (reason: Error) => void;
+  let resolveSecond!: (rows: Awaited<ReturnType<typeof fetchConversationsByIds>>) => void;
+  cards.mockReturnValueOnce(new Promise((_, reject) => { rejectFirst = reject; }));
+  cards.mockReturnValueOnce(new Promise(resolve => { resolveSecond = resolve; }));
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  let pending!: Promise<void>;
+  await act(async () => { state.markDirty(); pending = state.ensureFresh(); });
+  await act(async () => { rejectFirst(new Error('503')); });
+  expect(state.syncing).toBe(true);
+  expect(state.ensureFresh()).toBe(pending);
+  await act(async () => { resolveSecond([]); await pending; });
+  expect(state.rows).toHaveLength(500);
+  expect(state.rows.some(row => row.id === '500')).toBe(false);
+  expect(state.rows.every(row => row.title === 'old')).toBe(true);
+  expect(state.dirty).toBe(true);
+  expect(state.syncing).toBe(false);
+  expect(state.error).toBe('503');
+  warn.mockRestore();
+});
+
+test('logout discards concurrent card responses and never schedules remaining batches', async () => {
+  index.mockResolvedValue(Array.from({ length: 1201 }, (_, i) => ({ id: String(i), updated_at: 1 })));
+  const releases: Array<() => void> = [];
+  cards.mockImplementation((_, ids) => new Promise(resolve => {
+    releases.push(() => resolve(ids.map(id => ({ id, title: 'private' }))));
+  }));
+  await mount();
+  expect(cards).toHaveBeenCalledTimes(2);
+  await act(async () => { renderer.update(<Probe account={null} />); });
+  expect(state.syncing).toBe(false);
+  await act(async () => { releases.forEach(resolve => resolve()); });
+  expect(cards).toHaveBeenCalledTimes(2);
+  expect(state.rows).toEqual([]);
+  expect(readSnapshotSync('u')).toBeNull();
 });

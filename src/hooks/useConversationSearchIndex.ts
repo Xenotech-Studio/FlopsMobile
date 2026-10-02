@@ -47,20 +47,36 @@ export function useConversationSearchIndex(session: Session | null) {
         const previous = nextRows.get(row.id);
         return previous?.updated_at !== row.updated_at || previous?.title_rev !== row.title_rev;
       });
-      for (let offset = 0; offset < delta.length; offset += 500) {
-        const batch = delta.slice(offset, offset + 500);
-        const rows = await fetchConversationsByIds(session, batch.map(row => row.id));
-        if (state.current !== current) return;
-        // Missing between index and card fetch means deleted, including changed cached cards.
-        batch.forEach(row => nextRows.delete(row.id));
-        const revisions = new Map(batch.map(row => [row.id, row]));
-        rows.forEach(row => {
-          const revision = revisions.get(row.id);
-          if (revision !== undefined) nextRows.set(row.id, pickRow({
-            id: row.id, title: row.title, updated_at: revision.updated_at, title_rev: revision.title_rev,
-            encrypted: Boolean(row.encrypted), locked_reason: row.locked_reason,
-          }));
-        });
+      let offset = 0;
+      const syncBatches = async () => {
+        while (offset < delta.length && state.current === current) {
+          const batch = delta.slice(offset, offset + 500);
+          offset += 500;
+          const rows = await fetchConversationsByIds(session, batch.map(row => row.id));
+          if (state.current !== current) return;
+          // Delete only this successful batch's missing cards; failed batches retain old rows.
+          batch.forEach(row => nextRows.delete(row.id));
+          const revisions = new Map(batch.map(row => [row.id, row]));
+          rows.forEach(row => {
+            const revision = revisions.get(row.id);
+            if (revision !== undefined) nextRows.set(row.id, pickRow({
+              id: row.id, title: row.title, updated_at: revision.updated_at, title_rev: revision.title_rev,
+              encrypted: Boolean(row.encrypted), locked_reason: row.locked_reason,
+            }));
+          });
+          // Copy the Map: subsequent completions must not mutate an already published snapshot.
+          const partial: SearchIndexSnapshot = { userId: session.user_id, rows: new Map(nextRows),
+            lastCheckedAt: cached?.lastCheckedAt ?? 0, dirty: true };
+          schedulePersistSnapshot(partial);
+          setSnapshot(partial);
+        }
+      };
+      // Keep the lock until every worker settles, even if one fails. Successful batches
+      // remain visible/persisted and the next focus retries only the outstanding delta.
+      const results = await Promise.allSettled([syncBatches(), syncBatches()]);
+      if (state.current !== current) return;
+      for (const result of results) {
+        if (result.status === 'rejected') throw result.reason;
       }
       current.dirty = current.dirtyVersion !== dirtyVersion;
       const next: SearchIndexSnapshot = { userId: session.user_id, rows: nextRows,
