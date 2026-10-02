@@ -238,7 +238,7 @@ export function TodayScreen() {
   const [searchFocused, setSearchFocused] = useState(false);
   const searchFocusedRef = useRef(false);
   const searchActive = searchFocused || searchQuery.trim().length > 0;
-  const { rows: searchIndexRows, ensureFresh, error: searchIndexError } = useSearchIndex();
+  const { rows: searchIndexRows, ensureFresh, syncing, error: searchIndexError } = useSearchIndex();
   const search = useConversationSearch(searchIndexRows, searchQuery);
   const { pinnedConversations, unpinConversation } = usePinnedConversations();
   const chatV2RunningByConv = useRunningConvMap();
@@ -731,11 +731,6 @@ export function TodayScreen() {
   /** 列表头：filter 段头 */
   const ListHeader = (
     <View style={styles.taskHeaderWrap}>
-      {searchActive && searchIndexError ? (
-        <Text style={{ color: colors.textMuted, fontSize: 12 }} accessibilityLiveRegion="polite">
-          索引同步失败，重新聚焦搜索时重试
-        </Text>
-      ) : null}
       {!search.searching && pinnedConversations.length > 0 ? (
         <View>
           <View style={styles.sectionRow}>
@@ -868,8 +863,8 @@ export function TodayScreen() {
         {/* filter 菜单键 ↔ "×"清除键 条件渲染：任一时刻只有一个挂载，无叠层、无裁剪父节点，
          *  命中区就是按钮自身（内层 filterBtn padding 撑出 ≈40x40，不再被小框裁掉）。
          *  切换用 FadeIn/FadeOut 做交叉出现/消失动画。iOS 仍走原生 MenuView。 */}
-        {search.searching ? (
-          <Text style={styles.convEmptyText}>{search.loading ? '搜索中…' : search.error ? '搜索失败' : `${search.rows.length} 个结果`}</Text>
+        {searchActive && (search.searching || syncing || searchIndexError) ? (
+          <Text style={styles.convEmptyText}>{syncing ? '搜索中…' : searchIndexError ? '搜索失败' : `${search.rows.length} 个结果`}</Text>
         ) : showUnreadOnly ? (
           <Animated.View key="filter-clear" entering={FadeIn.duration(300)} exiting={FadeOut.duration(300)}>
             <TouchableOpacity
@@ -916,9 +911,10 @@ export function TodayScreen() {
         )}
       </View>
 
-      {search.searching && search.error ? (
-        <View style={styles.errorBar}><Text style={styles.errorText}>{search.error}</Text></View>
-      ) : (search.searching ? search.loading : convPending && convList.length === 0) ? (
+      {searchActive && searchIndexError ? (
+        <View style={styles.errorBar}><Text style={styles.errorText}>索引同步失败：{searchIndexError}。重新聚焦搜索时重试。</Text></View>
+      ) : null}
+      {(search.searching ? syncing && search.rows.length === 0 : convPending && convList.length === 0) ? (
         /* 冷启动没快照可秒开时的加载态：骨架行而非居中菊花——预告内容形状，且行几何与
            ConversationRow 一致，真列表到位时页面不跳。有快照的路径走不到这里。 */
         <ConversationListSkeleton count={CONV_PAGE_SIZE} />

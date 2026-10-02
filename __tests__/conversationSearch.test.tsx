@@ -34,8 +34,6 @@ test('matches titles and IDs immediately, ignoring case and surrounding query wh
   await render(' ALpHA ');
   expect(state.rows).toEqual([rows[0]]);
   expect(state.searching).toBe(true);
-  expect(state.loading).toBe(false);
-  expect(state.error).toBeNull();
   await render(' cHAT-abC ');
   expect(state.rows).toEqual([rows[0]]);
   await render('missing');

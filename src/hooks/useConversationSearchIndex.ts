@@ -10,6 +10,7 @@ export function useConversationSearchIndex(session: Session | null) {
   const [snapshot, setSnapshot] = useState(() => session ? readSnapshotSync(session.user_id) : null);
   const state = useRef({ session, dirtyVersion: 0, dirty: true,
     pending: null as Promise<void> | null });
+  const [syncOwner, setSyncOwner] = useState<typeof state.current | null>(null);
   // Invalidate outstanding work before effects run on an account/session change.
   if (state.current.session !== session) {
     state.current = { session, dirtyVersion: 0, dirty: true, pending: null };
@@ -36,6 +37,7 @@ export function useConversationSearchIndex(session: Session | null) {
       if (state.current !== current) return;
       if (cached) setSnapshot(cached);
       if (!current.dirty && cached && !cached.dirty && Date.now() - cached.lastCheckedAt < STALE_MS) return;
+      setSyncOwner(current);
       const index = await fetchConversationIndex(session);
       if (state.current !== current) return;
       const nextRows = new Map(cached?.rows);
@@ -80,7 +82,10 @@ export function useConversationSearchIndex(session: Session | null) {
           setSnapshot(next);
         }
       }
-    }).finally(() => { current.pending = null; });
+    }).finally(() => {
+      current.pending = null;
+      if (state.current === current) setSyncOwner(null);
+    });
     return current.pending;
   }, [session]);
 
@@ -99,6 +104,6 @@ export function useConversationSearchIndex(session: Session | null) {
   const rows = useMemo(() => Array.from(owned?.rows.values() ?? [])
     .sort((a, b) => b.updated_at - a.updated_at)
     .map(row => ({ ...row, updated_at: new Date(row.updated_at * 1000).toISOString() })), [owned]);
-  return { rows, error: failure?.session === session ? failure.message : null, dirty: state.current.dirty || Boolean(owned?.dirty),
+  return { rows, syncing: syncOwner === state.current, error: failure?.session === session ? failure.message : null, dirty: state.current.dirty || Boolean(owned?.dirty),
     lastCheckedAt: owned?.lastCheckedAt ?? 0, ensureFresh, markDirty };
 }

@@ -165,3 +165,41 @@ test('TTL catches a rename without a dirty event, including legacy cached rows w
   expect(state.rows[0].title).toBe('Renamed again');
   expect(cards).toHaveBeenCalledTimes(3);
 });
+
+
+test('syncing covers index and card requests, then clears on success and failure', async () => {
+  let resolveIndex!: (rows: Awaited<ReturnType<typeof fetchConversationIndex>>) => void;
+  let resolveCards!: (rows: Awaited<ReturnType<typeof fetchConversationsByIds>>) => void;
+  index.mockReturnValueOnce(new Promise(resolve => { resolveIndex = resolve; }));
+  cards.mockReturnValueOnce(new Promise(resolve => { resolveCards = resolve; }));
+  await mount();
+  expect(state.syncing).toBe(true);
+  await act(async () => { resolveIndex([{ id: 'a', updated_at: 1 }]); });
+  expect(state.syncing).toBe(true);
+  await act(async () => { resolveCards([{ id: 'a', title: 'Ready' }]); });
+  expect(state.syncing).toBe(false);
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  let rejectIndex!: (reason: Error) => void;
+  index.mockReturnValueOnce(new Promise((_, reject) => { rejectIndex = reject; }));
+  let pending!: Promise<void>;
+  await act(async () => { state.markDirty(); pending = state.ensureFresh(); });
+  expect(state.syncing).toBe(true);
+  await act(async () => { rejectIndex(new Error('offline')); await pending; });
+  expect(state.syncing).toBe(false);
+  expect(state.error).toBe('offline');
+  warn.mockRestore();
+});
+
+test('an obsolete request cannot clear syncing for a new session', async () => {
+  let resolveOld!: (rows: Awaited<ReturnType<typeof fetchConversationIndex>>) => void;
+  let resolveNew!: (rows: Awaited<ReturnType<typeof fetchConversationIndex>>) => void;
+  index.mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve; }));
+  await mount();
+  index.mockReturnValueOnce(new Promise(resolve => { resolveNew = resolve; }));
+  await act(async () => { renderer.update(<Probe account={{ user_id: 'other' } as Session} />); });
+  expect(state.syncing).toBe(true);
+  await act(async () => { resolveOld([]); });
+  expect(state.syncing).toBe(true);
+  await act(async () => { resolveNew([]); });
+  expect(state.syncing).toBe(false);
+});

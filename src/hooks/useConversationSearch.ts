@@ -15,8 +15,6 @@ export function useConversationSearch(searchIndexRows: ConversationListItem[], s
 
   return {
     searching: Boolean(query),
-    loading: false,
     rows,
-    error: null,
   };
 }
