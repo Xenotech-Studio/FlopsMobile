@@ -14,6 +14,11 @@ import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import type { AppColors } from '../../theme/appColors';
+import {
+  VISUAL_ECHO_MAX_TEXT,
+  VISUAL_MSG_SENTINEL,
+  buildVisualSandboxHtml,
+} from '../../utils/visualSandbox';
 import { toolCardPropsEqual } from './toolCardMemo';
 
 export type VisualWidgetCardProps = {
@@ -38,11 +43,11 @@ const HEIGHT_MAX = 4000;
 const HEIGHT_DEFAULT = 180;
 
 /** 单次回注文本上限（与 Web WIDGET_ECHO_MAX_TEXT 同口径） */
-const ECHO_MAX_TEXT = 4000;
+const ECHO_MAX_TEXT = VISUAL_ECHO_MAX_TEXT;
 /** 同卡两次回注的最小间隔，挡误触连点与脚本循环（与 Web WIDGET_ECHO_DEBOUNCE_MS 一致） */
 const ECHO_DEBOUNCE_MS = 400;
 /** postMessage 哨兵字段名（与 Web WIDGET_MSG_SENTINEL 一致） */
-const MSG_SENTINEL = '__flops_widget';
+const MSG_SENTINEL = VISUAL_MSG_SENTINEL;
 
 /**
  * 注入 WebView 的 shim（烘进 <head>，保证 body 里的用户脚本调用时它已就位）：
@@ -88,33 +93,15 @@ const WIDGET_SHIM = `(function(){
   else window.addEventListener('load', setupHeight);
 })();`;
 
-/** 封网 CSP：不给任何网络出口，只放行内联脚本/样式与 data: 图片字体（与 Web/Desktop 逐字一致）。 */
-const WIDGET_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
-  "img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
-
-/** 组装 WebView 的 HTML：CSP + shim + 用户代码。svg 与 html 只差外层包裹与基础样式。 */
+/** 组装 WebView 的 HTML：CSP + shim + 用户代码。
+ *  CSP 与骨架在 utils/visualSandbox.ts，与文档正文那条链路共用一份（见该文件注释）。
+ *  这里传 shim ⇒ CSP 自动含 script-src；文档正文不传 shim ⇒ 零 JS。 */
 function buildHtml(mode: string, code: string, theme: 'light' | 'dark'): string {
   const shim = WIDGET_SHIM.replace(/__SENTINEL__/g, JSON.stringify(MSG_SENTINEL)).replace(
     /__MAX_TEXT__/g,
     String(ECHO_MAX_TEXT),
   );
-  const body = mode === 'svg' ? `<div class="flops-vw-svg-wrap">${code || ''}</div>` : code || '';
-  return (
-    `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme}"><head><meta charset="utf-8">` +
-    `<meta http-equiv="Content-Security-Policy" content="${WIDGET_CSP}">` +
-    `<meta name="viewport" content="width=device-width, initial-scale=1">` +
-    `<style>html,body{margin:0;padding:0;background:transparent;` +
-    `font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Helvetica Neue',sans-serif;}` +
-    // 滚动条轨道无论何时都不显示（同 Web 版；WebView 内是独立文档，宿主样式进不来）
-    `html{scrollbar-width:none;-ms-overflow-style:none;}` +
-    `html::-webkit-scrollbar,body::-webkit-scrollbar{display:none;width:0;height:0;}` +
-    // 只在 svg 模式的包裹层限宽：html 模式作者自管排版
-    `.flops-vw-svg-wrap{display:flex;justify-content:center;}` +
-    `.flops-vw-svg-wrap>svg{max-width:100%;height:auto;display:block;}</style>` +
-    `<script>${shim}</script>` +
-    `</head><body>${body}</body></html>`
-  );
+  return buildVisualSandboxHtml({ mode, code, theme, shim });
 }
 
 function VisualWidgetCardImpl({

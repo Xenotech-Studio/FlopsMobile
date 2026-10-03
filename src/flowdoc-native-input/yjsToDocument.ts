@@ -10,7 +10,7 @@
  *  - web `quote(textblock(paragraph)...)` → mobile `quote`，children 保留为真实嵌套块（段落/列表等）
  *  - web `bullet/numberedlistblock(paragraph, ...nested)` → 保留 listblock；inline 取主段
  *  - `code`/`image`/`divider`/`file_attachment` 直接保留；image 含 caption
- *  - `visual`（示意图）→ 只取 PNG 镜像 + title/caption/width，**不搬 code**（见下方 visual 分支注释）
+ *  - `visual`（示意图）→ mode/code + title/caption/width（png 只给 markdown 复制用，不参与渲染）
  *  - 所有块的 `indent`（web 自主缩进级数）一并透传
  * 这一层只读，写回去走 markdown 路线。
  */
@@ -335,23 +335,26 @@ function convertWebNode(n: SlateNode): FlowDocBlock[] {
     ];
   }
 
-  /* visual（示意图 void 块）：**只取 PNG 镜像，故意不搬 node.code**。
-     文档是外部数据，`code` 是别人写进文档的 SVG/HTML 源码；桌面端编辑态才会在沙箱 iframe 里
-     跑它，移动端这条链路是纯阅读，不具备那个沙箱也不需要——把 code 留在解码层外面，
-     渲染层就**没有**可执行的东西，"文档内容被当代码跑"这条路从数据上就断了。
-     这也正是 canonical 的设计（VisualElement.jsx 注释）给移动端指定的路径：`<img src={png}>`。
-     hasCode 只是个布尔，用来区分"有源码但缺预览图"（可提示）和"空的可视化块"。 */
+  /* visual（示意图 void 块）：搬 mode + code，渲染层据此在封网沙箱里直接渲染源码。
+     **源码是唯一真相，png 不是显示前提**：agent 直接写 md 生成的文档里，节点上压根没有 png
+     （Flops 的 visual store 没有 png 列，物化时也就填不出 png=），只有编辑面板提交过的
+     节点才会被回填 png。拿 png 当前提等于大部分文档都看不到图。
+     png 仍然解出来，但只给 markdown 复制用（见 markdown.ts 的 visual 分支），不参与渲染。
+
+     安全口径见 utils/visualSandbox.ts：svg 走「CSP 封网 + 不插 script + WebView
+     javaScriptEnabled=false」，一行 JS 都不跑、没有任何网络出口。 */
   if (t === 'visual') {
     return [
       withIndent(
         {
           type: 'visual',
+          mode: typeof n.mode === 'string' ? n.mode.trim().toLowerCase() : undefined,
+          code: typeof n.code === 'string' ? n.code : undefined,
           png: typeof n.png === 'string' && n.png.trim() ? n.png.trim() : undefined,
           title: typeof n.title === 'string' && n.title.trim() ? n.title.trim() : undefined,
           caption: typeof n.caption === 'string' && n.caption ? n.caption : undefined,
           // web 的 element.width 是"显示宽上限"（maxWidth），不是自然像素宽
           width: typeof n.width === 'number' && n.width > 0 ? n.width : undefined,
-          hasCode: typeof n.code === 'string' && n.code.trim().length > 0,
           children: [{ text: '' }],
         } as FlowDocBlock,
         n,

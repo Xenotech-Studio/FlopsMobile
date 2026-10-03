@@ -67,39 +67,39 @@ function decode(nodes: unknown[]): AnyBlock[] {
 }
 
 describe('visual 块解码', () => {
-  it('不再被整块丢掉，且保住 png/title/caption/width', () => {
+  it('不再被整块丢掉，且保住 mode/code/title/caption/width', () => {
     const blocks = decode([para('前'), fullVisual, para('后')]);
 
     const visual = blocks.find((b) => b.type === 'visual');
     expect(visual).toBeDefined();
     expect(visual).toMatchObject({
       type: 'visual',
-      png: PNG,
+      mode: 'svg',
+      code: SVG,
       title: '架构示意',
       caption: '图 1：数据流',
       width: 680,
-      hasCode: true,
     });
     // 位置不能错位：前后段落仍在它两侧
     expect(blocks.map((b) => b.type)).toEqual(['paragraph', 'visual', 'paragraph']);
   });
 
-  it('不把文档里携带的源码搬进渲染层（只认 PNG）', () => {
-    const visual = decode([fullVisual]).find((b) => b.type === 'visual')!;
-    expect(visual.code).toBeUndefined();
-    expect(visual.mode).toBeUndefined();
-    // 整块序列化后也不该出现源码
-    expect(JSON.stringify(visual)).not.toContain('<svg');
-  });
-
-  it('简写引用（有源码无 PNG / 有 PNG 无源码）各自可区分', () => {
+  it('源码原样带到渲染层（渲染走源码，不要求有预渲染图）', () => {
     const noPng = decode([{ ...fullVisual, png: '' }]).find((b) => b.type === 'visual')!;
     expect(noPng.png).toBeUndefined();
-    expect(noPng.hasCode).toBe(true);
+    // 关键：没有 png 也必须有源码可渲染 —— agent 直接写 md 的文档就是这个形态
+    expect(noPng.code).toBe(SVG);
+    expect(noPng.mode).toBe('svg');
+  });
 
-    const noCode = decode([{ ...fullVisual, code: '' }]).find((b) => b.type === 'visual')!;
-    expect(noCode.png).toBe(PNG);
-    expect(noCode.hasCode).toBe(false);
+  it('mode 归一成小写，便于渲染层直接比 "svg"', () => {
+    const v = decode([{ ...fullVisual, mode: 'SVG' }]).find((b) => b.type === 'visual')!;
+    expect(v.mode).toBe('svg');
+  });
+
+  it('png 仍解出来（只给 markdown 复制用），但不是渲染前提', () => {
+    const v = decode([fullVisual]).find((b) => b.type === 'visual')!;
+    expect(v.png).toBe(PNG);
   });
 
   it('容器（quote）里的 visual 也能出来', () => {

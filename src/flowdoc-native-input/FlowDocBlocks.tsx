@@ -59,6 +59,11 @@ import {
   type VideoPreview,
 } from './previewApi';
 import { Element as SlateElement, type Descendant } from 'slate';
+import { buildVisualSandboxHtml, parseSvgAspect } from '../utils/visualSandbox';
+import {
+  computeVisualMountSet,
+  type VisibleRange,
+} from './visualMount';
 import { useAppTheme } from '../context/ThemeContext';
 import { useSession } from '../context/SessionContext';
 import type { AppColors } from '../theme/appColors';
@@ -136,22 +141,22 @@ type ImageBlock = {
 
 /** 示意图 void block（web `visual` 节点）：children 是 [{text:''}] 占位。
  *
- *  **只有 PNG 镜像，没有 code 字段**——这是故意的，不是漏了。桌面端编辑态会把节点里的
- *  SVG/HTML 源码塞进沙箱 iframe 跑（live 态），移动端这条链路是纯阅读：文档是外部数据，
- *  不拿它当可执行代码。解码层（yjsToDocument）就不往这个块里搬 code，渲染层因此没有
- *  任何可执行的东西。对齐 canonical 注释给移动端指定的路径：`<img src={png}>`。
- *  - png：PNG 镜像 URL（缺失时出占位，不回落执行源码）
+ *  **源码即真相，png 不是显示前提**（理由见 yjsToDocument 的 visual 分支）：svg 模式直接把
+ *  code 渲进封网沙箱 WebView，零 JS、零网络出口（见 utils/visualSandbox.ts）。
+ *  - mode：'svg' 走源码渲染；其它（html）本轮出占位
+ *  - code：SVG 源码
+ *  - png：仅供 markdown 复制（markdown.ts），渲染不读
  *  - title：无障碍标签 / 占位文案用（web 也只拿它当 img alt，不单独显示一行标题）
  *  - caption：图下说明，显示出来（对齐 web .flowdoc-visual-caption）
- *  - width：显示宽**上限** px（对齐 web maxWidth），不是自然像素宽
- *  - hasCode：节点有源码但没 PNG 时用来区分"预览图没生成"与"空块" */
+ *  - width：显示宽**上限** px（对齐 web maxWidth），不是自然像素宽 */
 type VisualBlock = {
   type: 'visual';
+  mode?: string;
+  code?: string;
   png?: string;
   title?: string;
   caption?: string;
   width?: number;
-  hasCode?: boolean;
   children: [{ text: '' }];
   indent?: number;
 };
@@ -334,6 +339,35 @@ export const FlowDocBlocks = forwardRef<FlowDocBlocksHandle, FlowDocBlocksProps>
      拿新 initialContent 重建 native 状态。代价是丢焦点，spike 阶段先接受。
      普通字符输入只走 updateBlockAtPath 不 bump，所以打字时不会闪。 */
   const [structuralGen, setStructuralGen] = React.useState(0);
+
+  /* visual 懒挂：FlatList 报上来的可视 index 区间 → 算出「允许挂 WebView 的顶层 index」集合
+     （判定与阈值依据都在 visualMount.ts）。
+     onViewableItemsChanged / viewabilityConfig 必须**引用稳定**——RN 明确不支持中途更换，
+     故走 ref；回调里只用 setState 的稳定 setter，不闭包任何会变的东西。
+     非虚拟化路径（编辑态 / spike 屏）收不到回调，visibleRange 恒为 null，此时
+     computeVisualMountSet 退化为「文档顺序前 N 个」，并发数同样是封顶的。 */
+  const [visibleRange, setVisibleRange] = React.useState<VisibleRange | null>(null);
+  const viewabilityConfigRef = React.useRef({ itemVisiblePercentThreshold: 0 });
+  const onViewableItemsChangedRef = React.useRef(
+    ({ viewableItems }: { viewableItems: { index: number | null }[] }) => {
+      let first = Number.POSITIVE_INFINITY;
+      let last = Number.NEGATIVE_INFINITY;
+      for (const v of viewableItems) {
+        if (typeof v.index !== 'number') continue;
+        if (v.index < first) first = v.index;
+        if (v.index > last) last = v.index;
+      }
+      // 一个可视项都没有（极端惯性滚动等）：保持上次结果，避免"全卸载再全挂载"的抽风
+      if (!Number.isFinite(first) || !Number.isFinite(last)) return;
+      setVisibleRange((prev) =>
+        prev && prev.first === first && prev.last === last ? prev : { first, last },
+      );
+    },
+  );
+  const visualMountSet = React.useMemo(
+    () => computeVisualMountSet(document, visibleRange),
+    [document, visibleRange],
+  );
 
   /* 应用内附件预览：点击任意附件 → 收集全文附件列表 + 定位被点的那个 → 全屏预览弹窗 */
   const [attachmentPreview, setAttachmentPreview] = React.useState<{
@@ -540,6 +574,7 @@ export const FlowDocBlocks = forwardRef<FlowDocBlocksHandle, FlowDocBlocksProps>
       <BaseFontSizeContext.Provider value={baseFontSize}>
       <BodyLineHeightRatioContext.Provider value={bodyLineHeightRatio}>
       <AttachmentPreviewContext.Provider value={openAttachmentPreview}>
+      <VisualMountContext.Provider value={visualMountSet}>
       <FlatList
         data={document}
         keyExtractor={(_item, i) => `${structuralGen}-${i}`}
@@ -573,8 +608,13 @@ export const FlowDocBlocks = forwardRef<FlowDocBlocksHandle, FlowDocBlocksProps>
            没有 getItemLayout 给不出确定高度。安卓 FlatList 在项高度异步变化时会跳动可视内容（iOS 原生会锚住、
            只是滚动条 thumb 随总高估计跳，无害）。mVCP 让原生帧级锚定首个可视项，上/下方项变高都补偿偏移。 */
         maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+        /* visual 懒挂的输入。threshold 0 = 露出一个像素就算可视，配合 visualMount 的 ±margin
+           让图在滑进屏幕前一拍就挂好；两个 prop 都是 ref 常量，不会中途变。 */
+        onViewableItemsChanged={onViewableItemsChangedRef.current}
+        viewabilityConfig={viewabilityConfigRef.current}
       />
       {previewModal}
+      </VisualMountContext.Provider>
       </AttachmentPreviewContext.Provider>
       </BodyLineHeightRatioContext.Provider>
       </BaseFontSizeContext.Provider>
@@ -585,6 +625,7 @@ export const FlowDocBlocks = forwardRef<FlowDocBlocksHandle, FlowDocBlocksProps>
     <BaseFontSizeContext.Provider value={baseFontSize}>
     <BodyLineHeightRatioContext.Provider value={bodyLineHeightRatio}>
     <AttachmentPreviewContext.Provider value={openAttachmentPreview}>
+    <VisualMountContext.Provider value={visualMountSet}>
     <View style={style}>
       <BlockSequence
         blocks={document as unknown as Descendant[]}
@@ -605,6 +646,7 @@ export const FlowDocBlocks = forwardRef<FlowDocBlocksHandle, FlowDocBlocksProps>
       />
       {previewModal}
     </View>
+    </VisualMountContext.Provider>
     </AttachmentPreviewContext.Provider>
     </BodyLineHeightRatioContext.Provider>
     </BaseFontSizeContext.Provider>
@@ -1108,57 +1150,87 @@ function ImageBlockRenderer({ ctx, block }: { ctx: RendererCtx; block: ImageBloc
   );
 }
 
-/** visual void block（示意图）：渲染节点自带的 PNG 镜像，**不执行任何文档内携带的代码**。
+/** visual 挂载闸门：当前允许挂 WebView 的顶层 index 集合（判定逻辑在 visualMount.ts）。
+ *  null = 无闸门（兜底，全挂）；正常两条渲染路径都会 Provider 下发一个集合。 */
+const VisualMountContext = React.createContext<Set<number> | null>(null);
+
+/** 载入超时：零 JS 下没有 postMessage 可用，只能靠 onLoadEnd 判活。内联 HTML 正常是毫秒级，
+ *  8s 没 onLoadEnd 基本等于 WebContent 进程没起来 → 当失败处理，回落占位。 */
+const VISUAL_LOAD_TIMEOUT_MS = 8000;
+
+/**
+ * visual void block（示意图）：svg 模式把源码渲进**封网沙箱 WebView**，零 JS。
  *
- *  与 ImageBlockRenderer 同一套宽度/比例做法（实测父容器宽 + Image.getSize 取真实宽高比），
- *  不复用它是因为语义不同：visual 没有 url/alt/crop，width 是显示宽**上限**而非自然宽，
- *  且缺图时的兜底文案要区分"预览图没生成"和"空块"。
+ * ## 不抖动是怎么保证的
+ * 几何尺寸**完全由源码 + 容器宽决定，和挂载/失败状态无关**：
+ *   · 宽高比从 SVG 的 viewBox/width/height 解出来（parseSvgAspect），纯字符串解析，不需要
+ *     等任何异步回调；解不出来就直接走占位，**绝不猜默认比例**（猜错就是挂载后高度突变）。
+ *   · 外层 View 拿 `{ width:'100%', maxWidth, aspectRatio }` —— 高度由 Yoga 在**同一个
+ *     layout pass** 里从宽度算出，没有"先 0 高再长高"的中间帧，也不依赖 onLayout。
+ *   · WebView / 占位 / 失败提示都挂在这个外层里，三者切换**改不动**外层尺寸。
+ * 这正是这块不复用 ImageBlockRenderer 的原因：那边尺寸要等 Image.getSize 异步回来，
+ * 天然有一次高度跳变（图片块可以接受，几十张图的文档不行）。
  *
- *  三种兜底（都不会去跑 code）：
- *    - 有 PNG 但加载失败 → 占位 + 文案（png 换了（rev 变）则重置失败态，重新试）
- *    - 没 PNG 但有源码   → "示意图预览图未生成"，提示去桌面端/Web 打开
- *    - 既没 PNG 也没源码 → "空的可视化块"（对齐 web 只读态文案）
+ * ## 兜底（任何一条都不改变高度）
+ *   · 非 svg 模式（html）→ 占位，本轮不渲染
+ *   · 没源码 → "空的可视化块"（对齐 web 只读态文案）
+ *   · 宽高比解不出 → 占位（宁可不画也不画歪）
+ *   · onError / 进程挂掉 / 8s 没 onLoadEnd → 失败提示，尺寸不变
  */
 function VisualBlockRenderer({ ctx, block }: { ctx: RendererCtx; block: VisualBlock }) {
-  const png = (block.png ?? '').trim();
+  const code = (block.code ?? '').trim();
+  const mode = (block.mode ?? '').trim().toLowerCase();
   const title = (block.title ?? '').trim();
   const caption = (block.caption ?? '').trim();
+  const isSvg = mode === 'svg';
 
-  // 实测父容器可用宽（缩进 / 表格单元格 / iPad 分栏各不相同，不能用屏宽猜）——同 ImageBlockRenderer
-  const [availW, setAvailW] = React.useState(0);
-  const onLayout = React.useCallback((e: LayoutChangeEvent) => {
-    const w = e.nativeEvent.layout.width;
-    if (w > 0) setAvailW((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
-  }, []);
+  const aspect = React.useMemo(
+    () => (isSvg && code ? parseSvgAspect(code) : null),
+    [isSvg, code],
+  );
+  /* 不传 theme：切深浅色不会改变这个字符串，于是不会触发 WebView 重载（静态 svg 的配色是
+     作者画死的，跟 PNG 镜像一样不跟随主题）。宿主侧的占位底色/图注颜色仍随主题走。 */
+  const html = React.useMemo(
+    () => (isSvg && code && aspect != null ? buildVisualSandboxHtml({ mode: 'svg', code }) : ''),
+    [isSvg, code, aspect],
+  );
 
-  const [natural, setNatural] = React.useState<{ w: number; h: number } | null>(null);
   const [failed, setFailed] = React.useState(false);
-  // png 变了说明换了 rev = 另一张图，之前"加载失败/旧尺寸"的结论作废（对齐 web pngFailed 重置）
+  const [loaded, setLoaded] = React.useState(false);
+  // 换了源码就是另一张图，之前的失败/载入结论作废
   React.useEffect(() => {
     setFailed(false);
-    setNatural(null);
-    if (!png) return;
-    let cancelled = false;
-    Image.getSize(
-      png,
-      (w, h) => {
-        if (!cancelled && w > 0 && h > 0) setNatural({ w, h });
-      },
-      () => {
-        if (!cancelled) setFailed(true);
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [png]);
+    setLoaded(false);
+  }, [html]);
+
+  /* 懒挂：只有进了视口（±margin）且没超过并发上限的顶层 index 才真的挂 WebView。
+     嵌套块（quote 里的图）path 形如 [i, j]，path[0] 就是所属顶层块的 index —— 跟着容器
+     一起挂/卸，正是想要的。拿不到闸门或拿不到 index 时放行：宁可多挂一个，也不要静默空白。 */
+  const mountSet = React.useContext(VisualMountContext);
+  const topIndex = ctx.path[0];
+  const allowed =
+    mountSet == null || typeof topIndex !== 'number' || mountSet.has(topIndex);
+  const mounted = !!html && !failed && allowed;
+
+  /* 载入看护：卸载（滚出视口）时把 loaded 清掉——再滚回来是一次全新加载，
+     得重新给它计时，否则那次加载失败就没人兜。 */
+  React.useEffect(() => {
+    if (!mounted) {
+      setLoaded(false);
+      return;
+    }
+    if (loaded) return;
+    const t = setTimeout(() => setFailed(true), VISUAL_LOAD_TIMEOUT_MS);
+    return () => clearTimeout(t);
+  }, [mounted, loaded]);
 
   const captionNode = caption ? (
     <Text style={ctx.styles.visualCaption}>{caption}</Text>
   ) : null;
 
-  const placeholder = (text: string) => (
-    <View onLayout={onLayout}>
+  /** 解析不出尺寸时的固定矮占位：永远不会再变高（不会挂 WebView），所以也不抖。 */
+  const flatPlaceholder = (text: string) => (
+    <View>
       <View style={[ctx.styles.imagePlaceholder, { height: 80 }]}>
         <Text style={ctx.styles.imagePlaceholderText}>{text}</Text>
       </View>
@@ -1166,38 +1238,61 @@ function VisualBlockRenderer({ ctx, block }: { ctx: RendererCtx; block: VisualBl
     </View>
   );
 
-  if (!png) {
-    return placeholder(
-      block.hasCode ? '（示意图预览图未生成，请在桌面端 / Web 打开）' : '（空的可视化块）',
-    );
-  }
-  if (failed) return placeholder('（示意图预览图加载失败）');
-
-  // 显示宽 = 实测可用宽，再被 block.width（web maxWidth 语义）压一道，绝不放大
-  const displayW = block.width && block.width > 0 ? Math.min(availW, block.width) : availW;
-  // 示意图多为宽幅图；取不到真实比例前先用 16:9 占位，getSize 回来再纠正
-  const aspect = natural ? natural.w / natural.h : 16 / 9;
+  if (!code) return flatPlaceholder('（空的可视化块）');
+  if (!isSvg) return flatPlaceholder('（html 示意图暂不支持，请在桌面端 / Web 打开）');
+  if (aspect == null) return flatPlaceholder('（示意图尺寸无法解析，请在桌面端 / Web 打开）');
 
   return (
-    <View onLayout={onLayout}>
-      {availW > 0 ? (
-        <TouchableOpacity
-          activeOpacity={0.85}
-          onPress={() => Linking.openURL(png).catch(() => {})}
-        >
-          <Image
-            source={{ uri: png }}
-            style={[ctx.styles.image, { width: displayW, height: displayW / aspect }]}
-            // contain：示意图的留白/文字是内容的一部分，cover 裁掉边缘会把图注和轴标裁没
-            resizeMode="contain"
-            onError={() => setFailed(true)}
-            accessible
-            accessibilityLabel={title || '示意图'}
-          />
-        </TouchableOpacity>
-      ) : (
-        <View style={[ctx.styles.imagePlaceholder, { height: 120 }]} />
-      )}
+    <View>
+      {/* 尺寸的唯一来源：源码宽高比 + 容器宽。内部三态切换都改不动它 → 零抖动。 */}
+      <View
+        style={[
+          ctx.styles.visualBox,
+          { aspectRatio: aspect },
+          block.width && block.width > 0 ? { maxWidth: block.width } : null,
+        ]}
+      >
+        {failed ? (
+          <View style={ctx.styles.visualFailed}>
+            <Text style={ctx.styles.imagePlaceholderText}>（示意图渲染失败）</Text>
+          </View>
+        ) : mounted ? (
+          /* pointerEvents=none：静态图没有可交互的东西，不让 WebView 吃掉列表的滚动手势 */
+          <View style={ctx.styles.visualFill} pointerEvents="none">
+            <WebView
+              source={{ html }}
+              originWhitelist={['about:*']}
+              /* 零 JS：高度在原生侧算好，回注是对话专属 → 这里不需要任何脚本。
+                 与 CSP 不含 script-src 构成双保险。 */
+              javaScriptEnabled={false}
+              domStorageEnabled={false}
+              cacheEnabled={false}
+              incognito
+              scrollEnabled={false}
+              nestedScrollEnabled={false}
+              setSupportMultipleWindows={false}
+              allowFileAccess={false}
+              allowUniversalAccessFromFileURLs={false}
+              // 禁止跳外部（放行 about:/data: 初始加载）；CSP 已封网，双保险
+              onShouldStartLoadWithRequest={(req) => !/^(https?|file):/i.test(req.url || '')}
+              onLoadEnd={() => setLoaded(true)}
+              onError={() => setFailed(true)}
+              onHttpError={() => setFailed(true)}
+              onContentProcessDidTerminate={() => setFailed(true)}
+              onRenderProcessGone={() => setFailed(true)}
+              opaque={false}
+              backgroundColor="transparent"
+              androidLayerType="hardware"
+              style={ctx.styles.visualWeb}
+              accessible
+              accessibilityLabel={title || '示意图'}
+            />
+          </View>
+        ) : (
+          // 等待进视口：与真图严格等高（高度在外层），只是一块安静的底色
+          <View style={ctx.styles.visualFill} />
+        )}
+      </View>
       {captionNode}
     </View>
   );
@@ -3093,6 +3188,29 @@ function createStyles(c: AppColors) {
     /* 结构性嵌套缩进（对齐 web textblock-nested-blocks 的 marginLeft），独立于 indent 字段 */
     textblockNested: { marginLeft: 20 } as ViewStyle,
     imageCaptionWrap: { marginTop: -2, marginBottom: 8 } as ViewStyle,
+    /* 示意图外框：高度由 aspectRatio（内联注入）从宽度算出，这里只管宽度上限与居中。
+       **故意不给背景色**：canonical 里这块是透明的——web 的 .flowdoc-visual-stage 没有
+       background、iframe 是 transparent，服务端截图也是 omit_background=True 的透明 PNG。
+       给个灰底会凭空多出一块桌面端没有的底板，而且懒挂时会在滚动中一闪一闪。
+       圆角 8 对齐 web .flowdoc-visual-stage。 */
+    visualBox: {
+      width: '100%',
+      alignSelf: 'center',
+      marginVertical: 8,
+      borderRadius: 8,
+      overflow: 'hidden',
+    } as ViewStyle,
+    /* 填满外框：WebView 与"等待进视口"的空占位共用，保证两者尺寸完全一致。
+       空占位保持透明 → 滚动时不会有灰块闪进闪出。 */
+    visualFill: { ...StyleSheet.absoluteFillObject } as ViewStyle,
+    /* 失败态才给底色：这时候需要让用户看见"这里本该有张图但没出来" */
+    visualFailed: {
+      ...StyleSheet.absoluteFillObject,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: c.surfaceMuted,
+    } as ViewStyle,
+    visualWeb: { flex: 1, backgroundColor: 'transparent' } as ViewStyle,
     /* 示意图说明：对齐 web .flowdoc-visual-caption（12px / tertiary / 居中）。
        图片块的 caption 走 FlowDocInput 斜体那套，visual 这边 web 本身就是普通居中小字，不套斜体。 */
     visualCaption: {
