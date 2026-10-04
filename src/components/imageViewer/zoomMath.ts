@@ -12,6 +12,21 @@ export const MIN_SCALE = 1;
 export const MAX_SCALE = 6;
 /** 双击放大的目标倍数 */
 export const DOUBLE_TAP_SCALE = 2.5;
+/**
+ * 判定双击的最大间隔。**单击关闭的响应速度由它决定**：单击手势要等双击判定失败后才落地，
+ * 所以这个值就是"轻触 → 关闭"的感知延迟。默认 500 太迟钝，收到 250 让关闭跟手，
+ * 同时仍够一次有意的双击。要调手感就改这里。
+ */
+export const DOUBLE_TAP_MAX_DELAY = 250;
+/**
+ * 工具条按钮按下后，这段时间内的单击一律不当作"轻触关闭"。
+ *
+ * 顶栏的关闭/更多、多图的左右翻页都是浮在画面之上的 Pressable。它们与手势层是**兄弟节点**，
+ * 按理说触摸会被它们吃掉、不会漏到下面的手势，但这依赖两个平台的命中测试细节；
+ * 与其赌，不如让按钮在 onPressIn（按下，必定早于单击手势的 onEnd）打一个时间戳，
+ * 手势侧看到就跳过。多花几行，换"点更多按钮不会顺手把预览关掉"的确定性。
+ */
+export const TAP_SUPPRESS_MS = 400;
 /** 下滑关闭的位移阈值（px） */
 export const DISMISS_DISTANCE = 110;
 /** 下滑关闭的速度阈值（px/s）——快速一甩也该关掉，不必拖够距离 */
@@ -115,6 +130,45 @@ export function dismissBackdropOpacity(translationY: number): number {
   if (!(translationY > 0)) return 1;
   const p = translationY / (DISMISS_DISTANCE * 2.5);
   return clamp(1 - p, 0.25, 1);
+}
+
+/** 这次单击是否该被工具条按钮的按下抑制掉（见 TAP_SUPPRESS_MS）。 */
+export function isTapSuppressed(now: number, suppressedAt: number): boolean {
+  'worklet';
+  if (!(suppressedAt > 0)) return false;
+  const dt = now - suppressedAt;
+  return dt >= 0 && dt < TAP_SUPPRESS_MS;
+}
+
+/**
+ * 从 WebView 的滚动事件判断"当前是不是未缩放的初始适配状态"。
+ *
+ * 示意图的缩放发生在 WebView 内部，RN 侧看不到 scale，只能从滚动事件反推：
+ *   · `zoomScale` —— iOS 的 WKWebView scrollView 会给；**Android 的事件体里没有**，读不到当 1
+ *   · 内容是否溢出视口 —— 这是 Android 的替代信号。全屏 HTML 用的是 fit:'screen'
+ *     （html/body 高 100%、svg 限宽限高），所以缩放为 1 时内容正好一屏、不溢出；
+ *     一旦放大，滚动范围就超过视口。两个平台的 contentSize 都随缩放变大。
+ * 任一信号说"放大了"就判放大 —— 偏保守：误判成放大只是单击不关闭（再点一次或按 X 即可），
+ * 误判成未放大却是在看细节，一下就把人家的图关了。
+ */
+export function isUnzoomedFromScroll(e: {
+  zoomScale?: number;
+  contentWidth?: number;
+  contentHeight?: number;
+  layoutWidth?: number;
+  layoutHeight?: number;
+}): boolean {
+  'worklet';
+  const zoom = typeof e.zoomScale === 'number' ? e.zoomScale : 1;
+  if (zoom > 1.01) return false;
+  const cw = e.contentWidth ?? 0;
+  const ch = e.contentHeight ?? 0;
+  const lw = e.layoutWidth ?? 0;
+  const lh = e.layoutHeight ?? 0;
+  // 尺寸还没量到（0）时不当作溢出，否则刚打开就判成"放大"、单击关不掉
+  if (lw > 0 && cw > lw + 1) return false;
+  if (lh > 0 && ch > lh + 1) return false;
+  return true;
 }
 
 /** 从 url 猜一个用于保存的文件名；猜不出给个带时间戳的保底名。 */

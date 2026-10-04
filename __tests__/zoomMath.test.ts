@@ -8,8 +8,10 @@
 import {
   DISMISS_DISTANCE,
   DISMISS_VELOCITY,
+  DOUBLE_TAP_MAX_DELAY,
   MAX_SCALE,
   MIN_SCALE,
+  TAP_SUPPRESS_MS,
   clamp,
   clampTranslation,
   dismissBackdropOpacity,
@@ -17,6 +19,8 @@ import {
   fitSize,
   focalTranslation,
   isSaveableUrl,
+  isTapSuppressed,
+  isUnzoomedFromScroll,
   panBound,
   shouldDismiss,
 } from '../src/components/imageViewer/zoomMath';
@@ -112,6 +116,70 @@ describe('下滑关闭判定', () => {
     expect(dismissBackdropOpacity(DISMISS_DISTANCE)).toBeLessThan(1);
     // 永不全透明：留一点底色，免得关闭瞬间露出背后内容
     expect(dismissBackdropOpacity(99999)).toBeGreaterThanOrEqual(0.25);
+  });
+});
+
+describe('轻触关闭的两道闸：工具条抑制 + 未缩放判定', () => {
+  it('工具条按钮刚按下 → 这次单击不当作关闭', () => {
+    const now = 1_000_000;
+    expect(isTapSuppressed(now, now)).toBe(true);
+    expect(isTapSuppressed(now, now - (TAP_SUPPRESS_MS - 1))).toBe(true);
+  });
+
+  it('超过抑制窗口 / 从未按过按钮 → 正常关闭', () => {
+    const now = 1_000_000;
+    expect(isTapSuppressed(now, now - TAP_SUPPRESS_MS)).toBe(false);
+    expect(isTapSuppressed(now, now - 10_000)).toBe(false);
+    expect(isTapSuppressed(now, 0)).toBe(false); // 初值 0 = 没按过
+  });
+
+  it('时间戳在未来（时钟跳变）也不误判成抑制', () => {
+    expect(isTapSuppressed(1000, 5000)).toBe(false);
+  });
+
+  it('示意图：iOS 给了 zoomScale，>1 一律判放大（单击不关）', () => {
+    expect(isUnzoomedFromScroll({ zoomScale: 1 })).toBe(true);
+    expect(isUnzoomedFromScroll({ zoomScale: 1.005 })).toBe(true); // 容一点浮点毛刺
+    expect(isUnzoomedFromScroll({ zoomScale: 1.5 })).toBe(false);
+    expect(isUnzoomedFromScroll({ zoomScale: 2.5 })).toBe(false);
+  });
+
+  it('示意图：Android 没有 zoomScale，靠"内容是否溢出视口"反推', () => {
+    // 未缩放：fit:screen 下内容正好一屏
+    expect(
+      isUnzoomedFromScroll({ contentWidth: 390, contentHeight: 800, layoutWidth: 390, layoutHeight: 800 }),
+    ).toBe(true);
+    // 放大：滚动范围超出视口
+    expect(
+      isUnzoomedFromScroll({ contentWidth: 780, contentHeight: 1600, layoutWidth: 390, layoutHeight: 800 }),
+    ).toBe(false);
+    // 只有一个方向溢出也算放大
+    expect(
+      isUnzoomedFromScroll({ contentWidth: 780, contentHeight: 800, layoutWidth: 390, layoutHeight: 800 }),
+    ).toBe(false);
+  });
+
+  it('尺寸还没量到（0）时不判成放大 —— 否则刚打开就关不掉', () => {
+    expect(isUnzoomedFromScroll({})).toBe(true);
+    expect(isUnzoomedFromScroll({ contentWidth: 390, contentHeight: 800 })).toBe(true);
+    expect(isUnzoomedFromScroll({ layoutWidth: 0, layoutHeight: 0 })).toBe(true);
+  });
+
+  it('偏保守：任一信号说放大就判放大（宁可关不掉，也不能在看细节时被关掉）', () => {
+    expect(
+      isUnzoomedFromScroll({
+        zoomScale: 2,
+        contentWidth: 390,
+        contentHeight: 800,
+        layoutWidth: 390,
+        layoutHeight: 800,
+      }),
+    ).toBe(false);
+  });
+
+  it('单击落地延迟由双击窗口决定，取值要跟手（~250ms）', () => {
+    expect(DOUBLE_TAP_MAX_DELAY).toBeLessThanOrEqual(300);
+    expect(DOUBLE_TAP_MAX_DELAY).toBeGreaterThanOrEqual(200);
   });
 });
 

@@ -20,8 +20,10 @@ import Animated, {
   useAnimatedStyle,
   useSharedValue,
   withTiming,
+  type SharedValue,
 } from 'react-native-reanimated';
 import {
+  DOUBLE_TAP_MAX_DELAY,
   DOUBLE_TAP_SCALE,
   MAX_SCALE,
   MIN_SCALE,
@@ -29,6 +31,7 @@ import {
   dismissBackdropOpacity,
   fitSize,
   focalTranslation,
+  isTapSuppressed,
   shouldDismiss,
 } from './zoomMath';
 
@@ -40,6 +43,8 @@ export type ZoomableImageProps = {
   onLongPress?: () => void;
   /** 跟手渐隐的回调：把 0–1 的不透明度交给宿主去染背景 */
   onDismissProgress?: (opacity: number) => void;
+  /** 工具条按钮按下的时间戳（宿主在按钮 onPressIn 写入）；见 TAP_SUPPRESS_MS */
+  tapSuppressAt?: SharedValue<number>;
   style?: ViewStyle;
 };
 
@@ -48,6 +53,7 @@ export function ZoomableImage({
   onRequestClose,
   onLongPress,
   onDismissProgress,
+  tapSuppressAt,
   style,
 }: ZoomableImageProps) {
   const scale = useSharedValue(1);
@@ -205,6 +211,8 @@ export function ZoomableImage({
       Gesture.Tap()
         .numberOfTaps(2)
         .maxDuration(260)
+        // 双击两下之间的最大间隔；它同时决定了单击关闭的落地延迟（见常量注释）
+        .maxDelay(DOUBLE_TAP_MAX_DELAY)
         .onEnd((e) => {
           if (scale.value > MIN_SCALE + 0.01) {
             scale.value = withTiming(MIN_SCALE, { duration: 180 });
@@ -224,16 +232,19 @@ export function ZoomableImage({
     [scale, tx, ty, boxW, boxH, natW, natH],
   );
 
+  /* 轻触关闭：只在**未缩放**（回到初始适配尺寸）时生效 —— 刚打开、双击缩回、或捏合回弹到 1
+     都算。放大态下单击不做事，留给拖动平移看细节，避免误关。
+     与双击的冲突由下面的 Exclusive 处理：单击要等双击判定失败才落地。 */
   const singleTap = React.useMemo(
     () =>
       Gesture.Tap()
         .numberOfTaps(1)
         .onEnd(() => {
-          // 放大态下的单击不关闭：此时用户在看细节，误关很烦
           if (scale.value > MIN_SCALE + 0.01) return;
+          if (tapSuppressAt && isTapSuppressed(Date.now(), tapSuppressAt.value)) return;
           if (onRequestClose) runOnJS(onRequestClose)();
         }),
-    [scale, onRequestClose],
+    [scale, onRequestClose, tapSuppressAt],
   );
 
   const longPress = React.useMemo(

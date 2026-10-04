@@ -26,10 +26,17 @@ import Animated, {
   useAnimatedStyle,
   useSharedValue,
   withTiming,
+  type SharedValue,
 } from 'react-native-reanimated';
 import { WebView } from 'react-native-webview';
 import { buildVisualSandboxHtml } from '../../utils/visualSandbox';
-import { dismissBackdropOpacity, shouldDismiss } from './zoomMath';
+import {
+  DOUBLE_TAP_MAX_DELAY,
+  dismissBackdropOpacity,
+  isTapSuppressed,
+  isUnzoomedFromScroll,
+  shouldDismiss,
+} from './zoomMath';
 
 export type ZoomableVisualProps = {
   code: string;
@@ -39,6 +46,8 @@ export type ZoomableVisualProps = {
   onRequestClose?: () => void;
   onLongPress?: () => void;
   onDismissProgress?: (opacity: number) => void;
+  /** 工具条按钮按下的时间戳（宿主在按钮 onPressIn 写入）；见 TAP_SUPPRESS_MS */
+  tapSuppressAt?: SharedValue<number>;
   style?: ViewStyle;
 };
 
@@ -49,6 +58,7 @@ export function ZoomableVisual({
   onRequestClose,
   onLongPress,
   onDismissProgress,
+  tapSuppressAt,
   style,
 }: ZoomableVisualProps) {
   const isSvg = (mode ?? '').trim().toLowerCase() === 'svg';
@@ -70,23 +80,40 @@ export function ZoomableVisual({
   );
 
   const ty = useSharedValue(0);
-  /** 能否下滑关闭：由 onScroll 持续更新（未缩放 + 在顶部）。读不到就保守地不允许。 */
+  /** 当前是不是未缩放的初始适配状态（判定见 isUnzoomedFromScroll）。
+   *  初值 true —— 刚打开必然是未缩放，此时轻触就该能关掉。 */
+  const notZoomed = useSharedValue(true);
+  /** 能否下滑关闭 = 未缩放 **且** 在顶部。比轻触关闭多一个条件：
+   *  放大后滚到顶部再下滑，意图是继续平移，不该关。 */
   const canDismiss = useSharedValue(false);
   const dismissing = useSharedValue(false);
 
-  /* 只声明我们真正读的两个字段，而且 **zoomScale 必须按可选处理** ——
-     iOS 的 WKWebView scrollView 会给，Android 的事件体里没有这一项。
-     读不到就当 1（未缩放）：此时另一个条件 offsetY<=1 仍然把"正在看放大后的图"挡在外面。
+  /* 事件体只声明我们真正读的字段，且全部按可选处理 —— zoomScale 只有 iOS 给，
+     Android 靠 contentSize/layoutMeasurement 的溢出关系反推（见 isUnzoomedFromScroll）。
      （不用 RN 的 NativeScrollEvent：那份声明把 zoomScale 标成必填，和实际事件体不符。） */
   const onScroll = React.useCallback(
-    (e: { nativeEvent?: { zoomScale?: number; contentOffset?: { y?: number } } }) => {
+    (e: {
+      nativeEvent?: {
+        zoomScale?: number;
+        contentOffset?: { y?: number };
+        contentSize?: { width?: number; height?: number };
+        layoutMeasurement?: { width?: number; height?: number };
+      };
+    }) => {
       const n = e?.nativeEvent;
       if (!n) return;
-      const zoom = typeof n.zoomScale === 'number' ? n.zoomScale : 1;
+      const unzoomed = isUnzoomedFromScroll({
+        zoomScale: n.zoomScale,
+        contentWidth: n.contentSize?.width,
+        contentHeight: n.contentSize?.height,
+        layoutWidth: n.layoutMeasurement?.width,
+        layoutHeight: n.layoutMeasurement?.height,
+      });
       const offsetY = n.contentOffset?.y ?? 0;
-      canDismiss.value = zoom <= 1.01 && offsetY <= 1;
+      notZoomed.value = unzoomed;
+      canDismiss.value = unzoomed && offsetY <= 1;
     },
-    [canDismiss],
+    [notZoomed, canDismiss],
   );
 
   const reportProgress = React.useCallback(
@@ -131,12 +158,44 @@ export function ZoomableVisual({
     [onLongPress],
   );
 
-  /* 与 WebView 原生的缩放/滚动手势**同时**存在：这两个只在 WebView 不处理的空档里起作用
-     （未缩放时的下滑、按住不动的长按），所以用 Simultaneous 而不是 Race —— 用 Race 会在
-     WebView 先认领触摸时永远拿不到。 */
+  /* 双击在这条链路上是 **WebView 原生**处理的（原生缩放才不糊）。但我们仍要在 RN 侧放一个
+     "什么都不做"的双击手势：它的唯一作用是把双击**吃掉**，好让下面的单击在 Exclusive 里
+     等它判定失败才落地 —— 否则双击放大/缩回时，第一下就会被当成轻触把预览关掉。 */
+  const doubleTapNoop = React.useMemo(
+    () =>
+      Gesture.Tap()
+        .numberOfTaps(2)
+        .maxDelay(DOUBLE_TAP_MAX_DELAY)
+        /* **必须关掉 cancelsTouchesInView**（RNGH 的默认是 YES）：默认值下这个手势一旦识别，
+           iOS 会把触摸从底下的 WKWebView 取消掉，于是原生的双击缩放就没了 —— 正好废掉我们
+           上一轮"缩放不糊"的实现。关掉之后它只是**旁观**双击：在 GH 内部把双击吃掉、
+           让单击不误触发，同时触摸照常送达 WebView 由它完成缩放。 */
+        .cancelsTouchesInView(false)
+        .onEnd(() => {}),
+    [],
+  );
+
+  /* 轻触关闭：只在未缩放时生效（与位图查看器同一套规则）。放大态下单击不做事。
+     同样不抢 WebView 的触摸（单击对静态 svg 本来无副作用）。 */
+  const singleTap = React.useMemo(
+    () =>
+      Gesture.Tap()
+        .numberOfTaps(1)
+        .cancelsTouchesInView(false)
+        .onEnd(() => {
+          if (!notZoomed.value) return;
+          if (tapSuppressAt && isTapSuppressed(Date.now(), tapSuppressAt.value)) return;
+          if (onRequestClose) runOnJS(onRequestClose)();
+        }),
+    [notZoomed, onRequestClose, tapSuppressAt],
+  );
+
+  /* 与 WebView 原生的缩放/滚动手势**同时**存在：这些只在 WebView 不处理的空档里起作用
+     （未缩放时的下滑、按住不动的长按、点击），所以用 Simultaneous 而不是 Race —— 用 Race 会在
+     WebView 先认领触摸时永远拿不到。点击类三者之间再用 Exclusive 排序：双击优先于单击。 */
   const gesture = React.useMemo(
-    () => Gesture.Simultaneous(pan, longPress),
-    [pan, longPress],
+    () => Gesture.Simultaneous(pan, Gesture.Exclusive(doubleTapNoop, singleTap, longPress)),
+    [pan, doubleTapNoop, singleTap, longPress],
   );
 
   const animStyle = useAnimatedStyle(() => ({ transform: [{ translateY: ty.value }] }));

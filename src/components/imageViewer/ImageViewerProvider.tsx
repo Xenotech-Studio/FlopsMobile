@@ -25,7 +25,11 @@ import {
   View,
 } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
-import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  type SharedValue,
+} from 'react-native-reanimated';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import Orientation from 'react-native-orientation-locker';
@@ -179,6 +183,24 @@ export function ImageViewerProvider({ children }: { children: React.ReactNode })
   );
 }
 
+/**
+ * 「工具条按钮按下 → 抑制这次轻触关闭」的小状态。
+ *
+ * 顶栏关闭/更多、多图左右翻页都是浮在画面之上的 Pressable，与手势层是兄弟节点，
+ * 本来触摸就该被它们吃掉；但那依赖两个平台的命中测试细节。让按钮在 onPressIn
+ * （按下，必定早于单击手势的 onEnd）打一个时间戳，手势侧看到就跳过 —— 便宜且确定。
+ */
+function useTapSuppressor(): {
+  tapSuppressAt: SharedValue<number>;
+  suppressTap: () => void;
+} {
+  const tapSuppressAt = useSharedValue(0);
+  const suppressTap = React.useCallback(() => {
+    tapSuppressAt.value = Date.now();
+  }, [tapSuppressAt]);
+  return { tapSuppressAt, suppressTap };
+}
+
 /** 全屏预览期间允许转屏：iPhone 平时锁竖屏，弹窗存活时解锁、关闭复锁。
  *  iPad（本就全向）/ Android（系统未锁）不动。与 AttachmentPreviewModal 同一套做法。 */
 function useFullscreenOrientation(): void {
@@ -206,6 +228,7 @@ function ViewerBody({
   const [sheetOpen, setSheetOpen] = React.useState(false);
   /** 下滑跟手渐隐；同时也让顶栏淡出，避免"图走了栏还在"的割裂 */
   const backdrop = useSharedValue(1);
+  const { tapSuppressAt, suppressTap } = useTapSuppressor();
 
   useFullscreenOrientation();
 
@@ -248,6 +271,7 @@ function ViewerBody({
         onRequestClose={onClose}
         onLongPress={actions.length > 0 ? () => setSheetOpen(true) : undefined}
         onDismissProgress={onDismissProgress}
+        tapSuppressAt={tapSuppressAt}
         style={styles.image}
       />
 
@@ -256,7 +280,12 @@ function ViewerBody({
         style={[styles.topBar, { paddingTop: Math.max(insets.top, 8) }, chromeStyle]}
         pointerEvents="box-none"
       >
-        <Pressable style={styles.iconBtn} onPress={onClose} accessibilityLabel="关闭">
+        <Pressable
+          style={styles.iconBtn}
+          onPress={onClose}
+          onPressIn={suppressTap}
+          accessibilityLabel="关闭"
+        >
           <Ionicons name="close" size={22} color="#fff" />
         </Pressable>
         {images.length > 1 ? (
@@ -265,7 +294,12 @@ function ViewerBody({
           <View style={styles.counterSpacer} />
         )}
         {canSave ? (
-          <Pressable style={styles.iconBtn} onPress={handleSave} accessibilityLabel="保存图片">
+          <Pressable
+            style={styles.iconBtn}
+            onPress={handleSave}
+            onPressIn={suppressTap}
+            accessibilityLabel="保存图片"
+          >
             <Ionicons name="download-outline" size={20} color="#fff" />
           </Pressable>
         ) : (
@@ -281,6 +315,7 @@ function ViewerBody({
             <Pressable
               style={[styles.navBtn, { left: Math.max(insets.left, 8) }]}
               onPress={() => setIndex((i) => Math.max(0, i - 1))}
+              onPressIn={suppressTap}
               accessibilityLabel="上一张"
             >
               <Ionicons name="chevron-back" size={22} color="#fff" />
@@ -290,6 +325,7 @@ function ViewerBody({
             <Pressable
               style={[styles.navBtn, { right: Math.max(insets.right, 8) }]}
               onPress={() => setIndex((i) => Math.min(images.length - 1, i + 1))}
+              onPressIn={suppressTap}
               accessibilityLabel="下一张"
             >
               <Ionicons name="chevron-forward" size={22} color="#fff" />
@@ -322,6 +358,7 @@ function VisualViewerBody({
   const { session } = useSession();
   const [sheetOpen, setSheetOpen] = React.useState(false);
   const backdrop = useSharedValue(1);
+  const { tapSuppressAt, suppressTap } = useTapSuppressor();
   useFullscreenOrientation();
 
   const title = (visual.title ?? '').trim();
@@ -368,6 +405,7 @@ function VisualViewerBody({
         onRequestClose={onClose}
         onLongPress={() => setSheetOpen(true)}
         onDismissProgress={onDismissProgress}
+        tapSuppressAt={tapSuppressAt}
         style={styles.image}
       />
 
@@ -375,7 +413,12 @@ function VisualViewerBody({
         style={[styles.topBar, { paddingTop: Math.max(insets.top, 8) }, chromeStyle]}
         pointerEvents="box-none"
       >
-        <Pressable style={styles.iconBtn} onPress={onClose} accessibilityLabel="关闭">
+        <Pressable
+          style={styles.iconBtn}
+          onPress={onClose}
+          onPressIn={suppressTap}
+          accessibilityLabel="关闭"
+        >
           <Ionicons name="close" size={22} color="#fff" />
         </Pressable>
         <Text style={styles.counter} numberOfLines={1}>
@@ -384,6 +427,7 @@ function VisualViewerBody({
         <Pressable
           style={styles.iconBtn}
           onPress={() => setSheetOpen(true)}
+          onPressIn={suppressTap}
           accessibilityLabel="更多操作"
         >
           <Ionicons name="ellipsis-horizontal" size={20} color="#fff" />
