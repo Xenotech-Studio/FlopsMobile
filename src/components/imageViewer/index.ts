@@ -10,6 +10,7 @@ export {
   type ViewerImage,
   type ViewerVisual,
 } from './ImageViewerProvider';
+export { useTapSuppressor } from './ImageViewerProvider';
 export { ZoomableImage, type ZoomableImageProps } from './ZoomableImage';
 export { ZoomableVisual, type ZoomableVisualProps } from './ZoomableVisual';
 export { ImageActionSheet, type ImageAction } from './ImageActionSheet';

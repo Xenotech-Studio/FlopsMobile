@@ -33,6 +33,22 @@ export const DISMISS_DISTANCE = 110;
 export const DISMISS_VELOCITY = 900;
 
 /**
+ * 左缘返回手势的起手区宽度（px）。
+ *
+ * ## 为什么要自己做这个
+ * Android 的物理/手势返回已经被 Modal 的 onRequestClose 接住了（RN 的 Android Modal 是
+ * Dialog，返回键由它消费），不需要额外代码。但 iOS **压根没有**可拦截的系统返回：
+ * 全屏 Modal 盖住了导航栈，导航控制器的边缘返回手势根本接不到触摸，而 fullScreen 呈现
+ * 也不会回调 onRequestClose。所以 iOS 这边是**模拟**一个左缘返回：从屏幕左缘往右拖，
+ * 按"返回 = 退出预览这一层"处理。
+ */
+export const EDGE_SWIPE_WIDTH = 40;
+/** 左缘返回的位移阈值（px） */
+export const EDGE_SWIPE_DISTANCE = 80;
+/** 左缘返回的速度阈值（px/s） */
+export const EDGE_SWIPE_VELOCITY = 500;
+
+/**
  * contain 适配：把 natural 尺寸塞进 box，保持比例、不放大也不裁切。
  * 任一边拿不到（0/负/NaN）时返回 box 本身 —— 调用方此时还没量到真实尺寸，
  * 用 box 兜着能让手势逻辑有个合法的边界，不会算出 NaN 传染到 transform。
@@ -130,6 +146,22 @@ export function dismissBackdropOpacity(translationY: number): number {
   if (!(translationY > 0)) return 1;
   const p = translationY / (DISMISS_DISTANCE * 2.5);
   return clamp(1 - p, 0.25, 1);
+}
+
+/**
+ * 这一把拖动算不算"左缘返回"：必须**从左缘起手**，而且往右拖够远或甩够快。
+ *
+ * 起手位置是硬条件 —— 不加这条，画面中间随便往右一划就会关掉预览，
+ * 和"放大后拖动看细节"直接打架。
+ */
+export function shouldDismissByEdgeSwipe(
+  startX: number,
+  translationX: number,
+  velocityX: number,
+): boolean {
+  'worklet';
+  if (!(startX >= 0) || startX > EDGE_SWIPE_WIDTH) return false;
+  return translationX > EDGE_SWIPE_DISTANCE || velocityX > EDGE_SWIPE_VELOCITY;
 }
 
 /** 这次单击是否该被工具条按钮的按下抑制掉（见 TAP_SUPPRESS_MS）。 */

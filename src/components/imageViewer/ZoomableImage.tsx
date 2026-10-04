@@ -33,6 +33,7 @@ import {
   focalTranslation,
   isTapSuppressed,
   shouldDismiss,
+  shouldDismissByEdgeSwipe,
 } from './zoomMath';
 
 export type ZoomableImageProps = {
@@ -65,6 +66,8 @@ export function ZoomableImage({
   const startTy = useSharedValue(0);
   /** 本次单指拖动是否被判成"下滑关闭"（在 onBegin 就定下来，避免中途改语义） */
   const dismissing = useSharedValue(false);
+  /** 本次拖动的起手 x（判"左缘返回"用） */
+  const startEdgeX = useSharedValue(0);
 
   /* 视口与图片自然尺寸：worklet 里要用，所以放 shared value。
      这几个是彼此独立的标量，各自直接写即可（不像 TaskFlowChartView 那个"视口三元组"
@@ -160,11 +163,13 @@ export function ZoomableImage({
   const pan = React.useMemo(
     () =>
       Gesture.Pan()
-        .onBegin(() => {
+        .onBegin((e) => {
           startTx.value = tx.value;
           startTy.value = ty.value;
           // 未放大 → 这一把是"下滑关闭"；放大 → 是"拖动看细节"。开头定死，中途不变。
           dismissing.value = scale.value <= MIN_SCALE + 0.01 && !!onRequestClose;
+          // 起手位置：用来判"左缘返回"（见 shouldDismissByEdgeSwipe）
+          startEdgeX.value = e.x;
         })
         .onUpdate((e) => {
           if (dismissing.value) {
@@ -189,7 +194,12 @@ export function ZoomableImage({
         })
         .onEnd((e) => {
           if (dismissing.value) {
-            if (shouldDismiss(e.translationY, e.velocityY)) {
+            /* 下滑关闭，或从左缘往右拖的"返回"。两者复用同一个 pan：不另起手势就不会和
+               既有的捏合/拖动抢识别权。两者都只在未放大时可能发生（dismissing 已含该条件）。 */
+            if (
+              shouldDismiss(e.translationY, e.velocityY) ||
+              shouldDismissByEdgeSwipe(startEdgeX.value, e.translationX, e.velocityX)
+            ) {
               if (onRequestClose) runOnJS(onRequestClose)();
               return;
             }
@@ -203,7 +213,7 @@ export function ZoomableImage({
           tx.value = withTiming(c.x, { duration: 120 });
           ty.value = withTiming(c.y, { duration: 120 });
         }),
-    [scale, tx, ty, startTx, startTy, dismissing, boxW, boxH, natW, natH, onRequestClose, reportProgress],
+    [scale, tx, ty, startTx, startTy, dismissing, startEdgeX, boxW, boxH, natW, natH, onRequestClose, reportProgress],
   );
 
   const doubleTap = React.useMemo(

@@ -66,6 +66,7 @@ import {
   filenameFromUrl,
   isSaveableUrl,
   useImageViewer,
+  useTapSuppressor,
   type ImageAction,
 } from '../components/imageViewer';
 import { buildVisualSandboxHtml, parseSvgAspect } from '../utils/visualSandbox';
@@ -2209,6 +2210,9 @@ function AttachmentPreviewBody({
           .finally(() => setDownloading(false));
       }
     : undefined;
+  /* 顶栏按钮按下时抑制 ZoomableImage 的"轻触关闭"：否则点「下载」会连带把预览关掉
+     （与全屏查看器那两条链路同一套机制，见 useTapSuppressor）。 */
+  const { tapSuppressAt, suppressTap } = useTapSuppressor();
   /* 图片长按操作面板（与正文点图共用 ImageActionSheet）。
      复用顶栏那个 handleDownload，连带它的 downloading 去重与 spinner，不另起一套。
      不 useMemo：数组只在面板可见时被读一次，identity 无意义。 */
@@ -2230,6 +2234,7 @@ function AttachmentPreviewBody({
         uri={url}
         onRequestClose={onClose}
         onLongPress={handleDownload ? () => setSheetOpen(true) : undefined}
+        tapSuppressAt={tapSuppressAt}
       />
     );
   } else if (kind === 'video') {
@@ -2296,7 +2301,12 @@ function AttachmentPreviewBody({
             },
           ]}
         >
-          <TouchableOpacity style={modalUI.topBtn} onPress={onClose} activeOpacity={0.8}>
+          <TouchableOpacity
+            style={modalUI.topBtn}
+            onPress={onClose}
+            onPressIn={suppressTap}
+            activeOpacity={0.8}
+          >
             {/* X 关闭 */}
             <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={iconColor} strokeWidth={2} strokeLinecap="round">
               <Path d="M18 6L6 18" />
@@ -2316,6 +2326,7 @@ function AttachmentPreviewBody({
           <TouchableOpacity
             style={modalUI.topBtn}
             onPress={handleDownload}
+            onPressIn={suppressTap}
             activeOpacity={0.8}
             disabled={!handleDownload}
           >
@@ -2349,6 +2360,7 @@ function AttachmentPreviewBody({
           <TouchableOpacity
             style={[modalUI.navBtn, { left: insets.left + 10 }]}
             onPress={() => setIndex((i) => Math.max(i - 1, 0))}
+            onPressIn={suppressTap}
             activeOpacity={0.8}
           >
             <Svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke={iconColor} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
@@ -2360,6 +2372,7 @@ function AttachmentPreviewBody({
           <TouchableOpacity
             style={[modalUI.navBtn, { right: insets.right + 10 }]}
             onPress={() => setIndex((i) => Math.min(i + 1, attachments.length - 1))}
+            onPressIn={suppressTap}
             activeOpacity={0.8}
           >
             <Svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke={iconColor} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">

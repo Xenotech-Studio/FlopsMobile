@@ -9,6 +9,9 @@ import {
   DISMISS_DISTANCE,
   DISMISS_VELOCITY,
   DOUBLE_TAP_MAX_DELAY,
+  EDGE_SWIPE_DISTANCE,
+  EDGE_SWIPE_VELOCITY,
+  EDGE_SWIPE_WIDTH,
   MAX_SCALE,
   MIN_SCALE,
   TAP_SUPPRESS_MS,
@@ -23,6 +26,7 @@ import {
   isUnzoomedFromScroll,
   panBound,
   shouldDismiss,
+  shouldDismissByEdgeSwipe,
 } from '../src/components/imageViewer/zoomMath';
 
 describe('fitSize（contain 适配）', () => {
@@ -116,6 +120,34 @@ describe('下滑关闭判定', () => {
     expect(dismissBackdropOpacity(DISMISS_DISTANCE)).toBeLessThan(1);
     // 永不全透明：留一点底色，免得关闭瞬间露出背后内容
     expect(dismissBackdropOpacity(99999)).toBeGreaterThanOrEqual(0.25);
+  });
+});
+
+describe('左缘返回手势（iOS 没有可拦截的系统返回，这里模拟一个）', () => {
+  it('从左缘起手 + 往右拖够远 → 返回', () => {
+    expect(shouldDismissByEdgeSwipe(0, EDGE_SWIPE_DISTANCE + 1, 0)).toBe(true);
+    expect(shouldDismissByEdgeSwipe(EDGE_SWIPE_WIDTH, EDGE_SWIPE_DISTANCE + 1, 0)).toBe(true);
+  });
+
+  it('从左缘起手 + 甩够快 → 返回（不必拖够距离）', () => {
+    expect(shouldDismissByEdgeSwipe(5, 20, EDGE_SWIPE_VELOCITY + 1)).toBe(true);
+  });
+
+  it('**不是从左缘起手一律不返回** —— 否则画面中间随手往右一划就把预览关了', () => {
+    expect(shouldDismissByEdgeSwipe(EDGE_SWIPE_WIDTH + 1, 500, 2000)).toBe(false);
+    expect(shouldDismissByEdgeSwipe(200, 500, 2000)).toBe(false);
+  });
+
+  it('往左拖不返回（方向必须向右）', () => {
+    expect(shouldDismissByEdgeSwipe(5, -500, -2000)).toBe(false);
+  });
+
+  it('拖得不够远也不够快 → 不返回（回弹）', () => {
+    expect(shouldDismissByEdgeSwipe(5, EDGE_SWIPE_DISTANCE - 1, EDGE_SWIPE_VELOCITY - 1)).toBe(false);
+  });
+
+  it('起手 x 为负（异常坐标）不误判', () => {
+    expect(shouldDismissByEdgeSwipe(-10, 500, 2000)).toBe(false);
   });
 });
 

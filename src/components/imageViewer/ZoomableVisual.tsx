@@ -36,6 +36,7 @@ import {
   isTapSuppressed,
   isUnzoomedFromScroll,
   shouldDismiss,
+  shouldDismissByEdgeSwipe,
 } from './zoomMath';
 
 export type ZoomableVisualProps = {
@@ -87,6 +88,8 @@ export function ZoomableVisual({
    *  放大后滚到顶部再下滑，意图是继续平移，不该关。 */
   const canDismiss = useSharedValue(false);
   const dismissing = useSharedValue(false);
+  /** 左缘返回手势的起手 x */
+  const edgeStartX = useSharedValue(0);
 
   /* 事件体只声明我们真正读的字段，且全部按可选处理 —— zoomScale 只有 iOS 给，
      Android 靠 contentSize/layoutMeasurement 的溢出关系反推（见 isUnzoomedFromScroll）。
@@ -147,6 +150,29 @@ export function ZoomableVisual({
     [ty, canDismiss, dismissing, onRequestClose, reportProgress],
   );
 
+  /* 左缘返回：iOS 没有可拦截的系统返回（全屏 Modal 盖住导航栈，边缘返回手势接不到触摸，
+     fullScreen 呈现也不回调 onRequestClose），所以在这里模拟一个。
+     位图那条是搭在既有 pan 的 onEnd 上（那个 pan 任意方向都会激活）；这条不能那么做 ——
+     它的 pan 只认向下（activeOffsetY(24) / failOffsetY(-12)），横向划根本不激活。
+     于是单独起一个只认横向的手势，并且 **cancelsTouchesInView(false)**：
+     放大态下横向拖动要留给 WebView 平移，我们只旁观、不抢触摸。 */
+  const edgeSwipe = React.useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetX(24)
+        .failOffsetY([-24, 24])
+        .cancelsTouchesInView(false)
+        .onBegin((e) => {
+          edgeStartX.value = e.x;
+        })
+        .onEnd((e) => {
+          if (!notZoomed.value) return; // 放大态：这是平移，不是返回
+          if (!shouldDismissByEdgeSwipe(edgeStartX.value, e.translationX, e.velocityX)) return;
+          if (onRequestClose) runOnJS(onRequestClose)();
+        }),
+    [edgeStartX, notZoomed, onRequestClose],
+  );
+
   const longPress = React.useMemo(
     () =>
       Gesture.LongPress()
@@ -194,8 +220,9 @@ export function ZoomableVisual({
      （未缩放时的下滑、按住不动的长按、点击），所以用 Simultaneous 而不是 Race —— 用 Race 会在
      WebView 先认领触摸时永远拿不到。点击类三者之间再用 Exclusive 排序：双击优先于单击。 */
   const gesture = React.useMemo(
-    () => Gesture.Simultaneous(pan, Gesture.Exclusive(doubleTapNoop, singleTap, longPress)),
-    [pan, doubleTapNoop, singleTap, longPress],
+    () =>
+      Gesture.Simultaneous(pan, edgeSwipe, Gesture.Exclusive(doubleTapNoop, singleTap, longPress)),
+    [pan, edgeSwipe, doubleTapNoop, singleTap, longPress],
   );
 
   const animStyle = useAnimatedStyle(() => ({ transform: [{ translateY: ty.value }] }));

@@ -33,6 +33,7 @@ import Animated, {
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import Orientation from 'react-native-orientation-locker';
+import { useAppTheme } from '../../context/ThemeContext';
 import { useSession } from '../../context/SessionContext';
 import { downloadAttachment } from '../../flowdoc-native-input/attachmentDownload';
 import { ImageActionSheet, type ImageAction } from './ImageActionSheet';
@@ -190,7 +191,7 @@ export function ImageViewerProvider({ children }: { children: React.ReactNode })
  * 本来触摸就该被它们吃掉；但那依赖两个平台的命中测试细节。让按钮在 onPressIn
  * （按下，必定早于单击手势的 onEnd）打一个时间戳，手势侧看到就跳过 —— 便宜且确定。
  */
-function useTapSuppressor(): {
+export function useTapSuppressor(): {
   tapSuppressAt: SharedValue<number>;
   suppressTap: () => void;
 } {
@@ -359,7 +360,12 @@ function VisualViewerBody({
   const [sheetOpen, setSheetOpen] = React.useState(false);
   const backdrop = useSharedValue(1);
   const { tapSuppressAt, suppressTap } = useTapSuppressor();
+  const { colors, isDark } = useAppTheme();
   useFullscreenOrientation();
+
+  /* 悬浮控件原本是"白图标 + 半透明白底"，那是为黑底设计的；铺上亮色纸面后必须翻过来，
+     否则白图标压在白底上直接看不见。 */
+  const chromeBg = isDark ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.06)';
 
   const title = (visual.title ?? '').trim();
 
@@ -396,7 +402,13 @@ function VisualViewerBody({
 
   return (
     <View style={styles.root}>
-      <Animated.View style={[styles.blackout, backdropStyle]} />
+      {/* 示意图预览铺的是**主题纸面色**而不是纯黑：示意图在正文里就贴在文档底色上
+          （内嵌时外框透明、由文档供色），作者画它时也是按那个底色配的颜色。亮色主题下
+          套一层黑底，等于把图搬到了另一种底色上看 —— 线条对比、留白观感都变了。
+          位图预览仍保持黑底（照片的惯例，也便于聚焦），所以只改这一条链路。 */}
+      <Animated.View
+        style={[styles.blackout, { backgroundColor: colors.surface }, backdropStyle]}
+      />
 
       <ZoomableVisual
         code={visual.code}
@@ -414,23 +426,23 @@ function VisualViewerBody({
         pointerEvents="box-none"
       >
         <Pressable
-          style={styles.iconBtn}
+          style={[styles.iconBtn, { backgroundColor: chromeBg }]}
           onPress={onClose}
           onPressIn={suppressTap}
           accessibilityLabel="关闭"
         >
-          <Ionicons name="close" size={22} color="#fff" />
+          <Ionicons name="close" size={22} color={colors.textPrimary} />
         </Pressable>
-        <Text style={styles.counter} numberOfLines={1}>
+        <Text style={[styles.counter, { color: colors.textMuted }]} numberOfLines={1}>
           {title}
         </Text>
         <Pressable
-          style={styles.iconBtn}
+          style={[styles.iconBtn, { backgroundColor: chromeBg }]}
           onPress={() => setSheetOpen(true)}
           onPressIn={suppressTap}
           accessibilityLabel="更多操作"
         >
-          <Ionicons name="ellipsis-horizontal" size={20} color="#fff" />
+          <Ionicons name="ellipsis-horizontal" size={20} color={colors.textPrimary} />
         </Pressable>
       </Animated.View>
 
