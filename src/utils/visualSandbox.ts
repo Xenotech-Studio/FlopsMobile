@@ -51,6 +51,24 @@ export type VisualSandboxOptions = {
   theme?: 'light' | 'dark';
   /** 要烘进 `<head>` 的脚本；不传 = 不插 `<script>`，CSP 同步去掉 script-src（零 JS） */
   shim?: string;
+  /**
+   * 全屏预览用：放开页面自身的缩放（viewport 允许 user-scalable + maximum-scale）。
+   *
+   * **这是"放大不糊"的关键**：缩放交给 WebView 的页面缩放，浏览器会按新比例**重新布局、
+   * 重新栅格化**矢量图，边缘始终锐利。如果改成在 RN 侧给容器套 `transform: scale`，
+   * 放大的是已经栅格化好的那一层纹理，等于拉大一张位图——必然模糊。
+   *
+   * 顺带关掉长按呼出的系统 callout 与文字选择：全屏里长按是我们自己的操作面板。
+   */
+  zoomable?: boolean;
+  /**
+   * 'width'（默认）= 只限宽，高度随内容，内嵌在正文里用；
+   * 'screen' = 同时限高并垂直居中，整张图不超过一屏 —— 全屏预览用。
+   *
+   * 'screen' 还有个要紧的副作用：缩放为 1 时内容正好一屏、没有可滚动区域，
+   * 于是向下拖动不会被 WebView 的滚动吃掉，下滑关闭才判得稳。
+   */
+  fit?: 'width' | 'screen';
 };
 
 /**
@@ -58,14 +76,30 @@ export type VisualSandboxOptions = {
  * 传 {mode, code, theme, shim} 时的产物与对话图卡历史实现逐字相同。
  */
 export function buildVisualSandboxHtml(opts: VisualSandboxOptions): string {
-  const { mode, code, theme, shim } = opts;
+  const { mode, code, theme, shim, zoomable, fit } = opts;
   const csp = visualSandboxCsp(!!shim);
   const htmlAttrs = theme ? ` data-theme="${theme}" style="color-scheme:${theme}"` : '';
   const body = mode === 'svg' ? `<div class="flops-vw-svg-wrap">${code || ''}</div>` : code || '';
+  /* 缩放上限与 RN 侧的 MAX_SCALE 同口径；user-scalable=yes 是 iOS WKWebView 放开
+     双指缩放与双击缩放的开关（Android 侧另由 setBuiltInZoomControls 控制，默认已开）。 */
+  const viewport = zoomable
+    ? 'width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=6, user-scalable=yes'
+    : 'width=device-width, initial-scale=1';
+  const extraCss =
+    (zoomable
+      ? // 长按归我们（弹操作面板），别让系统 callout / 选中高亮插进来
+        `html{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;}`
+      : '') +
+    (fit === 'screen'
+      ? // 一屏装下并垂直居中；缩放为 1 时内容不超过视口 ⇒ 没有可滚动区域 ⇒ 下滑关闭判得稳
+        `html,body{height:100%;}` +
+        `.flops-vw-svg-wrap{min-height:100%;align-items:center;}` +
+        `.flops-vw-svg-wrap>svg{max-height:100%;}`
+      : '');
   return (
     `<!doctype html><html${htmlAttrs}><head><meta charset="utf-8">` +
     `<meta http-equiv="Content-Security-Policy" content="${csp}">` +
-    `<meta name="viewport" content="width=device-width, initial-scale=1">` +
+    `<meta name="viewport" content="${viewport}">` +
     `<style>html,body{margin:0;padding:0;background:transparent;` +
     `font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Helvetica Neue',sans-serif;}` +
     // 滚动条轨道无论何时都不显示（同 Web 版；WebView 内是独立文档，宿主样式进不来）
@@ -73,7 +107,9 @@ export function buildVisualSandboxHtml(opts: VisualSandboxOptions): string {
     `html::-webkit-scrollbar,body::-webkit-scrollbar{display:none;width:0;height:0;}` +
     // 只在 svg 模式的包裹层限宽：html 模式作者自管排版
     `.flops-vw-svg-wrap{display:flex;justify-content:center;}` +
-    `.flops-vw-svg-wrap>svg{max-width:100%;height:auto;display:block;}</style>` +
+    `.flops-vw-svg-wrap>svg{max-width:100%;height:auto;display:block;}` +
+    extraCss +
+    `</style>` +
     (shim ? `<script>${shim}</script>` : '') +
     `</head><body>${body}</body></html>`
   );

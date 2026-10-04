@@ -140,4 +140,71 @@ describe('buildVisualSandboxHtml', () => {
     expect(html).not.toContain('flops-vw-svg-wrap">');
     expect(html).toContain('<body><p>hi</p></body>');
   });
+
+  it('内嵌形态不带 zoomable/fit 时产物不变（新增选项不许污染既有两条链路）', () => {
+    const inline = buildVisualSandboxHtml({ mode: 'svg', code: '<svg/>' });
+    expect(inline).toContain('content="width=device-width, initial-scale=1"');
+    expect(inline).not.toContain('user-scalable');
+    expect(inline).not.toContain('-webkit-touch-callout');
+    expect(inline).not.toContain('min-height:100%');
+  });
+});
+
+describe('buildVisualSandboxHtml —— 全屏预览形态（zoomable + fit:screen）', () => {
+  const full = () =>
+    buildVisualSandboxHtml({
+      mode: 'svg',
+      code: '<svg viewBox="0 0 2 1"/>',
+      zoomable: true,
+      fit: 'screen',
+    });
+
+  it('放开页面自身缩放：这是"放大不糊"的来源（浏览器按新比例重绘矢量，而非拉大位图）', () => {
+    const html = full();
+    expect(html).toContain('user-scalable=yes');
+    expect(html).toContain('maximum-scale=6');
+    expect(html).toContain('minimum-scale=1');
+  });
+
+  it('关掉系统长按 callout 与选中 —— 全屏里的长按归我们的操作面板', () => {
+    const html = full();
+    expect(html).toContain('-webkit-touch-callout:none');
+    expect(html).toContain('user-select:none');
+  });
+
+  it('fit:screen 限高并垂直居中（缩放为 1 时不产生可滚动区域，下滑关闭才判得稳）', () => {
+    const html = full();
+    expect(html).toContain('html,body{height:100%;}');
+    expect(html).toContain('min-height:100%');
+    expect(html).toContain('max-height:100%');
+  });
+
+  it('全屏 svg 仍是零 JS（不插 script，CSP 也不含 script-src）', () => {
+    const html = full();
+    expect(html).not.toContain('<script');
+    expect(html).not.toContain('script-src');
+  });
+
+  it('全屏仍然是实时渲染源码 —— 源码原样进 body，没有被换成图片', () => {
+    const html = buildVisualSandboxHtml({
+      mode: 'svg',
+      code: '<svg viewBox="0 0 2 1"><rect id="mark"/></svg>',
+      zoomable: true,
+      fit: 'screen',
+    });
+    expect(html).toContain('<rect id="mark"/>');
+    expect(html).not.toContain('<img');
+  });
+
+  it('html 模式全屏带 shim 时 CSP 相应放开 script-src（与内嵌卡片同口径）', () => {
+    const html = buildVisualSandboxHtml({
+      mode: 'html',
+      code: '<p>x</p>',
+      zoomable: true,
+      fit: 'screen',
+      shim: 'S',
+    });
+    expect(html).toContain("script-src 'unsafe-inline'");
+    expect(html).toContain('<script>S</script>');
+  });
 });

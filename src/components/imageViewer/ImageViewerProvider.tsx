@@ -21,8 +21,10 @@ import {
   Pressable,
   StyleSheet,
   Text,
+  ToastAndroid,
   View,
 } from 'react-native';
+import Clipboard from '@react-native-clipboard/clipboard';
 import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from 'react-native-vector-icons/Ionicons';
@@ -31,9 +33,20 @@ import { useSession } from '../../context/SessionContext';
 import { downloadAttachment } from '../../flowdoc-native-input/attachmentDownload';
 import { ImageActionSheet, type ImageAction } from './ImageActionSheet';
 import { ZoomableImage } from './ZoomableImage';
+import { ZoomableVisual } from './ZoomableVisual';
 import { filenameFromUrl, isSaveableUrl } from './zoomMath';
 
 export type ViewerImage = { url: string; filename?: string };
+
+/** 示意图（visual）全屏预览的入参：带源码，全屏里仍是实时渲染（不走预渲染图）。 */
+export type ViewerVisual = {
+  code: string;
+  /** 'svg' | 'html' */
+  mode: string;
+  title?: string;
+  /** 若节点上恰好有 PNG 镜像，长按面板里多一个"保存图片"；大多数文档没有，详见 openVisual 注释 */
+  png?: string;
+};
 
 export type OpenImageViewerOptions = {
   images: ViewerImage[];
@@ -52,6 +65,15 @@ type ImageViewerApi = {
    * 顺带也让"保存图片"的构造只有一处。
    */
   openActions: (image: ViewerImage) => void;
+  /**
+   * 开示意图全屏预览（对话图卡 / 文档 visual 块共用）。
+   *
+   * 全屏里**继续实时渲染源码**（PNG 路线已被否掉），缩放靠 WebView 的页面缩放保证锐利，
+   * 细节见 ZoomableVisual。长按面板默认只有「复制源码」——真正的"保存图片"需要把矢量
+   * 栅格化成位图，而对话侧的 tool result 里没有任何图片 URL、文档节点上的 png 也大多不存在，
+   * 要做就得引入原生截图模块（见本轮汇报）。传了 png 的话会额外出现「保存图片」。
+   */
+  openVisual: (visual: ViewerVisual) => void;
 };
 
 const ImageViewerContext = React.createContext<ImageViewerApi | null>(null);
@@ -61,7 +83,11 @@ export function useImageViewer(): ImageViewerApi {
   const ctx = React.useContext(ImageViewerContext);
   return ctx ?? NOOP_API;
 }
-const NOOP_API: ImageViewerApi = { open: () => {}, openActions: () => {} };
+const NOOP_API: ImageViewerApi = {
+  open: () => {},
+  openActions: () => {},
+  openVisual: () => {},
+};
 
 /** 「保存图片」动作。非 http(s)（data:/file: 等）不给保存项 —— 下载器只认 http(s)。 */
 export function buildImageSaveActions(
@@ -81,8 +107,13 @@ export function buildImageSaveActions(
   ];
 }
 
+/** 全屏预览的内容：位图 或 示意图。两者共用同一个 Modal 外壳、顶栏与操作面板。 */
+type ViewerTarget =
+  | { kind: 'image'; images: ViewerImage[]; index: number }
+  | { kind: 'visual'; visual: ViewerVisual };
+
 export function ImageViewerProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = React.useState<{ images: ViewerImage[]; index: number } | null>(null);
+  const [state, setState] = React.useState<ViewerTarget | null>(null);
   /** 正文长按（不进全屏）时的操作面板目标 */
   const [actionTarget, setActionTarget] = React.useState<ViewerImage | null>(null);
   const { session } = useSession();
@@ -91,7 +122,7 @@ export function ImageViewerProvider({ children }: { children: React.ReactNode })
     const images = (opts.images ?? []).filter((i) => !!(i?.url ?? '').trim());
     if (images.length === 0) return;
     const index = Math.min(Math.max(opts.index ?? 0, 0), images.length - 1);
-    setState({ images, index });
+    setState({ kind: 'image', images, index });
   }, []);
 
   const openActions = React.useCallback((image: ViewerImage) => {
@@ -99,7 +130,15 @@ export function ImageViewerProvider({ children }: { children: React.ReactNode })
     setActionTarget(image);
   }, []);
 
-  const api = React.useMemo<ImageViewerApi>(() => ({ open, openActions }), [open, openActions]);
+  const openVisual = React.useCallback((visual: ViewerVisual) => {
+    if (!(visual?.code ?? '').trim()) return;
+    setState({ kind: 'visual', visual });
+  }, []);
+
+  const api = React.useMemo<ImageViewerApi>(
+    () => ({ open, openActions, openVisual }),
+    [open, openActions, openVisual],
+  );
   const close = React.useCallback(() => setState(null), []);
 
   const inlineActions = React.useMemo(
@@ -128,12 +167,28 @@ export function ImageViewerProvider({ children }: { children: React.ReactNode })
           {/* 内层 SafeAreaProvider：让安全区随 Modal 自身旋转重新测量（同 AttachmentPreviewModal
               的理由——不放它，横屏时仍会沿用竖屏 inset） */}
           <SafeAreaProvider>
-            <ViewerBody images={state.images} initialIndex={state.index} onClose={close} />
+            {state.kind === 'image' ? (
+              <ViewerBody images={state.images} initialIndex={state.index} onClose={close} />
+            ) : (
+              <VisualViewerBody visual={state.visual} onClose={close} />
+            )}
           </SafeAreaProvider>
         </Modal>
       ) : null}
     </ImageViewerContext.Provider>
   );
+}
+
+/** 全屏预览期间允许转屏：iPhone 平时锁竖屏，弹窗存活时解锁、关闭复锁。
+ *  iPad（本就全向）/ Android（系统未锁）不动。与 AttachmentPreviewModal 同一套做法。 */
+function useFullscreenOrientation(): void {
+  React.useEffect(() => {
+    if (Platform.OS !== 'ios' || Platform.isPad) return;
+    Orientation.unlockAllOrientations();
+    return () => {
+      Orientation.lockToPortrait();
+    };
+  }, []);
 }
 
 function ViewerBody({
@@ -152,15 +207,7 @@ function ViewerBody({
   /** 下滑跟手渐隐；同时也让顶栏淡出，避免"图走了栏还在"的割裂 */
   const backdrop = useSharedValue(1);
 
-  /* 看图期间允许转屏：iPhone 平时锁竖屏，弹窗存活时解锁、关闭复锁。
-     iPad（本就全向）/ Android（系统未锁）不动。与 AttachmentPreviewModal 同一套。 */
-  React.useEffect(() => {
-    if (Platform.OS !== 'ios' || Platform.isPad) return;
-    Orientation.unlockAllOrientations();
-    return () => {
-      Orientation.lockToPortrait();
-    };
-  }, []);
+  useFullscreenOrientation();
 
   const current = images[index];
   const url = (current?.url ?? '').trim();
@@ -250,6 +297,98 @@ function ViewerBody({
           ) : null}
         </Animated.View>
       ) : null}
+
+      <ImageActionSheet
+        visible={sheetOpen}
+        actions={actions}
+        onClose={() => setSheetOpen(false)}
+      />
+    </View>
+  );
+}
+
+/**
+ * 示意图全屏预览。与位图那条共用：Modal 外壳、转屏处理、顶栏样式、ImageActionSheet。
+ * 不共用的是内容组件 —— 缩放语义不同（矢量重绘 vs 位图采样），见 ZoomableVisual 顶部注释。
+ */
+function VisualViewerBody({
+  visual,
+  onClose,
+}: {
+  visual: ViewerVisual;
+  onClose: () => void;
+}) {
+  const insets = useSafeAreaInsets();
+  const { session } = useSession();
+  const [sheetOpen, setSheetOpen] = React.useState(false);
+  const backdrop = useSharedValue(1);
+  useFullscreenOrientation();
+
+  const title = (visual.title ?? '').trim();
+
+  const onDismissProgress = React.useCallback(
+    (v: number) => {
+      backdrop.value = v;
+    },
+    [backdrop],
+  );
+
+  /* 长按面板。「保存图片」只在节点真有 PNG 镜像时出现 —— 把矢量栅格化成位图需要原生截图
+     模块，本轮没引入（代价与选项见汇报）。「复制源码」是零成本且真用得上的那个。 */
+  const actions = React.useMemo<ImageAction[]>(() => {
+    const out: ImageAction[] = [
+      {
+        label: '复制源码',
+        onPress: () => {
+          Clipboard.setString(visual.code ?? '');
+          if (Platform.OS === 'android') ToastAndroid.show('已复制源码', ToastAndroid.SHORT);
+        },
+      },
+    ];
+    out.unshift(
+      ...buildImageSaveActions(
+        visual.png ? { url: visual.png, filename: title || undefined } : null,
+        session?.server_base_url,
+      ),
+    );
+    return out;
+  }, [visual.code, visual.png, title, session?.server_base_url]);
+
+  const backdropStyle = useAnimatedStyle(() => ({ opacity: backdrop.value }));
+  const chromeStyle = useAnimatedStyle(() => ({ opacity: backdrop.value }));
+
+  return (
+    <View style={styles.root}>
+      <Animated.View style={[styles.blackout, backdropStyle]} />
+
+      <ZoomableVisual
+        code={visual.code}
+        mode={visual.mode}
+        title={title}
+        onRequestClose={onClose}
+        onLongPress={() => setSheetOpen(true)}
+        onDismissProgress={onDismissProgress}
+        style={styles.image}
+      />
+
+      <Animated.View
+        style={[styles.topBar, { paddingTop: Math.max(insets.top, 8) }, chromeStyle]}
+        pointerEvents="box-none"
+      >
+        <Pressable style={styles.iconBtn} onPress={onClose} accessibilityLabel="关闭">
+          <Ionicons name="close" size={22} color="#fff" />
+        </Pressable>
+        <Text style={styles.counter} numberOfLines={1}>
+          {title}
+        </Text>
+        <Pressable
+          style={styles.iconBtn}
+          onPress={() => setSheetOpen(true)}
+          accessibilityLabel="更多操作"
+        >
+          <Ionicons name="ellipsis-horizontal" size={20} color="#fff" />
+        </Pressable>
+      </Animated.View>
 
       <ImageActionSheet
         visible={sheetOpen}

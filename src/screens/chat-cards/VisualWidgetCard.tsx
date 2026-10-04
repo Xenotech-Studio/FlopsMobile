@@ -11,9 +11,10 @@
  * 禁外链跳转/自测高那套），别再另起一套。
  */
 import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import type { AppColors } from '../../theme/appColors';
+import { useImageViewer } from '../../components/imageViewer';
 import {
   VISUAL_ECHO_MAX_TEXT,
   VISUAL_MSG_SENTINEL,
@@ -115,6 +116,7 @@ function VisualWidgetCardImpl({
   onEcho,
 }: VisualWidgetCardProps) {
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const viewer = useImageViewer();
   const [height, setHeight] = useState(HEIGHT_DEFAULT);
   const lastSendAtRef = useRef(0);
   const lastNonceRef = useRef('');
@@ -179,8 +181,15 @@ function VisualWidgetCardImpl({
     );
   }
 
-  return (
-    <View style={styles.root}>
+  /* 轻触开全屏 —— **只给 svg 模式**。
+     svg 是静态示意图，卡片里没有可点的东西，整块让给"点开看大图"是纯增益。
+     html 模式的 widget 常常自带可点元素（点了调 sendPrompt 回注到对话），把整块变成
+     "点哪都开全屏"会直接废掉那个交互，所以 html 维持原状：WebView 照旧吃触摸、不加全屏入口。
+     （svg 模式下把 WebView 设成 pointerEvents=none，轻触与滚动的分流交给 RN 响应者系统，
+     不去和 WebView 抢手势；代价是 svg 里若写了 script 做交互会失效 —— 示意图不做交互，
+     真要交互的本来就该用 html 模式。） */
+  const isSvgMode = mode === 'svg';
+  const webView = (
       <WebView
         source={{ html }}
         originWhitelist={['about:*']}
@@ -201,6 +210,22 @@ function VisualWidgetCardImpl({
         style={[styles.web, { height }]}
         accessibilityLabel={title || '可视化'}
       />
+  );
+
+  if (!isSvgMode) {
+    return <View style={styles.root}>{webView}</View>;
+  }
+
+  return (
+    <View style={styles.root}>
+      <Pressable
+        onPress={() => viewer.openVisual({ code, mode: 'svg', title })}
+        accessibilityLabel={title ? `示意图：${title}` : '示意图'}
+      >
+        <View pointerEvents="none" style={{ height }}>
+          {webView}
+        </View>
+      </Pressable>
     </View>
   );
 }

@@ -1207,6 +1207,8 @@ function VisualBlockRenderer({ ctx, block }: { ctx: RendererCtx; block: VisualBl
   const title = (block.title ?? '').trim();
   const caption = (block.caption ?? '').trim();
   const isSvg = mode === 'svg';
+  /** 轻触 → 全屏预览（全屏里仍是实时渲染，见 components/imageViewer/ZoomableVisual） */
+  const viewer = useImageViewer();
 
   const aspect = React.useMemo(
     () => (isSvg && code ? parseSvgAspect(code) : null),
@@ -1268,20 +1270,29 @@ function VisualBlockRenderer({ ctx, block }: { ctx: RendererCtx; block: VisualBl
 
   return (
     <View>
-      {/* 尺寸的唯一来源：源码宽高比 + 容器宽。内部三态切换都改不动它 → 零抖动。 */}
-      <View
+      {/* 尺寸的唯一来源：源码宽高比 + 容器宽。内部三态切换都改不动它 → 零抖动。
+          外面再套一层 Pressable 接「轻触开全屏」：它不参与布局（不改高度、不影响
+          懒挂与等高占位那套约束），而且因为内层 WebView 是 pointerEvents=none，
+          轻触与滚动的分流由 RN 响应者系统负责 —— 拖动时 Pressable 会让位给列表滚动。 */}
+      <Pressable
+        onPress={() =>
+          viewer.openVisual({ code, mode: 'svg', title, png: (block.png ?? '').trim() || undefined })
+        }
         style={[
           ctx.styles.visualBox,
           { aspectRatio: aspect },
           block.width && block.width > 0 ? { maxWidth: block.width } : null,
         ]}
+        accessibilityLabel={title ? `示意图：${title}` : '示意图'}
       >
         {failed ? (
           <View style={ctx.styles.visualFailed}>
             <Text style={ctx.styles.imagePlaceholderText}>（示意图渲染失败）</Text>
           </View>
         ) : mounted ? (
-          /* pointerEvents=none：静态图没有可交互的东西，不让 WebView 吃掉列表的滚动手势 */
+          /* pointerEvents=none：静态图没有可交互的东西，不让 WebView 吃掉列表的滚动手势。
+             轻触开全屏是靠**外层**的 Pressable 接的（见下方），WebView 完全不收触摸 ——
+             于是"轻触 vs 滚动"的判定全部交给 RN 响应者系统，不存在和 WebView 抢手势的问题。 */
           <View style={ctx.styles.visualFill} pointerEvents="none">
             <WebView
               source={{ html }}
@@ -1316,7 +1327,7 @@ function VisualBlockRenderer({ ctx, block }: { ctx: RendererCtx; block: VisualBl
           // 等待进视口：与真图严格等高（高度在外层），只是一块安静的底色
           <View style={ctx.styles.visualFill} />
         )}
-      </View>
+      </Pressable>
       {captionNode}
     </View>
   );
