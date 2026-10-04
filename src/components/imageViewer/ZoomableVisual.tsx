@@ -16,6 +16,10 @@
  *   · 下滑关闭 → RN 侧 Pan，但**只在"未缩放且在顶部"时才允许**（靠 onScroll 的
  *     zoomScale / contentOffset 判定）。放大后下滑属于看图平移，绝不能误关。
  *   · 长按 → RN 侧 LongPress（页面侧已用 CSS 关掉系统 callout 与选中）
+ *   · 未缩放时轻触关闭 → RN 侧 Tap，**立刻识别**，单/双击的区分放在自己的 JS 定时器里。
+ *     不能用 Gesture.Exclusive 等双击判定失败：那会给单击加 250ms 延迟，而这个手势挂在
+ *     WKWebView 之上、与 WebKit 的识别器是"谁先识别谁赢"的关系，延迟的那个必输 ——
+ *     真机上表现就是"点一下没反应"。详见 singleTap 处注释。
  *   · 关闭永远还有顶栏按钮与返回键兜底，不把退出的唯一出路押在手势上。
  */
 import React from 'react';
@@ -84,6 +88,8 @@ export function ZoomableVisual({
   /** 当前是不是未缩放的初始适配状态（判定见 isUnzoomedFromScroll）。
    *  初值 true —— 刚打开必然是未缩放，此时轻触就该能关掉。 */
   const notZoomed = useSharedValue(true);
+  /** 同一个结论的 JS 侧镜像：轻触关闭的判定跑在 JS 定时器里（见 handleTap），读不了 shared value */
+  const notZoomedJs = React.useRef(true);
   /** 能否下滑关闭 = 未缩放 **且** 在顶部。比轻触关闭多一个条件：
    *  放大后滚到顶部再下滑，意图是继续平移，不该关。 */
   const canDismiss = useSharedValue(false);
@@ -114,6 +120,8 @@ export function ZoomableVisual({
       });
       const offsetY = n.contentOffset?.y ?? 0;
       notZoomed.value = unzoomed;
+      // 轻触关闭的判定跑在 JS 定时器里（见 handleTap），所以同一个结论也镜像一份到 ref
+      notZoomedJs.current = unzoomed;
       canDismiss.value = unzoomed && offsetY <= 1;
     },
     [notZoomed, canDismiss],
@@ -184,45 +192,72 @@ export function ZoomableVisual({
     [onLongPress],
   );
 
-  /* 双击在这条链路上是 **WebView 原生**处理的（原生缩放才不糊）。但我们仍要在 RN 侧放一个
-     "什么都不做"的双击手势：它的唯一作用是把双击**吃掉**，好让下面的单击在 Exclusive 里
-     等它判定失败才落地 —— 否则双击放大/缩回时，第一下就会被当成轻触把预览关掉。 */
-  const doubleTapNoop = React.useMemo(
-    () =>
-      Gesture.Tap()
-        .numberOfTaps(2)
-        .maxDelay(DOUBLE_TAP_MAX_DELAY)
-        /* **必须关掉 cancelsTouchesInView**（RNGH 的默认是 YES）：默认值下这个手势一旦识别，
-           iOS 会把触摸从底下的 WKWebView 取消掉，于是原生的双击缩放就没了 —— 正好废掉我们
-           上一轮"缩放不糊"的实现。关掉之后它只是**旁观**双击：在 GH 内部把双击吃掉、
-           让单击不误触发，同时触摸照常送达 WebView 由它完成缩放。 */
-        .cancelsTouchesInView(false)
-        .onEnd(() => {}),
-    [],
-  );
+  /**
+   * 轻触关闭。
+   *
+   * ## 为什么单/双击的区分**不能**交给 Gesture.Exclusive（这正是真机上关不掉的原因）
+   * 本来的写法是 `Exclusive(双击noop, 单击)`，靠 GH 的 requireToFail 让单击等双击判定失败
+   * （约 250ms）才落地。问题是这个手势挂在 **WKWebView 之上**，而 GH 对"外来"手势识别器
+   * （WebKit 自己那套）在 RNGestureHandler.mm 里：
+   *   · shouldRecognizeSimultaneouslyWithGestureRecognizer → 找不到对应 handler，返回 NO
+   *   · shouldRequireFailureOf / shouldBeRequiredToFailBy → handler == nil 也返回 NO
+   * 也就是说两边既不互让、也没有失败依赖，UIKit 只能按"谁先识别谁赢、另一个被取消"处理。
+   * 而 Exclusive 恰好给我们的单击**人为加了 250ms 延迟** —— 一个被延迟的识别器在这场竞争里
+   * 基本必输，于是回调压根不执行，表现就是"未缩放时点一下没反应"。
+   *
+   * 改法：让单击**立刻**识别（不挂任何 requireToFail），把"是不是双击"的判断搬到我们自己的
+   * JS 定时器里 —— 第二下在 250ms 内到达就取消待执行的关闭。WebKit 插不进这个判断，
+   * 也不再有延迟识别的劣势。双击缩放仍由 WebView 原生完成（我们不碰、不抢触摸）。
+   */
+  const pendingCloseRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTapAtRef = React.useRef(0);
 
-  /* 轻触关闭：只在未缩放时生效（与位图查看器同一套规则）。放大态下单击不做事。
-     同样不抢 WebView 的触摸（单击对静态 svg 本来无副作用）。 */
+  const clearPendingClose = React.useCallback(() => {
+    if (pendingCloseRef.current) {
+      clearTimeout(pendingCloseRef.current);
+      pendingCloseRef.current = null;
+    }
+  }, []);
+
+  // 换图/卸载时别留下一个会把新预览关掉的定时器
+  React.useEffect(() => clearPendingClose, [clearPendingClose, html]);
+
+  const handleTap = React.useCallback(() => {
+    const now = Date.now();
+    const prev = lastTapAtRef.current;
+    lastTapAtRef.current = now;
+    clearPendingClose();
+    // 第二下落在双击窗口内 → 这是双击（WebView 正在缩放），不关
+    if (now - prev < DOUBLE_TAP_MAX_DELAY) return;
+    pendingCloseRef.current = setTimeout(() => {
+      pendingCloseRef.current = null;
+      if (!notZoomedJs.current) return; // 放大态：单击不做事，留给拖动看细节
+      if (tapSuppressAt && isTapSuppressed(Date.now(), tapSuppressAt.value)) return;
+      onRequestClose?.();
+    }, DOUBLE_TAP_MAX_DELAY);
+  }, [clearPendingClose, onRequestClose, tapSuppressAt]);
+
   const singleTap = React.useMemo(
     () =>
       Gesture.Tap()
         .numberOfTaps(1)
+        /* 不抢 WebView 的触摸：原生缩放/双击缩放要照常工作（RNGH 默认是 YES，会取消底下
+           WKWebView 的触摸，上一轮已经踩过这个坑）。 */
         .cancelsTouchesInView(false)
-        .onEnd(() => {
-          if (!notZoomed.value) return;
-          if (tapSuppressAt && isTapSuppressed(Date.now(), tapSuppressAt.value)) return;
-          if (onRequestClose) runOnJS(onRequestClose)();
+        /* **必须看 success**：onEnd 在手势失败/被取消时也会回调（签名是 (event, success)）。
+           不判断的话，按住超过 maxDuration(500ms) 再松手这种"失败的点击"也会把预览关掉。 */
+        .onEnd((_e, success) => {
+          if (!success) return;
+          runOnJS(handleTap)();
         }),
-    [notZoomed, onRequestClose, tapSuppressAt],
+    [handleTap],
   );
 
-  /* 与 WebView 原生的缩放/滚动手势**同时**存在：这些只在 WebView 不处理的空档里起作用
-     （未缩放时的下滑、按住不动的长按、点击），所以用 Simultaneous 而不是 Race —— 用 Race 会在
-     WebView 先认领触摸时永远拿不到。点击类三者之间再用 Exclusive 排序：双击优先于单击。 */
+  /* 全部用 Simultaneous：这些手势只在 WebView 不处理的空档里起作用（未缩放时的下滑、
+     按住不动的长按、点击）。**不再用 Exclusive** —— 它带来的延迟识别正是上面说的 bug 根因。 */
   const gesture = React.useMemo(
-    () =>
-      Gesture.Simultaneous(pan, edgeSwipe, Gesture.Exclusive(doubleTapNoop, singleTap, longPress)),
-    [pan, edgeSwipe, doubleTapNoop, singleTap, longPress],
+    () => Gesture.Simultaneous(pan, edgeSwipe, longPress, singleTap),
+    [pan, edgeSwipe, longPress, singleTap],
   );
 
   const animStyle = useAnimatedStyle(() => ({ transform: [{ translateY: ty.value }] }));

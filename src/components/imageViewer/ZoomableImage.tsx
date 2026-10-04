@@ -223,7 +223,9 @@ export function ZoomableImage({
         .maxDuration(260)
         // 双击两下之间的最大间隔；它同时决定了单击关闭的落地延迟（见常量注释）
         .maxDelay(DOUBLE_TAP_MAX_DELAY)
-        .onEnd((e) => {
+        /* 看 success：onEnd 在手势失败/被取消时同样回调（签名 (event, success)） */
+        .onEnd((e, success) => {
+          if (!success) return;
           if (scale.value > MIN_SCALE + 0.01) {
             scale.value = withTiming(MIN_SCALE, { duration: 180 });
             tx.value = withTiming(0, { duration: 180 });
@@ -249,7 +251,10 @@ export function ZoomableImage({
     () =>
       Gesture.Tap()
         .numberOfTaps(1)
-        .onEnd(() => {
+        /* 看 success：不判断的话，按住超过 maxDuration(500ms) 再松手这种"失败的点击"
+           也会把预览关掉 —— 和长按弹面板叠在一起尤其难查。 */
+        .onEnd((_e, success) => {
+          if (!success) return;
           if (scale.value > MIN_SCALE + 0.01) return;
           if (tapSuppressAt && isTapSuppressed(Date.now(), tapSuppressAt.value)) return;
           if (onRequestClose) runOnJS(onRequestClose)();

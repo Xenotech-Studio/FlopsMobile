@@ -197,7 +197,7 @@ describe('轻触关闭的两道闸：工具条抑制 + 未缩放判定', () => {
     expect(isUnzoomedFromScroll({ layoutWidth: 0, layoutHeight: 0 })).toBe(true);
   });
 
-  it('偏保守：任一信号说放大就判放大（宁可关不掉，也不能在看细节时被关掉）', () => {
+  it('权威值说放大就放大（哪怕没检测到溢出）', () => {
     expect(
       isUnzoomedFromScroll({
         zoomScale: 2,
@@ -206,6 +206,44 @@ describe('轻触关闭的两道闸：工具条抑制 + 未缩放判定', () => {
         layoutWidth: 390,
         layoutHeight: 800,
       }),
+    ).toBe(false);
+  });
+
+  /* ── 真机 bug 回归（iPhone：未缩放时轻触关不掉预览）──────────────────────────
+     旧实现把两个启发式叠加："zoomScale 说没放大" 但 "contentSize 溢出视口" 时判成已放大。
+     WebKit 的 contentSize 带舍入、SVG 比例也可能让它多出几像素，于是判定长期返回"已放大"，
+     轻触关闭在真机上永远不触发。现在：拿到 zoomScale 就只信它。 */
+  it('回归：zoomScale 说未缩放时，即便 contentSize 溢出也必须判未缩放', () => {
+    expect(
+      isUnzoomedFromScroll({
+        zoomScale: 1,
+        contentWidth: 1200,
+        contentHeight: 2400,
+        layoutWidth: 390,
+        layoutHeight: 800,
+      }),
+    ).toBe(true);
+  });
+
+  it('回归：contentSize 只多出几像素（舍入）不算放大', () => {
+    expect(
+      isUnzoomedFromScroll({
+        contentWidth: 390.5,
+        contentHeight: 800.4,
+        layoutWidth: 390,
+        layoutHeight: 800,
+      }),
+    ).toBe(true);
+  });
+
+  it('zoomScale 上报成 0 / 负数（量不到）→ 当作没拿到，退回溢出推断', () => {
+    // 没溢出 → 未缩放
+    expect(
+      isUnzoomedFromScroll({ zoomScale: 0, contentWidth: 390, contentHeight: 800, layoutWidth: 390, layoutHeight: 800 }),
+    ).toBe(true);
+    // 溢出 → 放大
+    expect(
+      isUnzoomedFromScroll({ zoomScale: -1, contentWidth: 780, contentHeight: 800, layoutWidth: 390, layoutHeight: 800 }),
     ).toBe(false);
   });
 

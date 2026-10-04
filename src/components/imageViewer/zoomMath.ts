@@ -172,16 +172,24 @@ export function isTapSuppressed(now: number, suppressedAt: number): boolean {
   return dt >= 0 && dt < TAP_SUPPRESS_MS;
 }
 
+/** 溢出判定的容差（px）。WebKit 的 contentSize 常带零点几像素的舍入，
+ *  1px 容差会把"其实没放大"判成放大。 */
+const OVERFLOW_TOLERANCE = 4;
+
 /**
  * 从 WebView 的滚动事件判断"当前是不是未缩放的初始适配状态"。
  *
- * 示意图的缩放发生在 WebView 内部，RN 侧看不到 scale，只能从滚动事件反推：
- *   · `zoomScale` —— iOS 的 WKWebView scrollView 会给；**Android 的事件体里没有**，读不到当 1
- *   · 内容是否溢出视口 —— 这是 Android 的替代信号。全屏 HTML 用的是 fit:'screen'
- *     （html/body 高 100%、svg 限宽限高），所以缩放为 1 时内容正好一屏、不溢出；
- *     一旦放大，滚动范围就超过视口。两个平台的 contentSize 都随缩放变大。
- * 任一信号说"放大了"就判放大 —— 偏保守：误判成放大只是单击不关闭（再点一次或按 X 即可），
- * 误判成未放大却是在看细节，一下就把人家的图关了。
+ * 示意图的缩放发生在 WebView 内部，RN 侧看不到 scale，只能从滚动事件反推。两个信号：
+ *   · `zoomScale` —— iOS 的 WKWebView scrollView 会给，**它是权威值**
+ *   · 内容是否溢出视口 —— 只给**拿不到 zoomScale 的平台**（Android）当替代信号
+ *
+ * ## 为什么不再"两个信号都查、任一说放大就判放大"
+ * 那是本函数的第一版写法，结果把整条轻触关闭给关死了：两个启发式叠加，任何一个误报
+ * （WebKit 的 contentSize 舍入、SVG 比例导致的零点几像素溢出……）都会让判定永久返回
+ * "已放大"，于是"未缩放时轻触关闭"在真机上永远不触发。
+ *
+ * 现在的规则是**有权威值就只信权威值**：iOS 给了 zoomScale 就只看它，不再叠加溢出推断；
+ * 只有在压根拿不到 zoomScale 时才退到溢出推断，并且带 4px 容差。
  */
 export function isUnzoomedFromScroll(e: {
   zoomScale?: number;
@@ -191,15 +199,17 @@ export function isUnzoomedFromScroll(e: {
   layoutHeight?: number;
 }): boolean {
   'worklet';
-  const zoom = typeof e.zoomScale === 'number' ? e.zoomScale : 1;
-  if (zoom > 1.01) return false;
+  // 权威信号：拿到了就只看它（0 或负数视为没拿到）
+  if (typeof e.zoomScale === 'number' && e.zoomScale > 0) {
+    return e.zoomScale <= 1.01;
+  }
   const cw = e.contentWidth ?? 0;
   const ch = e.contentHeight ?? 0;
   const lw = e.layoutWidth ?? 0;
   const lh = e.layoutHeight ?? 0;
   // 尺寸还没量到（0）时不当作溢出，否则刚打开就判成"放大"、单击关不掉
-  if (lw > 0 && cw > lw + 1) return false;
-  if (lh > 0 && ch > lh + 1) return false;
+  if (lw > 0 && cw > lw + OVERFLOW_TOLERANCE) return false;
+  if (lh > 0 && ch > lh + OVERFLOW_TOLERANCE) return false;
   return true;
 }
 
