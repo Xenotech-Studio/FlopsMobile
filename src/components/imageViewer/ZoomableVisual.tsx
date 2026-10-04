@@ -23,7 +23,7 @@
  *   · 关闭永远还有顶栏按钮与返回键兜底，不把退出的唯一出路押在手势上。
  */
 import React from 'react';
-import { StyleSheet, View, type ViewStyle } from 'react-native';
+import { StyleSheet, Text, View, type ViewStyle } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   runOnJS,
@@ -42,6 +42,23 @@ import {
   shouldDismiss,
   shouldDismissByEdgeSwipe,
 } from './zoomMath';
+
+/* ╔═══════════════════════════════════════════════════════════════════════════╗
+   ║ 临时诊断块：定位"示意图全屏未缩放时轻触关不掉"。定性之后**整块删掉**。      ║
+   ║                                                                           ║
+   ║ 用法：打开一张示意图全屏 → 点一下画面中间 → 读左上角那行字。                ║
+   ║   TAPDIAG-1 b:1 e:1/0 f:1/0 nz:1 s:3 zs:1.00                             ║
+   ║   ├ 这行字能看见        = 跑的是新代码（排除"测到旧 bundle"这个混淆项）     ║
+   ║   ├ b   onBegin 次数    = 0 则 Tap 识别器压根没收到按下                    ║
+   ║   ├ e   onEnd 成功/失败 = 0/1 则 Tap 在抬手那一刻被判失败（被取消）         ║
+   ║   ├ f   onFinalize 同上 = 用来和 e 交叉验证                                ║
+   ║   ├ nz  未缩放门禁      = 0 则是门禁挡的，不是手势没触发                   ║
+   ║   ├ s   onScroll 次数   = 0 则门禁一直是初值 true（iOS 可能压根不报 scroll）║
+   ║   └ zs  最后一次 zoomScale = 看 iOS 实际报什么（验证"静止时是 1.0"的假设）  ║
+   ╚═══════════════════════════════════════════════════════════════════════════╝ */
+const TAP_DIAG = true;
+const TAP_DIAG_TAG = 'TAPDIAG-1';
+type TapDiagKey = 'b' | 'eOk' | 'eFail' | 'fOk' | 'fFail';
 
 export type ZoomableVisualProps = {
   code: string;
@@ -97,6 +114,16 @@ export function ZoomableVisual({
   /** 左缘返回手势的起手 x */
   const edgeStartX = useSharedValue(0);
 
+  /* ── 诊断（定性后删）────────────────────────────────────────────────── */
+  const diagRef = React.useRef({ b: 0, eOk: 0, eFail: 0, fOk: 0, fFail: 0, s: 0, zs: '-' });
+  const [, setDiagTick] = React.useState(0);
+  const diagBump = React.useCallback((k: TapDiagKey) => {
+    if (!TAP_DIAG) return;
+    diagRef.current[k] += 1;
+    setDiagTick((t) => t + 1);
+  }, []);
+  /* ── 诊断结束 ────────────────────────────────────────────────────────── */
+
   /* 事件体只声明我们真正读的字段，且全部按可选处理 —— zoomScale 只有 iOS 给，
      Android 靠 contentSize/layoutMeasurement 的溢出关系反推（见 isUnzoomedFromScroll）。
      （不用 RN 的 NativeScrollEvent：那份声明把 zoomScale 标成必填，和实际事件体不符。） */
@@ -123,6 +150,13 @@ export function ZoomableVisual({
       // 轻触关闭的判定跑在 JS 定时器里（见 handleTap），所以同一个结论也镜像一份到 ref
       notZoomedJs.current = unzoomed;
       canDismiss.value = unzoomed && offsetY <= 1;
+      /* 诊断（定性后删）：记下 scroll 次数与 iOS 实际上报的 zoomScale */
+      if (TAP_DIAG) {
+        diagRef.current.s += 1;
+        diagRef.current.zs =
+          typeof n.zoomScale === 'number' ? n.zoomScale.toFixed(2) : 'none';
+        setDiagTick((t) => t + 1);
+      }
     },
     [notZoomed, canDismiss],
   );
@@ -244,13 +278,21 @@ export function ZoomableVisual({
         /* 不抢 WebView 的触摸：原生缩放/双击缩放要照常工作（RNGH 默认是 YES，会取消底下
            WKWebView 的触摸，上一轮已经踩过这个坑）。 */
         .cancelsTouchesInView(false)
+        /* 诊断（定性后删）：onBegin 记"按下有没有到"，onFinalize 和 onEnd 交叉验证成败 */
+        .onBegin(() => {
+          if (TAP_DIAG) runOnJS(diagBump)('b');
+        })
         /* **必须看 success**：onEnd 在手势失败/被取消时也会回调（签名是 (event, success)）。
            不判断的话，按住超过 maxDuration(500ms) 再松手这种"失败的点击"也会把预览关掉。 */
         .onEnd((_e, success) => {
+          if (TAP_DIAG) runOnJS(diagBump)(success ? 'eOk' : 'eFail');
           if (!success) return;
           runOnJS(handleTap)();
+        })
+        .onFinalize((_e, success) => {
+          if (TAP_DIAG) runOnJS(diagBump)(success ? 'fOk' : 'fFail');
         }),
-    [handleTap],
+    [handleTap, diagBump],
   );
 
   /* 全部用 Simultaneous：这些手势只在 WebView 不处理的空档里起作用（未缩放时的下滑、
@@ -294,6 +336,16 @@ export function ZoomableVisual({
             accessibilityLabel={title || '示意图'}
           />
         </Animated.View>
+        {/* 诊断条（定性后删）：pointerEvents=none，不参与任何手势 */}
+        {TAP_DIAG ? (
+          <View style={styles.diag} pointerEvents="none">
+            <Text style={styles.diagText}>
+              {`${TAP_DIAG_TAG} b:${diagRef.current.b} e:${diagRef.current.eOk}/${diagRef.current.eFail}` +
+                ` f:${diagRef.current.fOk}/${diagRef.current.fFail}` +
+                ` nz:${notZoomedJs.current ? 1 : 0} s:${diagRef.current.s} zs:${diagRef.current.zs}`}
+            </Text>
+          </View>
+        ) : null}
       </View>
     </GestureDetector>
   );
@@ -306,6 +358,17 @@ const HTML_MODE_STUB = `(function(){
 })();`;
 
 const styles = StyleSheet.create({
+  /* 诊断条（定性后删） */
+  diag: {
+    position: 'absolute',
+    top: 54,
+    left: 8,
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+    borderRadius: 4,
+    backgroundColor: 'rgba(255,0,0,0.78)',
+  },
+  diagText: { color: '#fff', fontSize: 11, fontWeight: '600' },
   root: { flex: 1 },
   fill: { flex: 1 },
   web: { flex: 1, backgroundColor: 'transparent' },
