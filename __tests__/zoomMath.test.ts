@@ -1,0 +1,155 @@
+/**
+ * 全屏看图的几何。
+ *
+ * 这些函数跑在 UI 线程 worklet 里，真机上出错的表现是"图被拖出屏幕拉不回来"、"双指缩放时图
+ * 从手指底下滑走"、"松手后图歪着不回正" —— 都属于肉眼难复现、但数学上好锁的那类。
+ * 所以手势接线不写测试，几何必须写。
+ */
+import {
+  DISMISS_DISTANCE,
+  DISMISS_VELOCITY,
+  MAX_SCALE,
+  MIN_SCALE,
+  clamp,
+  clampTranslation,
+  dismissBackdropOpacity,
+  filenameFromUrl,
+  fitSize,
+  focalTranslation,
+  isSaveableUrl,
+  panBound,
+  shouldDismiss,
+} from '../src/components/imageViewer/zoomMath';
+
+describe('fitSize（contain 适配）', () => {
+  it('宽图按宽度贴合，高度等比缩小', () => {
+    expect(fitSize(2000, 1000, 400, 800)).toEqual({ w: 400, h: 200 });
+  });
+
+  it('高图按高度贴合', () => {
+    expect(fitSize(1000, 2000, 400, 800)).toEqual({ w: 400, h: 800 });
+  });
+
+  it('小图不放大（contain 的 min 取到 1 以下才缩，这里只验证比例正确）', () => {
+    const r = fitSize(100, 50, 400, 800);
+    expect(r.w / r.h).toBeCloseTo(2, 10);
+  });
+
+  it('尺寸缺失时退化成视口，不产出 NaN（NaN 会污染 transform 让整张图消失）', () => {
+    expect(fitSize(0, 0, 400, 800)).toEqual({ w: 400, h: 800 });
+    expect(fitSize(NaN, 10, 400, 800)).toEqual({ w: 400, h: 800 });
+    expect(Number.isNaN(fitSize(0, 0, 0, 0).w)).toBe(false);
+  });
+});
+
+describe('panBound / clampTranslation（拖不出屏幕）', () => {
+  it('内容比视口小 → 不允许平移（松手必须回正中）', () => {
+    expect(panBound(200, 400, 1)).toBe(0);
+    expect(clampTranslation(999, -999, 200, 100, 400, 800, 1)).toEqual({ x: 0, y: 0 });
+  });
+
+  it('内容比视口大 → 允许拖到刚好贴边', () => {
+    // 400 宽内容放大 2 倍 = 800，视口 400 → 每侧可拖 200
+    expect(panBound(400, 400, 2)).toBe(200);
+    expect(clampTranslation(500, 0, 400, 400, 400, 400, 2).x).toBe(200);
+    expect(clampTranslation(-500, 0, 400, 400, 400, 400, 2).x).toBe(-200);
+  });
+
+  it('范围内的平移原样保留', () => {
+    expect(clampTranslation(50, -30, 400, 400, 400, 400, 2)).toEqual({ x: 50, y: -30 });
+  });
+
+  it('两个轴各自独立钳位（宽超高不超时只钳 y）', () => {
+    // 内容 400x100，视口 400x400，scale 2 → 宽 800>400 可拖；高 200<400 不可拖
+    const r = clampTranslation(300, 300, 400, 100, 400, 400, 2);
+    expect(r.x).toBe(200);
+    expect(r.y).toBe(0);
+  });
+});
+
+describe('focalTranslation（手指底下的像素原地不动）', () => {
+  it('从 1 倍放大时，焦点处的内容保持在焦点处', () => {
+    // 焦点在中心右侧 100px，放大到 2 倍
+    const t = focalTranslation(100, 0, 0, 0, 1, 2);
+    // 推导：t1 = f - (f - t0) * s1/s0 = 100 - 100*2 = -100
+    expect(t.x).toBe(-100);
+    expect(t.y).toBe(0);
+  });
+
+  it('缩回原倍数时平移回到原点（可逆）', () => {
+    const up = focalTranslation(100, 60, 0, 0, 1, 3);
+    const back = focalTranslation(100, 60, up.x, up.y, 3, 1);
+    expect(back.x).toBeCloseTo(0, 10);
+    expect(back.y).toBeCloseTo(0, 10);
+  });
+
+  it('焦点就是中心时等价于绕中心缩放（平移不变）', () => {
+    expect(focalTranslation(0, 0, 0, 0, 1, 2)).toEqual({ x: 0, y: 0 });
+  });
+
+  it('startScale 非法时原样返回，不产出 NaN', () => {
+    expect(focalTranslation(10, 10, 5, 6, 0, 2)).toEqual({ x: 5, y: 6 });
+  });
+});
+
+describe('下滑关闭判定', () => {
+  it('拖够距离就关', () => {
+    expect(shouldDismiss(DISMISS_DISTANCE + 1, 0)).toBe(true);
+    expect(shouldDismiss(DISMISS_DISTANCE - 1, 0)).toBe(false);
+  });
+
+  it('甩得够快也关（不必拖够距离）', () => {
+    expect(shouldDismiss(20, DISMISS_VELOCITY + 1)).toBe(true);
+  });
+
+  it('往上拖不关', () => {
+    expect(shouldDismiss(-300, -2000)).toBe(false);
+  });
+
+  it('背景跟手渐隐，但上拖时保持全黑', () => {
+    expect(dismissBackdropOpacity(0)).toBe(1);
+    expect(dismissBackdropOpacity(-50)).toBe(1);
+    expect(dismissBackdropOpacity(DISMISS_DISTANCE)).toBeLessThan(1);
+    // 永不全透明：留一点底色，免得关闭瞬间露出背后内容
+    expect(dismissBackdropOpacity(99999)).toBeGreaterThanOrEqual(0.25);
+  });
+});
+
+describe('clamp / 缩放区间', () => {
+  it('clamp 基本行为与非法区间兜底', () => {
+    expect(clamp(5, 0, 10)).toBe(5);
+    expect(clamp(-1, 0, 10)).toBe(0);
+    expect(clamp(11, 0, 10)).toBe(10);
+    expect(clamp(5, 10, 0)).toBe(10); // hi<lo → 取 lo，不返回 NaN
+  });
+
+  it('缩放下限是 1（= contain 尺寸），上限留足放大空间', () => {
+    expect(MIN_SCALE).toBe(1);
+    expect(MAX_SCALE).toBeGreaterThanOrEqual(4);
+  });
+});
+
+describe('filenameFromUrl / isSaveableUrl', () => {
+  it('从 url 取带扩展名的文件名', () => {
+    expect(filenameFromUrl('https://x.com/a/b/pic.png')).toBe('pic.png');
+    expect(filenameFromUrl('https://x.com/a/b/pic.jpeg?v=2#frag')).toBe('pic.jpeg');
+  });
+
+  it('中文/转义文件名能解回来', () => {
+    expect(filenameFromUrl('https://x.com/%E5%9B%BE%E7%89%87.png')).toBe('图片.png');
+  });
+
+  it('没有扩展名时给带时间戳的保底名（不返回空串）', () => {
+    const n = filenameFromUrl('https://x.com/a/b/');
+    expect(n).toMatch(/^image-\d+\.jpg$/);
+    expect(filenameFromUrl('')).toMatch(/^image-\d+\.jpg$/);
+  });
+
+  it('只有 http(s) 可保存 —— data:/file: 不交给下载器（与 attachmentDownload 同口径）', () => {
+    expect(isSaveableUrl('https://x.com/a.png')).toBe(true);
+    expect(isSaveableUrl('http://x.com/a.png')).toBe(true);
+    expect(isSaveableUrl('data:image/png;base64,AAAA')).toBe(false);
+    expect(isSaveableUrl('file:///tmp/a.png')).toBe(false);
+    expect(isSaveableUrl('')).toBe(false);
+  });
+});

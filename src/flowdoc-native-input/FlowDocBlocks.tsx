@@ -29,6 +29,7 @@ import {
   Linking,
   Modal,
   Platform,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -59,6 +60,14 @@ import {
   type VideoPreview,
 } from './previewApi';
 import { Element as SlateElement, type Descendant } from 'slate';
+import {
+  ImageActionSheet,
+  ZoomableImage,
+  filenameFromUrl,
+  isSaveableUrl,
+  useImageViewer,
+  type ImageAction,
+} from '../components/imageViewer';
 import { buildVisualSandboxHtml, parseSvgAspect } from '../utils/visualSandbox';
 import {
   computeVisualMountSet,
@@ -1031,6 +1040,15 @@ function BlockRenderer(ctx: RendererCtx) {
  *  高度按图片宽高比；支持非破坏裁剪 crop；点击在外部浏览器打开原图。 */
 function ImageBlockRenderer({ ctx, block }: { ctx: RendererCtx; block: ImageBlock }) {
   const url = (block.url ?? '').trim();
+
+  /* 全屏看图 + 长按保存（统一入口，见 components/imageViewer）。
+     操作面板由 Provider 在应用层渲染，这里不摆 Modal。 */
+  const viewer = useImageViewer();
+  const viewerImage = React.useMemo(
+    () => ({ url, filename: (block.alt ?? '').trim() || filenameFromUrl(url) }),
+    [url, block.alt],
+  );
+
   // 实测父容器可用宽度——缩进 / 表格单元格 / iPad 分栏各不相同，绝不能用屏宽猜
   const [availW, setAvailW] = React.useState(0);
   const onLayout = React.useCallback((e: LayoutChangeEvent) => {
@@ -1139,12 +1157,18 @@ function ImageBlockRenderer({ ctx, block }: { ctx: RendererCtx; block: ImageBloc
 
   return (
     <View onLayout={onLayout}>
-      <TouchableOpacity
-        activeOpacity={0.85}
-        onPress={() => Linking.openURL(url).catch(() => {})}
+      {/* 点开全屏看图（可双指缩放）、长按出保存面板。
+          改掉原来的 Linking.openURL —— 跳浏览器既离开 App 又没有缩放，是这次要解决的痛点本身。
+          用 Pressable 而非 gesture-handler：文档正文的文字选择由 FlowDocInput 原生承担，
+          图片不在那些 TextInput 里，所以这里加长按不会抢到选词；而 RN 响应者系统"最深优先"
+          也保证了未来若有外层 Pressable 也不会双触发。 */}
+      <Pressable
+        onPress={() => viewer.open({ images: [viewerImage] })}
+        onLongPress={isSaveableUrl(url) ? () => viewer.openActions(viewerImage) : undefined}
+        delayLongPress={380}
       >
         {imageNode}
-      </TouchableOpacity>
+      </Pressable>
       {captionNode}
     </View>
   );
@@ -2174,17 +2198,27 @@ function AttachmentPreviewBody({
           .finally(() => setDownloading(false));
       }
     : undefined;
+  /* 图片长按操作面板（与正文点图共用 ImageActionSheet）。
+     复用顶栏那个 handleDownload，连带它的 downloading 去重与 spinner，不另起一套。
+     不 useMemo：数组只在面板可见时被读一次，identity 无意义。 */
+  const [sheetOpen, setSheetOpen] = React.useState(false);
+  const sheetActions: ImageAction[] = handleDownload
+    ? [{ label: '保存图片', onPress: handleDownload }]
+    : [];
   const iconColor = '#fff';
 
   let body: React.ReactNode = null;
   if (kind === 'image') {
+    /* 与「正文点图」共用同一套缩放手势（ZoomableImage）与操作面板：
+       双指缩放 / 双击 / 下滑关闭 / 长按保存，不再是一张死图。
+       这里不传 onDismissProgress —— 本弹窗背景是不透明全屏（转屏不露底的要求），
+       跟手渐隐会露出背后的文档页，所以只保留下滑关闭的动作本身。 */
     body = (
-      <Image
-        source={{ uri: url }}
-        style={modalUI.contentImage}
-        resizeMode="contain"
-        accessible
-        accessibilityLabel={name}
+      <ZoomableImage
+        key={url}
+        uri={url}
+        onRequestClose={onClose}
+        onLongPress={handleDownload ? () => setSheetOpen(true) : undefined}
       />
     );
   } else if (kind === 'video') {
@@ -2322,6 +2356,11 @@ function AttachmentPreviewBody({
             </Svg>
           </TouchableOpacity>
         ) : null}
+        <ImageActionSheet
+          visible={sheetOpen}
+          actions={sheetActions}
+          onClose={() => setSheetOpen(false)}
+        />
       </View>
   );
 }

@@ -1,0 +1,287 @@
+/**
+ * 可缩放/拖动的图片面板（微信看图那套手势）。**只负责内容，不含 Modal 外壳**——
+ * 这样全屏查看器和既有的附件预览弹窗能共用同一套手势，不会出现两份缩放实现。
+ *
+ * 手势：
+ *   · 双指捏合缩放，以手指焦点为锚（focalTranslation），手指底下的像素原地不动
+ *   · 放大后单指拖动，边界钳在 panBound 内（拖不出屏幕）
+ *   · 双击在 1 ↔ 2.5 倍之间切换，以双击点为锚
+ *   · 未放大时单指下滑 = 关闭（跟手渐隐，松手按距离/速度判定）
+ *   · 单击关闭（仅未放大时；放大态的单击留给看细节，不误关）
+ *   · 长按 → onLongPress（宿主弹 bottom sheet）
+ *
+ * 几何全部在 zoomMath.ts，带 'worklet' 指令、有单测。这里只做手势接线与动画。
+ */
+import React from 'react';
+import { Image, StyleSheet, View, type LayoutChangeEvent, type ViewStyle } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
+import {
+  DOUBLE_TAP_SCALE,
+  MAX_SCALE,
+  MIN_SCALE,
+  clampTranslation,
+  dismissBackdropOpacity,
+  fitSize,
+  focalTranslation,
+  shouldDismiss,
+} from './zoomMath';
+
+export type ZoomableImageProps = {
+  uri: string;
+  /** 未放大时下滑/单击触发；不传则这两个手势不生效（嵌在非全屏容器里时可以不传） */
+  onRequestClose?: () => void;
+  /** 长按触发（宿主据此弹操作面板） */
+  onLongPress?: () => void;
+  /** 跟手渐隐的回调：把 0–1 的不透明度交给宿主去染背景 */
+  onDismissProgress?: (opacity: number) => void;
+  style?: ViewStyle;
+};
+
+export function ZoomableImage({
+  uri,
+  onRequestClose,
+  onLongPress,
+  onDismissProgress,
+  style,
+}: ZoomableImageProps) {
+  const scale = useSharedValue(1);
+  const tx = useSharedValue(0);
+  const ty = useSharedValue(0);
+  // 手势开始时的快照（pinch/pan 都要以它为基准，不能边算边读当前值）
+  const startScale = useSharedValue(1);
+  const startTx = useSharedValue(0);
+  const startTy = useSharedValue(0);
+  /** 本次单指拖动是否被判成"下滑关闭"（在 onBegin 就定下来，避免中途改语义） */
+  const dismissing = useSharedValue(false);
+
+  /* 视口与图片自然尺寸：worklet 里要用，所以放 shared value。
+     这几个是彼此独立的标量，各自直接写即可（不像 TaskFlowChartView 那个"视口三元组"
+     必须原子落地——那边三个值互相约束，这里不会出现半套状态导致的错误几何）。 */
+  const boxW = useSharedValue(0);
+  const boxH = useSharedValue(0);
+  const natW = useSharedValue(0);
+  const natH = useSharedValue(0);
+
+  const [ready, setReady] = React.useState(false);
+
+  const onLayout = React.useCallback(
+    (e: LayoutChangeEvent) => {
+      const { width, height } = e.nativeEvent.layout;
+      if (width > 0) boxW.value = width;
+      if (height > 0) boxH.value = height;
+    },
+    [boxW, boxH],
+  );
+
+  React.useEffect(() => {
+    // 换图：复位缩放/位移，否则上一张的放大状态会套到新图上
+    scale.value = 1;
+    tx.value = 0;
+    ty.value = 0;
+    setReady(false);
+    natW.value = 0;
+    natH.value = 0;
+    if (!uri) return;
+    let cancelled = false;
+    Image.getSize(
+      uri,
+      (w, h) => {
+        if (cancelled || !(w > 0) || !(h > 0)) return;
+        natW.value = w;
+        natH.value = h;
+        setReady(true);
+      },
+      () => {
+        // 拿不到自然尺寸（部分 data: / 异常图）：仍然显示，contain 由 RN 自己做，
+        // 几何退化成"内容=视口"，缩放仍可用，只是边界按视口算。
+        if (!cancelled) setReady(true);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [uri, scale, tx, ty, natW, natH]);
+
+  const reportProgress = React.useCallback(
+    (v: number) => {
+      onDismissProgress?.(v);
+    },
+    [onDismissProgress],
+  );
+
+  const pinch = React.useMemo(
+    () =>
+      Gesture.Pinch()
+        .onStart(() => {
+          startScale.value = scale.value;
+          startTx.value = tx.value;
+          startTy.value = ty.value;
+        })
+        .onUpdate((e) => {
+          const next = Math.min(MAX_SCALE, Math.max(MIN_SCALE, startScale.value * e.scale));
+          // 焦点换算到"相对视口中心"的坐标系，与 focalTranslation 的推导一致
+          const fx = e.focalX - boxW.value / 2;
+          const fy = e.focalY - boxH.value / 2;
+          const t = focalTranslation(fx, fy, startTx.value, startTy.value, startScale.value, next);
+          scale.value = next;
+          const fit = fitSize(natW.value, natH.value, boxW.value, boxH.value);
+          const c = clampTranslation(t.x, t.y, fit.w, fit.h, boxW.value, boxH.value, next);
+          tx.value = c.x;
+          ty.value = c.y;
+        })
+        .onEnd(() => {
+          // 回弹到合法范围（捏到小于 1 时弹回 1 并居中）
+          if (scale.value <= MIN_SCALE) {
+            scale.value = withTiming(MIN_SCALE, { duration: 160 });
+            tx.value = withTiming(0, { duration: 160 });
+            ty.value = withTiming(0, { duration: 160 });
+            return;
+          }
+          const fit = fitSize(natW.value, natH.value, boxW.value, boxH.value);
+          const c = clampTranslation(tx.value, ty.value, fit.w, fit.h, boxW.value, boxH.value, scale.value);
+          tx.value = withTiming(c.x, { duration: 120 });
+          ty.value = withTiming(c.y, { duration: 120 });
+        }),
+    [scale, tx, ty, startScale, startTx, startTy, boxW, boxH, natW, natH],
+  );
+
+  const pan = React.useMemo(
+    () =>
+      Gesture.Pan()
+        .onBegin(() => {
+          startTx.value = tx.value;
+          startTy.value = ty.value;
+          // 未放大 → 这一把是"下滑关闭"；放大 → 是"拖动看细节"。开头定死，中途不变。
+          dismissing.value = scale.value <= MIN_SCALE + 0.01 && !!onRequestClose;
+        })
+        .onUpdate((e) => {
+          if (dismissing.value) {
+            ty.value = startTy.value + e.translationY;
+            // 横向给一点跟手，但不要让图飞出去
+            tx.value = startTx.value + e.translationX * 0.4;
+            runOnJS(reportProgress)(dismissBackdropOpacity(ty.value));
+            return;
+          }
+          const fit = fitSize(natW.value, natH.value, boxW.value, boxH.value);
+          const c = clampTranslation(
+            startTx.value + e.translationX,
+            startTy.value + e.translationY,
+            fit.w,
+            fit.h,
+            boxW.value,
+            boxH.value,
+            scale.value,
+          );
+          tx.value = c.x;
+          ty.value = c.y;
+        })
+        .onEnd((e) => {
+          if (dismissing.value) {
+            if (shouldDismiss(e.translationY, e.velocityY)) {
+              if (onRequestClose) runOnJS(onRequestClose)();
+              return;
+            }
+            tx.value = withTiming(0, { duration: 180 });
+            ty.value = withTiming(0, { duration: 180 });
+            runOnJS(reportProgress)(1);
+            return;
+          }
+          const fit = fitSize(natW.value, natH.value, boxW.value, boxH.value);
+          const c = clampTranslation(tx.value, ty.value, fit.w, fit.h, boxW.value, boxH.value, scale.value);
+          tx.value = withTiming(c.x, { duration: 120 });
+          ty.value = withTiming(c.y, { duration: 120 });
+        }),
+    [scale, tx, ty, startTx, startTy, dismissing, boxW, boxH, natW, natH, onRequestClose, reportProgress],
+  );
+
+  const doubleTap = React.useMemo(
+    () =>
+      Gesture.Tap()
+        .numberOfTaps(2)
+        .maxDuration(260)
+        .onEnd((e) => {
+          if (scale.value > MIN_SCALE + 0.01) {
+            scale.value = withTiming(MIN_SCALE, { duration: 180 });
+            tx.value = withTiming(0, { duration: 180 });
+            ty.value = withTiming(0, { duration: 180 });
+            return;
+          }
+          const fx = e.x - boxW.value / 2;
+          const fy = e.y - boxH.value / 2;
+          const t = focalTranslation(fx, fy, 0, 0, MIN_SCALE, DOUBLE_TAP_SCALE);
+          const fit = fitSize(natW.value, natH.value, boxW.value, boxH.value);
+          const c = clampTranslation(t.x, t.y, fit.w, fit.h, boxW.value, boxH.value, DOUBLE_TAP_SCALE);
+          scale.value = withTiming(DOUBLE_TAP_SCALE, { duration: 180 });
+          tx.value = withTiming(c.x, { duration: 180 });
+          ty.value = withTiming(c.y, { duration: 180 });
+        }),
+    [scale, tx, ty, boxW, boxH, natW, natH],
+  );
+
+  const singleTap = React.useMemo(
+    () =>
+      Gesture.Tap()
+        .numberOfTaps(1)
+        .onEnd(() => {
+          // 放大态下的单击不关闭：此时用户在看细节，误关很烦
+          if (scale.value > MIN_SCALE + 0.01) return;
+          if (onRequestClose) runOnJS(onRequestClose)();
+        }),
+    [scale, onRequestClose],
+  );
+
+  const longPress = React.useMemo(
+    () =>
+      Gesture.LongPress()
+        .minDuration(380)
+        // 允许手指有一点抖动；超了就让 pan 接管（避免"想拖却弹出菜单"）
+        .maxDistance(12)
+        .onStart(() => {
+          if (onLongPress) runOnJS(onLongPress)();
+        }),
+    [onLongPress],
+  );
+
+  /* 组合：缩放与拖动可同时进行；三个"点击类"手势互斥，双击优先于单击，长按最后。
+     长按与 pan 的边界由 maxDistance 分开：按住不动 → 长按；动了 → pan。 */
+  const gesture = React.useMemo(
+    () => Gesture.Simultaneous(pinch, pan, Gesture.Exclusive(doubleTap, singleTap, longPress)),
+    [pinch, pan, doubleTap, singleTap, longPress],
+  );
+
+  const animStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: tx.value }, { translateY: ty.value }, { scale: scale.value }],
+  }));
+
+  return (
+    <GestureDetector gesture={gesture}>
+      {/* collapsable=false：Android 上空壳 View 会被摊平，手势挂不住 */}
+      <View style={[styles.root, style]} onLayout={onLayout} collapsable={false}>
+        <Animated.View style={[styles.fill, animStyle]}>
+          {uri ? (
+            <Image
+              source={{ uri }}
+              style={styles.fill}
+              resizeMode="contain"
+              // 放大时用更清晰的采样；ready 只用来避免首帧闪一下错尺寸
+              fadeDuration={ready ? 0 : 150}
+            />
+          ) : null}
+        </Animated.View>
+      </View>
+    </GestureDetector>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, overflow: 'hidden' },
+  fill: { flex: 1, width: '100%', height: '100%' },
+});
+
+export default ZoomableImage;

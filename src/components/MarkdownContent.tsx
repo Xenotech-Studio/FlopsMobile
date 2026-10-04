@@ -5,6 +5,7 @@ import React, { useContext, useMemo, useState } from 'react';
 import {
   View,
   Text,
+  Pressable,
   TouchableOpacity,
   StyleSheet,
   type ViewStyle,
@@ -15,6 +16,7 @@ import FitImage from 'react-native-fit-image';
 import Clipboard from '@react-native-clipboard/clipboard';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { FlowDocAttachment } from '../flowdoc-native-input/FlowDocBlocks';
+import { filenameFromUrl, isSaveableUrl, useImageViewer } from './imageViewer';
 import { ConversationAttachmentsContext } from '../chat/ConversationAttachmentsContext';
 import type { ConversationAttachment } from '../api';
 
@@ -182,19 +184,61 @@ const MD_RENDER_RULES = {
       allowedImageHandlers.some((v) => src.toLowerCase().startsWith(String(v).toLowerCase()));
     if (!show && defaultImageHandler == null) return null;
     const uri = show ? src : `${defaultImageHandler}${src}`;
-    /* key 必须直接传 JSX 不能 spread；剩下 props 走 spread */
-    const props: Record<string, unknown> = {
-      indicator: true,
-      style: (styles as { _VIEW_SAFE_image?: unknown })._VIEW_SAFE_image,
-      source: { uri },
-    };
-    if (alt) {
-      props.accessible = true;
-      props.accessibilityLabel = alt;
-    }
-    return <FitImage key={node.key} {...props} />;
+    return (
+      <TappableMarkdownImage
+        key={node.key}
+        uri={uri}
+        alt={alt}
+        imageStyle={(styles as { _VIEW_SAFE_image?: unknown })._VIEW_SAFE_image}
+      />
+    );
   },
 };
+
+/** 正文内嵌图：点开全屏看图、长按出保存面板。
+ *
+ *  规则函数是模块级常量、不能用 hook，所以单独抽成组件在这里拿 useImageViewer()。
+ *
+ *  用 RN 的 Pressable 而不是 gesture-handler：用户气泡外层已经套了一个
+ *  `Pressable onLongPress`（ChatScreen 的消息操作菜单）。RN 响应者系统里**最深的
+ *  响应者优先**，所以图片自己的长按会赢、外层消息菜单不会同时弹出；换成 GH 手势就要
+ *  额外处理跨体系的优先级。helper 文案用"图片"而非文件名，和微信那套观感一致。 */
+function TappableMarkdownImage({
+  uri,
+  alt,
+  imageStyle,
+}: {
+  uri: string;
+  alt?: string;
+  imageStyle?: unknown;
+}) {
+  const viewer = useImageViewer();
+  const image = React.useMemo(
+    () => ({ url: uri, filename: (alt ?? '').trim() || filenameFromUrl(uri) }),
+    [uri, alt],
+  );
+
+  /* key 必须直接传 JSX 不能 spread；剩下 props 走 spread */
+  const props: Record<string, unknown> = {
+    indicator: true,
+    style: imageStyle,
+    source: { uri },
+  };
+  if (alt) {
+    props.accessible = true;
+    props.accessibilityLabel = alt;
+  }
+
+  return (
+    <Pressable
+      onPress={() => viewer.open({ images: [image] })}
+      onLongPress={isSaveableUrl(uri) ? () => viewer.openActions(image) : undefined}
+      delayLongPress={380}
+    >
+      <FitImage {...props} />
+    </Pressable>
+  );
+}
 import { UsageDetailModal } from './UsageDetailModal';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';

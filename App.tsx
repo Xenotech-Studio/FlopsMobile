@@ -32,6 +32,7 @@ import { AppletLinkRouter } from './src/navigation/AppletLinkRouter';
 import { UpgradeRequiredOverlay } from './src/components/UpgradeRequiredOverlay';
 import { EncryptionReloginOverlay } from './src/components/EncryptionReloginOverlay';
 import { BroadcastModeOverlay, BroadcastInsetProvider } from './src/components/BroadcastModeOverlay';
+import { ImageViewerProvider } from './src/components/imageViewer';
 import { BroadcastStatsReporter } from './src/components/BroadcastStatsReporter';
 import { RemoteMicInviteOverlay } from './src/components/RemoteMicInviteOverlay';
 import { setPreviewApiImpl } from './src/flowdoc-native-input/previewApi';
@@ -134,7 +135,12 @@ export default function App() {
               <ConversationProvider>
                 {/* 播报激活时把页面树底部 inset 顶高，让所有页面内容为底部横条让路（不逐页改）。 */}
                 <BroadcastInsetProvider>
-                  <AppContent />
+                  {/* 全屏看图的唯一宿主：对话正文 / 文档 image 块等各处都靠 useImageViewer()
+                      开它，避免每处各摆一个 Modal 长出 N 套缩放手势。放在 SessionProvider 下
+                      （保存图片要 server_base_url 归一相对 url）、AppContent 外（Modal 要盖住导航栈）。 */}
+                  <ImageViewerProvider>
+                    <AppContent />
+                  </ImageViewerProvider>
                 </BroadcastInsetProvider>
                 <UpgradeRequiredOverlay />
                 <EncryptionReloginOverlay />
