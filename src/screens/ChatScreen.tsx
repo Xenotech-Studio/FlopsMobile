@@ -239,6 +239,8 @@ import {
   buildFlowDocFullRef,
   type FlopsRef,
 } from '../chat/flopsRefs';
+import { UserMessageImages } from '../chat/UserMessageImages';
+import { extractUserMessageImages } from '../chat/userMessageMedia';
 import { UserMessageContent } from '../chat/UserMessageContent';
 import { FlowDocPickerModal } from '../chat/FlowDocPickerModal';
 import {
@@ -3527,6 +3529,7 @@ export function ChatScreen({
       {
         role: 'user',
         content: nextMessage,
+        images: extractUserMessageImages(outboundMessage),
         ...(flops_refs.length > 0 ? { flops_refs } : {}),
         ...(readyAtts.length > 0 ? { attachments: readyAtts } : {}),
       },
@@ -5773,6 +5776,9 @@ export function ChatScreen({
         key={stableKey}
         style={[styles.bubbleWrap, isUser ? styles.userBubbleWrap : styles.assistantBubbleWrap]}
       >
+        {msg.role === 'user' && <UserMessageImages images={msg.images} />}
+        {!(msg.role === 'user' && msg.images?.length && !msg.content.trim() &&
+          !msg.attachments?.some((a) => !msg.images?.some((image) => image.url === a.url.trim()))) && (
         <View style={[styles.bubble, isUser ? styles.userBubble : styles.assistantBubble]}>
           {!isUser && <Text style={styles.bubbleRole}>{composerAgentLabel}</Text>}
           {!isUser && msg.role === 'assistant' && assistantBlocks && assistantBlocks.length > 0 ? (
@@ -5927,6 +5933,7 @@ export function ChatScreen({
                 delayLongPress={320}
               >
                 <UserMessageContent
+                  images={msg.role === 'user' ? msg.images : undefined}
                   content={msg.content}
                   flopsRefs={msg.role === 'user' ? msg.flops_refs : undefined}
                   attachments={msg.role === 'user' ? msg.attachments : undefined}
@@ -5960,6 +5967,7 @@ export function ChatScreen({
             )
           )}
         </View>
+        )}
         {/* 用户气泡操作改为长按弹 ActionSheet（参见 presentUserMessageActions），不再常态显示按钮行 */}
       </View>
     );

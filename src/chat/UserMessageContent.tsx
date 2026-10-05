@@ -14,10 +14,12 @@ import { splitContentByRefs, truncateMentionTitle, type FlopsRef } from './flops
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
 import { FlowDocAttachment } from '../flowdoc-native-input/FlowDocBlocks';
+import type { UserMessageImage } from './userMessageMedia';
 import type { FlopsAttachment } from '../utils/chatLocalMessages';
 
 export type UserMessageContentProps = {
   content: string;
+  images?: UserMessageImage[];
   flopsRefs?: FlopsRef[];
   /** 用户消息附件（metadata.flops_attachments）；正文下方渲染成 inline 文件链，点击应用内预览 */
   attachments?: FlopsAttachment[];
@@ -28,7 +30,8 @@ export type UserMessageContentProps = {
 export function UserMessageContent({
   content,
   flopsRefs,
-  attachments,
+  attachments: allAttachments,
+  images,
   textStyle,
 }: UserMessageContentProps) {
   const { colors } = useAppTheme();
@@ -38,6 +41,7 @@ export function UserMessageContent({
     [content, flopsRefs],
   );
 
+  const attachments = allAttachments?.filter((a) => !images?.some((image) => image.url === a.url.trim()));
   const hasText = segments.length > 0;
   const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
 
