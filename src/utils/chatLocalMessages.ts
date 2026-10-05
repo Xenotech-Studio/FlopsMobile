@@ -2,6 +2,7 @@
  * 服务端 OpenAI 式 messages → 本地气泡列表；与用量 run 的 raw 下标对齐。
  */
 import type { ConversationMessage } from '../api';
+import { extractUserMessageImages, reconstructUserParts, userMessageText, type UserMessageImage } from '../chat/userMessageMedia';
 import { normalizeFlopsRefs, type FlopsRef } from '../chat/flopsRefs';
 
 export type ToolResult = {
@@ -168,7 +169,7 @@ export function normalizeFlopsAttachments(raw: unknown): FlopsAttachment[] {
 }
 
 export type ChatMessage = (
-  | { role: 'user'; content: string; flops_refs?: FlopsRef[]; attachments?: FlopsAttachment[] }
+  | { role: 'user'; content: string; flops_refs?: FlopsRef[]; attachments?: FlopsAttachment[]; images?: UserMessageImage[] }
   | { role: 'assistant'; content: string; blocks?: StreamBlock[]; audio?: MessageAudio }
   | { role: 'task_event'; content: string; task_event: TaskEventPayload | null; arrival?: string }
   | { role: 'error'; content: string }
@@ -423,11 +424,20 @@ export function rawMessagesToLocalWithUsageMap(raw: ConversationMessage[]): RawM
       }
       if (rawUserMessageIsMetaOnly(msg)) continue;
       flushAssistant();
-      const content = typeof msg.content === 'string' ? msg.content : '';
+      const content = userMessageText(msg.content);
       const md = (msg.metadata && (msg.metadata as Record<string, unknown>)) || null;
       const refs = normalizeFlopsRefs((md && md.flops_refs) || null);
-      const attachments = normalizeFlopsAttachments(md && md.flops_attachments);
+      const parts = reconstructUserParts(msg.content, md);
+      const attachments = normalizeFlopsAttachments(
+        Array.isArray(md?.flops_attachments) && md.flops_attachments.length
+          ? md.flops_attachments
+          : Array.isArray(parts)
+            ? parts.filter((p) => p && typeof p === 'object' && p.type === 'flops_attachment')
+            : [],
+      );
+      const images = extractUserMessageImages(msg.content, md);
       const userMsg: Extract<ChatMessage, { role: 'user' }> = { role: 'user', content, _key: i };
+      if (images.length > 0) userMsg.images = images;
       if (refs.length > 0) userMsg.flops_refs = refs;
       if (attachments.length > 0) userMsg.attachments = attachments;
       messages.push(userMsg);

@@ -1,0 +1,91 @@
+import React, { useState } from 'react';
+import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useAppTheme } from '../context/ThemeContext';
+import { useImageViewer } from '../components/imageViewer';
+import type { UserMessageImage } from './userMessageMedia';
+
+function ImageCard({
+  image,
+  onPress,
+}: {
+  image: UserMessageImage;
+  onPress: () => void;
+}) {
+  const { colors, isDark } = useAppTheme();
+  const [failed, setFailed] = useState(false);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`查看图片 ${image.filename}`}
+      onPress={onPress}
+      style={[styles.card, isDark ? styles.cardDark : styles.cardLight]}
+    >
+      {failed ? (
+        <Text style={[styles.error, { color: colors.textMuted }]}>
+          图片加载失败
+        </Text>
+      ) : (
+        <Image
+          source={{ uri: image.url }}
+          style={styles.image}
+          resizeMode="cover"
+          onError={() => setFailed(true)}
+        />
+      )}
+    </Pressable>
+  );
+}
+
+/** Sibling above the text bubble: transparent page background, right aligned wrapping cards. */
+export function UserMessageImages({
+  images = [],
+}: {
+  images?: UserMessageImage[];
+}) {
+  const viewer = useImageViewer();
+  if (!images.length) return null;
+  return (
+    <View style={styles.container}>
+      <View style={styles.row}>
+        {images.map((image, index) => (
+          <ImageCard
+            key={`${image.key}-${image.url}`}
+            image={image}
+            onPress={() => viewer.open({ images, index })}
+          />
+        ))}
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    maxWidth: 460,
+    width: '100%',
+    alignSelf: 'flex-end',
+    alignItems: 'flex-end',
+    gap: 6,
+    marginTop: 10,
+    marginBottom: 6,
+  },
+  row: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'flex-end',
+    gap: 8,
+  },
+  card: {
+    width: 92,
+    height: 92,
+    borderRadius: 12,
+    overflow: 'hidden',
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  cardDark: { borderColor: 'rgba(255,255,255,0.1)' },
+  cardLight: { borderColor: 'rgba(0,0,0,0.08)' },
+  image: { width: '100%', height: '100%' },
+  error: { fontSize: 12, textAlign: 'center' },
+});
