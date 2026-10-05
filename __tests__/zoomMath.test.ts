@@ -14,6 +14,8 @@ import {
   EDGE_SWIPE_WIDTH,
   MAX_SCALE,
   MIN_SCALE,
+  TAP_MAX_DURATION_MS,
+  TAP_MAX_MOVE_PX,
   TAP_SUPPRESS_MS,
   clamp,
   clampTranslation,
@@ -22,9 +24,11 @@ import {
   fitSize,
   focalTranslation,
   isSaveableUrl,
+  isSynthesizedTap,
   isTapSuppressed,
   isUnzoomedFromScroll,
   panBound,
+  shouldCloseOnTap,
   shouldDismiss,
   shouldDismissByEdgeSwipe,
 } from '../src/components/imageViewer/zoomMath';
@@ -250,6 +254,61 @@ describe('轻触关闭的两道闸：工具条抑制 + 未缩放判定', () => {
   it('单击落地延迟由双击窗口决定，取值要跟手（~250ms）', () => {
     expect(DOUBLE_TAP_MAX_DELAY).toBeLessThanOrEqual(300);
     expect(DOUBLE_TAP_MAX_DELAY).toBeGreaterThanOrEqual(200);
+  });
+});
+
+/* 示意图全屏那条链路不能用 GH 的 Tap 识别结果（真机实测 onEnd 一次都不触发，Tap 在抬手
+   那刻被 WKWebView 挤掉），轻触改为自行合成。这里锁住合成的判定边界。 */
+describe('自行合成的「轻触」判定', () => {
+  const tap = (o: Partial<Parameters<typeof isSynthesizedTap>[0]>) =>
+    isSynthesizedTap({ durationMs: 80, distance: 2, moved: false, ...o });
+
+  it('又快又稳的点 → 是轻触', () => {
+    expect(tap({})).toBe(true);
+    expect(tap({ durationMs: 0, distance: 0 })).toBe(true);
+  });
+
+  it('被拖动类手势接管过 → 不是轻触（下滑/左缘返回/双指缩放都会置 moved）', () => {
+    expect(tap({ moved: true })).toBe(false);
+    // 即便又快又稳，只要接管过就不算
+    expect(tap({ moved: true, durationMs: 10, distance: 0 })).toBe(false);
+  });
+
+  it('按住太久 → 不是轻触（让给 380ms 的长按面板，两者不重叠）', () => {
+    expect(tap({ durationMs: TAP_MAX_DURATION_MS })).toBe(true);
+    expect(tap({ durationMs: TAP_MAX_DURATION_MS + 1 })).toBe(false);
+    expect(tap({ durationMs: 1000 })).toBe(false);
+    expect(TAP_MAX_DURATION_MS).toBeLessThan(380); // 不许和长按窗口重叠
+  });
+
+  it('位移超阈值 → 不是轻触；手指抖动要容得下', () => {
+    expect(tap({ distance: TAP_MAX_MOVE_PX })).toBe(true);
+    expect(tap({ distance: TAP_MAX_MOVE_PX + 1 })).toBe(false);
+    expect(TAP_MAX_MOVE_PX).toBeGreaterThanOrEqual(8); // 真手指不可能 0 位移
+  });
+
+  it('异常数值（负数/NaN）不当作轻触', () => {
+    expect(tap({ durationMs: -1 })).toBe(false);
+    expect(tap({ distance: NaN })).toBe(false);
+    expect(tap({ durationMs: NaN })).toBe(false);
+  });
+});
+
+describe('轻触最终是否关闭 —— 放大态是硬边界', () => {
+  it('**放大态一律不关**（iOS 上 onScroll 不保证到达，所以这条必须由状态位兜住）', () => {
+    expect(shouldCloseOnTap({ zoomed: true, now: 1_000_000, suppressedAt: 0 })).toBe(false);
+    // 即便没有任何工具条抑制，放大态也不关
+    expect(shouldCloseOnTap({ zoomed: true, now: 5, suppressedAt: 0 })).toBe(false);
+  });
+
+  it('未放大且没按过工具条 → 关闭', () => {
+    expect(shouldCloseOnTap({ zoomed: false, now: 1_000_000, suppressedAt: 0 })).toBe(true);
+  });
+
+  it('刚按过工具条按钮 → 不关（点"更多"不该顺手关掉预览）', () => {
+    const now = 1_000_000;
+    expect(shouldCloseOnTap({ zoomed: false, now, suppressedAt: now })).toBe(false);
+    expect(shouldCloseOnTap({ zoomed: false, now, suppressedAt: now - 10_000 })).toBe(true);
   });
 });
 

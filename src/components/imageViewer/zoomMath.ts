@@ -164,6 +164,46 @@ export function shouldDismissByEdgeSwipe(
   return translationX > EDGE_SWIPE_DISTANCE || velocityX > EDGE_SWIPE_VELOCITY;
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+   「轻触」的自行合成
+   ──────────────────────────────────────────────────────────────────────────
+   示意图全屏那条链路**不能**用 GH 的 Tap 识别结果：真机实测 Tap 在抬手那一刻会被
+   WKWebView 的识别器挤掉（onEnd 一次都不触发，只在 onFinalize 收到一次失败）。
+   但 onBegin / onFinalize 这两个回调是**实测会触发**的，所以把它们当"按下/抬手"的探针，
+   轻触与否由我们自己按时长 + 位移 + 有没有被拖动手势接管来判定。
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/** 超过这个时长就不算轻触，让给长按（长按面板在 380ms，两者不重叠） */
+export const TAP_MAX_DURATION_MS = 300;
+/** 超过这个位移就不算轻触（手指必然有抖动，所以不能要求 0） */
+export const TAP_MAX_MOVE_PX = 14;
+
+/** 一次触摸是不是"轻触"。moved = 期间已被 pan/pinch 等拖动类手势接管。 */
+export function isSynthesizedTap(t: {
+  durationMs: number;
+  distance: number;
+  moved: boolean;
+}): boolean {
+  if (t.moved) return false;
+  if (!(t.durationMs >= 0) || t.durationMs > TAP_MAX_DURATION_MS) return false;
+  if (!(t.distance >= 0) || t.distance > TAP_MAX_MOVE_PX) return false;
+  return true;
+}
+
+/**
+ * 轻触最终要不要关闭预览。
+ * **放大态一律不关** —— 这是硬边界：放大时用户在看细节，误关最伤。
+ */
+export function shouldCloseOnTap(s: {
+  zoomed: boolean;
+  now: number;
+  suppressedAt: number;
+}): boolean {
+  if (s.zoomed) return false;
+  if (isTapSuppressed(s.now, s.suppressedAt)) return false;
+  return true;
+}
+
 /** 这次单击是否该被工具条按钮的按下抑制掉（见 TAP_SUPPRESS_MS）。 */
 export function isTapSuppressed(now: number, suppressedAt: number): boolean {
   'worklet';
