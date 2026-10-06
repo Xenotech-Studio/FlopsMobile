@@ -46,7 +46,9 @@
     UIImageSymbolConfiguration *iconCfg =
         [UIImageSymbolConfiguration configurationWithPointSize:self.fontSize
                                                         weight:UIImageSymbolWeightRegular];
-    UIImage *base = [UIImage systemImageNamed:@"doc.text" withConfiguration:iconCfg];
+    NSString *symbol = [self.refKey hasPrefix:@"conversation_full:"] ? @"bubble.left.and.bubble.right" :
+        ([self.refKey hasPrefix:@"conversation_message:"] ? @"bubble.left" : @"doc.text");
+    UIImage *base = [UIImage systemImageNamed:symbol withConfiguration:iconCfg];
     if (base) {
       iconImage =
           [base imageWithTintColor:self.textColor renderingMode:UIImageRenderingModeAlwaysOriginal];

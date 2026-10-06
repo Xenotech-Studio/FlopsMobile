@@ -59,7 +59,7 @@ function maskSecretHeaders(obj: Record<string, string>): Record<string, string> 
 
 /** 打日志时对请求体做脱敏（如 password） */
 function sanitizeBodyForLog(body: string): string {
-  return body.replace(/"password"\s*:\s*"[^"]*"/gi, '"password":"***"');
+  return body.replace(/"(password|(?:[a-z_]*k_conv|k_agent)_wire)"\s*:\s*"[^"]*"/gi, '"$1":"***"');
 }
 
 function logLine(level: 'log' | 'warn', ...args: unknown[]) {
@@ -160,7 +160,9 @@ export async function fetchWithDebugLog(
     const responseLevel: 'log' | 'warn' = res.ok || isExpected4xx ? 'log' : 'warn';
 
     if (ENABLE_HTTP_DEBUG) {
-      if (contentType.includes('event-stream') || contentType.includes('stream')) {
+      if (/\/refs\/resolve(?:\?|$)/.test(url)) {
+        logResponse(res.status, res.statusText, resHeaders, '[引用解析，不打印正文]', responseLevel);
+      } else if (contentType.includes('event-stream') || contentType.includes('stream')) {
         logResponse(res.status, res.statusText, resHeaders, '[streaming，不打印 body]', responseLevel);
       } else {
         try {

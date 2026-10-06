@@ -74,7 +74,11 @@ class RefPillSpan(
   }
 
   private fun composedText(p: Paint): String {
-    val prefix = "📄  "
+    val prefix = when {
+      refKey.startsWith("conversation_full:") -> "🗨  "
+      refKey.startsWith("conversation_message:") -> "💬  "
+      else -> "📄  "
+    }
     val prefixW = p.measureText(prefix)
     val budget = (maxLabelTextWidthPx - prefixW).coerceAtLeast(20f)
     val label = truncateLabelToBudget(displayLabel(), p, budget)

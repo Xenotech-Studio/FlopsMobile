@@ -8,6 +8,8 @@
  *
  * 对齐 web src/flops-chat-ui/UserMessageContent.jsx 的子串匹配 + 视觉。
  */
+import { ConversationReferencePill } from './ConversationReferences';
+import { isConversationRef } from './conversationReferences';
 import React, { useMemo } from 'react';
 import { StyleSheet, Text, View, type TextStyle } from 'react-native';
 import { splitContentByRefs, truncateMentionTitle, type FlopsRef } from './flopsRefs';
@@ -59,6 +61,7 @@ export function UserMessageContent({
             if (seg.kind === 'text') {
               return <Text key={`t-${i}`}>{seg.text}</Text>;
             }
+            if (isConversationRef(seg.ref)) return <ConversationReferencePill key={`p-${i}-${seg.ref.key}`} refData={seg.ref} style={styles.pill} />;
             const label =
               (seg.ref.mention_text && seg.ref.mention_text.trim()) ||
               `@${truncateMentionTitle(seg.ref.title || '')}`;

@@ -1,3 +1,4 @@
+import { conversationRefNavigationKey, prepareConversationRefCredentials } from './chat/conversationReferences';
 /**
  * Flops 服务端 API 客户端（仅 chat 相关）
  * 与 FlopsDesktop 行为对齐：登录、会话、流式聊天、取消、安全确认。
@@ -18,6 +19,7 @@ import {
   unwrapKUser,
   bytesToBase64,
   base64ToBytes,
+  aesGcmDecrypt as decryptRefGrant,
   deriveKConvFromBlob,
   decryptSubagentChildrenIntoCache,
   wrapKConvBlobForUser,
@@ -696,6 +698,8 @@ export type ConversationListItem = {
 };
 
 export type ConversationMessage = {
+  _msg_id?: string;
+  run_id?: string;
   role: string;
   content?: string;
   /** 技能注入等：仅进模型上下文，不展示为用户气泡（与服务端 isMeta 一致） */
@@ -749,6 +753,8 @@ export type ConversationAttachment = {
 };
 
 export type Conversation = {
+  encrypted?: boolean;
+  pending_user_interaction?: { run_id?: string };
   id: string;
   title?: string;
   created_at?: string;
@@ -1195,10 +1201,11 @@ async function resolveChildKConvViaParent(
  */
 async function resolveKConvForConversation(
   session: Session,
-  conversationId: string
+  conversationId: string,
+  depth = 0,
 ): Promise<Uint8Array | null> {
   const cid = String(conversationId || '').trim();
-  if (!cid) return null;
+  if (!cid || depth >= 8) return null;
   const cached = getCachedKConv(cid);
   if (cached) return cached;
   const kUserStr = await getStoredKUser();
@@ -1229,6 +1236,7 @@ async function resolveKConvForConversation(
       return null;
     }
   }
+  if (!parentK) parentK = await resolveKConvForConversation(session, parentId, depth + 1);
   if (!parentK) return null;
   decryptSubagentChildrenIntoCache(parentMeta, parentK);
   return getCachedKConv(cid);
@@ -1259,6 +1267,8 @@ type ConversationCryptoMeta = {
   k_conv_parent?: string;
   subagent_children_ciphertext?: string;
   title_ciphertext?: string;
+  authorized_conversations_ciphertext?: string;
+  authorized_conversation_scopes?: Record<string, string[]>;
 };
 
 /**
@@ -1584,12 +1594,13 @@ export async function getConversation(
   session: Session,
   conversationId: string,
   /** 不传 = 全量（保持老调用方行为）；路由打开会显式传 CHAT_MESSAGES_INITIAL_LIMIT 走尾窗 */
-  messagesLimit?: number
+  messagesLimit?: number,
+  markRead = true,
 ): Promise<{ conversation: Conversation; messagesWindow: MessageWindow | null }> {
   const base = session.server_base_url;
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const limitQuery =
-    typeof messagesLimit === 'number' && messagesLimit > 0 ? `?messages_limit=${messagesLimit}` : '';
+  const query = [typeof messagesLimit === 'number' && messagesLimit > 0 ? `messages_limit=${messagesLimit}` : '', !markRead ? 'mark_read=false' : ''].filter(Boolean).join('&');
+  const limitQuery = query ? `?${query}` : '';
   const res = await fetchWithDebugLog(`${base}api/conversations/${conversationId}${limitQuery}`, {
     method: 'GET',
     headers: authHeaders(session.access_token),
@@ -1813,6 +1824,53 @@ export async function deleteConversation(
  * P2 待发队列：agent 在跑时用户发的消息排队（服务端存、多端可见），本段 run 收尾时自动按序发；
  * 也可对某条「立刻穿插」注入当前活跃 run。加密对话：content 用 K_conv 加密后落盘（明文不出端）。
  */
+export async function prepareFlopsRefCredentials(session: Session, currentId: string, refs?: unknown[]) {
+  return prepareConversationRefCredentials(refs, {
+    currentId,
+    fetchMeta: id => fetchConversationMeta(session, id),
+    resolveKey: id => resolveKConvForConversation(session, id),
+    wrapKey: async key => wrapKConvForWire(key, await getTransportPubkeyMobile(session.server_base_url)),
+  });
+}
+
+export async function canReferenceEncryptedConversation(session: Session, currentId: string): Promise<boolean> {
+  return Boolean((await fetchConversationMeta(session, currentId))?.encrypted);
+}
+
+export async function loadConversationForReference(session: Session, id: string): Promise<Conversation> {
+  // Prime nested child keys before the full GET decrypts its messages.
+  await resolveKConvForConversation(session, id);
+  const { conversation } = await getConversation(session, id, undefined, false);
+  if (conversation.encrypted && !(await resolveKConvForConversation(session, id))) {
+    throw new Error('对话已锁定，请解锁后再引用');
+  }
+  return conversation;
+}
+
+export async function resolveConversationRef(session: Session, currentId: string, ref: unknown): Promise<{
+  success: boolean; status?: string; error?: string;
+}> {
+  const key = await resolveKConvForConversation(session, currentId);
+  if (!key && (await fetchConversationMeta(session, currentId))?.encrypted) return { success: false, status: 'credential_required' };
+  const body = { ref, ...(key ? { k_conv_wire: wrapKConvForWire(key, await getTransportPubkeyMobile(session.server_base_url)) } : {}) };
+  const res = await fetchWithDebugLog(`${session.server_base_url}api/conversations/${encodeURIComponent(currentId)}/refs/resolve`, {
+    method: 'POST', headers: { ...authHeaders(session.access_token), 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail?.message || data.detail || '暂时无法查看，请重试');
+  if (data.success && data.encrypted && key) {
+    const targetId = String((ref as { source?: { conversation_id?: string } })?.source?.conversation_id || '');
+    const targetKey = targetId === currentId ? key : conversationRefNavigationKey(await fetchConversationMeta(session, currentId), key, targetId, {
+      decryptJson: (ciphertext, currentKey) => JSON.parse(new TextDecoder().decode(decryptRefGrant(base64ToBytes(ciphertext), currentKey))),
+      decodeKey: base64ToBytes,
+    });
+    if (targetKey) setCachedKConv(targetId, targetKey);
+    else if (!(await resolveKConvForConversation(session, targetId))) return { success: false, status: 'credential_required' };
+  }
+  return data;
+}
+
 export async function enqueueSendQueue(
   session: Session,
   conversationId: string,
@@ -1820,7 +1878,7 @@ export async function enqueueSendQueue(
   flopsRefs?: unknown[]
 ): Promise<{ id: string }> {
   const base = session.server_base_url;
-  const body: Record<string, unknown> = { message };
+  const body: Record<string, unknown> = { message, ...await prepareFlopsRefCredentials(session, conversationId, flopsRefs) };
   if (Array.isArray(flopsRefs) && flopsRefs.length > 0) body.flops_refs = flopsRefs;
   const kConv = getCachedKConv(conversationId);
   if (kConv) {
@@ -1839,7 +1897,7 @@ export async function enqueueSendQueue(
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error((err as { detail?: string }).detail || `入队失败: ${res.status}`);
+    throw new Error((err as { detail?: { message?: string } }).detail?.message || (err as { detail?: string }).detail || `入队失败: ${res.status}`);
   }
   const data = (await res.json()) as { id?: string };
   return { id: String(data.id || '') };
@@ -2502,6 +2560,8 @@ export async function streamChatV2Loop(
       body = { subscribe_only: true, run_id: v2RunId, replay_from: replayFrom };
     }
 
+    Object.assign(body, await prepareFlopsRefCredentials(session, conversationId,
+      Array.isArray(body.flops_refs) ? body.flops_refs : undefined));
     // 加密 conv + agent：用 cached K_conv / K_agent 算 k_conv_wire / k_agent_wire 附在 body 里
     // （每次发 / 重连都重算 nonce）。K_agent 走 options.agentEncryption 兜底派生：
     // 缓存里没有 + 调用方给了 k_agent_blob 时，用本机 K_user 派生并存回缓存。
@@ -2578,8 +2638,8 @@ export async function streamChatV2Loop(
         throw new NonLatestRegenerateConfirmError(rawDetail as NonLatestRegenerateDetail);
       }
       const detail =
-        (typeof rawDetail === 'string' ? rawDetail : undefined) || `请求失败: ${res.status}`;
-      if (res.status === 409 && !isReconnect) {
+        (typeof rawDetail === 'string' ? rawDetail : (rawDetail as { message?: string })?.message) || `请求失败: ${res.status}`;
+      if (res.status === 409 && !isReconnect && !(rawDetail as { code?: string })?.code) {
         throw new Error('该对话已有进行中的回复，请等待结束或稍后重试');
       }
       if (isReconnect) {

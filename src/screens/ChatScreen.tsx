@@ -1,3 +1,6 @@
+import { resolveConversationRef } from '../api';
+import { ConversationReferencesContext } from '../chat/ConversationReferences';
+import { ConversationReferencePicker } from '../chat/ConversationReferencePicker';
 import React, {
   useCallback,
   useEffect,
@@ -956,6 +959,7 @@ export function ChatScreen({
     composerPressScale.value = withSpring(1, { mass: 1, stiffness: 220, damping: 14 });
   }, [composerPressScale]);
   const [composerPickerOpen, setComposerPickerOpen] = useState(false);
+  const [conversationRefPicker, setConversationRefPicker] = useState<'composer' | 'edit' | null>(null);
   /** 「发送文件」待发附件（上传中 / 就绪 / 失败）；发送时就绪项进 flops_attachment 数组消息。 */
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
@@ -985,6 +989,7 @@ export function ChatScreen({
   const composerAttachMenuHeightRef = useRef(0);
   /** 编辑 Modal 内是否打开 picker（与主 composer 用同一个 modal 不同 ref 表） */
   const [editPickerOpen, setEditPickerOpen] = useState(false);
+  useEffect(() => { setConversationRefPicker(null); }, [conversationId]);
   /** picker dismiss 之后是否要把 firstResponder 还给对应 adapter。
    *  在 onPickDoc 里置 true，在 onAfterDismiss 里读 + 触发 focus 后清回 false。 */
   const pendingComposerFocusRef = useRef(false);
@@ -3390,9 +3395,10 @@ export function ChatScreen({
   /** 入队当前 composer 内容（agent 跑时回车走这里）。乐观显示 + 失败回滚。
    *  opts.overrideText：程序化入队一条纯文本（show_visual 图卡忙态回注），不读/不清 composer、
    *  不动听写、不带引用。无该字段时行为不变。 */
+  const queueSubmitPendingRef = useRef(false);
   const enqueueCurrentComposer = useCallback(async (opts?: { overrideText?: string }) => {
     const id = String(conversationIdRef.current || '').trim();
-    if (!id || !session) return;
+    if (!id || !session || queueSubmitPendingRef.current) return;
     const overrideText = typeof opts?.overrideText === 'string' ? opts.overrideText.trim() : '';
     const isOverride = Boolean(overrideText);
     let text: string;
@@ -3406,22 +3412,27 @@ export function ChatScreen({
       const dictationTail = cancelActiveDictation();
       text = (ser.content + dictationTail).trim();
       if (!text && flops_refs.length === 0) return;
+
+    }
+    queueSubmitPendingRef.current = true;
+    const queuedDoc = composerDoc;
+    const tempId = `tmp-${Date.now()}`;
+    setSendQueue((q) => [...q, { id: tempId, content: text, text, metadata: { flops_refs }, pending: true }]);
+    try {
+      const { id: newId } = await enqueueSendQueue(session, id, text, flops_refs);
+      if (!isOverride && conversationIdRef.current === id && composerDocRef.current === queuedDoc) {
       setComposerDoc([{ type: 'paragraph', children: [{ text: '' }] }]);
       composerRefDataByKeyRef.current = new Map();
       /* 可靠清空：imperative 命令直接清 native 内容。不靠 keyed-remount 重读空 initialContent——
          Fabric view 回收 + initialContentApplied 守卫让 remount 清空不可靠（旧文本残留）；
          保持同一 native view + setContent('[]') 是可靠路径。切页回来重对齐也是同一套（见 useFocusEffect）。 */
       composerAdapterRef.current?.clear();
-    }
-    const tempId = `tmp-${Date.now()}`;
-    setSendQueue((q) => [...q, { id: tempId, content: text, text, metadata: { flops_refs }, pending: true }]);
-    try {
-      const { id: newId } = await enqueueSendQueue(session, id, text, flops_refs);
+      }
       setSendQueue((q) => q.map((it) => (it.id === tempId ? { ...it, id: newId || tempId, pending: false } : it)));
     } catch (e) {
       setSendQueue((q) => q.filter((it) => it.id !== tempId));
       setError(e instanceof Error ? e.message : String(e));
-    }
+    } finally { queueSubmitPendingRef.current = false; }
   }, [session, composerDoc, cancelActiveDictation]);
   const deleteQueueItem = useCallback(
     async (itemId: string) => {
@@ -4348,6 +4359,7 @@ export function ChatScreen({
           { id: 'photo-pick', title: '从相册选择', image: 'photo.on.rectangle', imageColor: colors.textPrimary },
         ],
       },
+      { id: 'conversation', title: '引用对话或消息', image: 'bubble.left.and.bubble.right', imageColor: colors.textPrimary },
       { id: 'flowdoc', title: '引用 FlowDoc 文档', image: 'doc.text', imageColor: colors.textPrimary },
     ],
     [colors.textPrimary],
@@ -4451,7 +4463,8 @@ export function ChatScreen({
   /** 菜单项分发（iOS MenuView / Android popover 共用）。 */
   const onComposerAttachAction = useCallback(
     (id: string) => {
-      if (id === 'flowdoc') setComposerPickerOpen(true);
+      if (id === 'conversation') setConversationRefPicker('composer');
+      else if (id === 'flowdoc') setComposerPickerOpen(true);
       else if (id === 'photo-pick') void handlePhotoLibraryPick();
       else if (id === 'camera') void handleCameraPick();
       else if (id === 'file-pick') void handleFilePick();
@@ -6297,7 +6310,7 @@ export function ChatScreen({
   );
 
   return (
-    <>
+    <ConversationReferencesContext.Provider value={{ resolve: ref => session ? resolveConversationRef(session, conversationId || '', ref) : Promise.resolve({ success: false, status: 'credential_required' }), open: id => navigation.navigate('Chat', { conversationId: id }) }}>
     {/* edges 不含 'bottom'：bottom inset 交给 bottomOverlay 处理（见 navInset），
         避免 SafeAreaView 在透明导航栏后面糊一条白 padding 带。 */}
     <SafeAreaView style={styles.container} edges={[]}>
@@ -7238,6 +7251,9 @@ export function ChatScreen({
             <Text style={{ flex: 1, fontSize: 16, fontWeight: '600', color: colors.textPrimary }}>
               编辑消息
             </Text>
+            <TouchableOpacity onPress={() => setConversationRefPicker('edit')} accessibilityLabel="引用对话或消息">
+              <Ionicons name="chatbubbles-outline" size={22} color={colors.textPrimary} />
+            </TouchableOpacity>
             <TouchableOpacity
               onPress={() => setEditPickerOpen(true)}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
@@ -7314,7 +7330,27 @@ export function ChatScreen({
           </View>
         </View>
       </View>
+      <ConversationReferencePicker visible={conversationRefPicker === 'edit'} session={session}
+        currentId={conversationId || ''} createEncrypted={createEncrypted}
+        existingRefs={() => userMessageEdit?.refDataByKey || new Map()}
+        onClose={() => setConversationRefPicker(null)}
+        onPick={ref => {
+          setUserMessageEdit(prev => prev ? { ...prev, refDataByKey: new Map(prev.refDataByKey).set(ref.key, ref) } : prev);
+          userMessageEditAdapterRef.current?.insertPill(ref.key, ref.mention_text || `@${ref.title}`,  ref.title || '', true);
+          pendingEditFocusRef.current = true;
+        }}
+        onDismiss={() => { if (pendingEditFocusRef.current) { pendingEditFocusRef.current = false; userMessageEditAdapterRef.current?.focus(); } }} />
     </Modal>
+    <ConversationReferencePicker visible={conversationRefPicker === 'composer'} session={session}
+      currentId={conversationId || ''} createEncrypted={createEncrypted}
+      existingRefs={() => composerRefDataByKeyRef.current}
+      onClose={() => setConversationRefPicker(null)}
+      onPick={ref => {
+        composerRefDataByKeyRef.current.set(ref.key, ref);
+        composerAdapterRef.current?.insertPill(ref.key, ref.mention_text || `@${ref.title}`,  ref.title || '', true);
+        pendingComposerFocusRef.current = true;
+      }}
+      onDismiss={() => { if (pendingComposerFocusRef.current) { pendingComposerFocusRef.current = false; composerAdapterRef.current?.focus(); } }} />
     <FlowDocPickerModal
       visible={composerPickerOpen}
       onClose={() => setComposerPickerOpen(false)}
@@ -7411,6 +7447,11 @@ export function ChatScreen({
           }}
           style={[styles.composerAttachMenuCard, composerAttachCardAnimStyle]}
         >
+          <TouchableOpacity style={styles.convMenuItem} activeOpacity={0.6}
+            onPress={() => { closeComposerAttachMenu(); onComposerAttachAction('conversation'); }}>
+            <Ionicons name="chatbubbles-outline" size={20} color={colors.textPrimary} />
+            <Text style={styles.convMenuItemText}>引用对话或消息</Text>
+          </TouchableOpacity>
           <TouchableOpacity
             style={styles.convMenuItem}
             activeOpacity={0.6}
@@ -7540,7 +7581,7 @@ export function ChatScreen({
         </Reanimated.View>
       </>
     ) : null}
-    </>
+    </ConversationReferencesContext.Provider>
   );
 }
 

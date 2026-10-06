@@ -169,8 +169,8 @@ export function normalizeFlopsAttachments(raw: unknown): FlopsAttachment[] {
 }
 
 export type ChatMessage = (
-  | ({ role: 'user'; content: string; attachments?: FlopsAttachment[]; images?: UserMessageImage[] } & FlopsRefsView)
-  | { role: 'assistant'; content: string; blocks?: StreamBlock[]; audio?: MessageAudio }
+  | ({ role: 'user'; _msg_id?: string; content: string; attachments?: FlopsAttachment[]; images?: UserMessageImage[] } & FlopsRefsView)
+  | { role: 'assistant'; run_id?: string; content: string; blocks?: StreamBlock[]; audio?: MessageAudio }
   | { role: 'task_event'; content: string; task_event: TaskEventPayload | null; arrival?: string }
   | { role: 'error'; content: string }
 ) & {
@@ -283,8 +283,10 @@ export function coalesceAssistantTurn(messages: ConversationMessage[]): ChatMess
     }
   }
   if (blocks.length === 0) return null;
+  const runIds = new Set(messages.filter(message => message.role === 'assistant').map(message => message.run_id));
   const out: ChatMessage = {
     role: 'assistant',
+    run_id: runIds.size === 1 ? messages.find(message => message.role === 'assistant')?.run_id : undefined,
     content: fullContent || '(empty)',
     blocks,
   };
@@ -436,13 +438,15 @@ export function rawMessagesToLocalWithUsageMap(raw: ConversationMessage[]): RawM
             : [],
       );
       const images = extractUserMessageImages(msg.content, md);
-      const userMsg: Extract<ChatMessage, { role: 'user' }> = { role: 'user', content, _key: i, ...flopsRefsForView(md) };
+      const userMsg: Extract<ChatMessage, { role: 'user' }> = { role: 'user', _msg_id: msg._msg_id, content, _key: i, ...flopsRefsForView(md) };
       if (images.length > 0) userMsg.images = images;
       if (attachments.length > 0) userMsg.attachments = attachments;
       messages.push(userMsg);
       continue;
     }
     if (msg.role === 'assistant' || msg.role === 'tool') {
+      const previous = assistantGroup.find(item => item.role === 'assistant');
+      if (msg.role === 'assistant' && previous && (previous.run_id || null) !== (msg.run_id || null)) flushAssistant();
       assistantGroup.push(msg);
       groupRawIndices.push(i);
       continue;
