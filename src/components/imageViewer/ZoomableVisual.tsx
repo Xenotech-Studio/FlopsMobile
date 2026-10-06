@@ -36,6 +36,8 @@ import { WebView } from 'react-native-webview';
 import { buildVisualSandboxHtml } from '../../utils/visualSandbox';
 import {
   DOUBLE_TAP_MAX_DELAY,
+  TAP_MAX_DURATION_MS,
+  TAP_MAX_MOVE_PX,
   dismissBackdropOpacity,
   isSynthesizedTap,
   isUnzoomedFromScroll,
@@ -44,21 +46,12 @@ import {
   shouldDismissByEdgeSwipe,
 } from './zoomMath';
 
-/* ╔═══════════════════════════════════════════════════════════════════════════╗
-   ║ 临时诊断块：定位"示意图全屏未缩放时轻触关不掉"。定性之后**整块删掉**。      ║
-   ║                                                                           ║
-   ║ 用法：打开一张示意图全屏 → 点一下画面中间 → 读左上角那行字。                ║
-   ║   TAPDIAG-1 b:1 e:1/0 f:1/0 nz:1 s:3 zs:1.00                             ║
-   ║   ├ 这行字能看见        = 跑的是新代码（排除"测到旧 bundle"这个混淆项）     ║
-   ║   ├ b   onBegin 次数    = 0 则 Tap 识别器压根没收到按下                    ║
-   ║   ├ e   onEnd 成功/失败 = 0/1 则 Tap 在抬手那一刻被判失败（被取消）         ║
-   ║   ├ f   onFinalize 同上 = 用来和 e 交叉验证                                ║
-   ║   ├ nz  未缩放门禁      = 0 则是门禁挡的，不是手势没触发                   ║
-   ║   ├ s   onScroll 次数   = 0 则门禁一直是初值 true（iOS 可能压根不报 scroll）║
-   ║   └ zs  最后一次 zoomScale = 看 iOS 实际报什么（验证"静止时是 1.0"的假设）  ║
-   ╚═══════════════════════════════════════════════════════════════════════════╝ */
+/* 临时诊断：TAPDIAG-2 用于确认本轮 bundle。
+ * 保留 b/e/f/t/z/s/zs；拒绝原因独立计数（一次可命中多项）。
+ * rawD 是原始坐标算出的距离，d 是逐轴缺失兜底后的判定距离；“-”表示缺失。
+ * 真机确认后单独删除诊断。 */
 const TAP_DIAG = true;
-const TAP_DIAG_TAG = 'TAPDIAG-1';
+const TAP_DIAG_TAG = 'TAPDIAG-2';
 type TapDiagKey = 'b' | 'eOk' | 'eFail' | 'fOk' | 'fFail' | 'tap';
 
 export type ZoomableVisualProps = {
@@ -156,7 +149,9 @@ export function ZoomableVisual({
   }, []);
 
   /* ── 诊断（定性后删）────────────────────────────────────────────────── */
-  const diagRef = React.useRef({ b: 0, eOk: 0, eFail: 0, fOk: 0, fFail: 0, tap: 0, s: 0, zs: '-' });
+  const diagRef = React.useRef({ b: 0, eOk: 0, eFail: 0, fOk: 0, fFail: 0, tap: 0, s: 0, zs: '-',
+    duration: 0, distance: 0, moved: 0, invalid: 0, last: '尚未判定',
+  });
   const [, setDiagTick] = React.useState(0);
   const diagBump = React.useCallback((k: TapDiagKey) => {
     if (!TAP_DIAG) return;
@@ -314,22 +309,46 @@ export function ZoomableVisual({
   }, []);
 
   const onTouchUp = React.useCallback(
-    (x: number, y: number) => {
+    (x: number | undefined, y: number | undefined) => {
       const st = touchRef.current;
       if (!st.t) return; // 没有配对的按下（例如换图期间）
       const beganAt = st.t; // st 与 touchRef.current 同址，清零前保存按下时刻
       touchRef.current.t = 0;
-      const dx = x - st.x;
-      const dy = y - st.y;
-      if (
-        !isSynthesizedTap({
-          durationMs: Date.now() - beganAt,
-          distance: Math.sqrt(dx * dx + dy * dy),
-          moved: st.moved,
-        })
-      ) {
-        return;
+      // 只补缺失的轴，保留另一轴的位移及 moved；NaN/Infinity 等非法值仍拒绝。
+      const dx = (x === undefined ? st.x : x) - st.x;
+      const dy = (y === undefined ? st.y : y) - st.y;
+      const durationMs = Date.now() - beganAt;
+      const distance = Math.sqrt(dx * dx + dy * dy);
+      const accepted = isSynthesizedTap({ durationMs, distance, moved: st.moved });
+      if (TAP_DIAG) {
+        const reasons: string[] = [];
+        if (!accepted) {
+          if (!(durationMs >= 0) || durationMs > TAP_MAX_DURATION_MS) {
+            diagRef.current.duration += 1;
+            reasons.push('时长超/非法');
+          }
+          if (distance > TAP_MAX_MOVE_PX) {
+            diagRef.current.distance += 1;
+            reasons.push('位移超');
+          }
+          if (st.moved) {
+            diagRef.current.moved += 1;
+            reasons.push('接管');
+          }
+          if (![st.x, st.y, x === undefined ? st.x : x, y === undefined ? st.y : y].every(Number.isFinite)) {
+            diagRef.current.invalid += 1;
+            reasons.push('坐标非法');
+          }
+        }
+        const rawDx = (x ?? NaN) - st.x;
+        const rawDy = (y ?? NaN) - st.y;
+        diagRef.current.last =
+          `${accepted ? '轻触' : reasons.join('+')} x:${x ?? '-'} y:${y ?? '-'}` +
+          `\nms:${durationMs} rawD:${Math.sqrt(rawDx * rawDx + rawDy * rawDy)}` +
+          `\nd:${distance} moved:${st.moved}`;
+        setDiagTick((t) => t + 1);
       }
+      if (!accepted) return;
       if (TAP_DIAG) diagBump('tap');
 
       const now = Date.now();
@@ -440,7 +459,10 @@ export function ZoomableVisual({
               {`${TAP_DIAG_TAG} b:${diagRef.current.b} e:${diagRef.current.eOk}/${diagRef.current.eFail}` +
                 ` f:${diagRef.current.fOk}/${diagRef.current.fFail}` +
                 ` t:${diagRef.current.tap} z:${zoomedRef.current ? 1 : 0}` +
-                ` s:${diagRef.current.s} zs:${diagRef.current.zs}`}
+                ` s:${diagRef.current.s} zs:${diagRef.current.zs}` +
+                `\n拒绝 时长:${diagRef.current.duration} 位移:${diagRef.current.distance}` +
+                ` 接管:${diagRef.current.moved} 坐标:${diagRef.current.invalid}` +
+                `\n${diagRef.current.last}`}
             </Text>
           </View>
         ) : null}
@@ -461,6 +483,7 @@ const styles = StyleSheet.create({
     position: 'absolute',
     top: 54,
     left: 8,
+    right: 8,
     paddingHorizontal: 6,
     paddingVertical: 3,
     borderRadius: 4,
