@@ -4,8 +4,9 @@ module.exports = {
      slate / @slate-yjs/core / immer 发的是 ESM（immer 的 legacy-esm 里直接 `export {}`），
      不转译就会在 require 时抛 SyntaxError —— flowdoc 解码链路（yjsToDocument 用
      @slate-yjs/core 的 yTextToSlateElement）要能进单测，就得把这几个放进转译范围。
+     @noble/hashes 同为 ESM，真实 srp 解密测试需要转译它。
      其余部分保持 preset 原样（见 react-native/jest-preset）。 */
   transformIgnorePatterns: [
-    'node_modules/(?!((jest-)?react-native|@react-native(-community)?|slate|slate-hyperscript|@slate-yjs|immer)/)',
+    'node_modules/(?!((jest-)?react-native|@react-native(-community)?|slate|slate-hyperscript|@slate-yjs|immer|@noble/hashes)/)',
   ],
 };

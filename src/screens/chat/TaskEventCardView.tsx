@@ -14,6 +14,8 @@ import Clipboard from '@react-native-clipboard/clipboard';
 import { useAppTheme } from '../../context/ThemeContext';
 import type { AppColors } from '../../theme/appColors';
 import { parseWechatSender, type TaskEventPayload } from '../../utils/chatLocalMessages';
+import { UserMessageContent } from '../../chat/UserMessageContent';
+import { flopsRefsUnavailable, type FlopsRefsView } from '../../chat/flopsRefsState';
 
 /** subagent_kind → 人读标签（与 Web/Desktop TaskEventCard 同款）。 */
 const SUBAGENT_KIND_LABEL: Record<string, string> = {
@@ -397,7 +399,7 @@ function TaskEventCardViewImpl({
 export const TaskEventCardView = React.memo(TaskEventCardViewImpl);
 
 /** P2 用户「立刻穿插」：assistant 工作块内的内联用户消息条（区别于独立 user 气泡） */
-function UserInjectionInlineImpl({ content }: { content?: string }) {
+function UserInjectionInlineImpl({ content, ...refs }: { content?: string } & FlopsRefsView) {
   const { colors } = useAppTheme();
   const text = typeof content === 'string' ? content : '';
   return (
@@ -430,9 +432,11 @@ function UserInjectionInlineImpl({ content }: { content?: string }) {
       >
         穿插
       </Text>
-      <Text style={{ flex: 1, fontSize: 13, color: colors.textBody }} selectable>
-        {text}
-      </Text>
+      <View style={{ flex: 1 }}>
+        <UserMessageContent content={text} flopsRefs={refs.flops_refs}
+          refsUnavailable={flopsRefsUnavailable(refs)} selectable
+          textStyle={{ fontSize: 13, color: colors.textBody }} />
+      </View>
     </View>
   );
 }

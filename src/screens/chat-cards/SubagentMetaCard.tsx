@@ -1,17 +1,9 @@
 import React from 'react';
 import { Text, View } from 'react-native';
 import { toolCardPropsEqual } from './toolCardMemo';
+import type { StreamBlock } from '../../utils/chatLocalMessages';
 
-type AuthRequest = {
-  kind?: string;
-  action?: string;
-  request_id?: string;
-  requester_conversation_id?: string;
-  count?: number;
-  target_ids?: string[];
-  target_conversation_id?: string;
-  reason?: string;
-};
+type AuthRequest = NonNullable<Extract<StreamBlock, { type: 'tool' }>['auth_request']>;
 
 type AnyBlock = {
   type: string;
