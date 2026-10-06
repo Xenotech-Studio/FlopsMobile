@@ -317,12 +317,13 @@ export function ZoomableVisual({
     (x: number, y: number) => {
       const st = touchRef.current;
       if (!st.t) return; // 没有配对的按下（例如换图期间）
+      const beganAt = st.t; // st 与 touchRef.current 同址，清零前保存按下时刻
       touchRef.current.t = 0;
       const dx = x - st.x;
       const dy = y - st.y;
       if (
         !isSynthesizedTap({
-          durationMs: Date.now() - st.t,
+          durationMs: Date.now() - beganAt,
           distance: Math.sqrt(dx * dx + dy * dy),
           moved: st.moved,
         })
