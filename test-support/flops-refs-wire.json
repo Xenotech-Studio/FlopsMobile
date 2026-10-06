@@ -1,0 +1,40 @@
+{
+  "key_base64": "cnJycnJycnJycnJycnJycnJycnJycnJycnJycnJycnI=",
+  "user_key_base64": "dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXU=",
+  "k_conv_blob": "XC9fdH4zLLaKs6FT8D4UAtB5pTnTh1+iPvNsAMT3YnXsPY0IfwmMJeC2UsjEz8iKE89oBo0DVM+U6KTT",
+  "plain": {
+    "role": "user",
+    "content": "请读 @标题[1] 🙂",
+    "metadata": {
+      "device_id": "test-device",
+      "flops_refs": [
+        {
+          "key": "test-ref",
+          "kind": "flowdoc_selection",
+          "title": "标题[1]",
+          "mention_text": "@标题[1]",
+          "content_md": "合成快照\n第二行🙂",
+          "source": {
+            "doc_id": "test-doc",
+            "path": "/synthetic/test.md"
+          },
+          "char_count": 11,
+          "captured_at": 123
+        }
+      ]
+    }
+  },
+  "stored": {
+    "role": "user",
+    "metadata": {
+      "device_id": "test-device",
+      "flops_refs_ciphertext": "s2qRlGRk0+VC1ydhqV0tyrAJJO4rZzr0318o4Yxq3//KbzIWZj1xRdaLBOTnlXFuFB7c0lH52LL7OaNy5D20nxPA8ykt3PzMuVxpQePYZ9yWLD1HbC9YDBITKQ6X4N6wOL7eDmOJW6zobuCEQ+qVK/eOcWkPRKhO7IioMDnXU/PSxO2zCRwK3xQhqUHO6pbbuokvfiw8OPFEMsM9n0HMSOjkoY2n0oZiNhSXL6kEntB1izzKsrwYvUUKVwkdxUMM04XYDGHcm8RjqEwVsmHLKVcuhkbwbGzSgk8+PyKjJljgqHqqLERX42x5nX6C8PIcnfK6Q6BehpI1S2WMQ1FvpBXpfMvMJQo9B14okIfCvaxlEFl+sw=="
+    },
+    "content_ciphertext": "/lWKR35OKl1OhV0AP3t08TAhLQ0S7B8myruBnpFk7Ng1vlyOG9XD+jXiHM03SjcXUqEwHg=="
+  },
+  "empty": {
+    "metadata": {
+      "flops_refs_ciphertext": "SDeoewgzGOA2XOomnq3PU6FW9ZHsCSYrkHb5OwLh"
+    }
+  }
+}

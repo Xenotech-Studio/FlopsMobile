@@ -14,6 +14,7 @@ import {
   StyleSheet,
   ActivityIndicator,
   Alert,
+  type AlertButton,
   Platform,
   Modal,
   Dimensions,
@@ -686,7 +687,7 @@ export function TaskDetailScreen() {
                           useQuality ? '完成程度' : '优先级',
                           undefined,
                           opts
-                            .map((o) => ({
+                            .map<AlertButton>((o) => ({
                               text: o.label,
                               onPress: () =>
                                 useQuality ? setEditedDoneQuality(o.value) : setEditedPriority(o.value),
@@ -719,7 +720,7 @@ export function TaskDetailScreen() {
                       Alert.alert(
                         '类型',
                         undefined,
-                        TYPE_OPTIONS.map((o) => ({
+                        TYPE_OPTIONS.map<AlertButton>((o) => ({
                           text: o.label,
                           onPress: () => setEditedType(o.value),
                         })).concat([{ text: '取消', style: 'cancel' as const }]),

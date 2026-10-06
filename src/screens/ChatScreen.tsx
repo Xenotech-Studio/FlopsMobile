@@ -73,6 +73,7 @@ import {
   NonLatestRegenerateConfirmError,
   enqueueSendQueue,
   getSendQueue,
+  type SendQueueItem,
   deleteSendQueueItem,
   injectSendQueueItem,
   submitSafetyDecision,
@@ -242,6 +243,7 @@ import {
 import { UserMessageImages } from '../chat/UserMessageImages';
 import { extractUserMessageImages } from '../chat/userMessageMedia';
 import { UserMessageContent } from '../chat/UserMessageContent';
+import { flopsRefsForView, flopsRefsUnavailable, requireReadableFlopsRefs, requireReadableQueueMessage } from '../chat/flopsRefsState';
 import { FlowDocPickerModal } from '../chat/FlowDocPickerModal';
 import {
   uploadComposerFile,
@@ -727,6 +729,8 @@ export function ChatScreen({
   const [conversationId, setConversationId] = useState(params?.conversationId ?? '');
   const [conversationTitle, setConversationTitle] = useState(params?.conversationTitle ?? '');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   /** 档 B 对话访问 / 批量标题解密授权：授权按钮已内嵌进触发它的工具卡（handleAuthorizationDecision +
    *  DefaultToolCard 的 awaiting_authorization 分支）。live 走 stream 的 tool_authorization_required 标记
    *  工具 block；刷新/重启走 GET 投影（applyConversationUsageState 记下 pendingAuthProjection）→ 下面的
@@ -1001,11 +1005,11 @@ export function ChatScreen({
   const [streamingText, setStreamingText] = useState('');
   const [streamStatus, setStreamStatus] = useState('');
   /** P2 待发队列（agent 在跑时用户发的消息排这里，服务端存、多端可见）+ 立刻穿插乐观钉 */
-  const [sendQueue, setSendQueue] = useState<Array<{ id: string; text: string; pending?: boolean }>>(
+  const [sendQueue, setSendQueue] = useState<Array<SendQueueItem & { text: string; pending?: boolean }>>(
     [],
   );
   /** sendQueue 最新镜像：injectQueueItem 同步取被点项文本（不能靠 setSendQueue updater 副作用，那是异步的） */
-  const sendQueueRef = useRef<Array<{ id: string; text: string; pending?: boolean }>>([]);
+  const sendQueueRef = useRef<typeof sendQueue>([]);
   sendQueueRef.current = sendQueue;
   const [liveInjections, setLiveInjections] = useState<Array<{ id: string; text: string }>>([]);
   /** server SIGTERM 期间收到 v2_reload_pending：消息流末尾显示「服务器热更新中」banner，
@@ -2695,20 +2699,6 @@ export function ChatScreen({
         }
         if ('error' in event && event.error) throw new Error(String(event.error));
         if ('type' in event) {
-          /* Phase 4 reload-pending：server SIGTERM 时主动通知；UI 显示「服务器热更新中」banner，
-             API 层自动断开 reader 进入 reconnect 等 server 起来。任何后续 chunk（包括 v2_step_rollback
-             或新内容）来时把 banner 清掉。 */
-          if (event.type === 'v2_reload_pending') {
-            reloadPendingRef.current = true;
-            setReloadPending(true);
-            return;
-          }
-          /* 到这里 banner 其实已被上面那处清掉了，留着兜「上面提前 return 的路径」；
-             同样读 ref——闭包里的 reloadPending 是陈旧值，会漏清或空写。 */
-          if (reloadPendingRef.current) {
-            reloadPendingRef.current = false;
-            setReloadPending(false);
-          }
           if (event.type === 'thinking') setStreamStatus('thinking');
           if (event.type === 'thinking_delta') {
             setStreamStatus('thinking');
@@ -2879,12 +2869,13 @@ export function ChatScreen({
           }
           if ((event as { type?: string }).type === 'user_injection') {
             // P2 用户「立刻穿插」流式推来 → 内联进当前工作块
-            const ev = event as { content?: string };
+            const ev = event as { content?: string; metadata?: Record<string, unknown> };
             const injContent = typeof ev.content === 'string' ? ev.content : '';
             localBlocks.push({
               type: 'user_injection',
               content: injContent,
               arrival: 'injection',
+              ...flopsRefsForView(ev.metadata),
             });
             syncBlocks();
             // 收到服务端推送 → 撤掉对应乐观钉，避免重复
@@ -2918,12 +2909,9 @@ export function ChatScreen({
                 },
               ]);
             }
-            const _refs = ev.metadata && Array.isArray((ev.metadata as { flops_refs?: unknown }).flops_refs)
-              ? ((ev.metadata as { flops_refs?: FlopsRef[] }).flops_refs as FlopsRef[])
-              : undefined;
             setMessages((prev) => [
               ...prev,
-              _refs && _refs.length ? { role: 'user', content: tc, flops_refs: _refs } : { role: 'user', content: tc },
+              { role: 'user', content: tc, ...flopsRefsForView(ev.metadata) },
             ]);
             localBlocks.length = 0;
             /* immediate：这一帧把当前回合定格成一条 assistant 消息 + 清空流式气泡。两件事必须
@@ -3134,7 +3122,7 @@ export function ChatScreen({
       try {
         const items = await getSendQueue(session, id);
         if (String(conversationIdRef.current || '').trim() !== id) return;
-        setSendQueue(items.map((m) => ({ id: m.id, text: _extractQueueText(m.content) })));
+        setSendQueue(items.map((m) => ({ ...m, text: _extractQueueText(m.content) })));
       } catch {
         /* ignore */
       }
@@ -3426,10 +3414,10 @@ export function ChatScreen({
       composerAdapterRef.current?.clear();
     }
     const tempId = `tmp-${Date.now()}`;
-    setSendQueue((q) => [...q, { id: tempId, text, pending: true }]);
+    setSendQueue((q) => [...q, { id: tempId, content: text, text, metadata: { flops_refs }, pending: true }]);
     try {
       const { id: newId } = await enqueueSendQueue(session, id, text, flops_refs);
-      setSendQueue((q) => q.map((it) => (it.id === tempId ? { id: newId || tempId, text } : it)));
+      setSendQueue((q) => q.map((it) => (it.id === tempId ? { ...it, id: newId || tempId, pending: false } : it)));
     } catch (e) {
       setSendQueue((q) => q.filter((it) => it.id !== tempId));
       setError(e instanceof Error ? e.message : String(e));
@@ -3455,6 +3443,13 @@ export function ChatScreen({
       if (!id || !session || !itemId || itemId.startsWith('tmp-')) return;
       // 同步从 ref 取文本（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到文本）
       const found = sendQueueRef.current.find((it) => it.id === itemId);
+      if (!found) return;
+      try {
+        requireReadableQueueMessage(found);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+        return;
+      }
       const injText = found ? found.text || '' : '';
       setSendQueue((q) => q.filter((it) => it.id !== itemId));
       if (injText) setLiveInjections((p) => [...p, { id: itemId, text: injText }]);
@@ -3755,6 +3750,12 @@ export function ChatScreen({
   /** 用户气泡长按 → 弹出系统 ActionSheet（iOS 原生 / Android Alert 化）：复制 / 编辑并重新生成 */
   const presentUserMessageActions = useCallback(
     (content: string, userOrdinalIndex: number, refs?: FlopsRef[]) => {
+      try {
+        requireReadableFlopsRefs(messagesRef.current.filter(m => m.role === 'user')[userOrdinalIndex]);
+      } catch (e) {
+        Alert.alert('引用不可用', e instanceof Error ? e.message : String(e));
+        return;
+      }
       const canEdit = !!conversationId && !conversationHistoryLoading;
       const onCopy = () => Clipboard.setString(content);
       const onEdit = () => {
@@ -3807,6 +3808,14 @@ export function ChatScreen({
       )
         return;
       if (editedMessage === undefined && loading) return;
+      if (!reprocTid && afterUserIndex != null) {
+        try {
+          requireReadableFlopsRefs(messagesRef.current.filter(m => m.role === 'user')[afterUserIndex]);
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e));
+          return;
+        }
+      }
       if (editedMessage !== undefined && loading) {
         await handleStop();
       }
@@ -3873,7 +3882,7 @@ export function ChatScreen({
               tag: 'regenerate',
               after_user_index: globalAfterUserIndex,
               message: editedMessage,
-              ...(editedFlopsRefs && editedFlopsRefs.length > 0
+              ...(Array.isArray(editedFlopsRefs)
                 ? { flops_refs: editedFlopsRefs }
                 : {}),
               ...confirmFlag,
@@ -4939,7 +4948,7 @@ export function ChatScreen({
       );
       setMessages((prev) =>
         prev.map((msg) => {
-          if (!msg?.blocks || !Array.isArray(msg.blocks)) return msg;
+          if (msg.role !== 'assistant' || !Array.isArray(msg.blocks)) return msg;
           return {
             ...msg,
             blocks: msg.blocks.map((b) =>
@@ -5028,7 +5037,7 @@ export function ChatScreen({
       );
       setMessages((prev) =>
         prev.map((msg) => {
-          if (!msg?.blocks || !Array.isArray(msg.blocks)) return msg;
+          if (msg.role !== 'assistant' || !Array.isArray(msg.blocks)) return msg;
           return {
             ...msg,
             blocks: msg.blocks.map((b) =>
@@ -5777,7 +5786,7 @@ export function ChatScreen({
         style={[styles.bubbleWrap, isUser ? styles.userBubbleWrap : styles.assistantBubbleWrap]}
       >
         {msg.role === 'user' && <UserMessageImages images={msg.images} />}
-        {!(msg.role === 'user' && msg.images?.length && !msg.content.trim() &&
+        {!(msg.role === 'user' && !flopsRefsUnavailable(msg) && msg.images?.length && !msg.content.trim() &&
           !msg.attachments?.some((a) => !msg.images?.some((image) => image.url === a.url.trim()))) && (
         <View style={[styles.bubble, isUser ? styles.userBubble : styles.assistantBubble]}>
           {!isUser && <Text style={styles.bubbleRole}>{composerAgentLabel}</Text>}
@@ -5812,7 +5821,7 @@ export function ChatScreen({
                   );
                 }
                 if (block.type === 'user_injection') {
-                  return <UserInjectionInline key={`msg-userinj-${idx}-${bi}`} content={block.content} />;
+                  return <UserInjectionInline key={`msg-userinj-${idx}-${bi}`} {...block} />;
                 }
                 return block.type === 'text' ? (
                   <React.Fragment key={bi}>
@@ -5936,6 +5945,7 @@ export function ChatScreen({
                   images={msg.role === 'user' ? msg.images : undefined}
                   content={msg.content}
                   flopsRefs={msg.role === 'user' ? msg.flops_refs : undefined}
+                  refsUnavailable={flopsRefsUnavailable(msg)}
                   attachments={msg.role === 'user' ? msg.attachments : undefined}
                   textStyle={styles.userText}
                 />
@@ -6643,12 +6653,15 @@ export function ChatScreen({
                         opacity: it.pending ? 0.6 : 1,
                       }}
                     >
-                      <Text
-                        numberOfLines={2}
-                        style={{ flex: 1, fontSize: 14, lineHeight: 20, color: colors.textBody }}
-                      >
-                        {it.text || '（空）'}
-                      </Text>
+                      <View style={{ flex: 1 }}>
+                        <UserMessageContent
+                          content={it.text || '（空）'}
+                          flopsRefs={flopsRefsForView(it.metadata).flops_refs}
+                          refsUnavailable={flopsRefsUnavailable(it.metadata)}
+                          numberOfLines={2}
+                          textStyle={{ fontSize: 14, lineHeight: 20, color: colors.textBody }}
+                        />
+                      </View>
                       {loading ? (
                         <TouchableOpacity
                           onPress={() => injectQueueItem(it.id)}

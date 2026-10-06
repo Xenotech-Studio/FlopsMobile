@@ -81,8 +81,10 @@ export type UsageRun = {
 
 export type ChatStreamEvent =
   | { type: 'v2_run'; run_id?: string }
+  | { type: 'v2_reload_pending'; message?: string }
   | { type: 'thinking' }
   | { type: 'thinking_delta'; content?: string }
+  | { type: 'user_injection' | 'send_queue_trigger'; content?: string; metadata?: Record<string, unknown>; arrival?: string }
   | { type: 'checking_tools' }
   | { type: 'tool_call_start'; index: number; name: string }
   | { type: 'tool_call_delta'; index: number; arguments_delta: string }
@@ -1076,7 +1078,7 @@ export async function runInboxStream(
   if (!reader) return;
 
   const g = (typeof globalThis !== 'undefined' ? globalThis : {}) as Record<string, unknown>;
-  const TD = g.TextDecoder as new (label?: string) => { decode(d: Uint8Array): string } | undefined;
+  const TD = g.TextDecoder as (new (label?: string) => { decode(d: Uint8Array): string }) | undefined;
   const decodeChunk = (b: Uint8Array | undefined): string => {
     if (!b) return '';
     if (!TD) return Array.from(b).map((c) => String.fromCharCode(c)).join('');
@@ -1608,6 +1610,11 @@ export async function getConversation(
     locked_reason?: 'need_parent' | null;
   };
   const tParse = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  // 缺登录密钥、blob 损坏或父密钥未就绪的提前返回，也要保留 Ref 的可见错误状态。
+  if (Array.isArray(conversation.messages)) {
+    conversation.messages = conversation.messages.map(m =>
+      decryptMessageLocal(m, null) as ConversationMessage & Record<string, unknown>);
+  }
   // 加密对话：用本机 K_user 派生 K_conv 缓存 + 本地解密 messages + title。
   // S9：加密 flops 子对话没有自己的 k_conv_blob，K_conv 存在父对话 meta 里 → 打开父对话时
   // 已被 decryptSubagentChildrenIntoCache 预缓存；这里用 getCachedKConv 命中即可解。
@@ -1655,7 +1662,8 @@ export async function getConversation(
           }
         }
         if (Array.isArray(conversation.messages)) {
-          conversation.messages = conversation.messages.map((m) => decryptMessageLocal(m, kConv!));
+          conversation.messages = conversation.messages.map((m) =>
+            decryptMessageLocal(m, kConv!) as ConversationMessage & Record<string, unknown>);
         }
         // conv 自己的 title 也带密文（跟列表接口同款），ChatScreen 顶部标题直接读
         // conversation.title，所以这里得就地替换掉 server 给的 sentinel
@@ -1771,7 +1779,7 @@ export async function getMessagesBefore(
     : [];
   // 加密会话：用同会话已缓存的 K_conv 就地解密 older（初次 getConversation 已 setCachedKConv）
   const kConv = getCachedKConv(conversationId);
-  if (kConv && older.length > 0) {
+  if (older.length > 0) {
     try {
       older = older.map((m) => decryptMessageLocal(m as unknown as Record<string, unknown>, kConv) as unknown as ConversationMessage);
     } catch (e) {
@@ -1837,11 +1845,17 @@ export async function enqueueSendQueue(
   return { id: String(data.id || '') };
 }
 
-/** 列出待发队列；加密对话用同会话已缓存的 K_conv 就地解密 content（对齐 web/desktop）。 */
+export type SendQueueItem = Record<string, unknown> & {
+  id: string;
+  content?: unknown;
+  metadata?: Record<string, unknown>;
+};
+
+/** 列出待发队列；解密正文和 Ref，保留 metadata/密文/错误状态供 UI 安全操作。 */
 export async function getSendQueue(
   session: Session,
   conversationId: string
-): Promise<Array<{ id: string; content: unknown }>> {
+): Promise<SendQueueItem[]> {
   const base = session.server_base_url;
   const res = await fetchWithDebugLog(`${base}api/conversations/${conversationId}/send_queue`, {
     method: 'GET',
@@ -1851,7 +1865,7 @@ export async function getSendQueue(
   const data = (await res.json()) as { items?: Array<Record<string, unknown>> };
   let items = Array.isArray(data.items) ? data.items : [];
   const kConv = getCachedKConv(conversationId);
-  if (kConv && items.length > 0) {
+  if (items.length > 0) {
     try {
       items = items.map((m) => decryptMessageLocal(m, kConv) as Record<string, unknown>);
     } catch (e) {
@@ -1859,7 +1873,7 @@ export async function getSendQueue(
       console.warn('[send_queue mobile] decrypt failed:', (e as Error)?.message || e);
     }
   }
-  return items.map((m) => ({ id: String(m.id || ''), content: m.content }));
+  return items.map((m) => ({ ...m, id: String(m.id || '') }));
 }
 
 export async function deleteSendQueueItem(
@@ -2385,6 +2399,10 @@ export async function streamChatV2Loop(
             continue;
           }
         }
+        // 待发/穿插回放也兼容存储态 Ref；解开 SSE 外层后继续处理消息内层密文。
+        if (data.type === 'user_injection' || data.type === 'send_queue_trigger') {
+          data = decryptMessageLocal(data, getCachedKConv(conversationId)) as typeof data;
+        }
         /* 游标推进 + 判定这帧是不是「回放」。
            服务端契约（server.py _chat_v2_subscribe_stream）：回放段原样吐、**不注入游标**；
            实时段注入 _replay_from。所以「没有 _replay_from 且不是 v2_buffer_cursor」⟺ 回放帧。
@@ -2472,7 +2490,7 @@ export async function streamChatV2Loop(
           ? { regenerate_after_task_id: start.regenerate_after_task_id }
           : { after_user_index: start.after_user_index }),
         ...(typeof start.message === 'string' && start.message.length > 0 ? { message: start.message } : {}),
-        ...(Array.isArray(start.flops_refs) && start.flops_refs.length > 0
+        ...(Array.isArray(start.flops_refs)
           ? { flops_refs: start.flops_refs }
           : {}),
         ...(start.confirm_non_latest_regenerate ? { confirm_non_latest_regenerate: true } : {}),
