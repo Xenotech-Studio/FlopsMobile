@@ -11,7 +11,7 @@ export function parseReadPagesBlockArgs(block: { arguments?: unknown }): ParseRe
   if (a == null) return { ...base, parseError: true };
 
   if (typeof a === 'object' && a !== null && !Array.isArray(a)) {
-    return fillFromObject(a, { ...base });
+    return fillFromObject(a as Record<string, unknown>, { ...base });
   }
 
   if (typeof a !== 'string') return { ...base, parseError: true };
@@ -39,8 +39,9 @@ function fillFromObject(
 
   if (Array.isArray(o.items)) {
     for (const it of o.items) {
-      if (it && typeof it === 'object' && typeof (it as Record<string, unknown>).url === 'string') {
-        const u = (it as Record<string, unknown>).url.trim();
+      const url = it && typeof it === 'object' ? (it as Record<string, unknown>).url : undefined;
+      if (typeof url === 'string') {
+        const u = url.trim();
         if (u) out.urls.push(u);
       }
     }

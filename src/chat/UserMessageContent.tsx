@@ -16,11 +16,15 @@ import type { AppColors } from '../theme/appColors';
 import { FlowDocAttachment } from '../flowdoc-native-input/FlowDocBlocks';
 import type { UserMessageImage } from './userMessageMedia';
 import type { FlopsAttachment } from '../utils/chatLocalMessages';
+import { FLOPS_REFS_UNAVAILABLE_TEXT } from './flopsRefsState';
 
 export type UserMessageContentProps = {
   content: string;
   images?: UserMessageImage[];
   flopsRefs?: FlopsRef[];
+  refsUnavailable?: boolean;
+  numberOfLines?: number;
+  selectable?: boolean;
   /** 用户消息附件（metadata.flops_attachments）；正文下方渲染成 inline 文件链，点击应用内预览 */
   attachments?: FlopsAttachment[];
   /** 气泡正文文本样式；pill 内的样式从这里继承字号 / 行高 */
@@ -30,6 +34,9 @@ export type UserMessageContentProps = {
 export function UserMessageContent({
   content,
   flopsRefs,
+  refsUnavailable = false,
+  numberOfLines,
+  selectable = false,
   attachments: allAttachments,
   images,
   textStyle,
@@ -37,8 +44,8 @@ export function UserMessageContent({
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const segments = useMemo(
-    () => splitContentByRefs(content ?? '', flopsRefs ?? []),
-    [content, flopsRefs],
+    () => splitContentByRefs(content ?? '', refsUnavailable ? [] : (flopsRefs ?? [])),
+    [content, flopsRefs, refsUnavailable],
   );
 
   const attachments = allAttachments?.filter((a) => !images?.some((image) => image.url === a.url.trim()));
@@ -46,7 +53,7 @@ export function UserMessageContent({
   const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
 
   const textNode = (
-    <Text style={textStyle}>
+    <Text style={textStyle} numberOfLines={numberOfLines} selectable={selectable && !refsUnavailable}>
       {hasText
         ? segments.map((seg, i) => {
             if (seg.kind === 'text') {
@@ -66,7 +73,7 @@ export function UserMessageContent({
   );
 
   // 无附件：保持原行为，直接返回 inline Text（不引入 View 包裹，避免改动既有布局）。
-  if (!hasAttachments) {
+  if (!hasAttachments && !refsUnavailable) {
     return textNode;
   }
 
@@ -74,7 +81,8 @@ export function UserMessageContent({
     <View>
       {/* 纯附件、无正文时不渲染占位空 Text，省一行空白 */}
       {hasText ? textNode : null}
-      <View style={styles.attachments}>
+      {refsUnavailable ? <Text accessibilityRole="alert" style={textStyle}>{FLOPS_REFS_UNAVAILABLE_TEXT}</Text> : null}
+      {hasAttachments ? <View style={styles.attachments}>
         {attachments!.map((a, i) => (
           <FlowDocAttachment
             key={`att-${i}-${a.url}`}
@@ -85,7 +93,7 @@ export function UserMessageContent({
             display="inline"
           />
         ))}
-      </View>
+      </View> : null}
     </View>
   );
 }

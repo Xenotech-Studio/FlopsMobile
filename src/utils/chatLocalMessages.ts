@@ -3,7 +3,7 @@
  */
 import type { ConversationMessage } from '../api';
 import { extractUserMessageImages, reconstructUserParts, userMessageText, type UserMessageImage } from '../chat/userMessageMedia';
-import { normalizeFlopsRefs, type FlopsRef } from '../chat/flopsRefs';
+import { flopsRefsForView, type FlopsRefsView } from '../chat/flopsRefsState';
 
 export type ToolResult = {
   stdout?: string;
@@ -83,7 +83,7 @@ export type StreamBlock =
       task_event: TaskEventPayload | null;
       arrival?: string;
     }
-  | { type: 'user_injection'; content: string; arrival?: string }
+  | ({ type: 'user_injection'; content: string; arrival?: string } & FlopsRefsView)
   | {
       type: 'thinking';
       content: string;
@@ -169,7 +169,7 @@ export function normalizeFlopsAttachments(raw: unknown): FlopsAttachment[] {
 }
 
 export type ChatMessage = (
-  | { role: 'user'; content: string; flops_refs?: FlopsRef[]; attachments?: FlopsAttachment[]; images?: UserMessageImage[] }
+  | ({ role: 'user'; content: string; attachments?: FlopsAttachment[]; images?: UserMessageImage[] } & FlopsRefsView)
   | { role: 'assistant'; content: string; blocks?: StreamBlock[]; audio?: MessageAudio }
   | { role: 'task_event'; content: string; task_event: TaskEventPayload | null; arrival?: string }
   | { role: 'error'; content: string }
@@ -373,6 +373,7 @@ function userInjectionToBlock(msg: ConversationMessage): StreamBlock {
     type: 'user_injection',
     content: typeof msg.content === 'string' ? msg.content : '',
     arrival: 'injection',
+    ...flopsRefsForView(msg.metadata),
   };
 }
 
@@ -426,7 +427,6 @@ export function rawMessagesToLocalWithUsageMap(raw: ConversationMessage[]): RawM
       flushAssistant();
       const content = userMessageText(msg.content);
       const md = (msg.metadata && (msg.metadata as Record<string, unknown>)) || null;
-      const refs = normalizeFlopsRefs((md && md.flops_refs) || null);
       const parts = reconstructUserParts(msg.content, md);
       const attachments = normalizeFlopsAttachments(
         Array.isArray(md?.flops_attachments) && md.flops_attachments.length
@@ -436,9 +436,8 @@ export function rawMessagesToLocalWithUsageMap(raw: ConversationMessage[]): RawM
             : [],
       );
       const images = extractUserMessageImages(msg.content, md);
-      const userMsg: Extract<ChatMessage, { role: 'user' }> = { role: 'user', content, _key: i };
+      const userMsg: Extract<ChatMessage, { role: 'user' }> = { role: 'user', content, _key: i, ...flopsRefsForView(md) };
       if (images.length > 0) userMsg.images = images;
-      if (refs.length > 0) userMsg.flops_refs = refs;
       if (attachments.length > 0) userMsg.attachments = attachments;
       messages.push(userMsg);
       continue;

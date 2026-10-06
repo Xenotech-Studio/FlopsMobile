@@ -439,10 +439,10 @@ export function wrapKConvForWire(kConvBytes: Uint8Array, transportPubPem: string
   return forge.util.encode64(ct);
 }
 
-/** message dict 解密 content_ciphertext / tool_calls_ciphertext / reasoning_*_ciphertext。 */
+/** 消息字段独立解密；Ref 失败保留原密文与错误状态，供 UI 提示及解锁后重试。 */
 export function decryptMessageLocal(
   msg: Record<string, unknown>,
-  kConvBytes: Uint8Array,
+  kConvBytes: Uint8Array | null,
 ): Record<string, unknown> {
   if (!msg || typeof msg !== 'object') return msg;
   const out: Record<string, unknown> = { ...msg };
@@ -454,22 +454,45 @@ export function decryptMessageLocal(
   ];
   // 原生可用时把 key 编一次 base64 复用（批量消息解密走原生，避免 forge 在 Hermes 上的数秒开销）
   const nativeDecrypt = flopsCryptoNative?.decryptAesGcmUtf8;
-  const keyB64 = nativeDecrypt ? bytesToBase64Local(kConvBytes) : null;
+  const keyB64 = nativeDecrypt && kConvBytes ? bytesToBase64Local(kConvBytes) : null;
+  const decodeJson = (blobB64: unknown): unknown => {
+    if (!kConvBytes || typeof blobB64 !== 'string') throw new Error('missing key or invalid ciphertext');
+    let ptStr: string | null = null;
+    if (nativeDecrypt && keyB64 != null) {
+      try {
+        ptStr = nativeDecrypt(keyB64, blobB64) ?? null;
+      } catch {
+        // 原生模块不可用时走已有 JS 实现，认证失败仍会在下一层拒绝。
+      }
+    }
+    if (ptStr == null) {
+      ptStr = new TextDecoder().decode(aesGcmDecrypt(base64ToBytesLocal(blobB64), kConvBytes));
+    }
+    return JSON.parse(ptStr);
+  };
+  const meta = msg.metadata;
+  if (meta && typeof meta === 'object' && Object.prototype.hasOwnProperty.call(meta, 'flops_refs_ciphertext')) {
+    const refsMeta = { ...(meta as Record<string, unknown>) };
+    delete refsMeta.flops_refs;
+    try {
+      const refs = decodeJson(refsMeta.flops_refs_ciphertext);
+      if (!Array.isArray(refs)) throw new Error('flops_refs must be a JSON array');
+      refsMeta.flops_refs = refs;
+      delete refsMeta.flops_refs_ciphertext;
+      delete refsMeta.flops_refs_decryption_error;
+    } catch {
+      refsMeta.flops_refs_decryption_error = kConvBytes
+        ? 'decrypt_failed' : (refsMeta.flops_refs_decryption_error || 'missing_key');
+    }
+    out.metadata = refsMeta;
+  }
+  if (!kConvBytes) return out;
   for (const [plain, ct] of fields) {
     if (typeof out[ct] !== 'string') continue;
     const blobB64 = out[ct] as string;
     delete out[ct];
     try {
-      let ptStr: string | null = null;
-      // 原生 AES-GCM（同步），明文直接是 UTF-8 JSON 文本
-      if (nativeDecrypt && keyB64 != null) {
-        ptStr = nativeDecrypt(keyB64, blobB64) ?? null;
-      }
-      // 原生不可用 / 返回失败 → forge 兜底
-      if (ptStr == null) {
-        ptStr = new TextDecoder().decode(aesGcmDecrypt(base64ToBytesLocal(blobB64), kConvBytes));
-      }
-      out[plain] = JSON.parse(ptStr);
+      out[plain] = decodeJson(blobB64);
     } catch (e) {
       out[plain] = `[encrypted ${plain} — decrypt failed: ${(e as Error)?.message || e}]`;
     }

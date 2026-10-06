@@ -22,8 +22,9 @@ export async function downloadApk(
   const response = await ReactNativeBlobUtil.config({ path })
     .fetch('GET', downloadUrl)
     .progress((received, total) => {
-      if (total > 0 && typeof onProgress === 'function') {
-        const percent = Math.round((received / total) * 100);
+      const totalBytes = Number(total);
+      if (totalBytes > 0 && typeof onProgress === 'function') {
+        const percent = Math.round((Number(received) / totalBytes) * 100);
         onProgress(Math.min(100, percent));
       }
     });

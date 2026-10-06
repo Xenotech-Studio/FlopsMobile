@@ -333,10 +333,10 @@ export function DrawerShell() {
   /** 手柄本体的拖动手势实例（保留 tap 共存阈值）。 */
   const handlePanGesture = useMemo(() => buildHandlePan(false), [buildHandlePan]);
   /** 拦截带的拖动手势实例（独立 handlerTag，近乎落手即激活，抢在返回手势挪卡片前夺权）。 */
-  const edgeInterceptGesture = useMemo(() => buildHandlePan(true, 'edge'), [buildHandlePan]);
+  const edgeInterceptGesture = useMemo(() => buildHandlePan(true), [buildHandlePan]);
   /** 整个侧栏的拖动手势实例：在侧栏区域横向滑也能开合（跟手柄一致）。
    *  activeOffsetX±6 + failOffsetY 保证：tap 列表项、纵向 scroll DrawerContent 都不被抢，只有明确横向拖才接管。 */
-  const sidebarPanGesture = useMemo(() => buildHandlePan(false, 'sidebar'), [buildHandlePan]);
+  const sidebarPanGesture = useMemo(() => buildHandlePan(false), [buildHandlePan]);
   /** 「commit armed」状态：translation 当前是否过了 commit 阈值。
    *  - true → release 就会 commit；onUpdate 在过线一刻 fire haptic
    *  - false → release 不 commit；onUpdate 在退线一刻 fire haptic（反悔反馈）

@@ -6,6 +6,7 @@ import LinearGradient from 'react-native-linear-gradient';
 import { MarkdownContent } from '../../components/MarkdownContent';
 import { ToolCardFrame } from './ToolCardFrame';
 import { toolCardPropsEqual } from './toolCardMemo';
+import type { StreamBlock } from '../../utils/chatLocalMessages';
 
 /** 子 agent 标识图标（与 Web 一致：lucide Boxes 叠箱图标）。 */
 function SubagentIcon({ size, color }: { size: number; color: string }) {
@@ -48,16 +49,7 @@ function withAlpha(hex: string, a: number): string {
   return `rgba(${r},${g},${b},${a})`;
 }
 
-type AuthRequest = {
-  kind?: string;
-  action?: string;
-  request_id?: string;
-  requester_conversation_id?: string;
-  count?: number;
-  target_ids?: string[];
-  target_conversation_id?: string;
-  reason?: string;
-};
+type AuthRequest = NonNullable<Extract<StreamBlock, { type: 'tool' }>['auth_request']>;
 
 type AnyBlock = {
   type: string;

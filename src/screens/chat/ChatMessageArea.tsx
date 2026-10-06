@@ -519,7 +519,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                           );
                         }
                         if (block.type === 'user_injection') {
-                          return <UserInjectionInline key={`stream-userinj-${bi}`} content={block.content} />;
+                          return <UserInjectionInline key={`stream-userinj-${bi}`} {...block} />;
                         }
                         return block.type === 'text' ? (
                           <View

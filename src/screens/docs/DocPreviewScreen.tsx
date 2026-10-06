@@ -231,7 +231,7 @@ export function DocPreviewScreen({
         onSelectChild(child);
         return;
       }
-      navigation.replace('DocPreview' as never, { id: child.id } as never);
+      navigation.replace('DocPreview', { id: child.id });
     },
     [navigation, onSelectChild]
   );
