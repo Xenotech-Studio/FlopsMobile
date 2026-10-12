@@ -26,6 +26,7 @@ jest.mock('react-native-gesture-handler', () => {
       'activeOffsetX',
       'cancelsTouchesInView',
       'minDuration',
+      'minDistance',
       'maxDistance',
       'numberOfTaps',
     ]) {
@@ -102,114 +103,94 @@ test.each([80, 300, 301])(
   },
 );
 
-// 直接触发组件接到的收尾事件，保留真实的轻触判定和关闭定时器。
+// 重放 iPhone 的失败 finalize：坐标只用于诊断，不能提供移动证据。
 test.each([
-  { name: 'both missing', end: {}, distance: 0, closes: true, reason: '轻触' },
-  {
-    name: 'x missing at boundary',
-    end: { y: 114 },
-    distance: 14,
-    closes: true,
-    reason: '轻触',
-  },
-  {
-    name: 'x missing with y movement',
-    end: { y: 115 },
-    distance: 15,
-    closes: false,
-    reason: '位移超',
-  },
-  {
-    name: 'y missing with x movement',
-    end: { x: 115 },
-    distance: 15,
-    closes: false,
-    reason: '位移超',
-  },
-  {
-    name: 'invalid x',
-    end: { x: NaN, y: 100 },
-    distance: NaN,
-    closes: false,
-    reason: '坐标非法',
-  },
-  {
-    name: 'pan takeover',
-    end: {},
-    distance: 0,
-    takeover: 0,
-    closes: false,
-    reason: '接管',
-  },
-  {
-    name: 'edge takeover',
-    end: {},
-    distance: 0,
-    takeover: 1,
-    closes: false,
-    reason: '接管',
-  },
-  {
-    name: 'pinch takeover',
-    end: {},
-    distance: 0,
-    takeover: 4,
-    closes: false,
-    reason: '接管',
-  },
-  {
-    name: 'long press',
-    end: {},
-    distance: 0,
-    duration: 301,
-    closes: false,
-    reason: '时长超/非法',
-  },
-])(
-  '$name: missing coordinates never erase available movement evidence',
-  scenario => {
-    const onRequestClose = jest.fn();
-    const synthesize = jest.spyOn(zoomMath, 'isSynthesizedTap');
-    act(() => {
-      tree = Renderer.create(
-        <ZoomableVisual
-          code="<svg/>"
-          mode="svg"
-          onRequestClose={onRequestClose}
-        />,
-      );
-    });
-    const gestures = tree.root.findByType(GestureDetector).props.gesture;
-    const tap = gestures[3].handlers;
-    act(() => tap.onBegin({ x: 100, y: 100 }));
-    if (scenario.takeover !== undefined) {
-      act(() => gestures[scenario.takeover as number].handlers.onStart());
-    }
-    const durationMs = scenario.duration ?? 80;
-    act(() => jest.advanceTimersByTime(durationMs));
-    act(() => tap.onFinalize(scenario.end, false));
-    expect(synthesize).toHaveBeenLastCalledWith({
-      durationMs,
-      distance: scenario.distance,
-      moved: scenario.takeover !== undefined,
-    });
-    const diagnostic = tree.root.findByType(Text).props.children;
-    expect(diagnostic).toContain('TAPDIAG-2 b:1 e:0/0 f:0/1');
-    expect(diagnostic).toContain(scenario.reason);
-    expect(diagnostic).toContain(`ms:${durationMs} rawD:NaN`);
-    expect(diagnostic).toContain(
-      `d:${scenario.distance} moved:${scenario.takeover !== undefined}`,
-    );
-    expect(diagnostic).toContain(
-      `拒绝 时长:${durationMs > 300 ? 1 : 0} 位移:${
-        scenario.distance > 14 ? 1 : 0
-      }` +
-        ` 接管:${scenario.takeover !== undefined ? 1 : 0} 坐标:${
-          Number.isNaN(scenario.distance) ? 1 : 0
-        }`,
-    );
-    if (!('x' in scenario.end)) expect(diagnostic).toContain('x:-');
-    act(() => jest.advanceTimersByTime(250));
-    expect(onRequestClose).toHaveBeenCalledTimes(scenario.closes ? 1 : 0);
-  },
-);
+  { name: 'zero coordinates', end: { x: 0, y: 0 } },
+  { name: 'missing coordinates', end: {} },
+  { name: 'partial coordinates', end: { y: 900 } },
+  { name: 'invalid coordinates', end: { x: NaN, y: Infinity } },
+])('$name: finalize cannot reject a stationary tap as movement', ({ end }) => {
+  const close = mountVisual();
+  const tap = currentGestures()[3].handlers;
+  act(() => tap.onBegin({ x: 200, y: 447 }));
+  act(() => jest.advanceTimersByTime(79));
+  act(() => tap.onFinalize(end, false));
+  const diagnostic = tree.root.findByType(Text).props.children;
+  expect(diagnostic).toContain('TAPDIAG-2 b:1 e:0/0 f:0/1 t:1');
+  expect(diagnostic).toContain('拒绝 时长:0 位移:0 接管:0 坐标:0');
+  expect(diagnostic).toContain('轻触');
+  expect(diagnostic).toContain('move:pan moved:false');
+  act(() => jest.advanceTimersByTime(250));
+  expect(close).toHaveBeenCalledTimes(1);
+});
+
+function mountVisual(suppressedAt = 0) {
+  const close = jest.fn();
+  act(() => {
+    tree = Renderer.create(<ZoomableVisual code="<svg/>" mode="svg"
+      onRequestClose={close} tapSuppressAt={{ value: suppressedAt } as any} />);
+  });
+  return close;
+}
+
+function currentGestures() {
+  return tree.root.findByType(GestureDetector).props.gesture;
+}
+
+function beginTap() {
+  act(() => currentGestures()[3].handlers.onBegin({ x: 200, y: 447 }));
+}
+
+function endTap(duration = 79) {
+  act(() => jest.advanceTimersByTime(duration));
+  act(() => currentGestures()[3].handlers.onFinalize({ x: 0, y: 0 }, false));
+}
+
+test.each([0, 1, 4, 5])('gesture %i takeover still prevents tap dismissal', index => {
+  const close = mountVisual();
+  beginTap();
+  act(() => currentGestures()[index].handlers.onStart());
+  endTap();
+  expect(tree.root.findByType(Text).props.children).toContain('接管:1');
+  act(() => jest.advanceTimersByTime(500));
+  expect(close).not.toHaveBeenCalled();
+});
+
+test('zoomed scroll state prevents tap dismissal', () => {
+  const close = mountVisual();
+  act(() => tree.root.findByType('WebView' as any).props.onScroll({
+    nativeEvent: { zoomScale: 2 },
+  }));
+  beginTap();
+  endTap();
+  act(() => jest.advanceTimersByTime(500));
+  expect(close).not.toHaveBeenCalled();
+});
+
+test('toolbar suppression cannot expire during the pending close delay', () => {
+  const close = mountVisual(Date.now() - 200);
+  beginTap();
+  endTap();
+  act(() => jest.advanceTimersByTime(500));
+  expect(close).not.toHaveBeenCalled();
+});
+
+test.each([40, 100, 301])('second press cancels first close before its release (%i ms)', duration => {
+  const close = mountVisual();
+  beginTap();
+  endTap();
+  act(() => jest.advanceTimersByTime(200));
+  beginTap();
+  endTap(duration);
+  act(() => jest.advanceTimersByTime(500));
+  expect(close).not.toHaveBeenCalled();
+});
+
+test.each([4, 5])('late gesture %i activation cancels pending tap close', index => {
+  const close = mountVisual();
+  beginTap();
+  endTap();
+  act(() => currentGestures()[index].handlers.onStart());
+  act(() => jest.advanceTimersByTime(500));
+  expect(close).not.toHaveBeenCalled();
+});

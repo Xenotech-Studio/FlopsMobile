@@ -48,7 +48,7 @@ import {
 
 /* 临时诊断：TAPDIAG-2 用于确认本轮 bundle。
  * 保留 b/e/f/t/z/s/zs；拒绝原因独立计数（一次可命中多项）。
- * rawD 是原始坐标算出的距离，d 是逐轴缺失兜底后的判定距离；“-”表示缺失。
+ * rawD 仅展示 finalize 原始坐标差，不参与判定；move:pan 标识新版移动探针。
  * 真机确认后单独删除诊断。 */
 const TAP_DIAG = true;
 const TAP_DIAG_TAG = 'TAPDIAG-2';
@@ -140,13 +140,24 @@ export function ZoomableVisual({
     [notZoomed, canDismiss],
   );
 
+  const pendingCloseRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTapAtRef = React.useRef(0);
+
+  const clearPendingClose = React.useCallback(() => {
+    if (pendingCloseRef.current) {
+      clearTimeout(pendingCloseRef.current);
+      pendingCloseRef.current = null;
+    }
+  }, []);
+
   /** 本次触摸的生命周期快照（按下时刻/位置、是否已被拖动类手势接管）。
    *  轻触判定全靠它 + isSynthesizedTap，不依赖 GH 的 Tap 识别裁决。 */
   const touchRef = React.useRef({ t: 0, x: 0, y: 0, moved: false });
   /** 被拖动类手势（pan / edgeSwipe / pinch）接管 → 这一把不是轻触 */
   const markMoved = React.useCallback(() => {
     touchRef.current.moved = true;
-  }, []);
+    clearPendingClose();
+  }, [clearPendingClose]);
 
   /* ── 诊断（定性后删）────────────────────────────────────────────────── */
   const diagRef = React.useRef({ b: 0, eOk: 0, eFail: 0, fOk: 0, fFail: 0, tap: 0, s: 0, zs: '-',
@@ -280,33 +291,25 @@ export function ZoomableVisual({
    *
    * 判定边界：
    *   · 时长 > 300ms  → 不算轻触（让给 380ms 的长按面板，两者不重叠）
-   *   · 位移 > 14px   → 不算轻触（是拖动）
+   *   · 任意方向 Pan 达到 14px → 不算轻触（不读 finalize 坐标）
    *   · 期间 pan / edgeSwipe / pinch 任一接管过 → 不算轻触
    *   · 放大态        → 算轻触但**不关闭**（shouldCloseOnTap 的硬边界）
-   *   · 双击第一下    → 延迟 250ms 落地，第二下到达即取消（并按模型翻转缩放态）
+   *   · 双击第一下    → 延迟 250ms 落地，第二下按下即取消（并按模型翻转缩放态）
    */
-  const pendingCloseRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastTapAtRef = React.useRef(0);
-
-  const clearPendingClose = React.useCallback(() => {
-    if (pendingCloseRef.current) {
-      clearTimeout(pendingCloseRef.current);
-      pendingCloseRef.current = null;
-    }
-  }, []);
-
   // 换图/卸载时别留下一个会把新预览关掉的定时器
   React.useEffect(() => clearPendingClose, [clearPendingClose, html]);
 
   /** 观察到双指缩放：保守置"已放大"，只有 onScroll 的权威读数能解除 */
   const markPinched = React.useCallback(() => {
-    touchRef.current.moved = true;
+    markMoved();
     applyZoomState(true);
-  }, [applyZoomState]);
+  }, [applyZoomState, markMoved]);
 
   const onTouchDown = React.useCallback((x: number, y: number) => {
+    // 第二下可能按到第一下的关闭期限之后才抬手，必须在按下时取消。
+    clearPendingClose();
     touchRef.current = { t: Date.now(), x, y, moved: false };
-  }, []);
+  }, [clearPendingClose]);
 
   const onTouchUp = React.useCallback(
     (x: number | undefined, y: number | undefined) => {
@@ -314,11 +317,10 @@ export function ZoomableVisual({
       if (!st.t) return; // 没有配对的按下（例如换图期间）
       const beganAt = st.t; // st 与 touchRef.current 同址，清零前保存按下时刻
       touchRef.current.t = 0;
-      // 只补缺失的轴，保留另一轴的位移及 moved；NaN/Infinity 等非法值仍拒绝。
-      const dx = (x === undefined ? st.x : x) - st.x;
-      const dy = (y === undefined ? st.y : y) - st.y;
+      // iPhone 的失败 finalize 会给 (0, 0)，只保留作诊断，绝不拿它算位移。
+      // 位移由原生任意方向 Pan 的 minDistance 门槛观察，接管信号锁存在 moved。
       const durationMs = Date.now() - beganAt;
-      const distance = Math.sqrt(dx * dx + dy * dy);
+      const distance = 0;
       const accepted = isSynthesizedTap({ durationMs, distance, moved: st.moved });
       if (TAP_DIAG) {
         const reasons: string[] = [];
@@ -327,17 +329,9 @@ export function ZoomableVisual({
             diagRef.current.duration += 1;
             reasons.push('时长超/非法');
           }
-          if (distance > TAP_MAX_MOVE_PX) {
-            diagRef.current.distance += 1;
-            reasons.push('位移超');
-          }
           if (st.moved) {
             diagRef.current.moved += 1;
             reasons.push('接管');
-          }
-          if (![st.x, st.y, x === undefined ? st.x : x, y === undefined ? st.y : y].every(Number.isFinite)) {
-            diagRef.current.invalid += 1;
-            reasons.push('坐标非法');
           }
         }
         const rawDx = (x ?? NaN) - st.x;
@@ -345,7 +339,7 @@ export function ZoomableVisual({
         diagRef.current.last =
           `${accepted ? '轻触' : reasons.join('+')} x:${x ?? '-'} y:${y ?? '-'}` +
           `\nms:${durationMs} rawD:${Math.sqrt(rawDx * rawDx + rawDy * rawDy)}` +
-          `\nd:${distance} moved:${st.moved}`;
+          `\nd:- move:pan moved:${st.moved}`;
         setDiagTick((t) => t + 1);
       }
       if (!accepted) return;
@@ -355,12 +349,18 @@ export function ZoomableVisual({
       const prev = lastTapAtRef.current;
       lastTapAtRef.current = now;
       clearPendingClose();
-      if (now - prev < DOUBLE_TAP_MAX_DELAY) {
+      if (beganAt - prev < DOUBLE_TAP_MAX_DELAY) {
         /* 双击的第二下：WebView 会在 1 ↔ 放大之间切换，按这个模型翻转我们的缩放态。
            这是三个信号里唯一"建模"的一条，onScroll 的权威读数一到就会覆盖它。 */
         applyZoomState(!zoomedRef.current);
         return;
       }
+      // 在落地前也检查一次，避免工具条抑制窗口在 250ms 等待期间过期。
+      if (!shouldCloseOnTap({
+        zoomed: zoomedRef.current,
+        now,
+        suppressedAt: tapSuppressAt ? tapSuppressAt.value : 0,
+      })) return;
       pendingCloseRef.current = setTimeout(() => {
         pendingCloseRef.current = null;
         if (
@@ -411,11 +411,24 @@ export function ZoomableVisual({
     [markPinched],
   );
 
+  /** 任意方向移动探针：现有下滑/右划的方向限制会漏掉上划、左划。
+   * 本地 RNGH 的 RNPanHandler.m 用 translation 的平方长度比较 minDistSq，
+   * 达到门槛即激活；只用 onStart，不依赖抬手事件里的任何坐标。 */
+  const movementProbe = React.useMemo(
+    () => Gesture.Pan()
+      .minDistance(TAP_MAX_MOVE_PX)
+      .cancelsTouchesInView(false)
+      .onStart(() => {
+        runOnJS(markMoved)();
+      }),
+    [markMoved],
+  );
+
   /* 全部 Simultaneous：这些手势只在 WebView 不处理的空档里起作用，彼此也不该互斥。
      **不用 Exclusive** —— 它会给手势加延迟识别，在 WebView 之上必输（上一轮的教训）。 */
   const gesture = React.useMemo(
-    () => Gesture.Simultaneous(pan, edgeSwipe, longPress, tapProbe, pinchProbe),
-    [pan, edgeSwipe, longPress, tapProbe, pinchProbe],
+    () => Gesture.Simultaneous(pan, edgeSwipe, longPress, tapProbe, pinchProbe, movementProbe),
+    [pan, edgeSwipe, longPress, tapProbe, pinchProbe, movementProbe],
   );
 
   const animStyle = useAnimatedStyle(() => ({ transform: [{ translateY: ty.value }] }));
