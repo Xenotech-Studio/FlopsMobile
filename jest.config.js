@@ -1,5 +1,6 @@
 module.exports = {
   preset: 'react-native',
+  transform: {'^.+\\.[jt]sx?$': 'babel-jest'},
   /* react-native preset 默认只转译 react-native 系的包，其余 node_modules 原样 require。
      slate / @slate-yjs/core / immer 发的是 ESM（immer 的 legacy-esm 里直接 `export {}`），
      不转译就会在 require 时抛 SyntaxError —— flowdoc 解码链路（yjsToDocument 用

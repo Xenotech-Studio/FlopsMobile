@@ -40,15 +40,11 @@ import {
 import {
   displayTitleForChoreLikeParent,
   taskTypeIsChoreLikeRegion,
-  taskTypeIsPeriodicGroup,
 } from '../utils/taskChoreRegion';
 import {
   CHORE_REGION_PAD as CHORE_REGION_PAD_WEB,
-  computeChoreRegionRect,
+  computeChoreRegionGeometry,
   estimateFlowNodeBodyHeight,
-  computeChoreRegionOuterHeight,
-  getChoreLikeDisplayOrderedItems,
-  getChoreRegionModeOffset,
 } from '../utils/choreFlowLayout';
 
 /** 与 Web `EditableNode.css` `.editable-node` width */
@@ -306,26 +302,13 @@ type ChoreRegionDraw = {
 /** 与 Web `computeChoreRegionRect` + `getChoreLikeDisplayOrderedItems` 一致（chore / periodic_group） */
 function buildChoreRegionDraws(
   nodes: NodeDraw[],
-  byId: Map<string, TaskItem>,
-  visibleNodeIds: Set<string>
+  byId: Map<string, TaskItem>
 ): ChoreRegionDraw[] {
   const out: ChoreRegionDraw[] = [];
   for (const n of nodes) {
     const task = byId.get(n.id);
     if (!task || !taskTypeIsChoreLikeRegion(task)) continue;
-    const modeOffset = getChoreRegionModeOffset(task);
-    const { orderedVisible, hiddenIds } = getChoreLikeDisplayOrderedItems(task, byId);
-    const choreTasks = orderedVisible
-      .filter((x) => visibleNodeIds.has(x.childId))
-      .map((x) => x.task);
-    const includeHStagger = !taskTypeIsPeriodicGroup(task);
-    const rect = computeChoreRegionRect(
-      { x: n.x, y: n.y },
-      modeOffset,
-      choreTasks,
-      hiddenIds.length,
-      includeHStagger
-    );
+    const rect = computeChoreRegionGeometry(task, {x: n.x, y: n.y}, byId);
     const label = displayTitleForChoreLikeParent(task);
     const labelCx = rect.left + rect.width / 2;
     const labelBaselineY = rect.top + CHORE_REGION_PAD_WEB + 20;
@@ -404,7 +387,6 @@ function buildFlowChartPayload(tasks: TaskItem[]): FlowChartBuiltModel {
     const hidden = hiddenNodeIdsForCollapsedMilestones(tasks, rawNodes);
     const choreFilteredHidden = new Set(rawNodes.filter((n) => n.hidden).map((n) => n.id));
     const nodes = rawNodes.filter((n) => !hidden.has(n.id) && !n.hidden);
-    const visibleIdSet = new Set(nodes.map((n) => n.id));
     const edges = rawEdges.filter(
       (e) =>
         !hidden.has(e.source) &&
@@ -417,11 +399,7 @@ function buildFlowChartPayload(tasks: TaskItem[]): FlowChartBuiltModel {
     for (const n of nodes) {
       const t = n.task;
       if (taskTypeIsChoreLikeRegion(t)) {
-        const cd = getChoreLikeDisplayOrderedItems(t, byIdInner);
-        const choreTasksVisible = cd.orderedVisible
-          .filter((x) => visibleIdSet.has(x.childId))
-          .map((x) => x.task);
-        heightById.set(n.id, computeChoreRegionOuterHeight(choreTasksVisible, cd.hiddenIds.length));
+        heightById.set(n.id, computeChoreRegionGeometry(t, n.position, byIdInner).height);
       } else {
         heightById.set(n.id, estimateFlowNodeBodyHeight(t));
       }
@@ -450,7 +428,7 @@ function buildFlowChartPayload(tasks: TaskItem[]): FlowChartBuiltModel {
       };
     });
 
-    const choreRegionsWorld = buildChoreRegionDraws(nodesDrawInner, byIdInner, visibleIdSet);
+    const choreRegionsWorld = buildChoreRegionDraws(nodesDrawInner, byIdInner);
     const nodeBox = boundsOfCanvas(nodesDrawInner);
     let minX = nodeBox.minX;
     let minY = nodeBox.minY;
