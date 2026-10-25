@@ -12,7 +12,7 @@ jest.mock('react-native-reanimated', () => {
     __esModule: true,
     default: { View },
     runOnJS: (callback: unknown) => callback,
-    useSharedValue: (value: unknown) => ({ value }),
+    useSharedValue: (value: unknown) => require('react').useRef({ value }).current,
     useAnimatedStyle: (callback: () => unknown) => callback(),
     withTiming: (value: unknown) => value,
   };
@@ -96,14 +96,11 @@ test.each([80, 300, 301])(
     // 时间戳仍应被消费：重复收尾不能再合成一次。
     act(() => tap.onFinalize({ x: 100, y: 100 }, false));
     expect(synthesize).toHaveBeenCalledTimes(1);
-    act(() => jest.advanceTimersByTime(249));
-    expect(onRequestClose).not.toHaveBeenCalled();
-    act(() => jest.advanceTimersByTime(1));
     expect(onRequestClose).toHaveBeenCalledTimes(durationMs <= 300 ? 1 : 0);
   },
 );
 
-// 重放 iPhone 的失败 finalize：坐标只用于诊断，不能提供移动证据。
+// 重放 iPhone 的失败 finalize：完全不读坐标，抬手后无需推进定时器即关闭。
 test.each([
   { name: 'zero coordinates', end: { x: 0, y: 0 } },
   { name: 'missing coordinates', end: {} },
@@ -116,11 +113,7 @@ test.each([
   act(() => jest.advanceTimersByTime(79));
   act(() => tap.onFinalize(end, false));
   const diagnostic = tree.root.findByType(Text).props.children;
-  expect(diagnostic).toContain('TAPDIAG-2 b:1 e:0/0 f:0/1 t:1');
-  expect(diagnostic).toContain('拒绝 时长:0 位移:0 接管:0 坐标:0');
-  expect(diagnostic).toContain('轻触');
-  expect(diagnostic).toContain('move:pan moved:false');
-  act(() => jest.advanceTimersByTime(250));
+  expect(diagnostic).toBe('V3 t:1 z:0');
   expect(close).toHaveBeenCalledTimes(1);
 });
 
@@ -151,7 +144,7 @@ test.each([0, 1, 4, 5])('gesture %i takeover still prevents tap dismissal', inde
   beginTap();
   act(() => currentGestures()[index].handlers.onStart());
   endTap();
-  expect(tree.root.findByType(Text).props.children).toContain('接管:1');
+  expect(tree.root.findByType(Text).props.children).toMatch(/^V3 t:0 z:[01]$/);
   act(() => jest.advanceTimersByTime(500));
   expect(close).not.toHaveBeenCalled();
 });
@@ -167,7 +160,7 @@ test('zoomed scroll state prevents tap dismissal', () => {
   expect(close).not.toHaveBeenCalled();
 });
 
-test('toolbar suppression cannot expire during the pending close delay', () => {
+test('recent toolbar press suppresses immediate tap close', () => {
   const close = mountVisual(Date.now() - 200);
   beginTap();
   endTap();
@@ -175,22 +168,55 @@ test('toolbar suppression cannot expire during the pending close delay', () => {
   expect(close).not.toHaveBeenCalled();
 });
 
-test.each([40, 100, 301])('second press cancels first close before its release (%i ms)', duration => {
+test('pinch without scroll stays zoomed across repeated taps; authoritative scroll restores closing', () => {
   const close = mountVisual();
+  act(() => currentGestures()[4].handlers.onStart());
+  expect(tree.root.findByType(Text).props.children).toBe('V3 t:0 z:1');
   beginTap();
   endTap();
-  act(() => jest.advanceTimersByTime(200));
   beginTap();
-  endTap(duration);
-  act(() => jest.advanceTimersByTime(500));
+  endTap();
   expect(close).not.toHaveBeenCalled();
+  expect(tree.root.findByType(Text).props.children).toBe('V3 t:2 z:1');
+  act(() => tree.root.findByType('WebView' as any).props.onScroll({
+    nativeEvent: { zoomScale: 1 },
+  }));
+  beginTap();
+  endTap();
+  expect(close).toHaveBeenCalledTimes(1);
 });
 
-test.each([4, 5])('late gesture %i activation cancels pending tap close', index => {
-  const close = mountVisual();
+test('SVG disables native double tap with no injected JS and retains native pinch and scroll', () => {
+  mountVisual();
+  const props = tree.root.findByType('WebView' as any).props;
+  expect(props.suppressDoubleTapZoom).toBe(true);
+  expect(props.javaScriptEnabled).toBe(false);
+  expect(props.source.html).not.toContain('<script');
+  expect(props.source.html).toContain('touch-action:manipulation');
+  expect(props.source.html).toContain('user-scalable=yes');
+  expect(props.scrollEnabled).toBe(true);
+  expect(props.setBuiltInZoomControls).toBe(true);
+});
+
+test.each(['down', 'edge', 'long'])("visual retains %s gesture", kind => {
+  const close = jest.fn();
+  const long = jest.fn();
+  act(() => { tree = Renderer.create(<ZoomableVisual code="<svg/>" mode="svg"
+    onRequestClose={close} onLongPress={long} />); });
+  act(() => tree.root.findByType('WebView' as any).props.onScroll({
+    nativeEvent: { zoomScale: 1, contentOffset: { y: 0 } },
+  }));
+  const [pan, edge, hold] = currentGestures().map((g: any) => g.handlers);
   beginTap();
+  if (kind === 'down') {
+    act(() => { pan.onBegin(); pan.onStart(); pan.onEnd({ translationY: 120, velocityY: 0 }); });
+  } else if (kind === 'edge') {
+    act(() => { edge.onBegin({ x: 10 }); edge.onStart(); edge.onEnd({ translationX: 100, velocityX: 0 }); });
+  } else {
+    act(() => jest.advanceTimersByTime(380));
+    act(() => hold.onStart());
+  }
   endTap();
-  act(() => currentGestures()[index].handlers.onStart());
-  act(() => jest.advanceTimersByTime(500));
-  expect(close).not.toHaveBeenCalled();
+  expect(close).toHaveBeenCalledTimes(kind === 'long' ? 0 : 1);
+  expect(long).toHaveBeenCalledTimes(kind === 'long' ? 1 : 0);
 });

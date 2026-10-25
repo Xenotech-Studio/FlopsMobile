@@ -12,13 +12,13 @@
  * 共用的是上层的壳：同一个 Modal、同一个顶栏、同一个 ImageActionSheet。
  *
  * ## 手势分工
- *   · 双指缩放 / 放大后拖动 / 双击缩放 → 全部由 WebView 原生承担（锐利、跟手）
+ *   · 双指缩放 / 放大后拖动 → 全部由 WebView 原生承担（锐利、跟手）
  *   · 下滑关闭 / 左缘返回 → RN 侧 Pan（连续类手势在抬手前就提交，实测拿得到识别权）
  *   · 长按 → RN 侧 LongPress（定时器提交，同样拿得到；页面侧已用 CSS 关掉系统 callout）
  *   · 未缩放时轻触关闭 → **自行合成**：把 Tap 只当触摸生命周期探针（onBegin/onFinalize，
  *     实测可靠），轻触与否由时长+位移自己判。**不要**改回 GH 的 Tap 识别结果或 Exclusive：
  *     真机实测 Tap 在抬手那刻会被 WKWebView 挤掉（onEnd 一次都不触发）。详见 tapProbe 注释。
- *   · "是否已放大"有三个来源（onScroll 权威 / pinch 探针保守置位 / 双击按模型翻转），
+ *   · "是否已放大"有两个来源（onScroll 权威 / pinch 探针保守置位），
  *     因为 iOS 不转发 scrollViewDidZoom，onScroll 并不保证到达。详见 zoomedRef 注释。
  *   · 关闭永远还有顶栏按钮与返回键兜底，不把退出的唯一出路押在手势上。
  */
@@ -35,8 +35,6 @@ import Animated, {
 import { WebView } from 'react-native-webview';
 import { buildVisualSandboxHtml } from '../../utils/visualSandbox';
 import {
-  DOUBLE_TAP_MAX_DELAY,
-  TAP_MAX_DURATION_MS,
   TAP_MAX_MOVE_PX,
   dismissBackdropOpacity,
   isSynthesizedTap,
@@ -46,13 +44,8 @@ import {
   shouldDismissByEdgeSwipe,
 } from './zoomMath';
 
-/* 临时诊断：TAPDIAG-2 用于确认本轮 bundle。
- * 保留 b/e/f/t/z/s/zs；拒绝原因独立计数（一次可命中多项）。
- * rawD 仅展示 finalize 原始坐标差，不参与判定；move:pan 标识新版移动探针。
- * 真机确认后单独删除诊断。 */
-const TAP_DIAG = true;
-const TAP_DIAG_TAG = 'TAPDIAG-2';
-type TapDiagKey = 'b' | 'eOk' | 'eFail' | 'fOk' | 'fFail' | 'tap';
+/* 临时版本标记：t 为合成轻触次数，z 为是否已放大。 */
+const TAP_DIAG_TAG = 'V3';
 
 export type ZoomableVisualProps = {
   code: string;
@@ -99,8 +92,6 @@ export function ZoomableVisual({
   /** 当前是不是未缩放的初始适配状态（判定见 isUnzoomedFromScroll）。
    *  初值 true —— 刚打开必然是未缩放，此时轻触就该能关掉。 */
   const notZoomed = useSharedValue(true);
-  /** 同一个结论的 JS 侧镜像：轻触关闭的判定跑在 JS 定时器里（见 handleTap），读不了 shared value */
-  const notZoomedJs = React.useRef(true);
   /** 能否下滑关闭 = 未缩放 **且** 在顶部。比轻触关闭多一个条件：
    *  放大后滚到顶部再下滑，意图是继续平移，不该关。 */
   const canDismiss = useSharedValue(false);
@@ -114,12 +105,10 @@ export function ZoomableVisual({
    * `scrollViewDidZoom`。所以居中的双指缩放完全可能改了 zoomScale 却不产生 scroll 事件，
    * onScroll 作为"放大信号"根本不可靠（事件体里确实带 zoomScale，见 :1073，但它不一定来）。
    *
-   * ## 现在的三个来源，按可靠性排序
+   * ## 现在的两个来源，按可靠性排序
    *   1. onScroll 的 zoomScale —— **权威**，但只在真的发生滚动时才来。来了就直接覆盖。
    *   2. 观察到双指缩放（Pinch 探针的 onStart）—— 连续类手势在抬手**前**就提交，
    *      与已证实可用的 Pan 同族，所以这个信号拿得到。偏保守：只置 true，不自行清除。
-   *   3. 观察到双击 —— 按 WebKit 的双击行为建模成"在 1 ↔ 放大之间翻转"。
-   *      这是三者里唯一**建模**的一条，所以只让它翻转，权威读数一到就被覆盖。
    * 宁可停在"已放大"（轻触不关，用户还能按 X / 返回 / 下滑），也不能在放大时误关。
    */
   const zoomedRef = React.useRef(false);
@@ -128,6 +117,9 @@ export function ZoomableVisual({
   /** 左缘返回手势的起手 x */
   const edgeStartX = useSharedValue(0);
 
+  const [tapCount, setTapCount] = React.useState(0);
+  const [diagZoomed, setDiagZoomed] = React.useState(false);
+
   /** 缩放状态唯一落地点：JS ref + worklet 侧 SharedValue 一次写齐，避免两套状态发散 */
   const applyZoomState = React.useCallback(
     (zoomed: boolean, atTop: boolean = atTopRef.current) => {
@@ -135,41 +127,18 @@ export function ZoomableVisual({
       atTopRef.current = atTop;
       notZoomed.value = !zoomed;
       canDismiss.value = !zoomed && atTop;
-      notZoomedJs.current = !zoomed;
+      setDiagZoomed(zoomed);
     },
     [notZoomed, canDismiss],
   );
 
-  const pendingCloseRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastTapAtRef = React.useRef(0);
-
-  const clearPendingClose = React.useCallback(() => {
-    if (pendingCloseRef.current) {
-      clearTimeout(pendingCloseRef.current);
-      pendingCloseRef.current = null;
-    }
-  }, []);
-
-  /** 本次触摸的生命周期快照（按下时刻/位置、是否已被拖动类手势接管）。
+  /** 本次触摸的生命周期快照（按下时刻、是否已被拖动类手势接管）。
    *  轻触判定全靠它 + isSynthesizedTap，不依赖 GH 的 Tap 识别裁决。 */
-  const touchRef = React.useRef({ t: 0, x: 0, y: 0, moved: false });
+  const touchRef = React.useRef({ t: 0, moved: false });
   /** 被拖动类手势（pan / edgeSwipe / pinch）接管 → 这一把不是轻触 */
   const markMoved = React.useCallback(() => {
     touchRef.current.moved = true;
-    clearPendingClose();
-  }, [clearPendingClose]);
-
-  /* ── 诊断（定性后删）────────────────────────────────────────────────── */
-  const diagRef = React.useRef({ b: 0, eOk: 0, eFail: 0, fOk: 0, fFail: 0, tap: 0, s: 0, zs: '-',
-    duration: 0, distance: 0, moved: 0, invalid: 0, last: '尚未判定',
-  });
-  const [, setDiagTick] = React.useState(0);
-  const diagBump = React.useCallback((k: TapDiagKey) => {
-    if (!TAP_DIAG) return;
-    diagRef.current[k] += 1;
-    setDiagTick((t) => t + 1);
   }, []);
-  /* ── 诊断结束 ────────────────────────────────────────────────────────── */
 
   /* 事件体只声明我们真正读的字段，且全部按可选处理 —— zoomScale 只有 iOS 给，
      Android 靠 contentSize/layoutMeasurement 的溢出关系反推（见 isUnzoomedFromScroll）。
@@ -193,15 +162,8 @@ export function ZoomableVisual({
         layoutHeight: n.layoutMeasurement?.height,
       });
       const offsetY = n.contentOffset?.y ?? 0;
-      // 权威读数：直接覆盖（含解除 pinch/双击留下的保守闩锁）
+      // 权威读数：直接覆盖（含解除 pinch 留下的保守闩锁）
       applyZoomState(!unzoomed, offsetY <= 1);
-      /* 诊断（定性后删）：记下 scroll 次数与 iOS 实际上报的 zoomScale */
-      if (TAP_DIAG) {
-        diagRef.current.s += 1;
-        diagRef.current.zs =
-          typeof n.zoomScale === 'number' ? n.zoomScale.toFixed(2) : 'none';
-        setDiagTick((t) => t + 1);
-      }
     },
     [applyZoomState],
   );
@@ -294,110 +256,48 @@ export function ZoomableVisual({
    *   · 任意方向 Pan 达到 14px → 不算轻触（不读 finalize 坐标）
    *   · 期间 pan / edgeSwipe / pinch 任一接管过 → 不算轻触
    *   · 放大态        → 算轻触但**不关闭**（shouldCloseOnTap 的硬边界）
-   *   · 双击第一下    → 延迟 250ms 落地，第二下按下即取消（并按模型翻转缩放态）
+   *   · 合成轻触后立即关闭，不等待第二下
    */
-  // 换图/卸载时别留下一个会把新预览关掉的定时器
-  React.useEffect(() => clearPendingClose, [clearPendingClose, html]);
-
   /** 观察到双指缩放：保守置"已放大"，只有 onScroll 的权威读数能解除 */
   const markPinched = React.useCallback(() => {
     markMoved();
     applyZoomState(true);
   }, [applyZoomState, markMoved]);
 
-  const onTouchDown = React.useCallback((x: number, y: number) => {
-    // 第二下可能按到第一下的关闭期限之后才抬手，必须在按下时取消。
-    clearPendingClose();
-    touchRef.current = { t: Date.now(), x, y, moved: false };
-  }, [clearPendingClose]);
+  const onTouchDown = React.useCallback(() => {
+    touchRef.current = { t: Date.now(), moved: false };
+  }, []);
 
-  const onTouchUp = React.useCallback(
-    (x: number | undefined, y: number | undefined) => {
-      const st = touchRef.current;
-      if (!st.t) return; // 没有配对的按下（例如换图期间）
-      const beganAt = st.t; // st 与 touchRef.current 同址，清零前保存按下时刻
-      touchRef.current.t = 0;
-      // iPhone 的失败 finalize 会给 (0, 0)，只保留作诊断，绝不拿它算位移。
-      // 位移由原生任意方向 Pan 的 minDistance 门槛观察，接管信号锁存在 moved。
-      const durationMs = Date.now() - beganAt;
-      const distance = 0;
-      const accepted = isSynthesizedTap({ durationMs, distance, moved: st.moved });
-      if (TAP_DIAG) {
-        const reasons: string[] = [];
-        if (!accepted) {
-          if (!(durationMs >= 0) || durationMs > TAP_MAX_DURATION_MS) {
-            diagRef.current.duration += 1;
-            reasons.push('时长超/非法');
-          }
-          if (st.moved) {
-            diagRef.current.moved += 1;
-            reasons.push('接管');
-          }
-        }
-        const rawDx = (x ?? NaN) - st.x;
-        const rawDy = (y ?? NaN) - st.y;
-        diagRef.current.last =
-          `${accepted ? '轻触' : reasons.join('+')} x:${x ?? '-'} y:${y ?? '-'}` +
-          `\nms:${durationMs} rawD:${Math.sqrt(rawDx * rawDx + rawDy * rawDy)}` +
-          `\nd:- move:pan moved:${st.moved}`;
-        setDiagTick((t) => t + 1);
-      }
-      if (!accepted) return;
-      if (TAP_DIAG) diagBump('tap');
+  const onTouchUp = React.useCallback(() => {
+    const st = touchRef.current;
+    if (!st.t) return;
+    const beganAt = st.t;
+    st.t = 0;
+    // iPhone 失败 finalize 的坐标可能是 (0, 0)，不读取它们。
+    // 移动证据仍来自原生 Pan 的 minDistance 门槛和 pinch 接管信号。
+    if (!isSynthesizedTap({
+      durationMs: Date.now() - beganAt,
+      distance: 0,
+      moved: st.moved,
+    })) return;
+    setTapCount(count => count + 1);
+    if (!shouldCloseOnTap({
+      zoomed: zoomedRef.current,
+      now: Date.now(),
+      suppressedAt: tapSuppressAt ? tapSuppressAt.value : 0,
+    })) return;
+    onRequestClose?.();
+  }, [onRequestClose, tapSuppressAt]);
 
-      const now = Date.now();
-      const prev = lastTapAtRef.current;
-      lastTapAtRef.current = now;
-      clearPendingClose();
-      if (beganAt - prev < DOUBLE_TAP_MAX_DELAY) {
-        /* 双击的第二下：WebView 会在 1 ↔ 放大之间切换，按这个模型翻转我们的缩放态。
-           这是三个信号里唯一"建模"的一条，onScroll 的权威读数一到就会覆盖它。 */
-        applyZoomState(!zoomedRef.current);
-        return;
-      }
-      // 在落地前也检查一次，避免工具条抑制窗口在 250ms 等待期间过期。
-      if (!shouldCloseOnTap({
-        zoomed: zoomedRef.current,
-        now,
-        suppressedAt: tapSuppressAt ? tapSuppressAt.value : 0,
-      })) return;
-      pendingCloseRef.current = setTimeout(() => {
-        pendingCloseRef.current = null;
-        if (
-          !shouldCloseOnTap({
-            zoomed: zoomedRef.current,
-            now: Date.now(),
-            suppressedAt: tapSuppressAt ? tapSuppressAt.value : 0,
-          })
-        ) {
-          return;
-        }
-        onRequestClose?.();
-      }, DOUBLE_TAP_MAX_DELAY);
-    },
-    [applyZoomState, clearPendingClose, diagBump, onRequestClose, tapSuppressAt],
-  );
-
-  /** 触摸生命周期探针：只用 onBegin / onFinalize（实测可靠），不看 Tap 的识别结果 */
+  /** 触摸生命周期探针：保留真机验证过的 onBegin / onFinalize，不看 Tap 的识别结果。 */
   const tapProbe = React.useMemo(
-    () =>
-      Gesture.Tap()
-        .numberOfTaps(1)
-        // 不抢 WebView 的触摸：原生缩放/双击缩放必须照常工作
-        .cancelsTouchesInView(false)
-        .onBegin((e) => {
-          if (TAP_DIAG) runOnJS(diagBump)('b');
-          runOnJS(onTouchDown)(e.x, e.y);
-        })
-        .onEnd((_e, success) => {
-          // 实测这里不会被调到；留着仅为诊断交叉验证（定性后可删）
-          if (TAP_DIAG) runOnJS(diagBump)(success ? 'eOk' : 'eFail');
-        })
-        .onFinalize((e, success) => {
-          if (TAP_DIAG) runOnJS(diagBump)(success ? 'fOk' : 'fFail');
-          runOnJS(onTouchUp)(e.x, e.y);
-        }),
-    [diagBump, onTouchDown, onTouchUp],
+    () => Gesture.Tap()
+      .numberOfTaps(1)
+      // 不抢 WebView 的双指缩放和平移。
+      .cancelsTouchesInView(false)
+      .onBegin(() => { runOnJS(onTouchDown)(); })
+      .onFinalize(() => { runOnJS(onTouchUp)(); }),
+    [onTouchDown, onTouchUp],
   );
 
   /** 双指缩放探针：只观察、不接管（cancelsTouchesInView(false)），用来置"已放大" */
@@ -447,6 +347,8 @@ export function ZoomableVisual({
             incognito
             /* 缩放/平移要靠它自己的 scrollView，所以这里**必须**开滚动（与内嵌那处相反） */
             scrollEnabled
+            // 原生兜底旧 WebKit 的 manipulation 缺陷；不禁用 pinch/pan，也不注入脚本。
+            suppressDoubleTapZoom
             bounces={false}
             setBuiltInZoomControls
             setDisplayZoomControls={false}
@@ -466,19 +368,11 @@ export function ZoomableVisual({
           />
         </Animated.View>
         {/* 诊断条（定性后删）：pointerEvents=none，不参与任何手势 */}
-        {TAP_DIAG ? (
-          <View style={styles.diag} pointerEvents="none">
-            <Text style={styles.diagText}>
-              {`${TAP_DIAG_TAG} b:${diagRef.current.b} e:${diagRef.current.eOk}/${diagRef.current.eFail}` +
-                ` f:${diagRef.current.fOk}/${diagRef.current.fFail}` +
-                ` t:${diagRef.current.tap} z:${zoomedRef.current ? 1 : 0}` +
-                ` s:${diagRef.current.s} zs:${diagRef.current.zs}` +
-                `\n拒绝 时长:${diagRef.current.duration} 位移:${diagRef.current.distance}` +
-                ` 接管:${diagRef.current.moved} 坐标:${diagRef.current.invalid}` +
-                `\n${diagRef.current.last}`}
-            </Text>
-          </View>
-        ) : null}
+        <View style={styles.diag} pointerEvents="none">
+          <Text style={styles.diagText}>
+            {`${TAP_DIAG_TAG} t:${tapCount} z:${diagZoomed ? 1 : 0}`}
+          </Text>
+        </View>
       </View>
     </GestureDetector>
   );

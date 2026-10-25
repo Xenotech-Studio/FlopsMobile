@@ -1,0 +1,158 @@
+diff --git a/node_modules/react-native-webview/apple/RNCWebView.mm b/node_modules/react-native-webview/apple/RNCWebView.mm
+--- a/node_modules/react-native-webview/apple/RNCWebView.mm
++++ b/node_modules/react-native-webview/apple/RNCWebView.mm
+@@ -313,6 +313,7 @@
+     REMAP_WEBVIEW_STRING_PROP(applicationNameForUserAgent)
+     REMAP_WEBVIEW_PROP(cacheEnabled)
+     REMAP_WEBVIEW_PROP(allowsLinkPreview)
++    REMAP_WEBVIEW_PROP(suppressDoubleTapZoom)
+     REMAP_WEBVIEW_STRING_PROP(allowingReadAccessToURL)
+     REMAP_WEBVIEW_PROP(messagingEnabled)
+     #if !TARGET_OS_OSX
+diff --git a/node_modules/react-native-webview/apple/RNCWebViewImpl.h b/node_modules/react-native-webview/apple/RNCWebViewImpl.h
+--- a/node_modules/react-native-webview/apple/RNCWebViewImpl.h
++++ b/node_modules/react-native-webview/apple/RNCWebViewImpl.h
+@@ -100,6 +100,7 @@
+ @property (nonatomic, assign) BOOL allowFileAccessFromFileURLs;
+ @property (nonatomic, assign) BOOL allowUniversalAccessFromFileURLs;
+ @property (nonatomic, assign) BOOL allowsLinkPreview;
++@property (nonatomic, assign) BOOL suppressDoubleTapZoom;
+ @property (nonatomic, assign) BOOL showsHorizontalScrollIndicator;
+ @property (nonatomic, assign) BOOL showsVerticalScrollIndicator;
+ @property (nonatomic, copy) NSString * _Nullable indicatorStyle;
+diff --git a/node_modules/react-native-webview/apple/RNCWebViewImpl.m b/node_modules/react-native-webview/apple/RNCWebViewImpl.m
+--- a/node_modules/react-native-webview/apple/RNCWebViewImpl.m
++++ b/node_modules/react-native-webview/apple/RNCWebViewImpl.m
+@@ -52,10 +52,52 @@
+ #if !TARGET_OS_OSX
+ @property (nonatomic, copy) NSArray<NSDictionary *> * _Nullable menuItems;
+ @property (nonatomic, copy) NSArray<NSString *> * _Nullable suppressMenuItems;
++@property (nonatomic, assign) BOOL suppressDoubleTapZoom;
++@property (nonatomic, strong) NSHashTable<UITapGestureRecognizer *> *flopsSuppressedDoubleTaps;
+ #endif // !TARGET_OS_OSX
+ @end
+ @implementation RNCWKWebView
+ #if !TARGET_OS_OSX
++// Older WebKit ignores manipulation for double taps: https://bugs.webkit.org/show_bug.cgi?id=319664
++// Only touch the single-finger double-tap recognizers, never pan/pinch/long press.
++- (void)flopsSuppressDoubleTapsInView:(UIView *)view
++{
++  for (UIGestureRecognizer *recognizer in view.gestureRecognizers) {
++    if (![recognizer isKindOfClass:[UITapGestureRecognizer class]]) continue;
++    UITapGestureRecognizer *tap = (UITapGestureRecognizer *)recognizer;
++    if (tap.numberOfTapsRequired == 2 && tap.numberOfTouchesRequired == 1 && tap.enabled) {
++      if (!_flopsSuppressedDoubleTaps) _flopsSuppressedDoubleTaps = [NSHashTable weakObjectsHashTable];
++      [_flopsSuppressedDoubleTaps addObject:tap];
++      tap.enabled = NO;
++    }
++  }
++  for (UIView *child in view.subviews) [self flopsSuppressDoubleTapsInView:child];
++}
++
++- (void)setSuppressDoubleTapZoom:(BOOL)suppressDoubleTapZoom
++{
++  _suppressDoubleTapZoom = suppressDoubleTapZoom;
++  if (suppressDoubleTapZoom) {
++    [self flopsSuppressDoubleTapsInView:self.scrollView];
++  } else {
++    for (UITapGestureRecognizer *tap in _flopsSuppressedDoubleTaps) tap.enabled = YES;
++    [_flopsSuppressedDoubleTaps removeAllObjects];
++  }
++}
++
++- (void)layoutSubviews
++{
++  [super layoutSubviews];
++  if (_suppressDoubleTapZoom) [self flopsSuppressDoubleTapsInView:self.scrollView];
++}
++
++- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
++{
++  // WebKit can recreate or re-enable recognizers after navigation/zoom. Reapply before a touch.
++  if (_suppressDoubleTapZoom) [self flopsSuppressDoubleTapsInView:self.scrollView];
++  return [super hitTest:point withEvent:event];
++}
++
+ - (NSString *)stringFromAction:(SEL) action {
+   NSString *sel = NSStringFromSelector(action);
+
+@@ -521,6 +563,7 @@
+ #if !TARGET_OS_OSX
+     _webView.menuItems = _menuItems;
+     _webView.suppressMenuItems = _suppressMenuItems;
++    _webView.suppressDoubleTapZoom = _suppressDoubleTapZoom;
+     _webView.scrollView.delegate = self;
+ #endif // !TARGET_OS_OSX
+     _webView.UIDelegate = self;
+@@ -888,6 +931,12 @@
+ -(void)setMenuItems:(NSArray<NSDictionary *> *)menuItems {
+     _menuItems = menuItems;
+     _webView.menuItems = menuItems;
++}
++
++- (void)setSuppressDoubleTapZoom:(BOOL)suppressDoubleTapZoom
++{
++  _suppressDoubleTapZoom = suppressDoubleTapZoom;
++  _webView.suppressDoubleTapZoom = suppressDoubleTapZoom;
+ }
+
+ -(void)setSuppressMenuItems:(NSArray<NSString *> *)suppressMenuItems {
+diff --git a/node_modules/react-native-webview/apple/RNCWebViewManager.mm b/node_modules/react-native-webview/apple/RNCWebViewManager.mm
+--- a/node_modules/react-native-webview/apple/RNCWebViewManager.mm
++++ b/node_modules/react-native-webview/apple/RNCWebViewManager.mm
+@@ -77,6 +77,7 @@
+ RCT_EXPORT_VIEW_PROPERTY(applicationNameForUserAgent, NSString)
+ RCT_EXPORT_VIEW_PROPERTY(cacheEnabled, BOOL)
+ RCT_EXPORT_VIEW_PROPERTY(allowsLinkPreview, BOOL)
++RCT_EXPORT_VIEW_PROPERTY(suppressDoubleTapZoom, BOOL)
+ RCT_EXPORT_VIEW_PROPERTY(allowingReadAccessToURL, NSString)
+ RCT_EXPORT_VIEW_PROPERTY(basicAuthCredential, NSDictionary)
+
+diff --git a/node_modules/react-native-webview/lib/WebViewTypes.d.ts b/node_modules/react-native-webview/lib/WebViewTypes.d.ts
+--- a/node_modules/react-native-webview/lib/WebViewTypes.d.ts
++++ b/node_modules/react-native-webview/lib/WebViewTypes.d.ts
+@@ -267,6 +267,8 @@
+     onSourceChanged?: (event: WebViewNavigationEvent) => void;
+ }
+ export interface IOSWebViewProps extends WebViewSharedProps {
++  /** Disable native one-finger double-tap zoom without disabling pinch zoom. @platform ios */
++  suppressDoubleTapZoom?: boolean;
+     /**
+      * Does not store any data within the lifetime of the WebView.
+      */
+diff --git a/node_modules/react-native-webview/src/RNCWebViewNativeComponent.ts b/node_modules/react-native-webview/src/RNCWebViewNativeComponent.ts
+--- a/node_modules/react-native-webview/src/RNCWebViewNativeComponent.ts
++++ b/node_modules/react-native-webview/src/RNCWebViewNativeComponent.ts
+@@ -179,6 +179,7 @@
+   // !Android only
+
+   // iOS only
++  suppressDoubleTapZoom?: WithDefault<boolean, false>;
+   allowingReadAccessToURL?: string;
+   allowsBackForwardNavigationGestures?: boolean;
+   allowsInlineMediaPlayback?: boolean;
+diff --git a/node_modules/react-native-webview/src/WebViewTypes.ts b/node_modules/react-native-webview/src/WebViewTypes.ts
+--- a/node_modules/react-native-webview/src/WebViewTypes.ts
++++ b/node_modules/react-native-webview/src/WebViewTypes.ts
+@@ -393,6 +393,8 @@
+ }
+
+ export interface IOSWebViewProps extends WebViewSharedProps {
++  /** Disable native one-finger double-tap zoom without disabling pinch zoom. @platform ios */
++  suppressDoubleTapZoom?: boolean;
+   /**
+    * Does not store any data within the lifetime of the WebView.
+    */
+diff --git a/node_modules/react-native-webview/android/src/newarch/com/reactnativecommunity/webview/RNCWebViewManager.java b/node_modules/react-native-webview/android/src/newarch/com/reactnativecommunity/webview/RNCWebViewManager.java
+--- a/node_modules/react-native-webview/android/src/newarch/com/reactnativecommunity/webview/RNCWebViewManager.java
++++ b/node_modules/react-native-webview/android/src/newarch/com/reactnativecommunity/webview/RNCWebViewManager.java
+@@ -358,6 +358,9 @@
+     public void setAllowsLinkPreview(RNCWebViewWrapper view, boolean value) {}
+
+     @Override
++    public void setSuppressDoubleTapZoom(RNCWebViewWrapper view, boolean value) {}
++
++    @Override
+     public void setAutomaticallyAdjustContentInsets(RNCWebViewWrapper view, boolean value) {}
+
+     @Override

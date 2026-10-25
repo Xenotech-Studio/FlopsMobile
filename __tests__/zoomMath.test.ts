@@ -8,7 +8,6 @@
 import {
   DISMISS_DISTANCE,
   DISMISS_VELOCITY,
-  DOUBLE_TAP_MAX_DELAY,
   EDGE_SWIPE_DISTANCE,
   EDGE_SWIPE_VELOCITY,
   EDGE_SWIPE_WIDTH,
@@ -249,11 +248,6 @@ describe('轻触关闭的两道闸：工具条抑制 + 未缩放判定', () => {
     expect(
       isUnzoomedFromScroll({ zoomScale: -1, contentWidth: 780, contentHeight: 800, layoutWidth: 390, layoutHeight: 800 }),
     ).toBe(false);
-  });
-
-  it('单击落地延迟由双击窗口决定，取值要跟手（~250ms）', () => {
-    expect(DOUBLE_TAP_MAX_DELAY).toBeLessThanOrEqual(300);
-    expect(DOUBLE_TAP_MAX_DELAY).toBeGreaterThanOrEqual(200);
   });
 });
 

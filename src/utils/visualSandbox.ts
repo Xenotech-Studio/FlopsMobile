@@ -81,14 +81,16 @@ export function buildVisualSandboxHtml(opts: VisualSandboxOptions): string {
   const htmlAttrs = theme ? ` data-theme="${theme}" style="color-scheme:${theme}"` : '';
   const body = mode === 'svg' ? `<div class="flops-vw-svg-wrap">${code || ''}</div>` : code || '';
   /* 缩放上限与 RN 侧的 MAX_SCALE 同口径；user-scalable=yes 是 iOS WKWebView 放开
-     双指缩放与双击缩放的开关（Android 侧另由 setBuiltInZoomControls 控制，默认已开）。 */
+     双指缩放的开关（Android 侧另由 setBuiltInZoomControls 控制，默认已开）。 */
   const viewport = zoomable
     ? 'width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=6, user-scalable=yes'
     : 'width=device-width, initial-scale=1';
   const extraCss =
     (zoomable
       ? // 长按归我们（弹操作面板），别让系统 callout / 选中高亮插进来
-        `html{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;}`
+        `html{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;}` +
+        // manipulation 保留 pan/pinch，禁用双击；只用于全屏，不影响内嵌图卡。
+        `html,body{touch-action:manipulation;}`
       : '') +
     (fit === 'screen'
       ? // 一屏装下并垂直居中；缩放为 1 时内容不超过视口 ⇒ 没有可滚动区域 ⇒ 下滑关闭判得稳

@@ -166,6 +166,16 @@ describe('buildVisualSandboxHtml —— 全屏预览形态（zoomable + fit:scre
     expect(html).toContain('minimum-scale=1');
   });
 
+  it.each(['svg', 'html'])('%s 全屏只禁用双击，不新增脚本、不禁用双指缩放', mode => {
+    const html = buildVisualSandboxHtml({ mode, code: '<div/>', zoomable: true, fit: 'screen' });
+    expect(html).toContain('html,body{touch-action:manipulation;}');
+    expect(html).toContain('user-scalable=yes');
+    expect(html).toContain('maximum-scale=6');
+    expect(html).not.toContain('<script');
+    expect(html).not.toContain('touch-action:none');
+    expect(buildVisualSandboxHtml({ mode, code: '<div/>' })).not.toContain('touch-action:');
+  });
+
   it('关掉系统长按 callout 与选中 —— 全屏里的长按归我们的操作面板', () => {
     const html = full();
     expect(html).toContain('-webkit-touch-callout:none');

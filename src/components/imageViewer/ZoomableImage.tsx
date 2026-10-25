@@ -5,7 +5,6 @@
  * 手势：
  *   · 双指捏合缩放，以手指焦点为锚（focalTranslation），手指底下的像素原地不动
  *   · 放大后单指拖动，边界钳在 panBound 内（拖不出屏幕）
- *   · 双击在 1 ↔ 2.5 倍之间切换，以双击点为锚
  *   · 未放大时单指下滑 = 关闭（跟手渐隐，松手按距离/速度判定）
  *   · 单击关闭（仅未放大时；放大态的单击留给看细节，不误关）
  *   · 长按 → onLongPress（宿主弹 bottom sheet）
@@ -23,8 +22,7 @@ import Animated, {
   type SharedValue,
 } from 'react-native-reanimated';
 import {
-  DOUBLE_TAP_MAX_DELAY,
-  DOUBLE_TAP_SCALE,
+  TAP_MAX_DURATION_MS,
   MAX_SCALE,
   MIN_SCALE,
   clampTranslation,
@@ -216,42 +214,13 @@ export function ZoomableImage({
     [scale, tx, ty, startTx, startTy, dismissing, startEdgeX, boxW, boxH, natW, natH, onRequestClose, reportProgress],
   );
 
-  const doubleTap = React.useMemo(
-    () =>
-      Gesture.Tap()
-        .numberOfTaps(2)
-        .maxDuration(260)
-        // 双击两下之间的最大间隔；它同时决定了单击关闭的落地延迟（见常量注释）
-        .maxDelay(DOUBLE_TAP_MAX_DELAY)
-        /* 看 success：onEnd 在手势失败/被取消时同样回调（签名 (event, success)） */
-        .onEnd((e, success) => {
-          if (!success) return;
-          if (scale.value > MIN_SCALE + 0.01) {
-            scale.value = withTiming(MIN_SCALE, { duration: 180 });
-            tx.value = withTiming(0, { duration: 180 });
-            ty.value = withTiming(0, { duration: 180 });
-            return;
-          }
-          const fx = e.x - boxW.value / 2;
-          const fy = e.y - boxH.value / 2;
-          const t = focalTranslation(fx, fy, 0, 0, MIN_SCALE, DOUBLE_TAP_SCALE);
-          const fit = fitSize(natW.value, natH.value, boxW.value, boxH.value);
-          const c = clampTranslation(t.x, t.y, fit.w, fit.h, boxW.value, boxH.value, DOUBLE_TAP_SCALE);
-          scale.value = withTiming(DOUBLE_TAP_SCALE, { duration: 180 });
-          tx.value = withTiming(c.x, { duration: 180 });
-          ty.value = withTiming(c.y, { duration: 180 });
-        }),
-    [scale, tx, ty, boxW, boxH, natW, natH],
-  );
-
-  /* 轻触关闭：只在**未缩放**（回到初始适配尺寸）时生效 —— 刚打开、双击缩回、或捏合回弹到 1
-     都算。放大态下单击不做事，留给拖动平移看细节，避免误关。
-     与双击的冲突由下面的 Exclusive 处理：单击要等双击判定失败才落地。 */
+  /* 未缩放时轻触立即关闭；放大态留给拖动平移，捏合回初始尺寸后恢复。 */
   const singleTap = React.useMemo(
     () =>
       Gesture.Tap()
         .numberOfTaps(1)
-        /* 看 success：不判断的话，按住超过 maxDuration(500ms) 再松手这种"失败的点击"
+        .maxDuration(TAP_MAX_DURATION_MS)
+        /* 看 success：不判断的话，按住超过 300ms 再松手这种"失败的点击"
            也会把预览关掉 —— 和长按弹面板叠在一起尤其难查。 */
         .onEnd((_e, success) => {
           if (!success) return;
@@ -274,11 +243,10 @@ export function ZoomableImage({
     [onLongPress],
   );
 
-  /* 组合：缩放与拖动可同时进行；三个"点击类"手势互斥，双击优先于单击，长按最后。
-     长按与 pan 的边界由 maxDistance 分开：按住不动 → 长按；动了 → pan。 */
+  /* 缩放、平移并行；单击最多 300ms，长按从 380ms 开始，无需等待其它点击识别器。 */
   const gesture = React.useMemo(
-    () => Gesture.Simultaneous(pinch, pan, Gesture.Exclusive(doubleTap, singleTap, longPress)),
-    [pinch, pan, doubleTap, singleTap, longPress],
+    () => Gesture.Simultaneous(pinch, pan, singleTap, longPress),
+    [pinch, pan, singleTap, longPress],
   );
 
   const animStyle = useAnimatedStyle(() => ({
