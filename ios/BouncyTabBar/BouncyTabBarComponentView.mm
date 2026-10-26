@@ -87,8 +87,35 @@ static UIColor *_bsc_uiColorFromHex(NSString *hex) {
     /* 标准 UITabBar 默认有顶部 hairline；iOS 13+ 用 UITabBarAppearance 控制。我们这里
        不强行去线——iOS 26 Liquid Glass 模式下系统会接管整套外观；iOS 15..25 留默认。 */
     [self addSubview:_tabBar];
+    // Register once per view lifetime; Fabric recycling keeps this observation.
+    if (@available(iOS 17.0, *)) {
+      __weak __typeof(self) weakSelf = self;
+      [self registerForTraitChanges:@[[UITraitUserInterfaceStyle class]]
+                       withHandler:^(__kindof id<UITraitEnvironment> environment,
+                                     UITraitCollection *previousTraits) {
+        [weakSelf refreshEffect];
+      }];
+    }
   }
   return self;
+}
+
+// UIKit delivers trait/window callbacks on the main thread.
+- (void)didMoveToWindow {
+  [super didMoveToWindow];
+  if (self.window != nil) [self refreshEffect];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+  [super traitCollectionDidChange:previousTraitCollection];
+  if (@available(iOS 17.0, *)) {
+    // The registration above handles this on newer systems, without duplicate refreshes.
+    return;
+  }
+  if (previousTraitCollection == nil ||
+      previousTraitCollection.userInterfaceStyle != self.traitCollection.userInterfaceStyle) {
+    [self refreshEffect];
+  }
 }
 
 - (void)prepareForRecycle {
@@ -101,6 +128,26 @@ static UIColor *_bsc_uiColorFromHex(NSString *hex) {
   _selectedTintColorHex = nil;
   static const auto defaultProps = std::make_shared<const BouncyTabBarProps>();
   _props = defaultProps;
+}
+
+// UITabBar owns its material. Start with a fresh system appearance, then restore JS props.
+- (void)refreshEffect {
+  if (@available(iOS 26.0, *)) {
+    [self.traitCollection performAsCurrentTraitCollection:^{
+      UITabBar *previousBar = self->_tabBar;
+      self->_tabBar = [[UITabBar alloc] init];
+      self->_tabBar.delegate = self;
+      self->_tabBar.frame = previousBar.frame;
+      self->_tabBar.autoresizingMask = previousBar.autoresizingMask;
+      self->_tabBar.traitOverrides.horizontalSizeClass = UIUserInterfaceSizeClassCompact;
+      [self insertSubview:self->_tabBar belowSubview:previousBar];
+      NSString *items = self->_itemsJson;
+      self->_itemsJson = nil;
+      [self applyItemsJson:items];
+      previousBar.delegate = nil;
+      [previousBar removeFromSuperview];
+    }];
+  }
 }
 
 // MARK: - Props

@@ -238,8 +238,35 @@ static const CGFloat kReleaseBounce = 0.35;
       self.layer.anchorPoint = CGPointMake(0.5, 0.5);
       NSLog(@"[BouncyButton] legacy path init bounds=%@", NSStringFromCGRect(self.bounds));
     }
+    // Register once per view lifetime; Fabric recycling keeps this observation.
+    if (@available(iOS 17.0, *)) {
+      __weak __typeof(self) weakSelf = self;
+      [self registerForTraitChanges:@[[UITraitUserInterfaceStyle class]]
+                       withHandler:^(__kindof id<UITraitEnvironment> environment,
+                                     UITraitCollection *previousTraits) {
+        [weakSelf refreshEffect];
+      }];
+    }
   }
   return self;
+}
+
+// UIKit delivers trait/window callbacks on the main thread.
+- (void)didMoveToWindow {
+  [super didMoveToWindow];
+  if (self.window != nil) [self refreshEffect];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+  [super traitCollectionDidChange:previousTraitCollection];
+  if (@available(iOS 17.0, *)) {
+    // The registration above handles this on newer systems, without duplicate refreshes.
+    return;
+  }
+  if (previousTraitCollection == nil ||
+      previousTraitCollection.userInterfaceStyle != self.traitCollection.userInterfaceStyle) {
+    [self refreshEffect];
+  }
 }
 
 // MARK: - Props
@@ -794,35 +821,41 @@ static UIColor *_bb_uiColorFromHex(NSString *hex) {
   _glassTintColorHex = [normNew copy];
   _glassProminent = prominent;
 
+  [self refreshEffect];
+}
+
+- (void)refreshEffect {
   if (!_glassButton) return;
   if (@available(iOS 26.0, *)) {
-    UIButtonConfiguration *cfg = prominent
-        ? [UIButtonConfiguration prominentGlassButtonConfiguration]
-        : [UIButtonConfiguration glassButtonConfiguration];
-    cfg.contentInsets = NSDirectionalEdgeInsetsZero;
-    /* 强制 capsule cornerStyle：glass material（特别是 prominent variant）默认会用某种
-       动态 / 较小的 cornerStyle，渲染出来的可视玻璃形状比 button bounds 小 → 「选中 tab
-       看着比未选中的还矮」就是这个原因。capsule 让 glass material 跟随 bounds 走两端
-       半圆，跟 React 那侧 borderRadius:18 视觉一致。Fab/HeaderCircle (width=height) 时
-       capsule 等价于圆形也不影响。 */
-    cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    /* tint：上到 baseBackgroundColor，prominent 模式下 = 主体色，regular 模式下 = 玻璃 tint */
-    UIColor *bgColor = _bb_uiColorFromHex(tintHex);
-    cfg.baseBackgroundColor = bgColor;
-    /* 把之前 apply 过的 image / title / spinner / foreground tint 全部从 ivar 写回新 config —— 否则
-       切 config 会丢这些 native content。 */
-    if (_sfSymbolName.length > 0) {
-      CGFloat sz = _sfSymbolPointSize > 0 ? _sfSymbolPointSize : 22;
-      UIImageSymbolConfiguration *symCfg =
-          [UIImageSymbolConfiguration configurationWithPointSize:sz];
-      cfg.image = [UIImage systemImageNamed:_sfSymbolName withConfiguration:symCfg];
-    }
-    if (_nativeTitle.length > 0) cfg.title = _nativeTitle;
-    UIColor *fg = _bb_uiColorFromHex(
-        _sfSymbolColorHex.length > 0 ? _sfSymbolColorHex : _nativeTitleColorHex);
-    cfg.baseForegroundColor = fg;
-    cfg.showsActivityIndicator = _showsActivityIndicator;
-    _glassButton.configuration = cfg;
+    [self.traitCollection performAsCurrentTraitCollection:^{
+      UIButtonConfiguration *cfg = self->_glassProminent
+          ? [UIButtonConfiguration prominentGlassButtonConfiguration]
+          : [UIButtonConfiguration glassButtonConfiguration];
+      cfg.contentInsets = NSDirectionalEdgeInsetsZero;
+      /* 强制 capsule cornerStyle：glass material（特别是 prominent variant）默认会用某种
+         动态 / 较小的 cornerStyle，渲染出来的可视玻璃形状比 button bounds 小 → 「选中 tab
+         看着比未选中的还矮」就是这个原因。capsule 让 glass material 跟随 bounds 走两端
+         半圆，跟 React 那侧 borderRadius:18 视觉一致。Fab/HeaderCircle (width=height) 时
+         capsule 等价于圆形也不影响。 */
+      cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+      /* tint：上到 baseBackgroundColor，prominent 模式下 = 主体色，regular 模式下 = 玻璃 tint */
+      UIColor *bgColor = _bb_uiColorFromHex(self->_glassTintColorHex);
+      cfg.baseBackgroundColor = bgColor;
+      /* 把之前 apply 过的 image / title / spinner / foreground tint 全部从 ivar 写回新 config —— 否则
+         切 config 会丢这些 native content。 */
+      if (self->_sfSymbolName.length > 0) {
+        CGFloat sz = self->_sfSymbolPointSize > 0 ? self->_sfSymbolPointSize : 22;
+        UIImageSymbolConfiguration *symCfg =
+            [UIImageSymbolConfiguration configurationWithPointSize:sz];
+        cfg.image = [UIImage systemImageNamed:self->_sfSymbolName withConfiguration:symCfg];
+      }
+      if (self->_nativeTitle.length > 0) cfg.title = self->_nativeTitle;
+      UIColor *fg = _bb_uiColorFromHex(
+          self->_sfSymbolColorHex.length > 0 ? self->_sfSymbolColorHex : self->_nativeTitleColorHex);
+      cfg.baseForegroundColor = fg;
+      cfg.showsActivityIndicator = self->_showsActivityIndicator;
+      self->_glassButton.configuration = cfg;
+    }];
   }
 }
 

@@ -71,8 +71,35 @@ static UIColor *_bsc_uiColorFromHex(NSString *hex) {
                  action:@selector(handleValueChanged)
        forControlEvents:UIControlEventValueChanged];
     [self addSubview:_segCtrl];
+    // Register once per view lifetime; Fabric recycling keeps this observation.
+    if (@available(iOS 17.0, *)) {
+      __weak __typeof(self) weakSelf = self;
+      [self registerForTraitChanges:@[[UITraitUserInterfaceStyle class]]
+                       withHandler:^(__kindof id<UITraitEnvironment> environment,
+                                     UITraitCollection *previousTraits) {
+        [weakSelf refreshEffect];
+      }];
+    }
   }
   return self;
+}
+
+// UIKit delivers trait/window callbacks on the main thread.
+- (void)didMoveToWindow {
+  [super didMoveToWindow];
+  if (self.window != nil) [self refreshEffect];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+  [super traitCollectionDidChange:previousTraitCollection];
+  if (@available(iOS 17.0, *)) {
+    // The registration above handles this on newer systems, without duplicate refreshes.
+    return;
+  }
+  if (previousTraitCollection == nil ||
+      previousTraitCollection.userInterfaceStyle != self.traitCollection.userInterfaceStyle) {
+    [self refreshEffect];
+  }
 }
 
 - (void)prepareForRecycle {
@@ -83,6 +110,27 @@ static UIColor *_bsc_uiColorFromHex(NSString *hex) {
   _selectedIndex = 0;
   static const auto defaultProps = std::make_shared<const BouncySegmentedControlProps>();
   _props = defaultProps;
+}
+
+// UISegmentedControl owns its material; recreate it to discard the old trait sample.
+- (void)refreshEffect {
+  if (@available(iOS 26.0, *)) {
+    [self.traitCollection performAsCurrentTraitCollection:^{
+      UISegmentedControl *previousControl = self->_segCtrl;
+      self->_segCtrl = [[UISegmentedControl alloc] init];
+      self->_segCtrl.frame = previousControl.frame;
+      self->_segCtrl.autoresizingMask = previousControl.autoresizingMask;
+      self->_segCtrl.enabled = previousControl.enabled;
+      [self->_segCtrl addTarget:self action:@selector(handleValueChanged)
+          forControlEvents:UIControlEventValueChanged];
+      [self insertSubview:self->_segCtrl belowSubview:previousControl];
+      NSString *segments = self->_segmentsJson;
+      self->_segmentsJson = nil;
+      [self applySegmentsJson:segments];
+      self->_segCtrl.selectedSegmentTintColor = _bsc_uiColorFromHex(self->_tintColorHex);
+      [previousControl removeFromSuperview];
+    }];
+  }
 }
 
 // MARK: - Props

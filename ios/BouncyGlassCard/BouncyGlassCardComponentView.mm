@@ -86,8 +86,35 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
     [self applyCornerShape];
     [self refreshEffect];
     [self refreshTap];
+    // Register once per view lifetime; Fabric recycling keeps this observation.
+    if (@available(iOS 17.0, *)) {
+      __weak __typeof(self) weakSelf = self;
+      [self registerForTraitChanges:@[[UITraitUserInterfaceStyle class]]
+                       withHandler:^(__kindof id<UITraitEnvironment> environment,
+                                     UITraitCollection *previousTraits) {
+        [weakSelf refreshEffect];
+      }];
+    }
   }
   return self;
+}
+
+// UIKit delivers trait/window callbacks on the main thread.
+- (void)didMoveToWindow {
+  [super didMoveToWindow];
+  if (self.window != nil) [self refreshEffect];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+  [super traitCollectionDidChange:previousTraitCollection];
+  if (@available(iOS 17.0, *)) {
+    // The registration above handles this on newer systems, without duplicate refreshes.
+    return;
+  }
+  if (previousTraitCollection == nil ||
+      previousTraitCollection.userInterfaceStyle != self.traitCollection.userInterfaceStyle) {
+    [self refreshEffect];
+  }
 }
 
 - (void)prepareForRecycle {
@@ -172,11 +199,13 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
 
 - (void)refreshEffect {
   if (@available(iOS 26.0, *)) {
-    UIGlassEffect *glass = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
-    glass.interactive = _interactive;
-    UIColor *tint = _bgc_uiColorFromHex(_tintColorHex);
-    if (tint != nil) glass.tintColor = tint;
-    _effectView.effect = glass;
+    [self.traitCollection performAsCurrentTraitCollection:^{
+      UIGlassEffect *glass = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+      glass.interactive = self->_interactive;
+      UIColor *tint = _bgc_uiColorFromHex(self->_tintColorHex);
+      if (tint != nil) glass.tintColor = tint;
+      self->_effectView.effect = glass;
+    }];
   } else {
     /* iOS < 26：保留 effectView 但 effect = nil（透明 container）。callsite 若要 fallback
        visual 应当走 JS 自绘背景。 */
