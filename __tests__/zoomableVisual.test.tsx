@@ -113,7 +113,7 @@ test.each([
   act(() => jest.advanceTimersByTime(79));
   act(() => tap.onFinalize(end, false));
   const diagnostic = tree.root.findByType(Text).props.children;
-  expect(diagnostic).toBe('V3 t:1 z:0');
+  expect(diagnostic).toBe('V4 0ms 接受');
   expect(close).toHaveBeenCalledTimes(1);
 });
 
@@ -144,7 +144,7 @@ test.each([0, 1, 4, 5])('gesture %i takeover still prevents tap dismissal', inde
   beginTap();
   act(() => currentGestures()[index].handlers.onStart());
   endTap();
-  expect(tree.root.findByType(Text).props.children).toMatch(/^V3 t:0 z:[01]$/);
+  expect(tree.root.findByType(Text).props.children).toBe('V4 0ms 拒绝');
   act(() => jest.advanceTimersByTime(500));
   expect(close).not.toHaveBeenCalled();
 });
@@ -171,13 +171,13 @@ test('recent toolbar press suppresses immediate tap close', () => {
 test('pinch without scroll stays zoomed across repeated taps; authoritative scroll restores closing', () => {
   const close = mountVisual();
   act(() => currentGestures()[4].handlers.onStart());
-  expect(tree.root.findByType(Text).props.children).toBe('V3 t:0 z:1');
+  expect(tree.root.findByType(Text).props.children).toBe('V4 — 未收到');
   beginTap();
   endTap();
   beginTap();
   endTap();
   expect(close).not.toHaveBeenCalled();
-  expect(tree.root.findByType(Text).props.children).toBe('V3 t:2 z:1');
+  expect(tree.root.findByType(Text).props.children).toBe('V4 79ms 拒绝');
   act(() => tree.root.findByType('WebView' as any).props.onScroll({
     nativeEvent: { zoomScale: 1 },
   }));
@@ -219,4 +219,26 @@ test.each(['down', 'edge', 'long'])("visual retains %s gesture", kind => {
   endTap();
   expect(close).toHaveBeenCalledTimes(kind === 'long' ? 0 : 1);
   expect(long).toHaveBeenCalledTimes(kind === 'long' ? 1 : 0);
+});
+
+
+test.each([0, 16, 50, 150])('visual accepts a tap %ims after mount, before any WebView load/layout event', ms => {
+  const close = mountVisual();
+  expect(tree.root.findByType(Text).props.children).toBe('V4 — 未收到');
+  act(() => jest.advanceTimersByTime(ms));
+  beginTap();
+  expect(tree.root.findByType(Text).props.children).toBe(`V4 ${ms}ms 按下`);
+  endTap(30);
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(tree.root.findByType(Text).props.children).toBe(`V4 ${ms}ms 接受`);
+  expect(tree.root.findByType(Text).props.numberOfLines).toBe(1);
+});
+
+test('diagnostic records rejected early taps as well as accepted ones', () => {
+  const close = mountVisual(Date.now());
+  act(() => jest.advanceTimersByTime(16));
+  beginTap();
+  endTap(30);
+  expect(close).not.toHaveBeenCalled();
+  expect(tree.root.findByType(Text).props.children).toBe('V4 16ms 拒绝');
 });

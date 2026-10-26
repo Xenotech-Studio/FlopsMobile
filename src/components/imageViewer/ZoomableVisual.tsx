@@ -23,7 +23,7 @@
  *   · 关闭永远还有顶栏按钮与返回键兜底，不把退出的唯一出路押在手势上。
  */
 import React from 'react';
-import { StyleSheet, Text, View, type ViewStyle } from 'react-native';
+import { StyleSheet, View, type ViewStyle } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   runOnJS,
@@ -44,8 +44,7 @@ import {
   shouldDismissByEdgeSwipe,
 } from './zoomMath';
 
-/* 临时版本标记：t 为合成轻触次数，z 为是否已放大。 */
-const TAP_DIAG_TAG = 'V3';
+import { PreviewTapDiagnostic, usePreviewTapDiagnostic } from './PreviewTapDiagnostic';
 
 export type ZoomableVisualProps = {
   code: string;
@@ -117,8 +116,7 @@ export function ZoomableVisual({
   /** 左缘返回手势的起手 x */
   const edgeStartX = useSharedValue(0);
 
-  const [tapCount, setTapCount] = React.useState(0);
-  const [diagZoomed, setDiagZoomed] = React.useState(false);
+  const { label: tapDiagnostic, begin: beginTapDiagnostic, finish: finishTapDiagnostic } = usePreviewTapDiagnostic();
 
   /** 缩放状态唯一落地点：JS ref + worklet 侧 SharedValue 一次写齐，避免两套状态发散 */
   const applyZoomState = React.useCallback(
@@ -127,7 +125,6 @@ export function ZoomableVisual({
       atTopRef.current = atTop;
       notZoomed.value = !zoomed;
       canDismiss.value = !zoomed && atTop;
-      setDiagZoomed(zoomed);
     },
     [notZoomed, canDismiss],
   );
@@ -264,9 +261,10 @@ export function ZoomableVisual({
     applyZoomState(true);
   }, [applyZoomState, markMoved]);
 
-  const onTouchDown = React.useCallback(() => {
-    touchRef.current = { t: Date.now(), moved: false };
-  }, []);
+  const onTouchDown = React.useCallback((receivedAt: number) => {
+    touchRef.current = { t: receivedAt, moved: false };
+    beginTapDiagnostic(receivedAt);
+  }, [beginTapDiagnostic]);
 
   const onTouchUp = React.useCallback(() => {
     const st = touchRef.current;
@@ -275,19 +273,18 @@ export function ZoomableVisual({
     st.t = 0;
     // iPhone 失败 finalize 的坐标可能是 (0, 0)，不读取它们。
     // 移动证据仍来自原生 Pan 的 minDistance 门槛和 pinch 接管信号。
-    if (!isSynthesizedTap({
+    const accepted = isSynthesizedTap({
       durationMs: Date.now() - beganAt,
       distance: 0,
       moved: st.moved,
-    })) return;
-    setTapCount(count => count + 1);
-    if (!shouldCloseOnTap({
+    }) && shouldCloseOnTap({
       zoomed: zoomedRef.current,
       now: Date.now(),
       suppressedAt: tapSuppressAt ? tapSuppressAt.value : 0,
-    })) return;
-    onRequestClose?.();
-  }, [onRequestClose, tapSuppressAt]);
+    });
+    finishTapDiagnostic(accepted);
+    if (accepted) onRequestClose?.();
+  }, [finishTapDiagnostic, onRequestClose, tapSuppressAt]);
 
   /** 触摸生命周期探针：保留真机验证过的 onBegin / onFinalize，不看 Tap 的识别结果。 */
   const tapProbe = React.useMemo(
@@ -295,7 +292,7 @@ export function ZoomableVisual({
       .numberOfTaps(1)
       // 不抢 WebView 的双指缩放和平移。
       .cancelsTouchesInView(false)
-      .onBegin(() => { runOnJS(onTouchDown)(); })
+      .onBegin(() => { runOnJS(onTouchDown)(Date.now()); })
       .onFinalize(() => { runOnJS(onTouchUp)(); }),
     [onTouchDown, onTouchUp],
   );
@@ -367,12 +364,7 @@ export function ZoomableVisual({
             accessibilityLabel={title || '示意图'}
           />
         </Animated.View>
-        {/* 诊断条（定性后删）：pointerEvents=none，不参与任何手势 */}
-        <View style={styles.diag} pointerEvents="none">
-          <Text style={styles.diagText}>
-            {`${TAP_DIAG_TAG} t:${tapCount} z:${diagZoomed ? 1 : 0}`}
-          </Text>
-        </View>
+        <PreviewTapDiagnostic label={tapDiagnostic} />
       </View>
     </GestureDetector>
   );
@@ -385,18 +377,6 @@ const HTML_MODE_STUB = `(function(){
 })();`;
 
 const styles = StyleSheet.create({
-  /* 诊断条（定性后删） */
-  diag: {
-    position: 'absolute',
-    top: 54,
-    left: 8,
-    right: 8,
-    paddingHorizontal: 6,
-    paddingVertical: 3,
-    borderRadius: 4,
-    backgroundColor: 'rgba(255,0,0,0.78)',
-  },
-  diagText: { color: '#fff', fontSize: 11, fontWeight: '600' },
   root: { flex: 1 },
   fill: { flex: 1 },
   web: { flex: 1, backgroundColor: 'transparent' },

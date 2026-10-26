@@ -1,6 +1,6 @@
 import React from 'react';
 import Renderer, { act } from 'react-test-renderer';
-import { Image } from 'react-native';
+import { Image, Text } from 'react-native';
 import { GestureDetector } from 'react-native-gesture-handler';
 import { useAnimatedStyle } from 'react-native-reanimated';
 import { ZoomableImage } from '../src/components/imageViewer/ZoomableImage';
@@ -19,7 +19,7 @@ jest.mock('react-native-gesture-handler', () => {
     for (const method of ['numberOfTaps', 'maxDuration', 'minDuration', 'maxDistance']) {
       gesture[method] = (value: number) => { gesture.config[method] = value; return gesture; };
     }
-    for (const event of ['onBegin', 'onStart', 'onUpdate', 'onEnd']) {
+    for (const event of ['onBegin', 'onStart', 'onUpdate', 'onEnd', 'onFinalize']) {
       gesture[event] = (callback: unknown) => { gesture.handlers[event] = callback; return gesture; };
     }
     return gesture;
@@ -117,4 +117,28 @@ test.each([
   const { pan, close } = mount();
   act(() => { pan.onBegin({ x }); pan.onEnd({ ...translation, velocityX: 0, velocityY: 0 }); });
   expect(close).toHaveBeenCalledTimes(1);
+});
+
+
+test.each([0, 16, 50, 150])('image accepts a tap %ims after mount without waiting for image size', ms => {
+  jest.mocked(Image.getSize).mockImplementation(() => {}); // 加载永不完成
+  const { tap, close } = mount();
+  expect(tree.root.findByType(Text).props.children).toBe('V4 — 未收到');
+  act(() => jest.advanceTimersByTime(ms));
+  act(() => tap.onBegin());
+  expect(tree.root.findByType(Text).props.children).toBe(`V4 ${ms}ms 按下`);
+  act(() => jest.advanceTimersByTime(30));
+  act(() => tap.onEnd({}, true));
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(tree.root.findByType(Text).props.children).toBe(`V4 ${ms}ms 接受`);
+  expect(tree.root.findByType(Text).props.numberOfLines).toBe(1);
+});
+
+test('image reports a tap rejected before activation', () => {
+  const { tap, close } = mount();
+  act(() => jest.advanceTimersByTime(16));
+  act(() => tap.onBegin());
+  act(() => tap.onFinalize({}, false));
+  expect(close).not.toHaveBeenCalled();
+  expect(tree.root.findByType(Text).props.children).toBe('V4 16ms 拒绝');
 });

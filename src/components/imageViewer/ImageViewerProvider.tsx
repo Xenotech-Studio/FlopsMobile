@@ -39,6 +39,7 @@ import { downloadAttachment } from '../../flowdoc-native-input/attachmentDownloa
 import { ImageActionSheet, type ImageAction } from './ImageActionSheet';
 import { ZoomableImage } from './ZoomableImage';
 import { ZoomableVisual } from './ZoomableVisual';
+import { PreviewEntrance } from './PreviewEntrance';
 import { filenameFromUrl, isSaveableUrl } from './zoomMath';
 
 export type ViewerImage = { url: string; filename?: string };
@@ -119,6 +120,7 @@ type ViewerTarget =
 
 export function ImageViewerProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = React.useState<ViewerTarget | null>(null);
+  const { colors } = useAppTheme();
   /** 正文长按（不进全屏）时的操作面板目标 */
   const [actionTarget, setActionTarget] = React.useState<ViewerImage | null>(null);
   const { session } = useSession();
@@ -163,7 +165,7 @@ export function ImageViewerProvider({ children }: { children: React.ReactNode })
       {state ? (
         <Modal
           visible
-          animationType="fade"
+          animationType="none"
           presentationStyle="fullScreen"
           supportedOrientations={['portrait', 'landscape-left', 'landscape-right']}
           onRequestClose={close}
@@ -172,11 +174,13 @@ export function ImageViewerProvider({ children }: { children: React.ReactNode })
           {/* 内层 SafeAreaProvider：让安全区随 Modal 自身旋转重新测量（同 AttachmentPreviewModal
               的理由——不放它，横屏时仍会沿用竖屏 inset） */}
           <SafeAreaProvider>
-            {state.kind === 'image' ? (
-              <ViewerBody images={state.images} initialIndex={state.index} onClose={close} />
-            ) : (
-              <VisualViewerBody visual={state.visual} onClose={close} />
-            )}
+            <PreviewEntrance color={state.kind === 'image' ? '#000' : colors.surface}>
+              {state.kind === 'image' ? (
+                <ViewerBody images={state.images} initialIndex={state.index} onClose={close} />
+              ) : (
+                <VisualViewerBody visual={state.visual} onClose={close} />
+              )}
+            </PreviewEntrance>
           </SafeAreaProvider>
         </Modal>
       ) : null}
