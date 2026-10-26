@@ -44,8 +44,6 @@ import {
   shouldDismissByEdgeSwipe,
 } from './zoomMath';
 
-import { PreviewTapDiagnostic, usePreviewTapDiagnostic } from './PreviewTapDiagnostic';
-
 export type ZoomableVisualProps = {
   code: string;
   /** 'svg' | 'html'（其它按 html 处理） */
@@ -115,8 +113,6 @@ export function ZoomableVisual({
   const dismissing = useSharedValue(false);
   /** 左缘返回手势的起手 x */
   const edgeStartX = useSharedValue(0);
-
-  const { label: tapDiagnostic, begin: beginTapDiagnostic, finish: finishTapDiagnostic } = usePreviewTapDiagnostic();
 
   /** 缩放状态唯一落地点：JS ref + worklet 侧 SharedValue 一次写齐，避免两套状态发散 */
   const applyZoomState = React.useCallback(
@@ -263,8 +259,7 @@ export function ZoomableVisual({
 
   const onTouchDown = React.useCallback((receivedAt: number) => {
     touchRef.current = { t: receivedAt, moved: false };
-    beginTapDiagnostic(receivedAt);
-  }, [beginTapDiagnostic]);
+  }, []);
 
   const onTouchUp = React.useCallback(() => {
     const st = touchRef.current;
@@ -282,9 +277,8 @@ export function ZoomableVisual({
       now: Date.now(),
       suppressedAt: tapSuppressAt ? tapSuppressAt.value : 0,
     });
-    finishTapDiagnostic(accepted);
     if (accepted) onRequestClose?.();
-  }, [finishTapDiagnostic, onRequestClose, tapSuppressAt]);
+  }, [onRequestClose, tapSuppressAt]);
 
   /** 触摸生命周期探针：保留真机验证过的 onBegin / onFinalize，不看 Tap 的识别结果。 */
   const tapProbe = React.useMemo(
@@ -364,7 +358,6 @@ export function ZoomableVisual({
             accessibilityLabel={title || '示意图'}
           />
         </Animated.View>
-        <PreviewTapDiagnostic label={tapDiagnostic} />
       </View>
     </GestureDetector>
   );

@@ -34,8 +34,6 @@ import {
   shouldDismissByEdgeSwipe,
 } from './zoomMath';
 
-import { PreviewTapDiagnostic, usePreviewTapDiagnostic } from './PreviewTapDiagnostic';
-
 export type ZoomableImageProps = {
   uri: string;
   /** 未放大时下滑/单击触发；不传则这两个手势不生效（嵌在非全屏容器里时可以不传） */
@@ -57,7 +55,6 @@ export function ZoomableImage({
   tapSuppressAt,
   style,
 }: ZoomableImageProps) {
-  const { label: tapDiagnostic, begin: beginTapDiagnostic, finish: finishTapDiagnostic } = usePreviewTapDiagnostic();
   const scale = useSharedValue(1);
   const tx = useSharedValue(0);
   const ty = useSharedValue(0);
@@ -223,20 +220,14 @@ export function ZoomableImage({
       Gesture.Tap()
         .numberOfTaps(1)
         .maxDuration(TAP_MAX_DURATION_MS)
-        .onBegin(() => { runOnJS(beginTapDiagnostic)(Date.now()); })
         /* 看 success：不判断的话，按住超过 300ms 再松手这种"失败的点击"
            也会把预览关掉 —— 和长按弹面板叠在一起尤其难查。 */
         .onEnd((_e, success) => {
           const accepted = success && scale.value <= MIN_SCALE + 0.01 &&
             !(tapSuppressAt && isTapSuppressed(Date.now(), tapSuppressAt.value));
-          runOnJS(finishTapDiagnostic)(accepted);
           if (accepted && onRequestClose) runOnJS(onRequestClose)();
-        })
-        .onFinalize((_e, success) => {
-          // 未激活就失败的长按/拖动可能没有 onEnd，也要留下拒绝读数。
-          if (!success) runOnJS(finishTapDiagnostic)(false);
         }),
-    [scale, onRequestClose, tapSuppressAt, beginTapDiagnostic, finishTapDiagnostic],
+    [scale, onRequestClose, tapSuppressAt],
   );
 
   const longPress = React.useMemo(
@@ -276,7 +267,6 @@ export function ZoomableImage({
             />
           ) : null}
         </Animated.View>
-        <PreviewTapDiagnostic label={tapDiagnostic} />
       </View>
     </GestureDetector>
   );
