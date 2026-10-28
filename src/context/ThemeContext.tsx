@@ -29,6 +29,14 @@ type ThemeContextValue = {
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
+function applyNativeTheme(preference: ThemePreference) {
+  // RN 0.84 在主线程覆盖所有 scene 的 UIWindow，材质、键盘和弹窗继承其 trait。
+  // 本次只调整 iOS；unspecified 清除覆盖，恢复跟随系统。
+  if (Platform.OS === 'ios') {
+    Appearance.setColorScheme(preference === 'system' ? 'unspecified' : preference);
+  }
+}
+
 function resolveDark(pref: ThemePreference, system: string | null | undefined): boolean {
   if (pref === 'light') return false;
   if (pref === 'dark') return true;
@@ -43,6 +51,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     AsyncStorage.getItem(STORAGE_KEY).then((raw) => {
       if (cancelled) return;
       if (raw === 'light' || raw === 'dark' || raw === 'system') {
+        applyNativeTheme(raw);
         setPrefState(raw);
       }
     });
@@ -53,13 +62,19 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   const [systemOverride, setSystemOverride] = useState<string | null | undefined>(systemScheme);
   useEffect(() => {
-    setSystemOverride(systemScheme);
+    // setColorScheme('unspecified') 会暂时缓存 unspecified；原生 trait 未变时
+    // 不会发通知。保留最近的有效外观，避免系统深色被误解析为浅色。
+    if (systemScheme === 'light' || systemScheme === 'dark') {
+      setSystemOverride(systemScheme);
+    }
   }, [systemScheme]);
 
   useEffect(() => {
     if (preference !== 'system') return;
     const sub = Appearance.addChangeListener(({ colorScheme }) => {
-      setSystemOverride(colorScheme);
+      if (colorScheme === 'light' || colorScheme === 'dark') {
+        setSystemOverride(colorScheme);
+      }
     });
     return () => sub.remove();
   }, [preference]);
@@ -75,8 +90,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, [isDark]);
 
   const setPreference = useCallback(async (p: ThemePreference) => {
-    setPrefState(p);
     await AsyncStorage.setItem(STORAGE_KEY, p);
+    applyNativeTheme(p);
+    setPrefState(p);
   }, []);
 
   const value = useMemo(
