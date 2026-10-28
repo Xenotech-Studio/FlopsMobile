@@ -83,6 +83,8 @@ import {
 
 /** 抽屉（左侧）展开宽度 —— 设计主值：抽屉宽度多少由这里定，右页露出多少 = 屏宽 − 此值（剩下的）。 */
 const DRAWER_WIDTH = 300;
+/** Wide overlay leaves room for longer conversation titles without stretching the drawer. */
+const WIDE_DRAWER_WIDTH = 340;
 /** 右页至少保留的 peek 下限：窄屏上抽屉不至于吃满整屏，始终留一条可点空白/滑回。 */
 const MIN_PEEK_WIDTH = 56;
 /** 方形 / 近似方形屏（无物理圆角，按现有规则 detected===0）抽屉拉开卡片用的固定圆角。 */
@@ -165,10 +167,9 @@ export function DrawerShell() {
   const { width: winWidth } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { colors } = useAppTheme();
-  /** iPad 全屏（横竖通用）：用 push 式、可收起/展开的侧栏外壳（同一棵树，旋转只改宽度，不 remount）。
-   *  窄宽度（iPhone / iPad 分屏）→ sidebarShell=false → 走下方手机覆盖式动画抽屉（支持 Split View）。
-   *  sidebarDefaultOpen：横屏默认展开、竖屏默认收起；旋转时此值翻转，下方 effect 把侧栏动画到对应默认态。 */
-  const { sidebarShell, sidebarDefaultOpen, sidebarWidth } = useResponsive();
+  const { sidebarShell, sidebarDefaultOpen, sidebarWidth, expanded } = useResponsive();
+  // Navigation identity must survive rotation and narrow iPad multitasking windows.
+  const [tabletNavigation] = useState(() => Platform.OS === 'ios' ? Platform.isPad : expanded);
 
   /** Android 通过 native module 异步读出来的屏幕物理圆角；iOS 始终为 0（走 inferScreenCornerRadius 查表兜底） */
   const [nativeCornerRadius, setNativeCornerRadius] = useState(0);
@@ -196,7 +197,7 @@ export function DrawerShell() {
   }, [nativeCornerRadius, insets.top]);
 
   /** 抽屉展开比例：0 = 关闭，1 = 完全展开。reanimated shared value，UI 线程驱动动画。
-   *  仅 compact（手机覆盖式抽屉）用。 */
+   *  手机与 iPad overlay 共用；切到固定侧栏时保留它，回到 overlay 恢复开合态。 */
   const progress = useSharedValue(0);
 
   /** 让位左缘开抽屉手势：文档板块（DocsScreen）focus 时置 true → iOS 左缘 strip 失活，
@@ -217,7 +218,11 @@ export function DrawerShell() {
    *  绑到侧栏容器的 width（useAnimatedStyle）。主区 flex:1 自动吃剩余 → 跟着重排。
    *  零延迟：直接写 shared value、不经 React 重渲染（跟手机版抽屉同思路）。 */
   const sidebarAnimWidth = useSharedValue(sidebarDefaultOpen ? sidebarWidth : 0);
-  const sidebarAnimStyle = useAnimatedStyle(() => ({ width: sidebarAnimWidth.value }));
+  const sidebarAnimStyle = useAnimatedStyle(() => ({
+    width: sidebarShell
+      ? sidebarAnimWidth.value
+      : Math.min(expanded ? WIDE_DRAWER_WIDTH : DRAWER_WIDTH, winWidth - MIN_PEEK_WIDTH) - DRAWER_CONTENT_RIGHT_GAP,
+  }));
   /** 纵向胶囊切换钮位置：展开时 left = 侧栏宽 − 半钮宽 → 中心骑在分界线上；
    *  折叠时（侧栏宽趋 0）被 DIVIDER_TOGGLE_MARGIN 托住 → 整个胶囊完整显示、离屏左缘有段距离。
    *  Math.max 让两态间随宽度连续过渡。 */
@@ -244,8 +249,7 @@ export function DrawerShell() {
     },
     [sidebarAnimWidth, sidebarWidth]
   );
-  /** 旋转（横竖切换）时把侧栏带到新的默认态：横屏→展开、竖屏→收起。
-   *  动画宽度 + 逻辑 state 都跟到默认态。 */
+  /** 进入固定侧栏时展开；overlay 的 progress 独立保留，不因旋转清空。 */
   useEffect(() => {
     if (!sidebarShell) return;
     sidebarAnimWidth.value = withTiming(sidebarDefaultOpen ? sidebarWidth : 0, {
@@ -358,7 +362,7 @@ export function DrawerShell() {
   /** ProfileSheet 引用 */
   const profileSheetRef = useRef<BottomSheetModal>(null);
 
-  /** sidebarShell：主区嵌套栈控制器（由 Provider 内的 grabber 填入）。compact 下保持 null。
+  /** 平板：主区嵌套栈控制器（由 Provider 内的 grabber 填入），overlay 下也保留。
    *  侧栏在 navigator 外面，靠这个 ref 驱动主区 push/reset。 */
   const mainPaneControllerRef = useRef<MainPaneController | null>(null);
   /** sidebarShell：主区当前是否停在二级页（对话等）。分界线切换钮只在二级页显示——
@@ -370,9 +374,7 @@ export function DrawerShell() {
 
   /** 主页面 translateX 最大值 = 抽屉宽度（设计主值 DRAWER_WIDTH），即抽屉露出区宽度。
    *  窄屏夹断：抽屉宽不超过「屏宽 − 最小 peek」，保证右页始终留一条可点/可滑回的空白。 */
-  const maxTranslateX = Math.min(DRAWER_WIDTH, winWidth - MIN_PEEK_WIDTH);
-  /** 抽屉内容限宽：露出区宽 − 右留白。DrawerContent 包在此宽度里，高亮/标题按露出区布局，不戳右页背后。 */
-  const drawerContentWidth = maxTranslateX - DRAWER_CONTENT_RIGHT_GAP;
+  const maxTranslateX = Math.min(expanded ? WIDE_DRAWER_WIDTH : DRAWER_WIDTH, winWidth - MIN_PEEK_WIDTH);
 
   /** 打开 / 关闭操作。haptic 立即触发 + progress spring 动画。没 JS state 要同步，
    *  spring 不需要 completion callback。 */
@@ -459,7 +461,7 @@ export function DrawerShell() {
   const setActiveAndClose = useCallback(
     (next: DrawerActive) => {
       setActive(next);
-      if (sidebarShell) {
+      if (tabletNavigation) {
         /* sidebarShell：导航交给主区嵌套栈（push/reset，带右滑入动画 + 可返回），
          *  而不是原地 remount。今日/文档/项目 = reset 栈底；对话 = 在今日上 push。 */
         const ctrl = mainPaneControllerRef.current;
@@ -486,13 +488,17 @@ export function DrawerShell() {
               break;
           }
         }
-        triggerDrawerHaptic();
-        applySidebarOpen(sidebarDefaultOpen);
+        if (sidebarShell) {
+          triggerDrawerHaptic();
+          applySidebarOpen(sidebarDefaultOpen);
+        } else {
+          close();
+        }
       } else {
         close();
       }
     },
-    [close, sidebarShell, sidebarDefaultOpen, applySidebarOpen]
+    [close, tabletNavigation, sidebarShell, sidebarDefaultOpen, applySidebarOpen]
   );
 
   /** 左缘开抽屉手势：常挂载在覆盖手势条上，靠 openGestureWrapperProps 按 progress 切 pointerEvents 启停。 */
@@ -639,9 +645,10 @@ export function DrawerShell() {
 
   /** 外层：transform（shadow 也挂在外层，外层不能 overflow:hidden 否则阴影被裁掉） */
   const animatedMainOuterStyle = useAnimatedStyle(() => {
-    const tx = progress.value * maxTranslateX;
+    const tx = sidebarShell ? 0 : progress.value * maxTranslateX;
     return {
       transform: [{ translateX: tx }],
+      left: sidebarShell ? sidebarAnimWidth.value : 0,
     };
   });
 
@@ -652,11 +659,12 @@ export function DrawerShell() {
    *  系统物理圆角裁掉照样圆，打开时圆角匹配设备。ramp 区间小，离开 0 的一瞬即到位、视觉无突变。 */
   const animatedMainInnerStyle = useAnimatedStyle(() => {
     return {
+      borderWidth: sidebarShell ? 0 : (Platform.OS === 'android' ? StyleSheet.hairlineWidth : 1),
       /* 全开圆角偷偷比屏幕物理圆角大 5%：让卡片圆弧在视觉上「包住」屏幕圆角，两道弧不贴太近显局促。 */
-      borderRadius: interpolate(progress.value, [0, 0.06], [0, mainRadiusOpen * 1.05], 'clamp'),
+      borderRadius: sidebarShell ? 0 : interpolate(progress.value, [0, 0.06], [0, mainRadiusOpen * 1.05], 'clamp'),
       /* 边缘描边：随 progress 从透明渐显到比阴影略重的黑，凸显右页卡片边。关闭态透明 → 全屏时不露线。
          Android 描边渲染更实/更明显，用更淡的值（iOS 0.10 / Android 0.04）。 */
-      borderColor: interpolateColor(
+      borderColor: sidebarShell ? 'transparent' : interpolateColor(
         progress.value,
         [0, 0.06, 1],
         ['rgba(0,0,0,0)', MAIN_EDGE_COLOR_OPEN, MAIN_EDGE_COLOR_OPEN]
@@ -666,14 +674,14 @@ export function DrawerShell() {
 
   /** 主页面 dim：抽屉越开右页越暗（progress=0 全亮、=1 最暗）。叠在右页内容上、不吞 touch。 */
   const animatedMainDimStyle = useAnimatedStyle(() => ({
-    opacity: progress.value * MAIN_DIM_AT_OPEN,
+    opacity: sidebarShell ? 0 : progress.value * MAIN_DIM_AT_OPEN,
   }));
 
   /** iOS：主页面阴影随 progress 平滑显隐（progress=0 完全无阴影，progress 一离开 0 就拉到峰值）。
    *  参考 Claude app：阴影很柔和、低不透明，仅作边缘层次提示而不是强黑边。 */
   const animatedShadowStyle = useAnimatedStyle(() => {
     return {
-      shadowOpacity: interpolate(
+      shadowOpacity: sidebarShell ? 0 : interpolate(
         progress.value,
         [0, 0.05, 1],
         [0, 0.10, 0.10],
@@ -684,18 +692,18 @@ export function DrawerShell() {
 
   /** 抽屉 dim：progress=0 时最暗、progress=1 时全亮（抽屉本体上叠一层黑色，不再压暗主页） */
   const animatedDrawerDimStyle = useAnimatedStyle(() => ({
-    opacity: (1 - progress.value) * DRAWER_DIM_AT_CLOSED,
+    opacity: sidebarShell ? 0 : (1 - progress.value) * DRAWER_DIM_AT_CLOSED,
   }));
 
   /* gesture wrapper pointerEvents 在 UI 线程跟 progress 切换。progress 跨 0.5 当作 commit
    * 临界：抽屉过半开 → close 手势激活；抽屉过半关 → open 手势激活。 */
   const closeGestureWrapperProps = useAnimatedProps(
-    () => ({ pointerEvents: progress.value > 0.5 ? ('auto' as const) : ('none' as const) }),
+    () => ({ pointerEvents: !sidebarShell && progress.value > 0.5 ? ('auto' as const) : ('none' as const) }),
   );
   const openGestureWrapperProps = useAnimatedProps(
     () => ({
       pointerEvents:
-        progress.value < 0.5 && !openGestureSuppressed.value
+        !sidebarShell && progress.value < 0.5 && !openGestureSuppressed.value
           ? ('box-only' as const)
           : ('none' as const),
     }),
@@ -749,197 +757,157 @@ export function DrawerShell() {
     }
   }, [active]);
 
-  /* ── sidebarShell（iPad 全屏，横竖通用）：实验版——UI 线程逐帧驱动宽度 + 主区 flex reflow ──
-   *  row 容器：侧栏宽度由 sidebarAnimStyle（Reanimated UI 线程逐帧 width）驱动；主区 flex:1 自动吃剩余。
-   *  每帧侧栏宽度变 → Yoga 在 UI 线程重算 → 主区内容跟着 reflow（最接近 Web `transition:width`）。
-   *  这就是要实测的：主区内容（轻页面 vs ChatScreen 长列表）逐帧 reflow 扛不扛得住 60fps。
-   *  零延迟：直接写 shared value，不经 React。横屏默认展开 / 竖屏默认收起，汉堡 toggle。
-   *  侧栏内容定宽 sidebarWidth + overflow:hidden：收起时容器宽→0 裁切滑出，DrawerContent 不被压缩塌陷。 */
-  if (sidebarShell) {
-    return (
-      <DrawerProvider value={handle}>
+
+  // Keep the same content ancestors in both modes: only geometry and gestures change.
+  const shell = (
+    <View style={[styles.root, { backgroundColor: colors.drawerBackground }]}>
+      {/* 背后：抽屉本体（静止，不做 transform）；上叠 dim 层，刚拉开偏暗、展开到位才完全显形。
+       *  抽屉内容外面包一层 GestureDetector(closeGestureOnDrawer)：用户在抽屉区域左滑也能
+       *  关抽屉。activeOffsetX(-2) 保证 tap 不被吞（DrawerContent 内的列表项点击照常），
+       *  failOffsetY(±80) 保证纵向 scroll > 80pt 后 pan fail（ScrollView 接管纵向滚动）。
+       *  pointerEvents="box-none" 永远 live —— 不按 progress 翻 'auto'/'none'，否则关手势
+       *  从 progress=1 滑到 0.5 这刻祖先 view 失活会打断进行中的 pan，造成跨阈值卡顿。 */}
+      <View style={styles.drawerBack} pointerEvents="box-none">
+        <GestureDetector gesture={sidebarShell ? sidebarPanGesture : closeGestureOnDrawer}>
+          {/* 限宽到露出区：高亮/标题按露出宽度布局，不再戳到右页背后，标题提前省略。 */}
+          <Animated.View testID="drawer-panel" style={[styles.drawerContentClip, sidebarAnimStyle, sidebarShell && [styles.sidebar, { borderRightColor: colors.borderMuted }]]}>
+            <View style={sidebarShell ? { width: sidebarWidth, flex: 1 } : styles.root}>
+              <DrawerContent />
+            </View>
+          </Animated.View>
+        </GestureDetector>
+        <Animated.View
+          style={[styles.drawerDim, animatedDrawerDimStyle]}
+          pointerEvents="none"
+        />
+      </View>
+
+      {/* 前面：主页面。
+       *  外层只做 translateX + shadow（不能 overflow:hidden，否则阴影被裁掉）。
+       *  内层做 borderRadius + overflow:hidden 来裁剪子内容。 */}
+      <Animated.View
+        testID="drawer-main"
+        style={[
+          styles.mainOuter,
+          animatedMainOuterStyle,
+          Platform.OS === 'ios'
+            ? [
+                {
+                  shadowColor: SHADOW_COLOR,
+                  shadowOffset: { width: -2, height: 0 },
+                  shadowRadius: 4,
+                },
+                animatedShadowStyle,
+              ]
+            : null,
+        ]}
+      >
+        <Animated.View
+          style={[
+            styles.mainInner,
+            { backgroundColor: colors.chatScreenBackground },
+            animatedMainInnerStyle,
+            /* Android：elevation 必须挂在有 backgroundColor 的 View 上才会渲染阴影；
+               之前挂在 mainOuter（透明）上等于没效果。挪到 mainInner 配合 borderRadius
+               让阴影按圆角卡片形状投在抽屉上。elevation 调到 16 让阴影明显可见，
+               Android 9+ 用 shadowColor 给阴影加点饱和度。 */
+            Platform.OS === 'android' && !sidebarShell && shadowOn
+              ? { elevation: 16, shadowColor: SHADOW_COLOR }
+              : null,
+          ]}
+        >
+          {tabletNavigation ? <MainPaneNavigator /> : activeElement}
+
+          {/* 主页面 dim：抽屉越开右页越暗，凸显焦点在抽屉。pointerEvents none 不挡下方手势捕获层。 */}
+          <Animated.View
+            style={[styles.mainDim, animatedMainDimStyle]}
+            pointerEvents="none"
+          />
+
+          {/* 透明手势捕获层：抽屉开时接管点击关 + 左滑关。
+           *  pointerEvents 用 useAnimatedProps 跟 progress.value 在 UI 线程切，progress > 0.5
+           *  即激活。GestureDetector 持续 attached 避免 native gesture recognizer 重建。
+           *  onTouchEnd 始终绑 close —— pointerEvents='none' 时 touch 不会到，不会误触。 */}
+          <GestureDetector gesture={closeGesturePeek}>
+            <Animated.View
+              style={StyleSheet.absoluteFill}
+              animatedProps={closeGestureWrapperProps}
+              onTouchEnd={close}
+            />
+          </GestureDetector>
+        </Animated.View>
+      </Animated.View>
+
+      {/* 左缘开抽屉手势条：仅 iOS 挂载。文档板块 focus 时由 openGestureSuppressed 让位（strip 失活），
+       *  把左缘交给文档自己的手势；其余页面照常用这条 strip 开抽屉（保持原灵敏度）。 */}
+      {Platform.OS === 'ios' ? (
+        <GestureDetector gesture={openGesture}>
+          <Animated.View
+            style={[styles.leftEdge, { width: LEFT_EDGE_STRIP_WIDTH }]}
+            animatedProps={openGestureWrapperProps}
+            collapsable={false}
+          />
+        </GestureDetector>
+      ) : null}
+
+        {sidebarShell && (mainPaneSecondary || (docsTreeOpen === true && sidebarOpen)) ? (
+        <>
+          {/* 左缘拦截带：在手柄那段高度，左缘放一条横向拖动手势区（跟手柄同一套 handlePanGesture）。
+           *  它把这段 Y 的左缘 touch 接住 → 主区返回手势在此收不到 → 拖动只开侧栏、不返回（区域划分，
+           *  无时序竞争，比 onBegin 临时禁用更可靠）。仅折叠态需要（展开态手柄已离开左缘），但常驻无害：
+           *  展开态它在左缘、拖它一样是开合侧栏的有效区。pointerEvents 由 GestureDetector 接管。 */}
+          <GestureDetector gesture={edgeInterceptGesture}>
+            <Animated.View style={[dividerHandleStyles.edgeIntercept, edgeInterceptStyle]} />
+          </GestureDetector>
+
+          <Animated.View
+            style={[
+              dividerHandleStyles.dividerToggle,
+              dividerToggleStyle,
+            ]}
+          >
+            {/* 外层 GestureDetector 接拖动手势（完全跟手开合）；内层胶囊接 tap（toggle）。
+             *  Pan 用 activeOffsetX 只在横向拖动时激活 → 纯 tap 不被抢、仍触发 toggle。 */}
+            <GestureDetector gesture={handlePanGesture}>
+              <DividerHandle onPress={toggle} iconColor={colors.textSecondary} />
+            </GestureDetector>
+          </Animated.View>
+        </>
+        ) : null}
+
+      {/* ProfileSheet 由本层 host；抽屉底栏头像通过 ref 调起 */}
+      <ProfileSheet sheetRef={profileSheetRef} />
+    </View>
+  );
+  return (
+    <DrawerProvider value={handle}>
+      {tabletNavigation ? (
         <MainPaneProvider
-          globalSidebarOpen={sidebarOpen}
+          fixedSidebar={sidebarShell}
+          globalSidebarOpen={sidebarShell && sidebarOpen}
           globalSidebarAnimWidth={sidebarAnimWidth}
           globalSidebarWidth={sidebarWidth}
           settleGlobalSidebarOpen={settleSidebarState}
         >
-          {/* grabber：把主区嵌套栈 controller 填进 ref，供 setActiveAndClose 驱动 push/reset；
-           *  同时把文档页上报的目录树开关态(docsTreeOpen)抽出来给本层（全局手柄显隐用）。 */}
           <MainPaneControllerGrabber
             targetRef={mainPaneControllerRef}
             onSecondaryChange={setMainPaneSecondary}
             onDocsTreeOpenChange={setDocsTreeOpen}
           />
-          <View style={[styles.root, styles.sidebarShellRoot, { backgroundColor: colors.drawerBackground }]}>
-            {/* 整个侧栏也接横向拖动开合（跟手柄一致）：activeOffsetX 保证 tap 列表项 / 纵向 scroll 不被抢。 */}
-            <GestureDetector gesture={sidebarPanGesture}>
-              <Animated.View
-                style={[styles.sidebar, sidebarAnimStyle, { borderRightColor: colors.borderMuted }]}
-              >
-                <View style={{ width: sidebarWidth, flex: 1 }}>
-                  <DrawerContent />
-                </View>
-              </Animated.View>
-            </GestureDetector>
-            {/* 主区：嵌套 stack navigator —— 点对话等在主区内右滑入盖住、可左滑/返回，侧栏不动 */}
-            <View style={[styles.sidebarMain, { backgroundColor: colors.chatScreenBackground }]}>
-              <MainPaneNavigator />
-            </View>
-          </View>
-
-          {/* 骑在分界线上的纵向胶囊切换钮：跟随 sidebarAnimWidth 移动，折叠时离屏左缘有间距完整显示。
-           *  仅二级页（对话等）显示——一级页左上角汉堡已能开合侧栏，二级页左上角是返回键才需要它兜底。
-           *  用 AnimatedCircleButton → iOS 26+ 走 Liquid Glass material（跟顶角圆钮同款质感，
-           *  系统自带投影 + 按压缩放）；iOS<26/Android 走 bouncy fallback，由 children Ionicons 渲染。
-           *  形状（胶囊尺寸/圆角）由 dividerToggleBtn style 决定。 */}
-          {/* 全局手柄（骑 全局↔目录 线）显隐：
-           *  - 其余页面：docsTreeOpen===null → 维持原 mainPaneSecondary 行为（对话等二级页才显示）。
-           *  - 文档页：仅 G(sidebarOpen) && T(docsTreeOpen) 才显示；G 关或 T 关都隐藏（目录手柄接管）。 */}
-          {mainPaneSecondary || (docsTreeOpen === true && sidebarOpen) ? (
-          <>
-            {/* 左缘拦截带：在手柄那段高度，左缘放一条横向拖动手势区（跟手柄同一套 handlePanGesture）。
-             *  它把这段 Y 的左缘 touch 接住 → 主区返回手势在此收不到 → 拖动只开侧栏、不返回（区域划分，
-             *  无时序竞争，比 onBegin 临时禁用更可靠）。仅折叠态需要（展开态手柄已离开左缘），但常驻无害：
-             *  展开态它在左缘、拖它一样是开合侧栏的有效区。pointerEvents 由 GestureDetector 接管。 */}
-            <GestureDetector gesture={edgeInterceptGesture}>
-              <Animated.View style={[dividerHandleStyles.edgeIntercept, edgeInterceptStyle]} />
-            </GestureDetector>
-
-            <Animated.View
-              style={[
-                dividerHandleStyles.dividerToggle,
-                dividerToggleStyle,
-              ]}
-            >
-              {/* 外层 GestureDetector 接拖动手势（完全跟手开合）；内层胶囊接 tap（toggle）。
-               *  Pan 用 activeOffsetX 只在横向拖动时激活 → 纯 tap 不被抢、仍触发 toggle。 */}
-              <GestureDetector gesture={handlePanGesture}>
-                <DividerHandle onPress={toggle} iconColor={colors.textSecondary} />
-              </GestureDetector>
-            </Animated.View>
-          </>
-          ) : null}
-
-          {/* ProfileSheet 仍由本层 host；侧栏底栏头像通过 ref 调起 */}
-          <ProfileSheet sheetRef={profileSheetRef} />
+          {shell}
         </MainPaneProvider>
-      </DrawerProvider>
-    );
-  }
-
-  return (
-    <DrawerProvider value={handle}>
-      <View style={[styles.root, { backgroundColor: colors.drawerBackground }]}>
-        {/* 背后：抽屉本体（静止，不做 transform）；上叠 dim 层，刚拉开偏暗、展开到位才完全显形。
-         *  抽屉内容外面包一层 GestureDetector(closeGestureOnDrawer)：用户在抽屉区域左滑也能
-         *  关抽屉。activeOffsetX(-2) 保证 tap 不被吞（DrawerContent 内的列表项点击照常），
-         *  failOffsetY(±80) 保证纵向 scroll > 80pt 后 pan fail（ScrollView 接管纵向滚动）。
-         *  pointerEvents="box-none" 永远 live —— 不按 progress 翻 'auto'/'none'，否则关手势
-         *  从 progress=1 滑到 0.5 这刻祖先 view 失活会打断进行中的 pan，造成跨阈值卡顿。 */}
-        <View style={styles.drawerBack} pointerEvents="box-none">
-          <GestureDetector gesture={closeGestureOnDrawer}>
-            {/* 限宽到露出区：高亮/标题按露出宽度布局，不再戳到右页背后，标题提前省略。 */}
-            <View style={[styles.drawerContentClip, { width: drawerContentWidth }]}>
-              <DrawerContent />
-            </View>
-          </GestureDetector>
-          <Animated.View
-            style={[styles.drawerDim, animatedDrawerDimStyle]}
-            pointerEvents="none"
-          />
-        </View>
-
-        {/* 前面：主页面。
-         *  外层只做 translateX + shadow（不能 overflow:hidden，否则阴影被裁掉）。
-         *  内层做 borderRadius + overflow:hidden 来裁剪子内容。 */}
-        <Animated.View
-          style={[
-            styles.mainOuter,
-            animatedMainOuterStyle,
-            Platform.OS === 'ios'
-              ? [
-                  {
-                    shadowColor: SHADOW_COLOR,
-                    shadowOffset: { width: -2, height: 0 },
-                    shadowRadius: 4,
-                  },
-                  animatedShadowStyle,
-                ]
-              : null,
-          ]}
-        >
-          <Animated.View
-            style={[
-              styles.mainInner,
-              { backgroundColor: colors.chatScreenBackground },
-              animatedMainInnerStyle,
-              /* Android：elevation 必须挂在有 backgroundColor 的 View 上才会渲染阴影；
-                 之前挂在 mainOuter（透明）上等于没效果。挪到 mainInner 配合 borderRadius
-                 让阴影按圆角卡片形状投在抽屉上。elevation 调到 16 让阴影明显可见，
-                 Android 9+ 用 shadowColor 给阴影加点饱和度。 */
-              Platform.OS === 'android' && shadowOn
-                ? { elevation: 16, shadowColor: SHADOW_COLOR }
-                : null,
-            ]}
-          >
-            {activeElement}
-
-            {/* 主页面 dim：抽屉越开右页越暗，凸显焦点在抽屉。pointerEvents none 不挡下方手势捕获层。 */}
-            <Animated.View
-              style={[styles.mainDim, animatedMainDimStyle]}
-              pointerEvents="none"
-            />
-
-            {/* 透明手势捕获层：抽屉开时接管点击关 + 左滑关。
-             *  pointerEvents 用 useAnimatedProps 跟 progress.value 在 UI 线程切，progress > 0.5
-             *  即激活。GestureDetector 持续 attached 避免 native gesture recognizer 重建。
-             *  onTouchEnd 始终绑 close —— pointerEvents='none' 时 touch 不会到，不会误触。 */}
-            <GestureDetector gesture={closeGesturePeek}>
-              <Animated.View
-                style={StyleSheet.absoluteFill}
-                animatedProps={closeGestureWrapperProps}
-                onTouchEnd={close}
-              />
-            </GestureDetector>
-          </Animated.View>
-        </Animated.View>
-
-        {/* 左缘开抽屉手势条：仅 iOS 挂载。文档板块 focus 时由 openGestureSuppressed 让位（strip 失活），
-         *  把左缘交给文档自己的手势；其余页面照常用这条 strip 开抽屉（保持原灵敏度）。 */}
-        {Platform.OS === 'ios' ? (
-          <GestureDetector gesture={openGesture}>
-            <Animated.View
-              style={[styles.leftEdge, { width: LEFT_EDGE_STRIP_WIDTH }]}
-              animatedProps={openGestureWrapperProps}
-              collapsable={false}
-            />
-          </GestureDetector>
-        ) : null}
-
-        {/* ProfileSheet 由本层 host；抽屉底栏头像通过 ref 调起 */}
-        <ProfileSheet sheetRef={profileSheetRef} />
-      </View>
+      ) : shell}
     </DrawerProvider>
   );
 }
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  /** sidebarShell：左侧栏 + 右主区，横向排列 */
-  sidebarShellRoot: {
-    flexDirection: 'row',
-  },
   /** push 侧栏：width 在 0↔SIDEBAR_WIDTH 间切换（Reanimated LinearTransition 原生插值）；overflow:hidden 让收起时内容被裁切不溢出。
    *  右侧 hairline 分隔；背景沿用 drawerBackground（root 已铺）。 */
   sidebar: {
     overflow: 'hidden',
     borderRightWidth: StyleSheet.hairlineWidth,
-  },
-  /** sidebarShell 右主区：吃掉剩余宽度，overflow:hidden 裁掉内容圆角/越界 */
-  sidebarMain: {
-    flex: 1,
-    overflow: 'hidden',
   },
   /* 分界线切换钮容器 / 胶囊本体 / 拦截带 style 移到 ./DividerHandle（dividerHandleStyles）。 */
   drawerBack: {

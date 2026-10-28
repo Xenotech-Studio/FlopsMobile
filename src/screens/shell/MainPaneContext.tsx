@@ -77,7 +77,7 @@ export function useGlobalSidebarOpen(): boolean {
 
 /** 全局侧栏「跟手驱动」通道（DrawerShell 下发 → 文档页可在目录树侧栏上横向拖动直接开合全局侧栏）。
  *  animWidth = 全局侧栏当前宽度 SharedValue（UI 线程逐帧写即跟手）；width = 满开宽；
- *  settleOpen = 落位后把 React 逻辑态同步回 DrawerShell。compact / 非 sidebarShell 下为 null。 */
+ *  settleOpen = 落位后把 React 逻辑态同步回 DrawerShell。overlay 下为 null，避免文档手势改变隐藏的固定侧栏宽度。 */
 export type GlobalSidebarDrive = {
   animWidth: SharedValue<number>;
   width: number;
@@ -105,15 +105,17 @@ export function useReportDocsTreeOpen(open: boolean | null) {
   }, [setter, open]);
 }
 
-/** Provider：DrawerShell 在 sidebarShell 分支包住主区 + 侧栏，统一提供 bind + controller。 */
+/** Provider：平板的两种外壳共用，旋转与多窗口缩放时保留主区导航。 */
 export function MainPaneProvider({
   children,
+  fixedSidebar = true,
   globalSidebarOpen,
   globalSidebarAnimWidth,
   globalSidebarWidth,
   settleGlobalSidebarOpen,
 }: {
   children: React.ReactNode;
+  fixedSidebar?: boolean;
   /** 全局侧栏当前是否打开（DrawerShell 传入 → 下发给文档页）。 */
   globalSidebarOpen: boolean;
   /** 全局侧栏当前宽度 SharedValue（DrawerShell 的 sidebarAnimWidth）→ 文档页跟手驱动用。 */
@@ -184,7 +186,7 @@ export function MainPaneProvider({
     <BindContext.Provider value={bind}>
       <ControllerContext.Provider value={controller}>
         <GlobalSidebarOpenContext.Provider value={globalSidebarOpen}>
-          <GlobalSidebarDriveContext.Provider value={globalSidebarDrive}>
+          <GlobalSidebarDriveContext.Provider value={fixedSidebar ? globalSidebarDrive : null}>
             <DocsTreeSetterContext.Provider value={setDocsTreeOpen}>
               <DocsTreeOpenContext.Provider value={docsTreeOpen}>
                 <SecondarySetterContext.Provider value={setIsSecondary}>

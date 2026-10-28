@@ -89,7 +89,8 @@ export function DocsScreen() {
   const insets = useSafeAreaInsets();
   const { session } = useSession();
   const { colors } = useAppTheme();
-  const { sidebarShell, width: winWidth } = useResponsive();
+  // Master/detail depends on content capacity, independently of the global drawer.
+  const { expanded: wideDocs, width: winWidth } = useResponsive();
   const styles = useMemo(() => createStyles(colors), [colors]);
 
   /** 手机端抽屉式预览：当前预览项 id（非空 → 渲染前景覆盖层）。 */
@@ -119,7 +120,7 @@ export function DocsScreen() {
   }, [globalSidebarOpen, gOpenSV]);
   /* 把目录树开关态上报给 DrawerShell：用它判断「全局↔目录」线上的全局手柄显隐（仅 G&&T 显示）。
    *  非 iPad（手机）上报 null → DrawerShell 维持原 mainPaneSecondary 行为、不受文档页影响。 */
-  useReportDocsTreeOpen(sidebarShell ? treeOpen : null);
+  useReportDocsTreeOpen(wideDocs ? treeOpen : null);
 
   /** ── iPad 目录手柄（骑「目录↔预览」线，绑 treeW）：tap=toggle、拖=跟手改 treeW + 吸附。
    *  位置同全局手柄公式：left = max(MARGIN, treeW − W/2)（T 开骑线 / T 关贴正文左缘）。
@@ -289,10 +290,10 @@ export function DocsScreen() {
   const drawer = useDrawer();
   useFocusEffect(
     useCallback(() => {
-      if (sidebarShell) return;
+      if (wideDocs) return;
       drawer.setOpenGestureSuppressed?.(true);
       return () => drawer.setOpenGestureSuppressed?.(false);
-    }, [sidebarShell, drawer])
+    }, [wideDocs, drawer])
   );
   const docEdgeArmed = useSharedValue(false);
   const openGlobalDrawer = useCallback(() => drawer.open(), [drawer]);
@@ -355,44 +356,44 @@ export function DocsScreen() {
       AsyncStorage.getItem(LAST_OPENED_KEY)
         .then((id) => {
           const valid = !!id && tree.some((it) => it.id === id);
-          if (sidebarShell) {
+          if (wideDocs) {
             setSelectedId(valid ? (id as string) : pickDefaultIpadSelection(tree));
           } else if (valid) {
             setPreviewId(id as string);
           }
         })
         .catch(() => {
-          if (sidebarShell) setSelectedId(pickDefaultIpadSelection(tree));
+          if (wideDocs) setSelectedId(pickDefaultIpadSelection(tree));
         });
       return;
     }
-    if (sidebarShell) {
+    if (wideDocs) {
       const exists = selectedId != null && tree.some((it) => it.id === selectedId);
       if (!exists) setSelectedId(pickDefaultIpadSelection(tree));
     }
-  }, [tree, sidebarShell, selectedId]);
+  }, [tree, wideDocs, selectedId]);
 
   /* 持久化当前打开项：iPad=selectedId、手机=previewId。手机右滑关闭(previewId=null)→清除，
    *  下次进来全宽目录。初始恢复前不写，避免清掉缓存。 */
   useEffect(() => {
     if (!initRef.current) return;
-    const id = sidebarShell ? selectedId : previewId;
+    const id = wideDocs ? selectedId : previewId;
     if (id) AsyncStorage.setItem(LAST_OPENED_KEY, id).catch(() => {});
     else AsyncStorage.removeItem(LAST_OPENED_KEY).catch(() => {});
-  }, [sidebarShell, selectedId, previewId]);
+  }, [wideDocs, selectedId, previewId]);
 
   /** 点任意条目（文件夹或文档）：
-   *  - iPad（sidebarShell）：master-detail，置 selectedId → 右边正文区即时显示（不整页滑入）。
+   *  - iPad（wideDocs）：master-detail，置 selectedId → 右边正文区即时显示（不整页滑入）。
    *  - 手机（compact）：置 previewId → 抽屉式前景层从屏右滑入完整预览。 */
   const onTreeSelect = useCallback(
     (item: FlowDocTreeItem) => {
-      if (sidebarShell) {
+      if (wideDocs) {
         setSelectedId(item.id);
       } else {
         setPreviewId(item.id);
       }
     },
-    [sidebarShell]
+    [wideDocs]
   );
 
   const headerHeight = insets.top + 8 + 12 + HEADER_CIRCLE_BTN_SIZE;
@@ -403,7 +404,7 @@ export function DocsScreen() {
 
   /* ── iPad：三栏的中间 + 右栏（全局菜单侧栏在 DrawerShell 外层）。
    *  中间 = 文档目录树侧栏（含「文档」header + ⋯），右 = 正文主区(master-detail)。 */
-  if (sidebarShell) {
+  if (wideDocs) {
     return (
       <View style={styles.ipadRow}>
         {/* 文档目录树侧栏（第二条侧栏；左上角按钮收起 → 宽度动画到 0，内层固定宽防压缩）。
