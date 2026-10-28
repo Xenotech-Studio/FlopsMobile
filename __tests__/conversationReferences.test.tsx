@@ -1,4 +1,5 @@
 import '../test-support/flopsRefsTestSetup';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import React from 'react';
 import Renderer, { act } from 'react-test-renderer';
 import { constants, generateKeyPairSync, privateDecrypt } from 'node:crypto';
@@ -19,14 +20,17 @@ const pubkey = rsa.publicKey.export({ type: 'spki', format: 'pem' }).toString();
 const ref = buildConversationRef({ id: 'target', encrypted: true, title: 'private title' }, { message_role: 'assistant', run_id: 'original' });
 const decode = (wire: string) => privateDecrypt({ key: rsa.privateKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, Buffer.from(wire, 'base64'));
 
-beforeEach(() => {
+beforeEach(async () => {
+  await AsyncStorage.clear();
   jest.clearAllMocks(); request.mockReset(); clearCachedKConv();
-  (getStoredKUser as jest.Mock).mockResolvedValue(null);
+  (getStoredKUser as jest.Mock).mockResolvedValue(bytesToBase64(new Uint8Array(32).fill(9)));
   setCachedKConv('current', keys.current); setCachedKConv('target', keys.target);
-  request.mockImplementation(async url => {
+  request.mockImplementation(async (url,init) => {
     if (String(url).endsWith('/meta')) return { ok: true, json: async () => ({ encrypted: true }) } as Response;
     if (String(url).endsWith('/transport/pubkey')) return { ok: true, json: async () => ({ pubkey_pem: pubkey }) } as Response;
-    if (String(url).endsWith('/send_queue')) return { ok: true, json: async () => ({ id: 'queued' }) } as Response;
+    if (String(url).endsWith('/send_queue')) return { ok: true, json: async () => init?.method === 'POST'
+      ? {protocol:2,id:JSON.parse(String(init.body)).client_msg_id,receipt:{client_msg_id:JSON.parse(String(init.body)).client_msg_id}}
+      : {protocol:2,items:[]} } as Response;
     const read = jest.fn().mockResolvedValueOnce({ value: new TextEncoder().encode('data: {"done":true}\n\n'), done: false });
     return { ok: true, body: { getReader: () => ({ read }) } } as unknown as Response;
   });
@@ -38,7 +42,7 @@ test.each(['chat', 'edit', 'queue'])('%s submits independent wrapped credentials
   else await streamChatV2Loop(session, 'current', mode === 'edit'
     ? { tag: 'regenerate', after_user_index: 0, message: 'read @工作', flops_refs: [ref] }
     : { tag: 'new_message', message: 'read @工作', flops_refs: [ref] }, jest.fn());
-  const call = request.mock.calls.find(([url]) => /\/(chat_v2|send_queue)$/.test(String(url)))!;
+  const call = request.mock.calls.find(([url,init]) => init?.method === 'POST' && /\/(chat_v2|send_queue)$/.test(String(url)))!;
   const body = JSON.parse(String(call[1]?.body));
   expect(body.flops_refs).toEqual([ref]);
   expect(body.flops_ref_credentials).toHaveLength(1);

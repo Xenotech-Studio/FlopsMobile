@@ -1,3 +1,6 @@
+import {createRegenerateSnapshot, confirmedRegenerate, type RegenerateSnapshot} from '../utils/regenerateRequest';
+import {newInputId, retainInput, listInputs, cancellationOutcome, type InputRecord} from '../utils/inputOutbox';
+import {startInputPresentation, projectInputs} from '../utils/inputPresentation';
 import { resolveConversationRef } from '../api';
 import { ConversationReferencesContext } from '../chat/ConversationReferences';
 import { ConversationReferencePicker } from '../chat/ConversationReferencePicker';
@@ -110,6 +113,7 @@ import {
 } from '../api';
 import {
   rawMessagesToLocal,
+  normalizeFlopsAttachments,
   rawMessagesToLocalWithUsageMap,
   resolveLocalAssistantIndexFromRawUsageIndex,
   type PendingSafetyReview,
@@ -1013,6 +1017,32 @@ export function ChatScreen({
   const [sendQueue, setSendQueue] = useState<Array<SendQueueItem & { text: string; pending?: boolean }>>(
     [],
   );
+  const [directInputs, setDirectInputs] = useState<InputRecord[]>([]);
+  const [queueNotice, setQueueNotice] = useState('');
+  const {visibleMessages,visibleQueue,retryInputs} = useMemo(() => {
+  const knownInputIds = new Set(messages.map(m => m.client_msg_id).filter(Boolean));
+  const remoteDirect: InputRecord[] = sendQueue.filter(i => i.direct_input || i.metadata?.supersede_suspension).map(i => ({
+    id:i.id,conversationId:conversationId || '',message:i.content as InputRecord['message'],
+    flops_refs:(i.metadata?.flops_refs || []) as unknown[],direct_input:true,createdAt:Number(i.createdAt || 0),
+    historyLength:typeof i.historyLength === 'number' ? i.historyLength : undefined,local_pending:Boolean(i.local_pending),
+  }));
+  const displayedInputs = new Map([...remoteDirect,...directInputs.filter(i => i.conversationId === (conversationId || ''))].map(i => [i.id,i]));
+  const visibleMessages = projectInputs(messages,[...displayedInputs.values()],conversationId || '');
+  const visibleQueue = sendQueue.filter(i => !i.direct_input && !i.metadata?.supersede_suspension && !knownInputIds.has(i.id));
+  const retryInputs = [...displayedInputs.values()].filter(i => i.local_pending && !i.pending && !knownInputIds.has(i.id));
+    return {visibleMessages,visibleQueue,retryInputs};
+  },[messages,sendQueue,directInputs,conversationId]);
+  useEffect(() => {
+    const ids = new Set(messages.map(m => m.client_msg_id).filter(Boolean));
+    if (ids.size) setDirectInputs(current => current.filter(i => !ids.has(i.id)));
+  },[messages]);
+  useEffect(() => {
+    if (!session || conversationId) return;
+    let alive = true;
+    listInputs(session,'').then(items => {if (alive) setDirectInputs(items.map(i => ({...i,pending:false,local_pending:true})));})
+      .catch(e => {if (alive) setError(e.message);});
+    return () => {alive = false;};
+  },[session,conversationId]);
   /** sendQueue 最新镜像：injectQueueItem 同步取被点项文本（不能靠 setSendQueue updater 副作用，那是异步的） */
   const sendQueueRef = useRef<typeof sendQueue>([]);
   sendQueueRef.current = sendQueue;
@@ -2647,6 +2677,11 @@ export function ChatScreen({
       };
 
       const onEvent = (event: ChatStreamEvent, meta?: ChatStreamFrameMeta) => {
+        if ((event as {type?:string}).type === 'input_accepted') {
+          const receipt = (event as unknown as {receipt:{client_msg_id:string}}).receipt;
+          setDirectInputs(current => current.map(i => i.id === receipt.client_msg_id ? {...i,pending:false,local_pending:false} : i));
+          return;
+        }
         /* 本帧是不是回放段：syncBlocks 据此决定「攒着」还是「立刻画」。
            缺省当实时处理 —— 老行为，宁可多渲染也不会漏画。 */
         currentFrameIsReplay = meta?.replayed === true;
@@ -2900,8 +2935,7 @@ export function ChatScreen({
           if ((event as { type?: string }).type === 'send_queue_trigger') {
             // P2：流式中途消费待发队首作为 trigger 用户回合 → 定格当前 assistant 回合 + 加 user 气泡
             //      + 重置流式累积块（done 再 reload 纠正）+ 移除已消费待发条
-            const ev = event as { content?: string; metadata?: Record<string, unknown> };
-            const tc = typeof ev.content === 'string' ? ev.content : '';
+            const ev = event as { content?: unknown; metadata?: Record<string, unknown> };
             const assistantBlocks = [...localBlocks];
             const assistantText = finalText;
             if (assistantBlocks.length > 0 || assistantText.trim()) {
@@ -2914,15 +2948,13 @@ export function ChatScreen({
                 },
               ]);
             }
-            setMessages((prev) => [
-              ...prev,
-              { role: 'user', content: tc, ...flopsRefsForView(ev.metadata) },
-            ]);
+            setMessages(prev => [...prev.filter(m => !ev.metadata?.client_msg_id || m.client_msg_id !== ev.metadata.client_msg_id),
+              ...rawMessagesToLocal([{role:'user',content:ev.content,metadata:ev.metadata} as ConversationMessage])]);
             localBlocks.length = 0;
             /* immediate：这一帧把当前回合定格成一条 assistant 消息 + 清空流式气泡。两件事必须
                同一次提交里生效，否则合帧窗口内会出现「消息里一份、气泡里还留着一份」的重影。 */
             syncBlocks(true);
-            setSendQueue((q) => q.filter((it) => it.text !== tc));
+            setSendQueue((q) => q.filter((it) => it.id !== ev.metadata?.client_msg_id));
           }
           if (event.type === 'history_revision') {
             const ev = event as { conversation_id?: string };
@@ -3127,9 +3159,12 @@ export function ChatScreen({
       try {
         const items = await getSendQueue(session, id);
         if (String(conversationIdRef.current || '').trim() !== id) return;
-        setSendQueue(items.map((m) => ({ ...m, text: _extractQueueText(m.content) })));
-      } catch {
-        /* ignore */
+        setSendQueue(current => {
+          const ids = new Set(items.map(i => i.id));
+          return [...items.map(m => ({...m,text:_extractQueueText(m.content)})),...current.filter(i => (i.pending || i.local_pending) && !ids.has(i.id))];
+        });
+      } catch (e) {
+        setQueueNotice(e instanceof Error ? e.message : String(e));
       }
     },
     [session, _extractQueueText],
@@ -3396,57 +3431,52 @@ export function ChatScreen({
    *  opts.overrideText：程序化入队一条纯文本（show_visual 图卡忙态回注），不读/不清 composer、
    *  不动听写、不带引用。无该字段时行为不变。 */
   const queueSubmitPendingRef = useRef(false);
-  const enqueueCurrentComposer = useCallback(async (opts?: { overrideText?: string }) => {
+  const enqueueCurrentComposer = useCallback(async (opts?: {overrideText?:string; retry?:InputRecord}) => {
     const id = String(conversationIdRef.current || '').trim();
     if (!id || !session || queueSubmitPendingRef.current) return;
-    const overrideText = typeof opts?.overrideText === 'string' ? opts.overrideText.trim() : '';
-    const isOverride = Boolean(overrideText);
-    let text: string;
-    let flops_refs: unknown[] = [];
-    if (isOverride) {
-      text = overrideText;
-    } else {
-      const ser = serializeSlateDocumentToUserMessage(composerDoc, composerRefDataByKeyRef.current);
-      flops_refs = ser.flops_refs;
-      /* 打断进行中的听写并取回 pending 尾巴，并进入队文本（跟 handleSendMessage 一致的语义）。 */
-      const dictationTail = cancelActiveDictation();
-      text = (ser.content + dictationTail).trim();
-      if (!text && flops_refs.length === 0) return;
-
+    const retry = opts?.retry;
+    const isOverride = Boolean(opts?.overrideText || retry);
+    if (!isOverride && pendingAttachmentsRef.current.some(a => a.status !== 'ready')) {
+      setError('附件尚未上传完成，请处理后再发送'); return;
     }
+    const ser = isOverride ? {content:opts?.overrideText || '',flops_refs:[]}
+      : serializeSlateDocumentToUserMessage(composerDoc,composerRefDataByKeyRef.current);
+    const ready = isOverride ? [] : readyAttachmentsToFlops(pendingAttachmentsRef.current);
+    const text = (ser.content + (isOverride ? '' : cancelActiveDictation())).trim();
+    if (!retry && !text && !ser.flops_refs.length && !ready.length) return;
+    const record: InputRecord = retry || {id:newInputId(),conversationId:id,
+      message:buildOutboundChatMessage(text,ready),flops_refs:ser.flops_refs,direct_input:false,createdAt:Date.now()};
     queueSubmitPendingRef.current = true;
-    const queuedDoc = composerDoc;
-    const tempId = `tmp-${Date.now()}`;
-    setSendQueue((q) => [...q, { id: tempId, content: text, text, metadata: { flops_refs }, pending: true }]);
+    startInputPresentation(record,() => {
+      if (!isOverride) {
+        setComposerDoc([{type:'paragraph',children:[{text:''}]}]); composerRefDataByKeyRef.current = new Map();
+        composerAdapterRef.current?.clear(); setPendingAttachments([]);
+      }
+    }, item => setSendQueue(current => [...current.filter(i => i.id !== item.id),{
+      id:item.id,content:item.message,text:_extractQueueText(item.message),metadata:{flops_refs:item.flops_refs},pending:true,
+    }]));
     try {
-      const { id: newId } = await enqueueSendQueue(session, id, text, flops_refs);
-      if (!isOverride && conversationIdRef.current === id && composerDocRef.current === queuedDoc) {
-      setComposerDoc([{ type: 'paragraph', children: [{ text: '' }] }]);
-      composerRefDataByKeyRef.current = new Map();
-      /* 可靠清空：imperative 命令直接清 native 内容。不靠 keyed-remount 重读空 initialContent——
-         Fabric view 回收 + initialContentApplied 守卫让 remount 清空不可靠（旧文本残留）；
-         保持同一 native view + setContent('[]') 是可靠路径。切页回来重对齐也是同一套（见 useFocusEffect）。 */
-      composerAdapterRef.current?.clear();
-      }
-      setSendQueue((q) => q.map((it) => (it.id === tempId ? { ...it, id: newId || tempId, pending: false } : it)));
+      await retainInput(session,record);
+      await enqueueSendQueue(session,id,record.message,record.flops_refs,record.id);
+      setSendQueue(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:false} : i));
     } catch (e) {
-      setSendQueue((q) => q.filter((it) => it.id !== tempId));
+      setSendQueue(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:true} : i));
       setError(e instanceof Error ? e.message : String(e));
-    } finally { queueSubmitPendingRef.current = false; }
-  }, [session, composerDoc, cancelActiveDictation]);
-  const deleteQueueItem = useCallback(
-    async (itemId: string) => {
-      const id = String(conversationIdRef.current || '').trim();
-      setSendQueue((q) => q.filter((it) => it.id !== itemId));
-      if (!id || !session || !itemId || itemId.startsWith('tmp-')) return;
-      try {
-        await deleteSendQueueItem(session, id, itemId);
-      } catch {
-        /* ignore */
-      }
-    },
-    [session],
-  );
+    } finally {queueSubmitPendingRef.current = false;}
+  },[session,composerDoc,cancelActiveDictation,_extractQueueText]);
+  const deleteQueueItem = useCallback(async (itemId:string) => {
+    const id = String(conversationIdRef.current || '').trim();
+    if (!id || !session) return;
+    if (sendQueueRef.current.find(i => i.id === itemId)?.pending) {
+      setQueueNotice('正在接收这条消息，请等待回执后再取消'); return;
+    }
+    try {
+      const outcome = cancellationOutcome(await deleteSendQueueItem(session,id,itemId),itemId);
+      if (outcome.remove) setSendQueue(current => current.filter(i => i.id !== itemId));
+      setQueueNotice(outcome.message);
+    } catch (e) {setQueueNotice(e instanceof Error ? e.message : String(e));}
+    finally {await fetchSendQueue(id);}
+  },[session,fetchSendQueue]);
   /** 把某条待发改为「立刻穿插」：移出队列 → 注入当前活跃 run（乐观钉在流式末尾）。 */
   const injectQueueItem = useCallback(
     async (itemId: string) => {
@@ -3476,9 +3506,10 @@ export function ChatScreen({
   /** opts.overrideText：程序化发一条纯文本消息（show_visual 图卡回注），不读/不清 composer、
    *  不动听写、不带附件与引用；其余（建会话 / runV2WithHandlers / 收尾同步）与普通发送同路。
    *  注意本函数也直接挂在发送键 onPress 上（届时首参是 GestureResponderEvent，无该字段）→ 行为不变。 */
-  const handleSendMessage = useCallback(async (opts?: { overrideText?: string }) => {
+  const handleSendMessage = useCallback(async (opts?: { overrideText?: string; retry?: InputRecord }) => {
     const overrideText = typeof opts?.overrideText === 'string' ? opts.overrideText.trim() : '';
-    const isOverride = Boolean(overrideText);
+    const retry = opts?.retry;
+    const isOverride = Boolean(overrideText || retry);
     /* 语音听写进行中按发送：pending 灰字只在原生层。先同步取 session.lastText 当"尾巴"，让它跟
        composerDoc 的内容一起决定能否发送 / 一起拼进消息。真正打断（cancel 会话 + 丢 native 灰字）
        放到确定要发送之后，避免 guard 未过就误杀听写。 */
@@ -3489,7 +3520,7 @@ export function ChatScreen({
       !isOverride &&
       loading &&
       session &&
-      (composerStats.hasContent || hasDictationTail) &&
+      (composerStats.hasContent || hasDictationTail || pendingAttachmentsRef.current.length > 0) &&
       conversationIdRef.current
     ) {
       void enqueueCurrentComposer();
@@ -3506,14 +3537,18 @@ export function ChatScreen({
       return;
     /* 序列化 composerDoc → content（pill 还原为 mention_text）+ flops_refs（按 pill 出现顺序） */
     const { content: rawContent, flops_refs } = isOverride
-      ? { content: overrideText, flops_refs: [] as FlopsRef[] }
+      ? { content: retry ? _extractQueueText(retry.message) : overrideText, flops_refs: (retry?.flops_refs || []) as FlopsRef[] }
       : serializeSlateDocumentToUserMessage(composerDoc, composerRefDataByKeyRef.current);
     /* 确定发送 → 立刻打断听写（cancel 会话 + 丢 native 灰字），pending 文字通过 dictationTail 并进 content。 */
     if (!isOverride) cancelActiveDictation();
     const nextMessage = (rawContent + dictationTail).trim();
     if (!nextMessage && flops_refs.length === 0 && readyAtts.length === 0) return;
     /* 有附件 → message 走多模态数组（text + flops_attachment parts）；无附件保持纯字符串旧行为。 */
-    const outboundMessage = buildOutboundChatMessage(nextMessage, readyAtts);
+    if (!isOverride && pendingAttachmentsRef.current.some(a => a.status !== 'ready')) {setError('附件尚未上传完成，请处理后再发送');return;}
+    const outboundMessage = retry?.message || buildOutboundChatMessage(nextMessage, readyAtts);
+    const record: InputRecord = retry || {id:newInputId(),conversationId:conversationId || '',message:outboundMessage,
+      flops_refs,direct_input:true,createdAt:Date.now(),historyLength:messagesRef.current.length};
+    startInputPresentation(record,() => {
     if (!isOverride) {
       /* 附件已随本次发送带走 → 清空待发附件 chips。 */
       if (readyAtts.length > 0) setPendingAttachments([]);
@@ -3525,24 +3560,19 @@ export function ChatScreen({
          保持同一 native view + setContent('[]') 是可靠路径。切页回来重对齐也是同一套（见 useFocusEffect）。 */
       composerAdapterRef.current?.clear();
     }
+    },item => setDirectInputs(current => [...current.filter(i => i.id !== item.id),item]));
     setError('');
     setLoading(true);
     setStreamingText('');
     setCurrentAssistantBlocks([]);
     setStreamStatus('thinking');
-    setMessages((prev) => [
-      ...prev,
-      {
-        role: 'user',
-        content: nextMessage,
-        images: extractUserMessageImages(outboundMessage),
-        ...(flops_refs.length > 0 ? { flops_refs } : {}),
-        ...(readyAtts.length > 0 ? { attachments: readyAtts } : {}),
-      },
-    ]);
     messageAreaRef.current?.armOnce();
 
-    let convId = conversationId;
+    try {await retainInput(session,record);} catch (e) {
+      setDirectInputs(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:true} : i));
+      setError(e instanceof Error ? e.message : String(e));setLoading(false);return;
+    }
+    let convId = retry?.conversationId || conversationId;
     if (!convId) {
       try {
         const bid = String(draftAgentId || '').trim();
@@ -3551,6 +3581,8 @@ export function ChatScreen({
         if (createEncrypted) opts.encrypted = true;
         const created = await createConversation(session, Object.keys(opts).length ? opts : undefined);
         convId = created.id;
+        await retainInput(session,{...record,conversationId:created.id});
+        setDirectInputs(current => current.map(i => i.id === record.id ? {...i,conversationId:created.id} : i));
         setConversationId(created.id);
         conversationIdRef.current = created.id;
         setConversationTitle(nextMessage.slice(0, 50) || '新对话');
@@ -3565,6 +3597,7 @@ export function ChatScreen({
         conversationMetaRef.current = nextMeta;
         setConversationMeta(nextMeta);
       } catch (e) {
+        setDirectInputs(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:true} : i));
         setError(e instanceof Error ? e.message : '创建会话失败');
         setMessages((prev) => [...prev, { role: 'error', content: String(e) }]);
         setLoading(false);
@@ -3586,7 +3619,7 @@ export function ChatScreen({
     try {
       const { streamDone, finalText, localBlocks, lastConvId } = await runV2WithHandlers({
         convId,
-        start: { tag: 'new_message', message: outboundMessage, flops_refs },
+        start: { tag: 'new_message', client_msg_id:record.id, message: outboundMessage, flops_refs },
         signal: controller.signal,
       });
       clearTimeout(timeout);
@@ -3633,6 +3666,7 @@ export function ChatScreen({
         }
       }
     } catch (e) {
+      setDirectInputs(current => current.map(i => i.id === record.id && i.pending ? {...i,pending:false,local_pending:true} : i));
       clearTimeout(timeout);
       if (e && (e as { name?: string }).name === 'AbortError' && pausedByBackgroundRef.current) {
         pausedByBackgroundRef.current = false;
@@ -3662,6 +3696,7 @@ export function ChatScreen({
         setMessages((prev) => [...prev, { role: 'error', content: msg }]);
       }
     } finally {
+      setDirectInputs(current => current.map(i => i.id === record.id && i.pending ? {...i,pending:false,local_pending:true} : i));
       streamInFlightRef.current = false;
       abortRef.current = null;
       manualStopRef.current = false;
@@ -3691,6 +3726,7 @@ export function ChatScreen({
     draftAgentId,
     enqueueCurrentComposer,
     cancelActiveDictation,
+    _extractQueueText,
   ]);
   /** 发送键的 onPress 适配：吞掉 GestureResponderEvent，别让它落到 handleSendMessage 的 opts 上。 */
   const handleSendPress = useCallback(() => {
@@ -3806,20 +3842,26 @@ export function ChatScreen({
       afterUserIndex: number | null,
       editedMessage?: string,
       editedFlopsRefs?: FlopsRef[],
-      reprocessTaskId?: string,
+      reprocessMessageId?: string,
       /** 用户已确认"非最新重生成会丢中间消息" → 带 confirm 重试（见 catch 里 409 处理） */
       confirmNonLatest?: boolean,
+      savedRequest?: RegenerateSnapshot,
     ) => {
-      const reprocTid = typeof reprocessTaskId === 'string' ? reprocessTaskId.trim() : '';
+      const reprocMid = typeof reprocessMessageId === 'string' ? reprocessMessageId.trim() : '';
       if (
         !session ||
         !conversationId ||
         conversationHistoryLoading ||
-        (afterUserIndex == null && !reprocTid)
+        (afterUserIndex == null && !reprocMid)
       )
         return;
+      if (savedRequest && savedRequest.convId !== conversationIdRef.current) {
+        setError('确认请求属于原对话，请返回原对话后重试'); return;
+      }
+      const request = savedRequest || createRegenerateSnapshot(conversationId,afterUserIndex,
+        messageWindowMetaRef.current?.userCountBefore ?? 0,reprocMid,editedMessage,editedFlopsRefs);
       if (editedMessage === undefined && loading) return;
-      if (!reprocTid && afterUserIndex != null) {
+      if (!savedRequest && !reprocMid && afterUserIndex != null) {
         try {
           requireReadableFlopsRefs(messagesRef.current.filter(m => m.role === 'user')[afterUserIndex]);
         } catch (e) {
@@ -3830,12 +3872,12 @@ export function ChatScreen({
       if (editedMessage !== undefined && loading) {
         await handleStop();
       }
-      setMessages((prev) => {
+      if (!savedRequest) setMessages((prev) => {
         let keepThroughIdx = -1;
-        if (reprocTid) {
+        if (reprocMid) {
           for (let i = 0; i < prev.length; i++) {
-            const m = prev[i] as { role?: string; task_event?: { task_id?: string } };
-            if (m?.role === 'task_event' && m?.task_event && m.task_event.task_id === reprocTid) {
+            const m = prev[i] as { role?: string; _msg_id?: string };
+            if (m?.role === 'task_event' && m._msg_id === reprocMid) {
               keepThroughIdx = i;
               break;
             }
@@ -3880,27 +3922,9 @@ export function ChatScreen({
     let silentBackgroundAbort = false;
 
     try {
-      /* server 的 after_user_index 按全量会话的非-meta user 序号算；本地 afterUserIndex 是在
-       * 当前窗口(尾窗)上数的，要把窗口前缀里的 user 数(userCountBefore)补回去还原成全局序号。
-       * 非尾窗(全量)时 userCountBefore=0，等价旧行为。 */
-      const globalAfterUserIndex =
-        (afterUserIndex as number) + (messageWindowMetaRef.current?.userCountBefore ?? 0);
-      const confirmFlag = confirmNonLatest ? { confirm_non_latest_regenerate: true } : {};
-      const regenStart: ChatV2StreamStart = reprocTid
-        ? { tag: 'regenerate', regenerate_after_task_id: reprocTid, ...confirmFlag }
-        : editedMessage !== undefined
-          ? {
-              tag: 'regenerate',
-              after_user_index: globalAfterUserIndex,
-              message: editedMessage,
-              ...(Array.isArray(editedFlopsRefs)
-                ? { flops_refs: editedFlopsRefs }
-                : {}),
-              ...confirmFlag,
-            }
-          : { tag: 'regenerate', after_user_index: globalAfterUserIndex, ...confirmFlag };
+      const regenStart = confirmNonLatest ? confirmedRegenerate(request).start : request.start;
       const { streamDone, finalText, localBlocks, lastConvId } = await runV2WithHandlers({
-        convId: conversationId,
+        convId: request.convId,
         start: regenStart,
         signal: controller.signal,
       });
@@ -3969,7 +3993,7 @@ export function ChatScreen({
         };
         Alert.alert(
           '重新生成会丢失消息',
-          `这不是最新的消息，继续会丢弃它之后的 ${drop} 条消息（不可恢复）。确定继续吗？`,
+          `继续会丢弃目标之后的 ${drop} 条消息（不可恢复）。确定继续吗？`,
           [
             { text: '取消', style: 'cancel', onPress: resync },
             {
@@ -3980,8 +4004,9 @@ export function ChatScreen({
                   afterUserIndex,
                   editedMessage,
                   editedFlopsRefs,
-                  reprocessTaskId,
+                  reprocessMessageId,
                   true,
+                  request,
                 );
               },
             },
@@ -5658,7 +5683,7 @@ export function ChatScreen({
 
   const lastAssistantIdx = (() => {
     let last = -1;
-    messages.forEach((m, i) => {
+    visibleMessages.forEach((m, i) => {
       if (m.role === 'assistant') last = i;
     });
     return last;
@@ -5670,7 +5695,7 @@ export function ChatScreen({
    *  - afterUserIndex（仅 assistant 行）：本条之前最近一个 user 的 0-based 序号 */
   const ordinalInfo = useMemo(() => {
     let userSeen = 0;
-    return messages.map((m) => {
+    return visibleMessages.map((m) => {
       const afterUserIndex = userSeen - 1;
       let userOrdinalIndex = -1;
       if (m.role === 'user') {
@@ -5679,13 +5704,13 @@ export function ChatScreen({
       }
       return { userOrdinalIndex, afterUserIndex };
     });
-  }, [messages]);
+  }, [visibleMessages]);
 
   const renderMessage = useCallback((msg: ChatMessage, idx: number) => {
     /* 稳定全局 key：viewStart + 该消息窗口内起始 raw 下标 = 不随 prepend/append 漂移的全局位置。
      * 让 maintainVisibleContentPosition 能跨「加载更旧」认出同一条视图、把它钉在原位。
      * （无 _key 的流式/乐观消息退回下标 key —— 它们在最底部，不参与顶部锚定。） */
-    const stableKey =
+    const stableKey = msg.client_msg_id ? `input-${msg.client_msg_id}` :
       msg._key != null
         ? `m${(messageWindowMeta?.viewStart ?? 0) + msg._key}`
         : `${msg.role}-${idx}`;
@@ -5698,7 +5723,7 @@ export function ChatScreen({
     }
     if (msg.role === 'task_event') {
       // 触发：对话流里独立全宽灰条卡（穿插事件走 assistant blocks 内联，不带"重新处理"）
-      const tEvTid = msg.task_event && msg.task_event.task_id ? String(msg.task_event.task_id) : '';
+      const eventMessageId = msg._msg_id || '';
       return (
         <TaskEventCardView
           key={stableKey}
@@ -5708,7 +5733,7 @@ export function ChatScreen({
           onOpenSubagentView={openSubagentView}
         onOpenConversation={openConversationById}
           onReprocess={
-            tEvTid ? () => handleRegenerate(null, undefined, undefined, tEvTid) : undefined
+            eventMessageId ? () => handleRegenerate(null, undefined, undefined, eventMessageId) : undefined
           }
           reprocessDisabled={!conversationId || loading || conversationHistoryLoading}
         />
@@ -6028,12 +6053,12 @@ export function ChatScreen({
    * exec 卡的秒表是唯一一个 eslint 看不见的驱动源，已在 renderExecCommandToolCard 里
    * 用一次显式读取（void runningExecTick）把它接回依赖链，不在这儿手工补。 */
   const renderedMessages = useMemo(
-    () => messages.map(renderMessage),
-    [messages, renderMessage]
+    () => visibleMessages.map(renderMessage),
+    [visibleMessages, renderMessage]
   );
 
   const showEmpty =
-    messages.length === 0 && !loading && !conversationHistoryLoading;
+    visibleMessages.length === 0 && !loading && !conversationHistoryLoading;
   const streamEmptyPlaceholderResume =
     v2ResumeUiActive &&
     currentAssistantBlocks.length === 0 &&
@@ -6043,10 +6068,10 @@ export function ChatScreen({
   // 正在 resume 且 messages 末条(跳过 tool / isMeta user)是 assistant 时隐藏该角色条。
   const streamIsResumeContinuation = (() => {
     if (!v2ResumeUiActive) return false;
-    for (let j = messages.length - 1; j >= 0; j -= 1) {
-      const r = String(messages[j]?.role || '');
+    for (let j = visibleMessages.length - 1; j >= 0; j -= 1) {
+      const r = String(visibleMessages[j]?.role || '');
       if (r === 'tool') continue;
-      if (r === 'user' && (messages[j] as { isMeta?: boolean })?.isMeta) continue;
+      if (r === 'user' && (visibleMessages[j] as { isMeta?: boolean })?.isMeta) continue;
       return r === 'assistant';
     }
     return false;
@@ -6091,7 +6116,7 @@ export function ChatScreen({
       ref={messageAreaRef}
       session={session}
       conversationId={conversationId}
-      messages={messages}
+      messages={visibleMessages}
       serverRawMessages={serverRawMessages}
       currentAssistantBlocks={currentAssistantBlocks}
       streamingText={streamingText}
@@ -6642,13 +6667,16 @@ export function ChatScreen({
             </Reanimated.View>
             <Reanimated.View style={[styles.bottomOverlayInner, navInsetAnimStyle]} pointerEvents="box-none">
               {/* P2 待发队列：agent 在跑时回车发的消息排这里，逐条自动发；可对某条立刻穿插或删除 */}
-              {sendQueue.length > 0 ? (
+              {queueNotice ? <Text accessibilityLiveRegion="polite" style={{color:colors.textMuted}}>{queueNotice}</Text> : null}
+              {retryInputs.map(item => <TouchableOpacity key={item.id} disabled={loading}
+                onPress={() => handleSendMessage({retry:item})}><Text style={{color:colors.accentPurple}}>发送未确认，重试</Text></TouchableOpacity>)}
+              {visibleQueue.length > 0 ? (
                 <View
                   style={{ marginHorizontal: 12, marginBottom: 8, gap: 6 }}
                   pointerEvents="box-none"
                 >
                   {/* 待发队列：参考 web —— 虚线边框卡片 + 文字 + 「穿插」/「×」描边胶囊按钮 */}
-                  {sendQueue.map((it) => (
+                  {visibleQueue.map((it) => (
                     <View
                       key={it.id}
                       style={{
@@ -6669,13 +6697,19 @@ export function ChatScreen({
                       <View style={{ flex: 1 }}>
                         <UserMessageContent
                           content={it.text || '（空）'}
+                          images={extractUserMessageImages(it.content,it.metadata)}
+                          attachments={normalizeFlopsAttachments(it.metadata?.flops_attachments || (Array.isArray(it.content) ? it.content.filter(p => p?.type === 'flops_attachment') : []))}
                           flopsRefs={flopsRefsForView(it.metadata).flops_refs}
                           refsUnavailable={flopsRefsUnavailable(it.metadata)}
                           numberOfLines={2}
                           textStyle={{ fontSize: 14, lineHeight: 20, color: colors.textBody }}
                         />
                       </View>
-                      {loading ? (
+                      {it.local_pending ? <TouchableOpacity onPress={() => enqueueCurrentComposer({retry:{
+                        id:it.id,conversationId:conversationId || '',message:it.content as InputRecord['message'],
+                        flops_refs:(it.metadata?.flops_refs || []) as unknown[],direct_input:false,createdAt:Date.now(),
+                      }})}><Text style={{color:colors.accentPurple}}>重试</Text></TouchableOpacity> : null}
+                      {loading && !it.local_pending && !it.pending ? (
                         <TouchableOpacity
                           onPress={() => injectQueueItem(it.id)}
                           hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}

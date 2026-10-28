@@ -171,13 +171,14 @@ export function normalizeFlopsAttachments(raw: unknown): FlopsAttachment[] {
 export type ChatMessage = (
   | ({ role: 'user'; _msg_id?: string; content: string; attachments?: FlopsAttachment[]; images?: UserMessageImage[] } & FlopsRefsView)
   | { role: 'assistant'; run_id?: string; content: string; blocks?: StreamBlock[]; audio?: MessageAudio }
-  | { role: 'task_event'; content: string; task_event: TaskEventPayload | null; arrival?: string }
+  | { role: 'task_event'; _msg_id?: string; content: string; task_event: TaskEventPayload | null; arrival?: string }
   | { role: 'error'; content: string }
 ) & {
   /** 本条本地消息在「当前窗口 serverRawMessages」里的起始 raw 下标。
    *  渲染时配合 messageWindow.viewStart 得到不随 prepend/append 漂移的全局 key
    *  （维持 maintainVisibleContentPosition 的视图身份）。流式/乐观插入的消息可能无此值。 */
   _key?: number;
+  client_msg_id?: string;
 };
 
 function parseToolResult(msg: ConversationMessage): unknown {
@@ -339,6 +340,7 @@ function arrivalOf(msg: ConversationMessage): string {
 function taskEventToLocal(msg: ConversationMessage): ChatMessage {
   return {
     role: 'task_event',
+    _msg_id: msg._msg_id,
     content: typeof msg.content === 'string' ? msg.content : '',
     task_event: taskEventPayloadOf(msg),
     arrival: arrivalOf(msg) || 'trigger',
@@ -438,7 +440,7 @@ export function rawMessagesToLocalWithUsageMap(raw: ConversationMessage[]): RawM
             : [],
       );
       const images = extractUserMessageImages(msg.content, md);
-      const userMsg: Extract<ChatMessage, { role: 'user' }> = { role: 'user', _msg_id: msg._msg_id, content, _key: i, ...flopsRefsForView(md) };
+      const userMsg: Extract<ChatMessage, { role: 'user' }> = { role: 'user', _msg_id: msg._msg_id, client_msg_id: typeof md?.client_msg_id === 'string' ? md.client_msg_id : undefined, content, _key: i, ...flopsRefsForView(md) };
       if (images.length > 0) userMsg.images = images;
       if (attachments.length > 0) userMsg.attachments = attachments;
       messages.push(userMsg);

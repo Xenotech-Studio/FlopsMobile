@@ -3,7 +3,7 @@ import {computeChoreRegionGeometry} from '../src/utils/choreFlowLayout';
 import type {TaskItem} from '../src/taskApi';
 const shared = require('../src/flowtask-core/graph/taskUtils.jsx');
 const edges = require('../src/flowtask-core/graph/edgeStateUtils.js');
-const task = (id: string, extra = {}): TaskItem => ({id, type:'task', title:id, childrenId:[], relPos:{x:0,y:0}, ...extra} as TaskItem);
+const task = (id: string, extra = {}): TaskItem => ({id, type:'task', title:id, project_id:'fixture', description:'', done:false, ismine:true, createddatetime:'2026-01-01', lastediteddatetime:'2026-01-01', childrenId:[], relPos:{x:0,y:0}, ...extra});
 const fixtures = [
   [task('p',{childrenId:['c']}),task('c',{relPos:{x:30,y:120}})],
   [task('p',{type:'milestone',collapsible:true,collapsed:true,childrenId:['c']}),task('c')],

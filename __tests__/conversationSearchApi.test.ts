@@ -1,3 +1,4 @@
+jest.mock('@react-native-async-storage/async-storage', () => require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 import { fetchConversationsByIds, type Session } from '../src/api';
 import { fetchWithDebugLog } from '../src/utils/httpDebugLog';
 

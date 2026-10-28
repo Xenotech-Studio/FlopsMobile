@@ -3,6 +3,7 @@ import { TextEncoder, TextDecoder } from 'node:util';
 import { webcrypto, createDecipheriv } from 'node:crypto';
 import { NativeModules } from 'react-native';
 
+jest.mock('@react-native-async-storage/async-storage', () => require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('react-native-argon2', () => jest.fn());
 jest.mock('../src/lib/kUserStorage', () => ({ getStoredKUser: jest.fn(async () => null) }));
 jest.mock('../src/debug/conversationLoadProfile', () => ({ convProfileLog: jest.fn() }));

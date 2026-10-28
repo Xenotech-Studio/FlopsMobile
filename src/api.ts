@@ -1,3 +1,4 @@
+import {newInputId, retainInput, listInputs, acknowledgeInput, pendingInput, type InputResponse, type InputRecord} from './utils/inputOutbox';
 import { conversationRefNavigationKey, prepareConversationRefCredentials } from './chat/conversationReferences';
 /**
  * Flops 服务端 API 客户端（仅 chat 相关）
@@ -1261,6 +1262,8 @@ async function fetchConversationMeta(
 
 /** 解密相关只关心 meta 里这几个字段。 */
 type ConversationCryptoMeta = {
+  agent_profile?: AgentProfile;
+  bound_agent_id?: string;
   id?: string;
   encrypted?: boolean;
   k_conv_blob?: string;
@@ -1871,24 +1874,42 @@ export async function resolveConversationRef(session: Session, currentId: string
   return data;
 }
 
+async function requireDurableProtocol(session: Session, conversationId: string): Promise<void> {
+  const res = await fetchWithDebugLog(`${session.server_base_url}api/conversations/${conversationId}/send_queue`, {headers:authHeaders(session.access_token)});
+  if (!res.ok || (await res.json() as InputResponse).protocol !== 2) {
+    throw new Error('服务端尚未支持可靠投递；消息已保留，请升级服务端后重试');
+  }
+}
+
 export async function enqueueSendQueue(
   session: Session,
   conversationId: string,
   message: unknown,
-  flopsRefs?: unknown[]
+  flopsRefs?: unknown[],
+  clientMsgId = newInputId(),
 ): Promise<{ id: string }> {
   const base = session.server_base_url;
-  const body: Record<string, unknown> = { message, ...await prepareFlopsRefCredentials(session, conversationId, flopsRefs) };
+  const original = await retainInput(session, {id:clientMsgId, conversationId,
+    message:message as InputRecord['message'], flops_refs:flopsRefs || [], direct_input:false, createdAt:Date.now()});
+  message = original.message; flopsRefs = original.flops_refs;
+  const body: Record<string, unknown> = { message, client_msg_id:clientMsgId,
+    ...await prepareFlopsRefCredentials(session, conversationId, flopsRefs) };
   if (Array.isArray(flopsRefs) && flopsRefs.length > 0) body.flops_refs = flopsRefs;
+  await requireDurableProtocol(session, conversationId);
   const kConv = getCachedKConv(conversationId);
-  if (kConv) {
-    try {
-      const pub = await getTransportPubkeyMobile(base);
-      body.k_conv_wire = wrapKConvForWire(kConv, pub);
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.warn('[send_queue mobile] wrap K_conv failed:', (e as Error)?.message || e);
-    }
+  const meta = await fetchConversationMeta(session,conversationId);
+  const agent = meta?.agent_profile;
+  const agentId = agent?.agent_id || meta?.bound_agent_id;
+  let kAgent = agentId ? getCachedKAgent(agentId) : null;
+  if (agent?.encrypted && !kAgent && agent.k_agent_blob) {
+    const userKey = await getStoredKUser();
+    if (userKey) {kAgent = deriveKAgentFromBlob(agent.k_agent_blob,base64ToBytes(userKey)); if (agentId) setCachedKAgent(agentId,kAgent);}
+  }
+  if (agent?.encrypted && !kAgent) throw new Error('等待 agent 密钥，消息已保留，请解锁后重试');
+  if (kConv || kAgent) {
+    const pub = await getTransportPubkeyMobile(base);
+    if (kConv) body.k_conv_wire = wrapKConvForWire(kConv,pub);
+    if (kAgent) body.k_agent_wire = wrapKAgentForWire(kAgent,pub);
   }
   const res = await fetchWithDebugLog(`${base}api/conversations/${conversationId}/send_queue`, {
     method: 'POST',
@@ -1899,12 +1920,16 @@ export async function enqueueSendQueue(
     const err = await res.json().catch(() => ({}));
     throw new Error((err as { detail?: { message?: string } }).detail?.message || (err as { detail?: string }).detail || `入队失败: ${res.status}`);
   }
-  const data = (await res.json()) as { id?: string };
-  return { id: String(data.id || '') };
+  const data = (await res.json()) as InputResponse;
+  await acknowledgeInput(session, clientMsgId, data);
+  return { id: clientMsgId };
 }
 
 export type SendQueueItem = Record<string, unknown> & {
   id: string;
+  state?: string;
+  message_id?: string;
+  delivered_at?: string;
   content?: unknown;
   metadata?: Record<string, unknown>;
 };
@@ -1914,36 +1939,51 @@ export async function getSendQueue(
   session: Session,
   conversationId: string
 ): Promise<SendQueueItem[]> {
-  const base = session.server_base_url;
-  const res = await fetchWithDebugLog(`${base}api/conversations/${conversationId}/send_queue`, {
-    method: 'GET',
-    headers: authHeaders(session.access_token),
-  });
-  if (!res.ok) return [];
-  const data = (await res.json()) as { items?: Array<Record<string, unknown>> };
-  let items = Array.isArray(data.items) ? data.items : [];
-  const kConv = getCachedKConv(conversationId);
-  if (items.length > 0) {
-    try {
-      items = items.map((m) => decryptMessageLocal(m, kConv) as Record<string, unknown>);
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.warn('[send_queue mobile] decrypt failed:', (e as Error)?.message || e);
+  const local = await listInputs(session, conversationId);
+  const asQueue = (record: InputRecord): SendQueueItem => ({id:record.id, content:record.message,
+    metadata:{flops_refs:record.flops_refs}, direct_input:record.direct_input, local_pending:true,
+    createdAt:record.createdAt, historyLength:record.historyLength});
+  try {
+    const res = await fetchWithDebugLog(`${session.server_base_url}api/conversations/${conversationId}/send_queue`, {
+      headers:authHeaders(session.access_token),
+    });
+    if (!res.ok) throw new Error(`读取待发消息失败: ${res.status}`);
+    const data = await res.json() as {protocol?:number; items?: SendQueueItem[]};
+    const items = (data.items || []).map(m => decryptMessageLocal(m,getCachedKConv(conversationId)) as SendQueueItem);
+    const remaining: SendQueueItem[] = [];
+    for (const record of local) {
+      let response: InputResponse | undefined;
+      const known = items.find(i => i.id === record.id);
+      if (data.protocol === 2) {
+        if (known) response = {protocol:2,receipt:{...known,client_msg_id:record.id}};
+        else {
+          const receipt = await fetchWithDebugLog(`${session.server_base_url}api/conversations/${conversationId}/inbound/${record.id}`, {headers:authHeaders(session.access_token)});
+          if (receipt.ok) response = await receipt.json() as InputResponse;
+        }
+      }
+      if (response?.receipt?.client_msg_id === record.id) await acknowledgeInput(session,record.id,response);
+      else remaining.push(asQueue(record));
     }
+    const ids = new Set(items.map(i => i.id));
+    return [...items.filter(pendingInput), ...remaining.filter(i => !ids.has(i.id))];
+  } catch (error) {
+    if (local.length) return local.map(asQueue);
+    throw error;
   }
-  return items.map((m) => ({ ...m, id: String(m.id || '') }));
 }
 
 export async function deleteSendQueueItem(
   session: Session,
   conversationId: string,
   itemId: string
-): Promise<void> {
-  const base = session.server_base_url;
-  await fetchWithDebugLog(`${base}api/conversations/${conversationId}/send_queue/${itemId}`, {
-    method: 'DELETE',
-    headers: authHeaders(session.access_token),
-  }).catch(() => undefined);
+): Promise<InputResponse> {
+  const res = await fetchWithDebugLog(`${session.server_base_url}api/conversations/${conversationId}/send_queue/${itemId}/cancel`, {
+    method:'POST', headers:{...authHeaders(session.access_token),'Content-Type':'application/json'}, body:'{}',
+  });
+  const result = await res.json() as InputResponse & {detail?:string};
+  if (!res.ok) throw new Error(result.detail || `取消失败: ${res.status}；消息已保留`);
+  if (result.protocol === 2 && result.receipt?.client_msg_id === itemId) await acknowledgeInput(session,itemId,result);
+  return result;
 }
 
 /** 立刻穿插：移出待发队列 → 注入当前活跃 run（content 已加密落盘，无需再带 wire）。 */
@@ -2269,12 +2309,13 @@ export class NonLatestRegenerateConfirmError extends Error {
 export type ChatV2StreamStart =
   /** message：纯字符串（旧行为），或多模态 content 数组（含 flops_attachment 附件 part）。
    *  server _normalize_client_chat_message 兼容两者；附件只在数组形态下才被解析。 */
-  | { tag: 'new_message'; message: string | Array<Record<string, unknown>>; flops_refs?: unknown[] }
+  | { tag: 'new_message'; client_msg_id?: string; message: string | Array<Record<string, unknown>>; flops_refs?: unknown[] }
   | {
       tag: 'regenerate';
       after_user_index?: number;
       /** P1d：trigger task_event 的"重新处理"——按 task_id 锚定（与 after_user_index 二选一） */
       regenerate_after_task_id?: string;
+      regenerate_after_message_id?: string;
       message?: string;
       flops_refs?: unknown[];
       /** 重生成的不是最新一条 user 消息时，server 409 要求确认（会丢中间消息）；用户确认后带 true 重试 */
@@ -2357,6 +2398,15 @@ export async function streamChatV2Loop(
   signal?: AbortSignal,
   options?: StreamChatV2LoopOptions
 ): Promise<void> {
+  if (start.tag === 'new_message') {
+    const original = await retainInput(session,{id:start.client_msg_id || newInputId(),conversationId,
+      message:start.message,flops_refs:start.flops_refs || [],direct_input:true,createdAt:Date.now()});
+    start = {...start,client_msg_id:original.id,message:original.message,flops_refs:original.flops_refs};
+    await requireDurableProtocol(session,conversationId);
+  }
+  if (start.tag === 'regenerate' && [start.regenerate_after_message_id,start.regenerate_after_task_id,start.after_user_index != null].filter(Boolean).length !== 1) {
+    throw new Error('重新回答必须且只能指定一种目标：消息 ID、task_id 或 user 序号');
+  }
   const base = session.server_base_url;
   const alive = options?.isAlive ?? (() => true);
   let v2RunId = start.tag === 'resume' ? String(start.run_id || '').trim() : '';
@@ -2457,6 +2507,11 @@ export async function streamChatV2Loop(
             continue;
           }
         }
+        if (data.type === 'input_accepted' && start.tag === 'new_message' && start.client_msg_id) {
+          await acknowledgeInput(session,start.client_msg_id,data as unknown as InputResponse);
+          onEvent(data as ChatStreamEvent, {replayed:false});
+          continue; // Receipts are not run-buffer cursor positions.
+        }
         // 待发/穿插回放也兼容存储态 Ref；解开 SSE 外层后继续处理消息内层密文。
         if (data.type === 'user_injection' || data.type === 'send_queue_trigger') {
           data = decryptMessageLocal(data, getCachedKConv(conversationId)) as typeof data;
@@ -2537,6 +2592,7 @@ export async function streamChatV2Loop(
     } else if (start.tag === 'new_message') {
       body = {
         message: start.message,
+        client_msg_id: start.client_msg_id,
         ...(Array.isArray(start.flops_refs) && start.flops_refs.length > 0
           ? { flops_refs: start.flops_refs }
           : {}),
@@ -2544,7 +2600,9 @@ export async function streamChatV2Loop(
     } else if (start.tag === 'regenerate') {
       body = {
         regenerate: true,
-        ...(start.regenerate_after_task_id
+        ...(start.regenerate_after_message_id
+          ? { regenerate_after_message_id: start.regenerate_after_message_id }
+          : start.regenerate_after_task_id
           ? { regenerate_after_task_id: start.regenerate_after_task_id }
           : { after_user_index: start.after_user_index }),
         ...(typeof start.message === 'string' && start.message.length > 0 ? { message: start.message } : {}),
@@ -2639,7 +2697,7 @@ export async function streamChatV2Loop(
       }
       const detail =
         (typeof rawDetail === 'string' ? rawDetail : (rawDetail as { message?: string })?.message) || `请求失败: ${res.status}`;
-      if (res.status === 409 && !isReconnect && !(rawDetail as { code?: string })?.code) {
+      if (res.status === 409 && !isReconnect && !(rawDetail as { code?: string; error?: string })?.code && !(rawDetail as { error?: string })?.error) {
         throw new Error('该对话已有进行中的回复，请等待结束或稍后重试');
       }
       if (isReconnect) {
