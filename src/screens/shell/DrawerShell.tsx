@@ -4,7 +4,7 @@
  * 视觉模型（参考 Claude 移动 app）：
  *  - 抽屉静止渲染在主页面背后（不是浮在上面）。
  *  - 主页面在 reanimated shared value 驱动下 translateX 向右，露出抽屉。
- *  - 主页面同时 morph 出圆角 + 阴影 + 半透明黑色遮罩（progress 越大越暗）。
+ *  - 主页面同时 morph 出圆角 + 阴影 + 主题遮罩（亮色蒙白、暗色压暗）。
  *  - 即使最大展开也保留约 64dp peek 让用户能点空白处或滑回。
  *
  * 手势：
@@ -93,8 +93,8 @@ const SQUARE_SCREEN_CARD_RADIUS = 50;
 const MAIN_EDGE_COLOR_OPEN = Platform.OS === 'android' ? 'rgba(0,0,0,0.04)' : 'rgba(0,0,0,0.10)';
 /** 抽屉自身 dim 上限：progress=0 时最暗、progress=1 时全亮（参考 Claude app 的「刚拉开抽屉偏暗、展开到位才完全显形」效果） */
 const DRAWER_DIM_AT_CLOSED = 0.55;
-/** 主页面（露出的右页）蒙白上限：progress=1（抽屉全开）时最白、progress=0 时全清。
- *  抽屉态下右页蒙一层半透明白「褪到背景」，凸显焦点在抽屉、右页是待返回的背景。 */
+/** 主页面（露出的右页）遮罩上限：progress=1（抽屉全开）时最浓、progress=0 时全清。
+ *  亮色蒙白、暗色蒙黑，让右页「褪到背景」，凸显焦点在抽屉。 */
 const MAIN_DIM_AT_OPEN = 0.6;
 /** 抽屉内容限宽 = 露出区宽 − 此值。设 0：容器右缘正好贴右页左缘，灰框左右留白都由 DrawerContent 内的
  *  scrollContent.paddingHorizontal(16) 提供 → 灰框离屏左缘 / 离右页边缘相等(各 16)。
@@ -166,7 +166,8 @@ function MainPaneControllerGrabber({
 export function DrawerShell() {
   const { width: winWidth } = useWindowDimensions();
   const insets = useSafeAreaInsets();
-  const { colors } = useAppTheme();
+  const { colors, isDark } = useAppTheme();
+  const styles = useMemo(() => createStyles(isDark), [isDark]);
   const { sidebarShell, sidebarDefaultOpen, sidebarWidth, expanded } = useResponsive();
   // Navigation identity must survive rotation and narrow iPad multitasking windows.
   const [tabletNavigation] = useState(() => Platform.OS === 'ios' ? Platform.isPad : expanded);
@@ -672,7 +673,7 @@ export function DrawerShell() {
     };
   });
 
-  /** 主页面 dim：抽屉越开右页越暗（progress=0 全亮、=1 最暗）。叠在右页内容上、不吞 touch。 */
+  /** 主页面 dim：抽屉越开右页越淡（progress=0 无遮罩、=1 遮罩最浓）。叠在右页内容上、不吞 touch。 */
   const animatedMainDimStyle = useAnimatedStyle(() => ({
     opacity: sidebarShell ? 0 : progress.value * MAIN_DIM_AT_OPEN,
   }));
@@ -818,7 +819,7 @@ export function DrawerShell() {
         >
           {tabletNavigation ? <MainPaneNavigator /> : activeElement}
 
-          {/* 主页面 dim：抽屉越开右页越暗，凸显焦点在抽屉。pointerEvents none 不挡下方手势捕获层。 */}
+          {/* 主页面 dim：抽屉越开右页越淡，凸显焦点在抽屉。pointerEvents none 不挡下方手势捕获层。 */}
           <Animated.View
             style={[styles.mainDim, animatedMainDimStyle]}
             pointerEvents="none"
@@ -901,7 +902,7 @@ export function DrawerShell() {
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (isDark: boolean) => StyleSheet.create({
   root: { flex: 1 },
   /** push 侧栏：width 在 0↔SIDEBAR_WIDTH 间切换（Reanimated LinearTransition 原生插值）；overflow:hidden 让收起时内容被裁切不溢出。
    *  右侧 hairline 分隔；背景沿用 drawerBackground（root 已铺）。 */
@@ -936,10 +937,10 @@ const styles = StyleSheet.create({
     top: 0,
     bottom: 0,
   },
-  /** 主页面蒙白遮罩：铺满右页、纯白、opacity 由 animatedMainDimStyle 跟 progress 走（抽屉态褪到背景） */
+  /** 主页面主题遮罩：亮色蒙白、暗色蒙黑；opacity 由 animatedMainDimStyle 跟 progress 走 */
   mainDim: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: '#fff',
+    backgroundColor: isDark ? '#000' : '#fff',
   },
   drawerDim: {
     ...StyleSheet.absoluteFillObject,
