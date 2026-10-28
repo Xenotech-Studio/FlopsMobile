@@ -8,7 +8,7 @@
  *  - 即使最大展开也保留约 64dp peek 让用户能点空白处或滑回。
  *
  * 手势：
- *  - 抽屉关闭时：屏左缘 24dp（iOS）/ 56dp（Android）热区上的 Pan，向右滑触发展开。
+ *  - 抽屉关闭时：屏左缘 40dp（iOS）/ 56dp（Android）热区上的 Pan，向右滑触发展开。
  *  - 抽屉打开时：覆盖主页面的遮罩接管，向左滑或点空白 = 关闭。
  *  - 与现有 ConversationList 左缘右滑开 Profile 的手势参数一致：activeOffsetX(10)、failOffsetY([-24, 24])、阈值 60。
  *
@@ -203,7 +203,7 @@ export function DrawerShell() {
 
   /** 让位左缘开抽屉手势：文档板块（DocsScreen）focus 时置 true → iOS 左缘 strip 失活，
    *  把屏幕左缘让给文档自己的左缘手势（目录里开全局 / 预览里露目录），且不吞文档折叠点击。
-   *  其余页面 strip 照常（保持原灵敏度）。仅 compact iOS strip 受影响。 */
+   *  其余页面 strip 照常（保持原灵敏度）。仅 iOS overlay strip 受影响（含 iPad 竖屏宽版阅读态）。 */
   const openGestureSuppressed = useSharedValue(false);
 
   /** ── sidebarShell（iPad 原生 push 侧栏）专用 ──

@@ -14,7 +14,7 @@
  *  - 每次加载树成功后写入 docsTreeStore，供 DocPreview 在任意深度按 id 解析项 + 子项。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, Text, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
@@ -90,7 +90,7 @@ export function DocsScreen() {
   const { session } = useSession();
   const { colors } = useAppTheme();
   // Master/detail depends on content capacity, independently of the global drawer.
-  const { expanded: wideDocs, width: winWidth } = useResponsive();
+  const { expanded: wideDocs, sidebarShell, width: winWidth } = useResponsive();
   const styles = useMemo(() => createStyles(colors), [colors]);
 
   /** 手机端抽屉式预览：当前预览项 id（非空 → 渲染前景覆盖层）。 */
@@ -179,6 +179,7 @@ export function DocsScreen() {
   );
   const treeHandlePan = useMemo(() => buildTreePan(false), [buildTreePan]);
   const treeInterceptPan = useMemo(() => buildTreePan(true), [buildTreePan]);
+  const treeEdgePan = useMemo(() => buildTreePan(true), [buildTreePan]);
   /** 整条目录树侧栏横向拖动开合：不必精准摸到窄胶囊，侧栏任意位置横向拖即可。目标按「G + 方向」分流，
    *  在首帧 onUpdate（这时才知道方向）锁定、整段拖动只驱动同一个：
    *  - 全局侧栏开着(G)：驱动「全局侧栏」（向左滑关全局；向右已满，clamp 无效）。
@@ -288,12 +289,17 @@ export function DocsScreen() {
    *  focus 期间让位全局 strip；目录区左缘右滑 → 打开全局抽屉（非跟手，达阈值即开）；
    *  完整预览态左缘 → overlay 自己的「露目录」。点击穿透给折叠（pan 不吞 tap）。 */
   const drawer = useDrawer();
+  // Overlay shell + master/detail: let the closed directory own the left edge.
+  // Once it opens, the shell strip resumes opening the global drawer. Fixed
+  // sidebars keep their existing handle / treeSidebarPan cascade.
+  const treeOwnsEdge = wideDocs && !sidebarShell && !treeOpen;
+  const suppressGlobalEdge = !wideDocs || treeOwnsEdge;
+  const setOpenGestureSuppressed = drawer.setOpenGestureSuppressed;
   useFocusEffect(
     useCallback(() => {
-      if (wideDocs) return;
-      drawer.setOpenGestureSuppressed?.(true);
-      return () => drawer.setOpenGestureSuppressed?.(false);
-    }, [wideDocs, drawer])
+      setOpenGestureSuppressed?.(suppressGlobalEdge);
+      return () => setOpenGestureSuppressed?.(false);
+    }, [suppressGlobalEdge, setOpenGestureSuppressed])
   );
   const docEdgeArmed = useSharedValue(false);
   const openGlobalDrawer = useCallback(() => drawer.open(), [drawer]);
@@ -410,7 +416,7 @@ export function DocsScreen() {
         {/* 文档目录树侧栏（第二条侧栏；左上角按钮收起 → 宽度动画到 0，内层固定宽防压缩）。
          *  整条侧栏接横向拖动开合（treeSidebarPan）：不必精准摸到窄胶囊，侧栏任意位置横向拖即可关闭。 */}
         <GestureDetector gesture={treeSidebarPan}>
-        <Animated.View style={[styles.ipadTreeSidebar, treeAnimStyle]}>
+        <Animated.View testID="docs-tree" style={[styles.ipadTreeSidebar, treeAnimStyle]}>
           <View style={styles.ipadTreeInner}>
             {/* iPad 目录树面板：复用 DocsDirectoryPane；header 只放汉堡 + 文档标题（无 ⋯）。 */}
             <DocsDirectoryPane
@@ -448,7 +454,7 @@ export function DocsScreen() {
 
         {/* 正文主区：master-detail，直接复用 DocPreviewScreen（标题行/顶底渐变/目录按钮/⋯菜单全来自同一份）。
          *  左上角「目录」按钮(onGoDirectory)接成收起/展开目录树侧栏；点文件夹子项 → 切 selectedId。 */}
-        <View style={styles.ipadContent}>
+        <View testID="docs-content" style={styles.ipadContent}>
           {selectedId == null ? (
             <View style={styles.centered}>
               <Text style={styles.placeholderText}>选择一个文档以开始</Text>
@@ -461,6 +467,14 @@ export function DocsScreen() {
             />
           )}
         </View>
+
+        {/* Match the overlay shell's full-height iOS strip. Reuse the directory
+         * pan with its own detector instance; closing gestures stay in the shell. */}
+        {Platform.OS === 'ios' && treeOwnsEdge ? (
+          <GestureDetector gesture={treeEdgePan}>
+            <View style={styles.treeOpenEdge} collapsable={false} />
+          </GestureDetector>
+        ) : null}
 
         {/* 目录↔预览 分界手柄：绑 treeW，骑在目录树右缘（T 开）/ 贴正文左缘（T 关）。
          *  仅 !(G && T) 显示——G&&T 时由 DrawerShell 的全局手柄（全局↔目录 线）接管。
@@ -538,6 +552,13 @@ function createStyles(c: AppColors) {
     mainArea: { flex: 1 },
     /** iPad：目录树侧栏 + 正文主区 横向两栏（全局菜单侧栏在外层 DrawerShell）。 */
     ipadRow: { flex: 1, flexDirection: 'row', backgroundColor: c.chatScreenBackground },
+    treeOpenEdge: {
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      bottom: 0,
+      width: 40,
+    },
     /** iPad 第二条侧栏：文档目录树。单层底色 = chatScreenBackground(跟手机版同源);宽度由
      *  treeAnimStyle 动画(收起→0)，overflow hidden 裁剪内层。 */
     ipadTreeSidebar: {
