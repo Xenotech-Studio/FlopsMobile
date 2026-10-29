@@ -89,3 +89,13 @@ const probe = process.env.FLOPS_REPLY_PROBE_URL;
   for (const body of bodies) expect(body).not.toHaveProperty('after_user_index');
   console.log('MOBILE_HTTP_EVIDENCE',JSON.stringify({mode:fixture.mode,windowRows:fixture.messages.length,localBoundary:findRegenerateTarget(rows,snapshot),bodies,storedTail:stored.at(-1)}));
 },30000);
+
+test('equal empty-reply text must not retain an old regeneration callback', () => {
+  const source = fs.readFileSync('src/components/MarkdownContent.tsx','utf8');
+  const body = source.slice(source.indexOf('function markdownPropsEqual'),source.indexOf('export const MarkdownContent'))
+    .replace('(a: Props, b: Props): boolean','(a, b)');
+  const equal = new Function(body + '; return markdownPropsEqual;')();
+  const first = {text:'Flops未回复任何内容',onRegenerate:jest.fn()};
+  expect(equal(first,{...first})).toBe(true);
+  expect(equal(first,{...first,onRegenerate:jest.fn()})).toBe(false);
+});

@@ -571,9 +571,8 @@ function MarkdownContentImpl({
 }
 
 /**
- * memo 比较：只比"影响渲染的值 props"，忽略 onRegenerate / onCompressClick 的函数标识
- * —— 它们在调用点是内联箭头（每次 render 新建），但行为只取决于稳定的 afterUserIndex / 稳定 useCallback，
- * 忽略其标识是安全的。这样在工具卡片展开/折叠等不改 markdown 的重渲染里，未变的消息直接跳过、不重解析。
+ * 重答回调捕获持久消息身份，必须参与比较：同文案的空回复/错误行可能已经换了目标。
+ * 其余渲染值不变时仍可跳过更新；正文解析继续由组件内 useMemo 缓存。
  * 主题(colors)走 useAppTheme context，不受 memo 阻断，仍会刷新。
  */
 function markdownPropsEqual(a: Props, b: Props): boolean {
@@ -582,6 +581,7 @@ function markdownPropsEqual(a: Props, b: Props): boolean {
     a.showCopyButton === b.showCopyButton &&
     a.showRegenerateButton === b.showRegenerateButton &&
     a.regenerateDisabled === b.regenerateDisabled &&
+    a.onRegenerate === b.onRegenerate &&
     a.showPlayButton === b.showPlayButton &&
     a.isPlaying === b.isPlaying &&
     a.isPlayLoading === b.isPlayLoading &&
