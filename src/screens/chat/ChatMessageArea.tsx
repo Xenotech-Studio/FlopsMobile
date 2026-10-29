@@ -1,3 +1,4 @@
+import {resolveRegenerateAnchor, type RegenerateAnchor} from '../../utils/regenerateRequest';
 import {injectionBlocks, reconcileInjections, withoutPersistedInjections} from '../../utils/injectionIdentity';
 /**
  * ChatMessageArea —— 聊天消息区（受控展示组件 + 滚动自治）。
@@ -124,7 +125,7 @@ export type ChatMessageAreaProps = {
   }) => void;
   /** 「打开原对话」（透传给流式内联 TaskEventCardView）。 */
   onOpenConversation?: (conversationId: string) => void;
-  onRegenerate: (afterUserIndex: number) => void;
+  onRegenerate: (anchor: RegenerateAnchor | null) => void;
 
   /* ---- 回调 ---- */
   /** 滚到顶部到边（已防抖）：父去 getMessagesBefore。 */
@@ -449,9 +450,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                   (() => {
                     const lastMsg = messages[messages.length - 1];
                     if (lastMsg.role !== 'user') return null;
-                    const noReplyAfterUserIndex =
-                      messages.filter((m) => m.role === 'user').length - 1;
-                    if (noReplyAfterUserIndex < 0) return null;
+                    const anchor = resolveRegenerateAnchor(messages, messages.length - 1);
                     const regenDisabled =
                       !conversationId || loading || conversationHistoryLoading;
                     return (
@@ -466,7 +465,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                               text="Flops未回复任何内容"
                               showRegenerateButton
                               contentWrapperStyle={styles.assistantEmptyReplyMarkdownContent}
-                              onRegenerate={() => onRegenerate(noReplyAfterUserIndex)}
+                              onRegenerate={() => onRegenerate(anchor)}
                               regenerateDisabled={regenDisabled}
                             />
                           </View>

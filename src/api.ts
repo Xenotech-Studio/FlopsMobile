@@ -2316,6 +2316,8 @@ export type ChatV2StreamStart =
       /** P1d：trigger task_event 的"重新处理"——按 task_id 锚定（与 after_user_index 二选一） */
       regenerate_after_task_id?: string;
       regenerate_after_message_id?: string;
+      regenerate_user_message_id?: string;
+      regenerate_reply_message_id?: string;
       message?: string;
       flops_refs?: unknown[];
       /** 重生成的不是最新一条 user 消息时，server 409 要求确认（会丢中间消息）；用户确认后带 true 重试 */
@@ -2404,7 +2406,7 @@ export async function streamChatV2Loop(
     start = {...start,client_msg_id:original.id,message:original.message,flops_refs:original.flops_refs};
     await requireDurableProtocol(session,conversationId);
   }
-  if (start.tag === 'regenerate' && [start.regenerate_after_message_id,start.regenerate_after_task_id,start.after_user_index != null].filter(Boolean).length !== 1) {
+  if (start.tag === 'regenerate' && [start.regenerate_user_message_id,start.regenerate_reply_message_id,start.regenerate_after_message_id,start.regenerate_after_task_id,start.after_user_index != null].filter(Boolean).length !== 1) {
     throw new Error('重新回答必须且只能指定一种目标：消息 ID、task_id 或 user 序号');
   }
   const base = session.server_base_url;
@@ -2600,7 +2602,11 @@ export async function streamChatV2Loop(
     } else if (start.tag === 'regenerate') {
       body = {
         regenerate: true,
-        ...(start.regenerate_after_message_id
+        ...(start.regenerate_user_message_id
+          ? { regenerate_user_message_id: start.regenerate_user_message_id }
+          : start.regenerate_reply_message_id
+          ? { regenerate_reply_message_id: start.regenerate_reply_message_id }
+          : start.regenerate_after_message_id
           ? { regenerate_after_message_id: start.regenerate_after_message_id }
           : start.regenerate_after_task_id
           ? { regenerate_after_task_id: start.regenerate_after_task_id }

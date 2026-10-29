@@ -180,6 +180,8 @@ export type ChatMessage = (
    *  （维持 maintainVisibleContentPosition 的视图身份）。流式/乐观插入的消息可能无此值。 */
   _key?: number;
   client_msg_id?: string;
+  _msg_id?: string;
+  arrival?: string;
 };
 
 function parseToolResult(msg: ConversationMessage): unknown {
@@ -284,12 +286,14 @@ export function coalesceAssistantTurn(messages: ConversationMessage[]): ChatMess
       i++;
     }
   }
-  if (blocks.length === 0) return null;
+  const persistedReply = [...messages].reverse().find(m => m.role === 'assistant' && m._msg_id);
+  if (blocks.length === 0 && !persistedReply) return null;
   const runIds = new Set(messages.filter(message => message.role === 'assistant').map(message => message.run_id));
   const out: ChatMessage = {
     role: 'assistant',
+    _msg_id: persistedReply?._msg_id,
     run_id: runIds.size === 1 ? messages.find(message => message.role === 'assistant')?.run_id : undefined,
-    content: fullContent || '(empty)',
+    content: fullContent || (blocks.length ? '' : 'Flops未回复任何内容'),
     blocks,
   };
   if (audioSegments.length > 0) {
@@ -436,7 +440,7 @@ export function rawMessagesToLocalWithUsageMap(raw: ConversationMessage[]): RawM
             : [],
       );
       const images = extractUserMessageImages(msg.content, md);
-      const userMsg: Extract<ChatMessage, { role: 'user' }> = { role: 'user', _msg_id: msg._msg_id, client_msg_id: typeof md?.client_msg_id === 'string' ? md.client_msg_id : undefined, content, _key: i, ...flopsRefsForView(md) };
+      const userMsg: Extract<ChatMessage, { role: 'user' }> = { role: 'user', _msg_id: msg._msg_id, arrival: arrivalOf(msg), client_msg_id: typeof md?.client_msg_id === 'string' ? md.client_msg_id : undefined, content, _key: i, ...flopsRefsForView(md) };
       if (images.length > 0) userMsg.images = images;
       if (attachments.length > 0) userMsg.attachments = attachments;
       messages.push(userMsg);

@@ -293,10 +293,8 @@ test('precise event identity and edited confirmation snapshot survive a replaced
   ]);
   const snapshot = createRegenerateSnapshot(
     'conv',
-    null,
-    42,
-    'event-later',
-    'edited',
+    {reprocessMessageId: 'event-later'},
+    undefined,
     [],
   );
   request
@@ -322,14 +320,13 @@ test('precise event identity and edited confirmation snapshot survive a replaced
     second = JSON.parse(String(request.mock.calls[1][1]?.body));
   expect(first).toMatchObject({
     regenerate_after_message_id: 'event-later',
-    message: 'edited',
     flops_refs: [],
   });
   expect(first).not.toHaveProperty('after_user_index');
   expect(first).not.toHaveProperty('regenerate_after_task_id');
   expect(second).toEqual({ ...first, confirm_non_latest_regenerate: true });
-  expect(() => createRegenerateSnapshot('conv', 0, 0, 'event-later')).toThrow(
-    '必须',
+  expect(() => createRegenerateSnapshot('conv', {userMessageId: 'u', reprocessMessageId: 'event-later'})).toThrow(
+    '历史身份',
   );
 });
 test('legacy ambiguous task error remains readable instead of becoming an active-run error', async () => {

@@ -1,5 +1,5 @@
 import {injectionBlocks, reconcileInjections, upsertInjection} from '../utils/injectionIdentity';
-import {createRegenerateSnapshot, confirmedRegenerate, type RegenerateSnapshot} from '../utils/regenerateRequest';
+import {createRegenerateSnapshot, confirmedRegenerate, resolveRegenerateAnchor, findRegenerateTarget, MISSING_REGENERATE_ANCHOR, type RegenerateAnchor, type RegenerateSnapshot} from '../utils/regenerateRequest';
 import {newInputId, retainInput, listInputs, cancellationOutcome, type InputRecord} from '../utils/inputOutbox';
 import {startInputPresentation, projectInputs} from '../utils/inputPresentation';
 import { resolveConversationRef } from '../api';
@@ -866,7 +866,7 @@ export function ChatScreen({
   );
   /** 编辑用户消息后重新生成（与 Web/Desktop 一致） */
   const [userMessageEdit, setUserMessageEdit] = useState<{
-    afterIndex: number;
+    anchor: RegenerateAnchor | null;
     /** 用 SlateDocument 而不是 string，让 pill 编辑可行 */
     initialDoc: SlateDocument;
     /** 编辑过程中维护的 ref key → 完整记录映射；发送时按此重组 flops_refs */
@@ -3774,12 +3774,12 @@ export function ChatScreen({
     setCurrentAssistantBlocks([]);
   }, [session, conversationId, currentAssistantBlocks, streamingText]);
 
-  /** 回退到第 (afterUserIndex+1) 条 user 消息处并重新生成该条 AI 回复 */
   /** 用户气泡长按 → 弹出系统 ActionSheet（iOS 原生 / Android Alert 化）：复制 / 编辑并重新生成 */
   const presentUserMessageActions = useCallback(
-    (content: string, userOrdinalIndex: number, refs?: FlopsRef[]) => {
+    (message: ChatMessage, refs?: FlopsRef[]) => {
+      const content = message.content;
       try {
-        requireReadableFlopsRefs(messagesRef.current.filter(m => m.role === 'user')[userOrdinalIndex]);
+        requireReadableFlopsRefs(message);
       } catch (e) {
         Alert.alert('引用不可用', e instanceof Error ? e.message : String(e));
         return;
@@ -3791,7 +3791,7 @@ export function ChatScreen({
         const refMap = new Map<string, FlopsRef>();
         for (const r of refList) refMap.set(r.key, r);
         setUserMessageEdit({
-          afterIndex: userOrdinalIndex,
+          anchor: resolveRegenerateAnchor([message], 0),
           initialDoc: hydrateUserMessageToSlateDocument(content, refList),
           refDataByKey: refMap,
         });
@@ -3820,67 +3820,38 @@ export function ChatScreen({
 
   const handleRegenerate = useCallback(
     async (
-      afterUserIndex: number | null,
+      anchor: RegenerateAnchor | null,
       editedMessage?: string,
       editedFlopsRefs?: FlopsRef[],
-      reprocessMessageId?: string,
       /** 用户已确认"非最新重生成会丢中间消息" → 带 confirm 重试（见 catch 里 409 处理） */
       confirmNonLatest?: boolean,
       savedRequest?: RegenerateSnapshot,
     ) => {
-      const reprocMid = typeof reprocessMessageId === 'string' ? reprocessMessageId.trim() : '';
-      if (
-        !session ||
-        !conversationId ||
-        conversationHistoryLoading ||
-        (afterUserIndex == null && !reprocMid)
-      )
-        return;
+      if (!session || !conversationId || conversationHistoryLoading) return;
       if (savedRequest && savedRequest.convId !== conversationIdRef.current) {
         setError('确认请求属于原对话，请返回原对话后重试'); return;
       }
-      const request = savedRequest || createRegenerateSnapshot(conversationId,afterUserIndex,
-        messageWindowMetaRef.current?.userCountBefore ?? 0,reprocMid,editedMessage,editedFlopsRefs);
+      if (!savedRequest && !anchor) { setError(MISSING_REGENERATE_ANCHOR); return; }
+      const request = savedRequest || createRegenerateSnapshot(conversationId, anchor, editedMessage, editedFlopsRefs);
       if (editedMessage === undefined && loading) return;
-      if (!savedRequest && !reprocMid && afterUserIndex != null) {
+      if (!savedRequest && request.start.regenerate_user_message_id) {
         try {
-          requireReadableFlopsRefs(messagesRef.current.filter(m => m.role === 'user')[afterUserIndex]);
+          requireReadableFlopsRefs(messagesRef.current.find(m => m._msg_id === request.start.regenerate_user_message_id));
         } catch (e) {
-          setError(e instanceof Error ? e.message : String(e));
-          return;
+          setError(e instanceof Error ? e.message : String(e)); return;
         }
       }
       if (editedMessage !== undefined && loading) {
         await handleStop();
       }
       if (!savedRequest) setMessages((prev) => {
-        let keepThroughIdx = -1;
-        if (reprocMid) {
-          for (let i = 0; i < prev.length; i++) {
-            const m = prev[i] as { role?: string; _msg_id?: string };
-            if (m?.role === 'task_event' && m._msg_id === reprocMid) {
-              keepThroughIdx = i;
-              break;
-            }
-          }
-        } else {
-          let userCount = 0;
-          for (let i = 0; i < prev.length; i++) {
-            if (prev[i].role === 'user') {
-              userCount++;
-              if (userCount === (afterUserIndex as number) + 1) {
-                keepThroughIdx = i;
-                break;
-              }
-            }
-          }
-        }
-        if (keepThroughIdx < 0) return prev;
+        const keepThroughIdx = findRegenerateTarget(prev, request);
+        if (keepThroughIdx < 0) return [];
         const sliced = prev.slice(0, keepThroughIdx + 1);
         if (editedMessage === undefined) return sliced;
         return sliced.map((m, i) => {
           if (i !== keepThroughIdx || m.role !== 'user') return m;
-          const next: typeof m = { role: 'user', content: editedMessage };
+          const next: typeof m = { ...m, content: editedMessage };
           if (editedFlopsRefs && editedFlopsRefs.length > 0) {
             next.flops_refs = editedFlopsRefs;
           }
@@ -3982,10 +3953,9 @@ export function ChatScreen({
               style: 'destructive',
               onPress: () => {
                 void handleRegenerate(
-                  afterUserIndex,
+                  anchor,
                   editedMessage,
                   editedFlopsRefs,
-                  reprocessMessageId,
                   true,
                   request,
                 );
@@ -5670,23 +5640,6 @@ export function ChatScreen({
     return last;
   })();
 
-  /* 单趟预计算每条消息的 user 序号信息，替代 renderMessage 里对每条消息 messages.slice(0,idx).filter()
-   * 的 O(n²) 扫描（大对话每次重渲染都会跑 → 卡）。语义与原逻辑一致：
-   *  - userOrdinalIndex（仅 user 行）：本条是第几个 user（0-based）
-   *  - afterUserIndex（仅 assistant 行）：本条之前最近一个 user 的 0-based 序号 */
-  const ordinalInfo = useMemo(() => {
-    let userSeen = 0;
-    return visibleMessages.map((m) => {
-      const afterUserIndex = userSeen - 1;
-      let userOrdinalIndex = -1;
-      if (m.role === 'user') {
-        userOrdinalIndex = userSeen;
-        userSeen += 1;
-      }
-      return { userOrdinalIndex, afterUserIndex };
-    });
-  }, [visibleMessages]);
-
   const renderMessage = useCallback((msg: ChatMessage, idx: number) => {
     /* 稳定全局 key：viewStart + 该消息窗口内起始 raw 下标 = 不随 prepend/append 漂移的全局位置。
      * 让 maintainVisibleContentPosition 能跨「加载更旧」认出同一条视图、把它钉在原位。
@@ -5695,16 +5648,19 @@ export function ChatScreen({
       msg._key != null
         ? `m${(messageWindowMeta?.viewStart ?? 0) + msg._key}`
         : `${msg.role}-${idx}`;
+    const anchor = resolveRegenerateAnchor(visibleMessages, idx);
+    const regenerate = () => handleRegenerate(anchor);
     if (msg.role === 'error') {
       return (
         <View key={stableKey} style={styles.errorWrap}>
           <Text style={styles.errorText}>{msg.content}</Text>
+          <MarkdownContent text="" showRegenerateButton onRegenerate={regenerate}
+            regenerateDisabled={!conversationId || loading || conversationHistoryLoading} />
         </View>
       );
     }
     if (msg.role === 'task_event') {
       // 触发：对话流里独立全宽灰条卡（穿插事件走 assistant blocks 内联，不带"重新处理"）
-      const eventMessageId = msg._msg_id || '';
       return (
         <TaskEventCardView
           key={stableKey}
@@ -5714,17 +5670,14 @@ export function ChatScreen({
           onOpenSubagentView={openSubagentView}
         onOpenConversation={openConversationById}
           onReprocess={
-            eventMessageId ? () => handleRegenerate(null, undefined, undefined, eventMessageId) : undefined
+            regenerate
           }
           reprocessDisabled={!conversationId || loading || conversationHistoryLoading}
         />
       );
     }
     const isUser = msg.role === 'user';
-    const userOrdinalIndex = isUser ? (ordinalInfo[idx]?.userOrdinalIndex ?? -1) : -1;
     const isLastAssistant = !isUser && msg.role === 'assistant' && idx === lastAssistantIdx;
-    const afterUserIndex =
-      !isUser && msg.role === 'assistant' ? (ordinalInfo[idx]?.afterUserIndex ?? -1) : -1;
     let lastTextBlockIdx = -1;
     if (!isUser && msg.role === 'assistant' && msg.blocks?.length) {
       msg.blocks.forEach((b, i) => {
@@ -5869,7 +5822,7 @@ export function ChatScreen({
                         isPlaying={audioIsPlaying}
                         isPlayLoading={audioIsLoading}
                         onPlay={hasAudio && bi === lastTextBlockIdx ? onPlayAudio : undefined}
-                        onRegenerate={afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined}
+                        onRegenerate={regenerate}
                         regenerateDisabled={!conversationId || loading || conversationHistoryLoading}
                         usageHint={bi === lastTextBlockIdx && !msgHasAwaitingTool && !loading ? segmentUsage : undefined}
                         usageDetail={bi === lastTextBlockIdx && !msgHasAwaitingTool && !loading ? segmentDetail : undefined}
@@ -5918,21 +5871,17 @@ export function ChatScreen({
               {lastTextBlockIdx < 0 &&
               msg.role === 'assistant' &&
               !msgHasAwaitingTool &&
-              !loading &&
-              (afterUserIndex >= 0 ||
-                hasAudio ||
-                (showTokenUsageInChat && Boolean(segmentUsage)) ||
-                showCompressOnThisAssistant) ? (
+              !loading ? (
                 <View style={styles.assistantTextBlock}>
                   <MarkdownContent
                     text=""
-                    showRegenerateButton={afterUserIndex >= 0}
+                    showRegenerateButton
                     showPlayButton={hasAudio}
                     isPlaying={audioIsPlaying}
                     isPlayLoading={audioIsLoading}
                     onPlay={hasAudio ? onPlayAudio : undefined}
                     onRegenerate={
-                      afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined
+                      regenerate
                     }
                     regenerateDisabled={!conversationId || loading || conversationHistoryLoading}
                     usageHint={showTokenUsageInChat ? segmentUsage : undefined}
@@ -5953,8 +5902,7 @@ export function ChatScreen({
               <Pressable
                 onLongPress={() =>
                   presentUserMessageActions(
-                    msg.content,
-                    userOrdinalIndex,
+                    msg,
                     msg.role === 'user' ? msg.flops_refs : undefined,
                   )
                 }
@@ -5982,7 +5930,7 @@ export function ChatScreen({
                   text={msg.content}
                   showCopyButton={isLastAssistant && !loading}
                   showRegenerateButton={!loading}
-                  onRegenerate={afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined}
+                  onRegenerate={regenerate}
                   regenerateDisabled={!conversationId || loading || conversationHistoryLoading}
                   usageHint={!loading ? segmentUsage : undefined}
                   usageDetail={!loading ? segmentDetail : undefined}
@@ -6017,7 +5965,7 @@ export function ChatScreen({
     }
 
     return bubble;
-  }, [composerAgentLabel, contextCompressMessagePercent, contextCompressPlacement, conversationHistoryLoading, conversationId, effectiveSelectedModel, handleRegenerate, lastAssistantIdx, loading, messageWindowMeta?.viewStart, modelPriceReference, ordinalInfo, presentUserMessageActions, renderToolBlock, scrollToContextCompressAnchor, serverRawMessages, showTokenUsageInChat, styles.assistantBubble, styles.assistantBubbleWrap, styles.assistantTextBlock, styles.assistantTextBlockCompactAbove, styles.assistantTextBlockTightAfterThinking, styles.bubble, styles.bubbleRole, styles.bubbleWrap, styles.errorText, styles.errorWrap, styles.userBubble, styles.userBubbleWrap, styles.userText, ttsPlayback.key, ttsPlayback.state, usageByAssistantIdx, usageCurrencyDisplay]);
+  }, [composerAgentLabel, contextCompressMessagePercent, contextCompressPlacement, conversationHistoryLoading, conversationId, effectiveSelectedModel, handleRegenerate, lastAssistantIdx, loading, messageWindowMeta?.viewStart, modelPriceReference, visibleMessages, presentUserMessageActions, renderToolBlock, scrollToContextCompressAnchor, serverRawMessages, showTokenUsageInChat, styles.assistantBubble, styles.assistantBubbleWrap, styles.assistantTextBlock, styles.assistantTextBlockCompactAbove, styles.assistantTextBlockTightAfterThinking, styles.bubble, styles.bubbleRole, styles.bubbleWrap, styles.errorText, styles.errorWrap, styles.userBubble, styles.userBubbleWrap, styles.userText, ttsPlayback.key, ttsPlayback.state, usageByAssistantIdx, usageCurrencyDisplay]);
 
   /* ── 历史消息整棵子树按引用缓存 ────────────────────────────────────────────
    * live 段最贵的一笔开销：**messages 根本没变**，变的只有流式气泡，但每一帧都要把
@@ -6080,7 +6028,7 @@ export function ChatScreen({
     ? 'Thinking...' // 续起首 token 前占位与 Desktop 一致用 Thinking…，不显示 Resuming…
     : streamStatusLabel;
 
-  /* 未登录早退。**位置很重要**：必须在本组件所有 Hook 之后 —— 原来它在 ordinalInfo 那个
+  /* 未登录早退。**位置很重要**：必须在本组件所有 Hook 之后 —— 原来它在消息预计算那个
      useMemo 上面，属于「条件调用 Hook」（eslint react-hooks/rules-of-hooks 一直在报），
      session 一旦从 null 变成非 null，Hook 数量就会对不上而崩。下面新增的 renderedMessages
      也是 useMemo，一并挪到早退之上。
@@ -7331,10 +7279,11 @@ export function ChatScreen({
                 );
                 const trimmed = content.trim();
                 if (!trimmed && flops_refs.length === 0) return;
-                const ai = st.afterIndex;
+                const anchor = st.anchor;
+                if (!anchor) { setError(MISSING_REGENERATE_ANCHOR); return; }
                 setUserMessageEdit(null);
                 userMessageEditDocRef.current = null;
-                void handleRegenerate(ai, trimmed, flops_refs);
+                void handleRegenerate(anchor, trimmed, flops_refs);
               }}
               accessibilityRole="button"
             >
