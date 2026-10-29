@@ -87,7 +87,7 @@ export type ChatStreamEvent =
   | { type: 'v2_reload_pending'; message?: string }
   | { type: 'thinking' }
   | { type: 'thinking_delta'; content?: string }
-  | { type: 'user_injection' | 'send_queue_trigger'; content?: string; metadata?: Record<string, unknown>; arrival?: string }
+  | { type: 'user_injection' | 'send_queue_trigger'; _msg_id?: string; client_msg_id?: string; content?: string | unknown[]; metadata?: Record<string, unknown>; arrival?: string }
   | { type: 'checking_tools' }
   | { type: 'tool_call_start'; index: number; name: string }
   | { type: 'tool_call_delta'; index: number; arguments_delta: string }

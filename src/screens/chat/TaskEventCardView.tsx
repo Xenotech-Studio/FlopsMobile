@@ -402,6 +402,7 @@ export const TaskEventCardView = React.memo(TaskEventCardViewImpl);
 function UserInjectionInlineImpl({ content, ...refs }: { content?: string } & FlopsRefsView) {
   const { colors } = useAppTheme();
   const text = typeof content === 'string' ? content : '';
+  if (!text.trim() && !refs.flops_refs?.length) return null;
   return (
     <View
       style={{

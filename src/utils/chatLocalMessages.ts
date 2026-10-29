@@ -1,3 +1,4 @@
+import {injectionBlock, upsertInjection} from './injectionIdentity';
 /**
  * 服务端 OpenAI 式 messages → 本地气泡列表；与用量 run 的 raw 下标对齐。
  */
@@ -83,7 +84,7 @@ export type StreamBlock =
       task_event: TaskEventPayload | null;
       arrival?: string;
     }
-  | ({ type: 'user_injection'; content: string; arrival?: string } & FlopsRefsView)
+  | ({ type: 'user_injection'; content: string; arrival?: string; _msg_id?: string | null; client_msg_id?: string; metadata?: Record<string, unknown> | null } & FlopsRefsView)
   | {
       type: 'thinking';
       content: string;
@@ -277,7 +278,7 @@ export function coalesceAssistantTurn(messages: ConversationMessage[]): ChatMess
       blocks.push(taskEventToBlock(msg));
       i++;
     } else if (msg.role === 'user' && arrivalOf(msg) === 'injection') {
-      blocks.push(userInjectionToBlock(msg));
+      blocks.splice(0, blocks.length, ...upsertInjection(blocks, userInjectionToBlock(msg)));
       i++;
     } else {
       i++;
@@ -372,13 +373,8 @@ export function rawUserMessageIsInjection(msg: ConversationMessage): boolean {
 }
 
 /** 穿插用户消息 → assistant turn 内 inline block */
-function userInjectionToBlock(msg: ConversationMessage): StreamBlock {
-  return {
-    type: 'user_injection',
-    content: typeof msg.content === 'string' ? msg.content : '',
-    arrival: 'injection',
-    ...flopsRefsForView(msg.metadata),
-  };
+function userInjectionToBlock(msg: ConversationMessage): Extract<StreamBlock, {type:'user_injection'}> {
+  return {...injectionBlock(msg), ...flopsRefsForView(msg.metadata)};
 }
 
 /**

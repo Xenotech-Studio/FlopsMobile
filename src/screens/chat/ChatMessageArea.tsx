@@ -1,3 +1,4 @@
+import {injectionBlocks, reconcileInjections, withoutPersistedInjections} from '../../utils/injectionIdentity';
 /**
  * ChatMessageArea —— 聊天消息区（受控展示组件 + 滚动自治）。
  *
@@ -491,7 +492,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                       </Text>
                     ) : null}
                     {currentAssistantBlocks.length > 0 ? (
-                      currentAssistantBlocks.map((block, bi) => {
+                      withoutPersistedInjections(currentAssistantBlocks, messages).map((block, bi) => {
                         const prevBlock = currentAssistantBlocks[bi - 1];
                         const nextBlock = currentAssistantBlocks[bi + 1];
                         const compactAbove = prevBlock != null && isToolPackageNavBlock(prevBlock);
@@ -545,7 +546,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                       </View>
                     ) : null}
                     {liveInjections.length > 0
-                      ? liveInjections.map((inj) => (
+                      ? reconcileInjections(liveInjections, [...injectionBlocks(messages), ...currentAssistantBlocks]).map((inj) => (
                           <UserInjectionInline key={`live-inj-${inj.id}`} content={inj.text} />
                         ))
                       : null}

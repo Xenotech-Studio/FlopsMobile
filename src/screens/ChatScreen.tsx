@@ -1,3 +1,4 @@
+import {injectionBlocks, reconcileInjections, upsertInjection} from '../utils/injectionIdentity';
 import {createRegenerateSnapshot, confirmedRegenerate, type RegenerateSnapshot} from '../utils/regenerateRequest';
 import {newInputId, retainInput, listInputs, cancellationOutcome, type InputRecord} from '../utils/inputOutbox';
 import {startInputPresentation, projectInputs} from '../utils/inputPresentation';
@@ -2909,17 +2910,10 @@ export function ChatScreen({
           }
           if ((event as { type?: string }).type === 'user_injection') {
             // P2 用户「立刻穿插」流式推来 → 内联进当前工作块
-            const ev = event as { content?: string; metadata?: Record<string, unknown> };
-            const injContent = typeof ev.content === 'string' ? ev.content : '';
-            localBlocks.push({
-              type: 'user_injection',
-              content: injContent,
-              arrival: 'injection',
-              ...flopsRefsForView(ev.metadata),
-            });
+            const ev = event as {content?: unknown; metadata?: Record<string, unknown>; _msg_id?: string; client_msg_id?: string};
+            localBlocks.splice(0, localBlocks.length, ...upsertInjection(localBlocks, {...ev, ...flopsRefsForView(ev.metadata)}));
             syncBlocks();
-            // 收到服务端推送 → 撤掉对应乐观钉，避免重复
-            setLiveInjections((p) => p.filter((it) => it.text !== injContent));
+            setLiveInjections((p) => reconcileInjections(p, [ev]));
           }
           if ((event as { type?: string }).type === 'task_event') {
             // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
@@ -3744,20 +3738,7 @@ export function ChatScreen({
   useEffect(() => {
     setLiveInjections((prev) => {
       if (prev.length === 0) return prev;
-      const persisted = new Set<string>();
-      for (const m of messages) {
-        const blocks = (m as { blocks?: Array<{ type?: string; content?: unknown }> })?.blocks;
-        if ((m as { role?: string })?.role === 'assistant' && Array.isArray(blocks)) {
-          for (const b of blocks) {
-            if (b && b.type === 'user_injection') {
-              persisted.add(typeof b.content === 'string' ? b.content : '');
-            }
-          }
-        }
-      }
-      if (persisted.size === 0) return prev;
-      const next = prev.filter((it) => !persisted.has(it.text));
-      return next.length === prev.length ? prev : next;
+      return reconcileInjections(prev, injectionBlocks(messages));
     });
   }, [messages]);
 
