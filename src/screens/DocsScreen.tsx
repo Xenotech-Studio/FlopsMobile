@@ -464,7 +464,7 @@ export function DocsScreen() {
               id={selectedId}
               deferContentResize
               onGoDirectory={toggleTree}
-              onSelectChild={(c) => setSelectedId(c.id)}
+              onSelectChild={onTreeSelect}
             />
           )}
         </View>

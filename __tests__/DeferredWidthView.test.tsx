@@ -35,11 +35,17 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-test('wide widths including the reading limit update immediately without timers', () => {
+test('wide widths stretch natively without React commits or timers', () => {
+  const count = commits.mock.calls.length;
   for (const next of [820, 760, READING_MAX_WIDTH, 810, 1000]) {
     resize(next);
-    expect(width()).toBe(next);
+    expect(width()).toBeUndefined();
+    expect(StyleSheet.flatten(root.root.findAllByType(View)[1].props.style)).toMatchObject({
+      right: 0,
+      minWidth: READING_MAX_WIDTH,
+    });
     expect(jest.getTimerCount()).toBe(0);
+    expect(commits).toHaveBeenCalledTimes(count);
   }
 });
 
@@ -59,7 +65,7 @@ test('initial narrow width is immediate, subsequent narrow widths settle after 1
 });
 
 test('entering narrow range pins the reading limit then settles the latest exact width', () => {
-  resize(820);
+  resize(READING_MAX_WIDTH);
   resize(719);
   expect(width()).toBe(READING_MAX_WIDTH);
   const pinnedCommits = commits.mock.calls.length;
@@ -80,10 +86,10 @@ test('returning wide cancels pending narrow settlement, including repeated cross
     resize(500);
     expect(jest.getTimerCount()).toBe(1);
     resize(next);
-    expect(width()).toBe(next);
+    expect(width()).toBeUndefined();
     expect(jest.getTimerCount()).toBe(0);
     advance(120);
-    expect(width()).toBe(next);
+    expect(width()).toBeUndefined();
   }
   expect(mounts).toBe(1);
 });

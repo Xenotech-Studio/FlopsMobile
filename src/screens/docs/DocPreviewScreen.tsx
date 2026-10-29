@@ -82,7 +82,9 @@ function hexToRgba(hex: string, a: number): string {
   return `rgba(${parseInt(m[1], 16)},${parseInt(m[2], 16)},${parseInt(m[3], 16)},${a})`;
 }
 
-export function DocPreviewScreen({
+// Sidebar state belongs to the shell. Stable props keep its toggles from
+// rerendering the document and all visible rich-text blocks during the animation.
+export const DocPreviewScreen = React.memo(function DocPreviewScreen({
   id,
   onGoDirectory,
   onSelectChild,
@@ -536,7 +538,7 @@ export function DocPreviewScreen({
       ) : null}
     </View>
   );
-}
+});
 
 function createStyles(c: AppColors) {
   return StyleSheet.create({
