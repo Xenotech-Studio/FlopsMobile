@@ -1,0 +1,49 @@
+diff --git a/node_modules/@react-native-community/cli-platform-apple/build/commands/runCommand/createRun.js b/node_modules/@react-native-community/cli-platform-apple/build/commands/runCommand/createRun.js
+index ecf9fa6..46a03ae 100644
+--- a/node_modules/@react-native-community/cli-platform-apple/build/commands/runCommand/createRun.js
++++ b/node_modules/@react-native-community/cli-platform-apple/build/commands/runCommand/createRun.js
+@@ -151,7 +151,9 @@ const createRun = ({
+       devices.unshift(device);
+     }
+   }
+-  const fallbackSimulator = platformName === 'ios' || platformName === 'tvos' ? (0, _getFallbackSimulator.getFallbackSimulator)(args) : devices[0];
++  // Resolve only when a simulator branch needs it: physical devices must work
++  // even when Xcode has no available simulator runtimes (CLI 20.1.0).
++  const resolveFallbackSimulator = () => platformName === 'ios' || platformName === 'tvos' ? (0, _getFallbackSimulator.getFallbackSimulator)(args) : devices[0];
+   if (args.listDevices || args.interactive) {
+     if (args.device || args.udid) {
+       _cliTools().logger.warn(`Both ${args.device ? 'device' : 'udid'} and "list-devices" parameters were passed to "run" command. We will list available devices and let you choose from one.`);
+@@ -181,13 +183,13 @@ const createRun = ({
+     const booted = [...bootedSimulators, ...bootedDevices];
+     if (booted.length === 0) {
+       _cliTools().logger.info('No booted devices or simulators found. Launching first available simulator...');
+-      return (0, _runOnSimulator.runOnSimulator)(xcodeProject, platformName, mode, scheme, args, fallbackSimulator);
++      return (0, _runOnSimulator.runOnSimulator)(xcodeProject, platformName, mode, scheme, args, resolveFallbackSimulator());
+     }
+     _cliTools().logger.info(`Found booted ${booted.map(({
+       name
+     }) => name).join(', ')}`);
+     for (const simulator of bootedSimulators) {
+-      await (0, _runOnSimulator.runOnSimulator)(xcodeProject, platformName, mode, scheme, args, simulator || fallbackSimulator);
++      await (0, _runOnSimulator.runOnSimulator)(xcodeProject, platformName, mode, scheme, args, simulator || resolveFallbackSimulator());
+     }
+     for (const device of bootedDevices) {
+       await (0, _runOnDevice.runOnDevice)(device, platformName, mode, scheme, xcodeProject, args);
+@@ -206,7 +208,7 @@ const createRun = ({
+       _cliTools().logger.warn(`Could not find a device with udid: "${_picocolors().default.bold(args.udid)}". ${(0, _matchingDevice.printFoundDevices)(devices)}`);
+     }
+     if (((_device = device) === null || _device === void 0 ? void 0 : _device.type) === 'simulator') {
+-      return (0, _runOnSimulator.runOnSimulator)(xcodeProject, platformName, mode, scheme, args, fallbackSimulator);
++      return (0, _runOnSimulator.runOnSimulator)(xcodeProject, platformName, mode, scheme, args, resolveFallbackSimulator());
+     } else {
+       if (!device) {
+         // On arm64 machines, the catalyst UDID returned by 'xcrun xctrace list devices' is not correct
+@@ -245,7 +247,7 @@ const createRun = ({
+       return (0, _runOnDevice.runOnDevice)(device, platformName, mode, scheme, xcodeProject, args);
+     }
+   } else {
+-    (0, _runOnSimulator.runOnSimulator)(xcodeProject, platformName, mode, scheme, args, fallbackSimulator);
++    (0, _runOnSimulator.runOnSimulator)(xcodeProject, platformName, mode, scheme, args, resolveFallbackSimulator());
+   }
+ };
+ var _default = createRun;
