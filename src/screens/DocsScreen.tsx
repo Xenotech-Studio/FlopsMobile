@@ -462,6 +462,7 @@ export function DocsScreen() {
           ) : (
             <DocPreviewScreen
               id={selectedId}
+              deferContentResize
               onGoDirectory={toggleTree}
               onSelectChild={(c) => setSelectedId(c.id)}
             />

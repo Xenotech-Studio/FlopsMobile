@@ -45,6 +45,7 @@ import { HEADER_CIRCLE_BTN_SIZE } from '../../theme/layout';
 import { shadowCircleButtonThemed, shadowMenu } from '../../theme/shadows';
 import { TASK_FONT_SIZE_TITLE } from '../../theme/typography';
 import { FolderView } from './FolderView';
+import { DeferredWidthView } from './DeferredWidthView';
 import { DocBodyView, type DocBodyViewHandle } from './DocBodyView';
 import { paperHasHtml, normalizeSubdocRefs, type ViewMode } from './PaperView';
 import { HeaderCircleButton } from '../../components/HeaderCircleButton';
@@ -60,6 +61,8 @@ const FOLDER_LIKE_TYPES = new Set(['folder', 'cooperateInbox']);
 export type DocPreviewScreenProps = {
   /** 要预览的项 id（路由参数解析后传入；DocsScreen / 上一层 DocPreview push 时携带）。 */
   id: string;
+  /** Keep native body layout stable during master/detail pane resizing. */
+  deferContentResize?: boolean;
   /** 左上角目录按钮回调。默认 navigation.popToTop()（iPad 整页路由用）；
    *  手机抽屉式预览传 goPeek（半开露目录而非弹掉整页）。 */
   onGoDirectory?: () => void;
@@ -83,6 +86,7 @@ export function DocPreviewScreen({
   onGoDirectory,
   onSelectChild,
   headerLeftStyle,
+  deferContentResize = false,
 }: DocPreviewScreenProps) {
   const insets = useSafeAreaInsets();
   const { width: winWidth } = useWindowDimensions();
@@ -123,6 +127,12 @@ export function DocPreviewScreen({
   );
   /** paper 且有 HTML 或有 subdoc 时，header 居中显示可滚动 tab（PDF/HTML/各 subdoc）。 */
   const showPaperTabs = isPaper && (paperHtml || subdocRefs.length > 0);
+  // Only paper tabs consume this width. Remember it without rerendering plain
+  // documents on every drag frame, including when switching into a paper later.
+  const measuredHeaderWidth = useRef(0);
+  useEffect(() => {
+    if (showPaperTabs) setHeaderWidth(measuredHeaderWidth.current);
+  }, [showPaperTabs]);
   /** 全部 tab（PDF / HTML? / 各 subdoc），strip 与下拉共用。 */
   const paperTabs = useMemo(() => {
     if (!showPaperTabs) return [] as { key: string; label: string }[];
@@ -329,70 +339,74 @@ export function DocPreviewScreen({
     </View>
   ) : null;
 
+  const BodyViewport = deferContentResize ? DeferredWidthView : React.Fragment;
+
   return (
     <View style={styles.container}>
       {/* 主区：内容铺满整页，上下留出遮罩带高度 → 滚动贯穿顶/底渐变遮罩下。 */}
       <View style={styles.mainArea}>
-        {item == null ? (
-          <View style={[styles.centered, { paddingTop: headerHeight }]}>
-            <Text style={styles.placeholderText}>文档不存在，请返回</Text>
-          </View>
-        ) : isFolder ? (
-          <FolderView
-            folder={item}
-            items={children}
-            onSelect={onChildSelect}
-            contentTopInset={headerHeight}
-            contentBottomInset={footerHeight}
-          />
-        ) : showPaperTabs ? (
-          /* paper 多 tab：横滑分页器（走马灯切 tab），与 header 切换器双向同步。
-             每页一个 DocBodyView：pdf/html = 同一 paper 不同 viewMode；subdoc = 各自文档。
-             ref 只挂当前页（⋯ 的复制/刷新作用于当前页）。 */
-          <PagerView
-            key={id}
-            ref={pagerRef}
-            style={styles.pager}
-            initialPage={Math.max(0, activeTabIndex)}
-            offscreenPageLimit={1}
-            onPageSelected={(e) => {
-              const i = e.nativeEvent.position;
-              pagerPageRef.current = i;
-              const k = paperTabs[i]?.key;
-              if (k) setActiveTab(k);
-            }}
-          >
-            {paperTabs.map((t) => {
-              const isPdfHtml = t.key === 'pdf' || t.key === 'html';
-              return (
-                <View key={t.key} style={styles.pagerPage} collapsable={false}>
-                  <DocBodyView
-                    ref={activeTab === t.key ? docBodyRef : undefined}
-                    docId={isPdfHtml ? item.id : t.key}
-                    docType={isPdfHtml ? 'paper' : subdocRefs.find((s) => s.id === t.key)?.type ?? 'document'}
-                    title={isPdfHtml ? headerTitle : subdocNames[t.key] || '笔记'}
-                    meta={isPdfHtml ? item.meta : undefined}
-                    paperViewMode={t.key === 'html' ? 'html' : 'pdf'}
-                    contentTopInset={headerHeight}
-                    contentBottomInset={footerHeight}
-                  />
-                </View>
-              );
-            })}
-          </PagerView>
-        ) : (
-          <DocBodyView
-            key={bodyDocType === 'flowbase' ? `${bodyDocId}:${flowbaseNonce}` : bodyDocId}
-            ref={docBodyRef}
-            docId={bodyDocId}
-            docType={bodyDocType}
-            title={bodyTitle}
-            meta={bodyMeta}
-            paperViewMode={bodyPaperMode}
-            contentTopInset={headerHeight}
-            contentBottomInset={footerHeight}
-          />
-        )}
+        <BodyViewport>
+          {item == null ? (
+            <View style={[styles.centered, { paddingTop: headerHeight }]}>
+              <Text style={styles.placeholderText}>文档不存在，请返回</Text>
+            </View>
+          ) : isFolder ? (
+            <FolderView
+              folder={item}
+              items={children}
+              onSelect={onChildSelect}
+              contentTopInset={headerHeight}
+              contentBottomInset={footerHeight}
+            />
+          ) : showPaperTabs ? (
+            /* paper 多 tab：横滑分页器（走马灯切 tab），与 header 切换器双向同步。
+               每页一个 DocBodyView：pdf/html = 同一 paper 不同 viewMode；subdoc = 各自文档。
+               ref 只挂当前页（⋯ 的复制/刷新作用于当前页）。 */
+            <PagerView
+              key={id}
+              ref={pagerRef}
+              style={styles.pager}
+              initialPage={Math.max(0, activeTabIndex)}
+              offscreenPageLimit={1}
+              onPageSelected={(e) => {
+                const i = e.nativeEvent.position;
+                pagerPageRef.current = i;
+                const k = paperTabs[i]?.key;
+                if (k) setActiveTab(k);
+              }}
+            >
+              {paperTabs.map((t) => {
+                const isPdfHtml = t.key === 'pdf' || t.key === 'html';
+                return (
+                  <View key={t.key} style={styles.pagerPage} collapsable={false}>
+                    <DocBodyView
+                      ref={activeTab === t.key ? docBodyRef : undefined}
+                      docId={isPdfHtml ? item.id : t.key}
+                      docType={isPdfHtml ? 'paper' : subdocRefs.find((s) => s.id === t.key)?.type ?? 'document'}
+                      title={isPdfHtml ? headerTitle : subdocNames[t.key] || '笔记'}
+                      meta={isPdfHtml ? item.meta : undefined}
+                      paperViewMode={t.key === 'html' ? 'html' : 'pdf'}
+                      contentTopInset={headerHeight}
+                      contentBottomInset={footerHeight}
+                    />
+                  </View>
+                );
+              })}
+            </PagerView>
+          ) : (
+            <DocBodyView
+              key={bodyDocType === 'flowbase' ? `${bodyDocId}:${flowbaseNonce}` : bodyDocId}
+              ref={docBodyRef}
+              docId={bodyDocId}
+              docType={bodyDocType}
+              title={bodyTitle}
+              meta={bodyMeta}
+              paperViewMode={bodyPaperMode}
+              contentTopInset={headerHeight}
+              contentBottomInset={footerHeight}
+            />
+          )}
+        </BodyViewport>
       </View>
 
       {/* 底部渐变遮罩带：长缓渐变，从顶端就掉透明度、无纯色平台（内容滚到下面被柔化遮挡）。 */}
@@ -417,7 +431,8 @@ export function DocPreviewScreen({
         style={[styles.topBar, { paddingTop: insets.top + 8 }]}
         onLayout={(e) => {
           const w = e.nativeEvent.layout.width;
-          if (w > 0) setHeaderWidth((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
+          measuredHeaderWidth.current = w;
+          if (showPaperTabs && w > 0) setHeaderWidth((prev) => (Math.abs(prev - w) > 0.5 ? w : prev));
         }}
       >
         <BlurHeaderBackground
