@@ -2,36 +2,116 @@ import React from 'react';
 import { View, StyleSheet } from 'react-native';
 import renderer, { act } from 'react-test-renderer';
 import { DeferredWidthView } from '../src/screens/docs/DeferredWidthView';
+import { READING_MAX_WIDTH } from '../src/hooks/useResponsive';
 
-test('keeps the mounted body stable across both sides of the reading limit and settles exact width', () => {
+let root: renderer.ReactTestRenderer;
+let mounts: number;
+let commits: jest.Mock;
+const resize = (width: number) => act(() => {
+  root.root.findAllByType(View)[0].props.onLayout({ nativeEvent: { layout: { width } } });
+});
+const width = () => StyleSheet.flatten(root.root.findAllByType(View)[1].props.style).width;
+const advance = (ms: number) => act(() => { jest.advanceTimersByTime(ms); });
+
+beforeEach(() => {
   jest.useFakeTimers();
-  let root!: renderer.ReactTestRenderer;
-  let mounts = 0;
+  mounts = 0;
+  commits = jest.fn();
   function Body() {
     React.useEffect(() => { mounts++; }, []);
     return <View testID="body" />;
   }
-  act(() => { root = renderer.create(<DeferredWidthView><Body /></DeferredWidthView>); });
-  const resize = (width: number) => act(() => {
-    root.root.findAllByType(View)[0].props.onLayout({ nativeEvent: { layout: { width } } });
+  act(() => {
+    root = renderer.create(
+      <React.Profiler id="viewport" onRender={commits}>
+        <DeferredWidthView deferBelowWidth={READING_MAX_WIDTH}><Body /></DeferredWidthView>
+      </React.Profiler>,
+    );
   });
-  const width = () => StyleSheet.flatten(root.root.findAllByType(View)[1].props.style).width;
-  resize(820);
-  expect(width()).toBe(820);
-  for (const next of [760, 719, 620, 500, 650, 730, 810, 613.5]) {
-    resize(next);
-    act(() => { jest.advanceTimersByTime(16); });
-    expect(width()).toBe(820);
-  }
-  act(() => { jest.advanceTimersByTime(120); });
-  expect(width()).toBe(613.5);
-  expect(mounts).toBe(1);
-  // A system resize has no pan end callback: it must still settle.
-  resize(1000);
-  act(() => { jest.advanceTimersByTime(120); });
-  expect(width()).toBe(1000);
-  resize(900);
+});
+afterEach(() => {
   act(() => { root.unmount(); });
   expect(jest.getTimerCount()).toBe(0);
   jest.useRealTimers();
+});
+
+test('wide widths including the reading limit update immediately without timers', () => {
+  for (const next of [820, 760, READING_MAX_WIDTH, 810, 1000]) {
+    resize(next);
+    expect(width()).toBe(next);
+    expect(jest.getTimerCount()).toBe(0);
+  }
+});
+
+test('initial narrow width is immediate, subsequent narrow widths settle after 120ms of quiet', () => {
+  resize(650);
+  for (const next of [620, 500, 610, 613.5]) {
+    resize(next);
+    advance(16);
+    expect(width()).toBe(650);
+    expect(jest.getTimerCount()).toBe(1);
+  }
+  advance(103);
+  expect(width()).toBe(650);
+  advance(1);
+  expect(width()).toBe(613.5);
+  expect(mounts).toBe(1);
+});
+
+test('entering narrow range pins the reading limit then settles the latest exact width', () => {
+  resize(820);
+  resize(719);
+  expect(width()).toBe(READING_MAX_WIDTH);
+  const pinnedCommits = commits.mock.calls.length;
+  for (const next of [680, 500, 613.5]) {
+    resize(next);
+    advance(16);
+    expect(width()).toBe(READING_MAX_WIDTH);
+  }
+  expect(commits).toHaveBeenCalledTimes(pinnedCommits);
+  advance(120);
+  expect(width()).toBe(613.5);
+  expect(mounts).toBe(1);
+});
+
+test('returning wide cancels pending narrow settlement, including repeated crossings', () => {
+  resize(620);
+  for (const next of [READING_MAX_WIDTH, 810, 760]) {
+    resize(500);
+    expect(jest.getTimerCount()).toBe(1);
+    resize(next);
+    expect(width()).toBe(next);
+    expect(jest.getTimerCount()).toBe(0);
+    advance(120);
+    expect(width()).toBe(next);
+  }
+  expect(mounts).toBe(1);
+});
+
+test('repeated committed widths do not render and returning to committed width cancels settlement', () => {
+  for (const next of [820, 620]) {
+    resize(next);
+    advance(120);
+    const count = commits.mock.calls.length;
+    resize(next);
+    resize(next);
+    expect(commits).toHaveBeenCalledTimes(count);
+    expect(jest.getTimerCount()).toBe(0);
+  }
+  resize(500);
+  resize(620);
+  expect(jest.getTimerCount()).toBe(0);
+  advance(120);
+  expect(width()).toBe(620);
+});
+
+test('ignores nonpositive layouts and clears pending work on unmount', () => {
+  resize(0);
+  expect(width()).toBeUndefined();
+  resize(620);
+  resize(-1);
+  expect(width()).toBe(620);
+  resize(500);
+  expect(jest.getTimerCount()).toBe(1);
+  // afterEach unmounts with this settlement still pending.
 });

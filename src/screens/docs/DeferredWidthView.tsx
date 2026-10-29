@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { type LayoutChangeEvent, StyleSheet, View } from 'react-native';
 
-/** Keep the native text/list viewport stable while its surrounding pane resizes.
- * Trailing settlement also covers spring animations, cancelled pans and system
- * resize without coupling to (or changing) any gesture recognizer. A pause of
- * 120ms commits the exact latest width; there is no rounding or scaled text.
+/** Only defer widths that reflow reading content. Wider layouts update their
+ * margins immediately. Entering the narrow range pins the reading limit until
+ * 120ms of quiet, with the viewport clipping content during the resize.
  */
-export function DeferredWidthView({ children }: { children: React.ReactNode }) {
+export function DeferredWidthView({ children, deferBelowWidth }: {
+  children: React.ReactNode;
+  deferBelowWidth: number;
+}) {
   const [width, setWidth] = useState<number>();
-  const initialized = useRef(false);
+  const committedWidth = useRef<number | undefined>(undefined);
   const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
     if (pending.current !== null) clearTimeout(pending.current);
@@ -19,16 +21,23 @@ export function DeferredWidthView({ children }: { children: React.ReactNode }) {
     if (pending.current !== null) clearTimeout(pending.current);
     pending.current = null;
     if (next <= 0) return;
-    if (!initialized.current) {
-      initialized.current = true;
-      setWidth(next);
+    const commit = (value: number) => {
+      if (committedWidth.current === value) return;
+      committedWidth.current = value;
+      setWidth(value);
+    };
+    if (committedWidth.current === undefined || next >= deferBelowWidth) {
+      commit(next);
       return;
     }
+    // Remove the remaining wide-layout margins without reflowing the body.
+    if (committedWidth.current > deferBelowWidth) commit(deferBelowWidth);
+    if (committedWidth.current === next) return;
     pending.current = setTimeout(() => {
       pending.current = null;
-      setWidth(next);
+      commit(next);
     }, 120);
-  }, []);
+  }, [deferBelowWidth]);
 
   return (
     <View style={styles.viewport} onLayout={onLayout}>
