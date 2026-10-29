@@ -308,7 +308,16 @@ function prepareIosRealTarget(nameFilter = null, devicesOnly = false) {
   const snapshot = inspectIosDevices(kind, nameFilter);
   if (devicesOnly || !snapshot.device) printIosDevices(snapshot, kind, nameFilter);
   if (snapshot.device) {
-    if (!devicesOnly) acquireDeviceLock(snapshot.device.udid);
+    if (!devicesOnly) {
+      // 使用本次 devicectl 快照；xctrace 的配对记录不能证明设备当前可达。
+      // devicectl 缺少该设备/连接状态时也拒绝启动，避免 RN CLI 静默回退模拟器。
+      if (snapshot.device.state !== 'connected') {
+        console.error(`[ios:real] 「${snapshot.device.name}」当前不可达（无线连接可能因锁屏/休眠断开）。`);
+        console.error('[ios:real] 解锁设备或改用 USB 连接后重试；可用 `yarn dev ios real devices` 查看实时状态。');
+        return null;
+      }
+      acquireDeviceLock(snapshot.device.udid);
+    }
     return { device: snapshot.device };
   }
   // 保留 ipad real 原有的模拟器回退；查询只枚举真机，但报告实际目标。
@@ -654,6 +663,10 @@ module.exports = { prepareIosRealTarget };
 
 if (require.main === module) (async () => {
   if (target === 'ios:real') {
+    if (process.argv[3] === 'devices') {
+      const selected = prepareIosRealTarget(SIMULATOR_OVERRIDE, true);
+      process.exit(selected ? 0 : 1);
+    }
     preparedIosTarget = process.env.FLOPS_IOS_TARGET
       ? JSON.parse(process.env.FLOPS_IOS_TARGET)
       : prepareIosRealTarget(SIMULATOR_OVERRIDE);
