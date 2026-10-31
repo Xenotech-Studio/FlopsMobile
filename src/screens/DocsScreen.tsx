@@ -13,7 +13,7 @@
  *  - header：汉堡（开抽屉/侧栏）+ 标题"文档" + 右上角"更多"（3s 长按 secret → SlateRNSpike；刷新文档树）。
  *  - 每次加载树成功后写入 docsTreeStore，供 DocPreview 在任意深度按 id 解析项 + 子项。
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Platform, StyleSheet, Text, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -29,11 +29,12 @@ import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 import Animated, {
   runOnJS,
   useAnimatedStyle,
+  useDerivedValue,
   useSharedValue,
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
-import { useResponsive } from '../hooks/useResponsive';
+import { READING_MAX_WIDTH, useResponsive } from '../hooks/useResponsive';
 import { useDrawer } from './shell/DrawerContext';
 import {
   useGlobalSidebarOpen,
@@ -92,6 +93,7 @@ export function DocsScreen() {
   // Master/detail depends on content capacity, independently of the global drawer.
   const { expanded: wideDocs, isLandscape, sidebarShell, width: winWidth } = useResponsive();
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const globalSidebarOpen = useGlobalSidebarOpen();
 
   /** 手机端抽屉式预览：当前预览项 id（非空 → 渲染前景覆盖层）。 */
   const [previewId, setPreviewId] = useState<string | null>(null);
@@ -101,27 +103,51 @@ export function DocsScreen() {
   const treeDefaultOpen = wideDocs && isLandscape;
   const [treeOpen, setTreeOpen] = useState(treeDefaultOpen);
   const treeW = useSharedValue(treeDefaultOpen ? IPAD_TREE_WIDTH : 0);
-  const previousTreeDefaultOpen = useRef(treeDefaultOpen);
-  useEffect(() => {
-    // Only a window orientation/capacity crossing overrides the manual choice.
-    // Portrait iPads still use master/detail, so wideDocs alone is insufficient.
-    if (previousTreeDefaultOpen.current === treeDefaultOpen) return;
-    previousTreeDefaultOpen.current = treeDefaultOpen;
-    if (treeOpen === treeDefaultOpen) return;
-    treeW.value = withTiming(treeDefaultOpen ? IPAD_TREE_WIDTH : 0, { duration: 240 });
-    setTreeOpen(treeDefaultOpen);
-  }, [treeDefaultOpen, treeOpen, treeW]);
-  const treeAnimStyle = useAnimatedStyle(() => ({ width: treeW.value }));
+  const treeManual = useSharedValue(false);
+  // READING_MAX_WIDTH includes DocBodyView's horizontal padding (40pt each).
+  const treeNeedsCollapse = !treeDefaultOpen || winWidth - IPAD_TREE_WIDTH < READING_MAX_WIDTH;
+  const previousTreeWindow = useRef({ treeDefaultOpen, treeNeedsCollapse });
+  // Native rotation layout can precede the JS dimensions notification. Keep
+  // the reading measure in automatic mode, letting the directory yield first.
+  // Manual buttons / active gestures release this guard until the next crossing.
+  // An open global sidebar retains the existing three-column narrow layout.
+  useLayoutEffect(() => {
+    const previous = previousTreeWindow.current;
+    previousTreeWindow.current = { treeDefaultOpen, treeNeedsCollapse };
+    const shouldClose = (treeNeedsCollapse && !previous.treeNeedsCollapse)
+      || (!treeDefaultOpen && previous.treeDefaultOpen);
+    const shouldOpen = treeDefaultOpen && !previous.treeDefaultOpen;
+    // Only a threshold crossing overrides a manual choice; capacity recovering
+    // alone must not reopen the directory before the landscape crossing.
+    if (!shouldClose && !shouldOpen) return;
+    const next = !shouldClose && shouldOpen;
+    treeManual.value = false;
+    if (treeOpen === next) return;
+    treeW.value = withTiming(next ? IPAD_TREE_WIDTH : 0, { duration: 240 });
+    setTreeOpen(next);
+  }, [treeDefaultOpen, treeNeedsCollapse, treeOpen, treeW, treeManual]);
+  const treeVisibleW = useDerivedValue(() => Math.min(
+    treeW.value,
+    !treeManual.value && !globalSidebarOpen
+      ? Math.max(0, winWidth - READING_MAX_WIDTH)
+      : IPAD_TREE_WIDTH,
+  ));
+  const treeAnimStyle = useAnimatedStyle(() => ({
+    width: treeVisibleW.value,
+    flexShrink: treeManual.value || globalSidebarOpen ? 0 : 1,
+  }));
+  const contentAnimStyle = useAnimatedStyle(() => ({
+    minWidth: treeManual.value || globalSidebarOpen ? 0 : Math.min(winWidth, READING_MAX_WIDTH),
+  }));
   const toggleTree = useCallback(() => {
+    treeManual.value = true;
     setTreeOpen((open) => {
       const next = !open;
       treeW.value = withTiming(next ? IPAD_TREE_WIDTH : 0, { duration: 240 });
       return next;
     });
-  }, [treeW]);
+  }, [treeW, treeManual]);
 
-  /** 全局菜单侧栏当前是否打开（DrawerShell 下发）。决定文档页两个分界手柄的显隐。 */
-  const globalSidebarOpen = useGlobalSidebarOpen();
   /** 全局侧栏跟手驱动通道（DrawerShell 下发）：在目录树侧栏上向左滑直接关全局侧栏要用。 */
   const globalDrive = useGlobalSidebarDrive();
   /** G 的 UI 线程镜像（worklet 里 onBegin 决定这次拖动是关全局还是关目录树）。 */
@@ -137,12 +163,12 @@ export function DocsScreen() {
    *  位置同全局手柄公式：left = max(MARGIN, treeW − W/2)（T 开骑线 / T 关贴正文左缘）。
    *  可见 iff !(G && T)：G&&T 时由全局手柄接管（在 全局↔目录 线上），这里隐藏。 */
   const treeHandleStyle = useAnimatedStyle(() => ({
-    left: Math.max(DIVIDER_TOGGLE_MARGIN, treeW.value - DIVIDER_TOGGLE_W / 2),
+    left: Math.max(DIVIDER_TOGGLE_MARGIN, treeVisibleW.value - DIVIDER_TOGGLE_W / 2),
   }));
   /** 拦截带位置：跟分界线同步移动，左伸 EDGE_INTERCEPT_LEFT、右伸 EDGE_INTERCEPT_RIGHT，
    *  让分界线附近一整条都能拖（不必精准摸到窄胶囊）。clamp 0：折叠态贴正文左缘。 */
   const treeInterceptStyle = useAnimatedStyle(() => ({
-    left: Math.max(0, treeW.value - EDGE_INTERCEPT_LEFT),
+    left: Math.max(0, treeVisibleW.value - EDGE_INTERCEPT_LEFT),
   }));
   const treeDragStart = useSharedValue(0);
   const treeDragSettled = useSharedValue(false);
@@ -164,6 +190,7 @@ export function DocsScreen() {
         })
         .onUpdate((e) => {
           'worklet';
+          treeManual.value = true;
           const w = treeDragStart.value + e.translationX;
           treeW.value = Math.max(0, Math.min(IPAD_TREE_WIDTH, w));
         })
@@ -186,7 +213,7 @@ export function DocsScreen() {
           runOnJS(triggerTreeHandleHaptic)();
           runOnJS(settleTreeState)(open);
         }),
-    [treeW, treeDragStart, treeDragSettled, settleTreeState]
+    [treeW, treeManual, treeDragStart, treeDragSettled, settleTreeState]
   );
   const treeHandlePan = useMemo(() => buildTreePan(false), [buildTreePan]);
   const treeInterceptPan = useMemo(() => buildTreePan(true), [buildTreePan]);
@@ -215,6 +242,7 @@ export function DocsScreen() {
         })
         .onUpdate((e) => {
           'worklet';
+          treeManual.value = true;
           /* 首帧按方向锁定目标。G 开 → 全局（左滑关）；G 关 + 右滑 → 全局（拉开）；其余 → 目录树。 */
           if (sidebarDragTarget.value === -1) {
             const goRight = e.translationX > 0;
@@ -268,6 +296,7 @@ export function DocsScreen() {
         }),
     [
       treeW,
+      treeManual,
       treeDragSettled,
       settleTreeState,
       gOpenSV,
@@ -465,7 +494,7 @@ export function DocsScreen() {
 
         {/* 正文主区：master-detail，直接复用 DocPreviewScreen（标题行/顶底渐变/目录按钮/⋯菜单全来自同一份）。
          *  左上角「目录」按钮(onGoDirectory)接成收起/展开目录树侧栏；点文件夹子项 → 切 selectedId。 */}
-        <View testID="docs-content" style={styles.ipadContent}>
+        <Animated.View testID="docs-content" style={[styles.ipadContent, contentAnimStyle]}>
           {selectedId == null ? (
             <View style={styles.centered}>
               <Text style={styles.placeholderText}>选择一个文档以开始</Text>
@@ -478,7 +507,7 @@ export function DocsScreen() {
               onSelectChild={onTreeSelect}
             />
           )}
-        </View>
+        </Animated.View>
 
         {/* Match the overlay shell's full-height iOS strip. Reuse the directory
          * pan with its own detector instance; closing gestures stay in the shell. */}
