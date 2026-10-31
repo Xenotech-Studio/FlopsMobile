@@ -19,7 +19,7 @@ test('a memoized chat stylesheet follows window rotation and compact Split View'
     const overlay = styles.bottomOverlayInner;
     expect(styles.bottomOverlayInner).toBe(overlay);
     if (expanded) {
-      expect(overlay).toMatchObject({ width: '100%', maxWidth: READING_MAX_WIDTH, alignSelf: 'center' });
+      expect(overlay).toMatchObject({ width: '100%', maxWidth: READING_MAX_WIDTH + 28, alignSelf: 'center' });
       expect(overlay.left).toBeUndefined();
       expect(overlay.right).toBeUndefined();
     } else {

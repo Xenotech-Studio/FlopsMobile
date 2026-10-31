@@ -16,6 +16,8 @@ const CHAT_SCROLL_PADDING_H = 5;
 const EMPTY_WELCOME_PADDING_EXTRA_H = 20;
 /** 底栏输入框 + 发送键所在行的水平内边距 */
 const COMPOSER_ROW_PADDING_H = 16;
+/** 宽屏输入框相对消息列两侧各延伸的距离，仍受所在区域宽度约束。 */
+const COMPOSER_READING_INSET_H = 14;
 /**
  * 底部模型/助手/用量选择条的水平内边距（与输入行独立，可单独调）
  */
@@ -136,7 +138,7 @@ export function createChatStyles(c: AppColors) {
 }
 
 function createChatStyleSheet(c: AppColors, wideChat: boolean) {
-  // Match the message column and its inner edges only in expanded layouts.
+  // Extend the reading column by 14pt per side only in expanded layouts.
   // Compact keeps the existing full-width composer and 16pt card margins.
   const composerMarginH = wideChat ? CHAT_SCROLL_PADDING_H : COMPOSER_ROW_PADDING_H;
   return StyleSheet.create({
@@ -295,7 +297,7 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
       left: undefined,
       right: undefined,
       width: '100%' as const,
-      maxWidth: READING_MAX_WIDTH,
+      maxWidth: READING_MAX_WIDTH + 2 * COMPOSER_READING_INSET_H,
       alignSelf: 'center' as const,
     }),
     flexDirection: 'column',
