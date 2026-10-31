@@ -18,6 +18,8 @@ const EMPTY_WELCOME_PADDING_EXTRA_H = 20;
 const COMPOSER_ROW_PADDING_H = 16;
 /** 宽屏输入框相对消息列两侧各延伸的距离，仍受所在区域宽度约束。 */
 const COMPOSER_READING_INSET_H = 14;
+/** 与顶部左右按钮共用的区域边距；窄 pane 优先保证这份留白。 */
+const HEADER_MARGIN_H = 16;
 /**
  * 底部模型/助手/用量选择条的水平内边距（与输入行独立，可单独调）
  */
@@ -127,6 +129,8 @@ export function createChatStyles(c: AppColors) {
   // Keep the returned native style objects stable within each tier.
   return {
     ...compact,
+    get bottomOverlay() { return responsive('bottomOverlay'); },
+    get bottomOverlayHotZone() { return responsive('bottomOverlayHotZone'); },
     get bottomOverlayInner() { return responsive('bottomOverlayInner'); },
     get composerCardShort() { return responsive('composerCardShort'); },
     get composerCardTall() { return responsive('composerCardTall'); },
@@ -272,11 +276,13 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
     fontSize: 12,
     lineHeight: 16,
   },
+  // The inner 100% width is capped by the actual pane minus header margins:
+  // min(READING_MAX_WIDTH + 2 * COMPOSER_READING_INSET_H, paneWidth - 2 * HEADER_MARGIN_H).
   bottomOverlay: {
     position: 'absolute',
     bottom: 0,
-    left: 0,
-    right: 0,
+    left: wideChat ? HEADER_MARGIN_H : 0,
+    right: wideChat ? HEADER_MARGIN_H : 0,
     zIndex: 10,
   },
   /** 「点一下回到底部」热区的外壳：贴着 bottomOverlay 底沿，高度由 chatBottomHotZoneStyle
@@ -285,8 +291,9 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   bottomOverlayHotZone: {
     position: 'absolute',
     bottom: 0,
-    left: 0,
-    right: 0,
+    // Preserve the full-pane tap target outside the inset composer.
+    left: wideChat ? -HEADER_MARGIN_H : 0,
+    right: wideChat ? -HEADER_MARGIN_H : 0,
   },
   bottomOverlayInner: {
     position: 'absolute',
@@ -372,7 +379,7 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 16,
+    paddingHorizontal: HEADER_MARGIN_H,
     paddingBottom: 12,
   },
   circleBtn: {
