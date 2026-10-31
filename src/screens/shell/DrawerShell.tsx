@@ -182,9 +182,8 @@ export function DrawerShell() {
   const { sidebarShell, sidebarDefaultOpen, sidebarWidth, expanded } = useResponsive();
   /** active 顶层页（compact 用；sidebarShell 下导航由主区嵌套栈接管，active 仅用于 DrawerContent 高亮） */
   const [active, setActive] = useState<DrawerActive>({ kind: 'today' });
-  // Read the selected tab on shell changes without resetting sidebar state on every tab switch.
+  // Updated synchronously by both drawer actions and nested navigation reports.
   const activeRef = useRef(active);
-  activeRef.current = active;
 
   // Navigation identity must survive rotation and narrow iPad multitasking windows.
   const [tabletNavigation] = useState(() => Platform.OS === 'ios' ? Platform.isPad : expanded);
@@ -230,6 +229,16 @@ export function DrawerShell() {
    *  原生侧用「prop==当前态就不重复动画」去重，所以两轨同时改不会动两次。
    *  初值跟随当前默认态（横屏开 / 竖屏关），首帧即正确。 */
   const [sidebarOpen, setSidebarOpen] = useState(sidebarDefaultOpen);
+  // Desktop's historyDropdownOpen is session-only; do not persist these preferences.
+  // Project shares the Today/list preference; miniApps has its own slot.
+  const sidebarMemory = useRef<{ today: boolean; chat?: boolean; miniApps?: boolean }>({
+    today: sidebarDefaultOpen,
+  });
+  const rememberSidebarOpen = useCallback((next: boolean) => {
+    const kind = activeRef.current.kind;
+    if (kind !== 'docs') sidebarMemory.current[kind === 'project' ? 'today' : kind] = next;
+    setSidebarOpen(next);
+  }, []);
 
   /** ── iPad push 侧栏：UI 线程逐帧驱动侧栏宽度（最接近 Web `transition: width` 的 RN 做法）──
    *  sidebarAnimWidth 是侧栏当前宽度（px），由 Reanimated 在 UI 线程逐帧 withTiming 插值，
@@ -259,13 +268,15 @@ export function DrawerShell() {
   }));
   /** 开合：UI 线程逐帧动画宽度（零延迟）+ setState 仅记逻辑态（旋转/DocBodyView/toggle 读）。 */
   const applySidebarOpen = useCallback(
-    (next: boolean) => {
+    (next: boolean, remember = true) => {
       sidebarAnimWidth.value = withTiming(next ? sidebarWidth : 0, {
         duration: SIDEBAR_ANIM_DURATION,
       });
-      setSidebarOpen(next);
+      progress.value = withSpring(next ? 1 : 0, SPRING_CONFIG);
+      if (remember) rememberSidebarOpen(next);
+      else setSidebarOpen(next);
     },
-    [sidebarAnimWidth, sidebarWidth]
+    [sidebarAnimWidth, sidebarWidth, progress, rememberSidebarOpen]
   );
   const docsCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelDocsSidebarClose = useCallback(() => {
@@ -276,14 +287,28 @@ export function DrawerShell() {
   }, []);
   useEffect(() => cancelDocsSidebarClose, [cancelDocsSidebarClose]);
 
-  /** 非文档页进入固定侧栏时恢复默认布局；文档页交给提交后的延迟收起。 */
+  /** Restore the same page preference in both shells, using their existing animations. */
   useLayoutEffect(() => {
-    if (!sidebarShell) return;
-    if (activeRef.current.kind !== 'docs') applySidebarOpen(sidebarDefaultOpen);
-  }, [sidebarShell, sidebarDefaultOpen, applySidebarOpen]);
+    if (active.kind === 'docs') return;
+    const key = active.kind === 'project' ? 'today' : active.kind;
+    const remembered = sidebarMemory.current[key] ?? sidebarMemory.current.today;
+    sidebarMemory.current[key] = remembered;
+    applySidebarOpen(remembered, false);
+  }, [active, sidebarShell, applySidebarOpen]);
+
+  // Nested navigation (list → Chat and back) must invalidate docs work too.
+  const reportActive = useCallback((next: DrawerActive) => {
+    const current = activeRef.current;
+    if (current.kind === next.kind &&
+        (current.kind !== 'chat' || next.kind !== 'chat' || current.conversationId === next.conversationId) &&
+        (current.kind !== 'project' || next.kind !== 'project' || current.projectId === next.projectId)) return;
+    cancelDocsSidebarClose();
+    activeRef.current = next;
+    setActive(next);
+  }, [cancelDocsSidebarClose]);
 
   const previousDocsEntry = useRef({ active, sidebarShell: false });
-  useEffect(() => {
+  useLayoutEffect(() => {
     const previous = previousDocsEntry.current;
     previousDocsEntry.current = { active, sidebarShell };
     if (!sidebarShell || active.kind !== 'docs' || !sidebarOpen) {
@@ -295,8 +320,9 @@ export function DrawerShell() {
     if (!enteredDocs || docsCloseTimer.current !== null) return;
     docsCloseTimer.current = setTimeout(() => {
       docsCloseTimer.current = null;
-      if (activeRef.current.kind === 'docs') applySidebarOpen(false);
+      if (activeRef.current === active) applySidebarOpen(false);
     }, DOCS_SIDEBAR_CLOSE_DELAY);
+    return cancelDocsSidebarClose;
   }, [active, sidebarShell, sidebarOpen, applySidebarOpen, cancelDocsSidebarClose]);
 
   /** ── 手柄拖动开合侧栏（完全跟手，类 iOS 抽屉手势）──
@@ -311,9 +337,9 @@ export function DrawerShell() {
   /** 把最终态同步回 JS state（spring 落位后），供主区宽度 / DocBodyView / 旋转读。 */
   const settleSidebarState = useCallback(
     (open: boolean) => {
-      setSidebarOpen(open);
+      rememberSidebarOpen(open);
     },
-    [],
+    [rememberSidebarOpen],
   );
   /** 手指落在手柄上时关掉主区返回手势、松手恢复——靠落点区分「拖手柄开侧栏」vs「页面左缘返回」，
    *  两者都保留。手柄折叠时正好在屏左缘、与返回手势触发区重叠，不这么做拖动会被返回手势抢走。 */
@@ -414,26 +440,17 @@ export function DrawerShell() {
    *  窄屏夹断：抽屉宽不超过「屏宽 − 最小 peek」，保证右页始终留一条可点/可滑回的空白。 */
   const maxTranslateX = Math.min(expanded ? WIDE_DRAWER_WIDTH : DRAWER_WIDTH, winWidth - MIN_PEEK_WIDTH);
 
-  /** 打开 / 关闭操作。haptic 立即触发 + progress spring 动画。没 JS state 要同步，
-   *  spring 不需要 completion callback。 */
+  /** 显式开合更新当前页记忆，保留固定侧栏 timing / 抽屉 spring 动画。 */
   const open = useCallback(() => {
     triggerDrawerHaptic();
     /** sidebarShell：命令原生立刻展开 push 侧栏（零延迟）；compact：拉开覆盖式抽屉（reanimated）。 */
-    if (sidebarShell) {
-      applySidebarOpen(true);
-    } else {
-      progress.value = withSpring(1, SPRING_CONFIG);
-    }
-  }, [progress, sidebarShell, applySidebarOpen]);
+    applySidebarOpen(true);
+  }, [applySidebarOpen]);
 
   const close = useCallback(() => {
     triggerDrawerHaptic();
-    if (sidebarShell) {
-      applySidebarOpen(false);
-    } else {
-      progress.value = withSpring(0, SPRING_CONFIG);
-    }
-  }, [progress, sidebarShell, applySidebarOpen]);
+    applySidebarOpen(false);
+  }, [applySidebarOpen]);
 
   /** 切换开合。汉堡按钮用它。sidebarShell 走原生 command（零延迟）；compact 走 progress（读 UI 线程真实位置）。 */
   const toggle = useCallback(() => {
@@ -441,7 +458,7 @@ export function DrawerShell() {
     if (sidebarShell) {
       applySidebarOpen(!sidebarOpen);
     } else {
-      progress.value = withSpring(progress.value > 0.5 ? 0 : 1, SPRING_CONFIG);
+      applySidebarOpen(progress.value <= 0.5);
     }
   }, [progress, sidebarShell, applySidebarOpen, sidebarOpen]);
 
@@ -492,7 +509,7 @@ export function DrawerShell() {
     }, [open, close, progress])
   );
 
-  /** DrawerContent 点条目：overlay 照常关闭；固定侧栏进入文档时收起，其他 tab 保持开合态。 */
+  /** 切页恢复目标页记忆；文档仍沿用 overlay 立即关闭 / 固定侧栏延迟关闭。 */
   const setActiveAndClose = useCallback(
     (next: DrawerActive) => {
       if (isSameDocsTarget(activeRef.current, next)) {
@@ -532,10 +549,10 @@ export function DrawerShell() {
         }
         if (sidebarShell) {
           triggerDrawerHaptic();
-        } else {
+        } else if (next.kind === 'docs') {
           close();
         }
-      } else {
+      } else if (next.kind === 'docs') {
         close();
       }
     },
@@ -582,6 +599,7 @@ export function DrawerShell() {
           }
           /* 传 velocity 让 spring 继承手势离开瞬间的速度，避免 spring 从 0 开始加速的
              「先停一下再弹」感。velocityX(pt/s) ÷ maxTranslateX 换成 progress/s。 */
+          runOnJS(rememberSidebarOpen)(opening);
           progress.value = withSpring(opening ? 1 : 0, {
             ...SPRING_CONFIG,
             velocity: e.velocityX / maxTranslateX,
@@ -599,10 +617,11 @@ export function DrawerShell() {
           if (!openGestureMoved.value) return;
           if (progress.value > 0 && progress.value < 1) {
             const opening = progress.value > 0.5;
+            runOnJS(rememberSidebarOpen)(opening);
             progress.value = withSpring(opening ? 1 : 0, SPRING_CONFIG);
           }
         }),
-    [maxTranslateX, progress]
+    [maxTranslateX, progress, rememberSidebarOpen]
   );
 
   /** 关抽屉手势 builder：左滑 commit / flick / armed 反悔 一整套逻辑。
@@ -644,6 +663,7 @@ export function DrawerShell() {
             runOnJS(triggerDrawerHaptic)();
           }
           /* 同 openGesture：传 velocity 继承手势速度。 */
+          runOnJS(rememberSidebarOpen)(!closing);
           progress.value = withSpring(closing ? 0 : 1, {
             ...SPRING_CONFIG,
             velocity: e.velocityX / maxTranslateX,
@@ -658,10 +678,11 @@ export function DrawerShell() {
           if (!closeGestureMoved.value) return;
           if (progress.value > 0 && progress.value < 1) {
             const opening = progress.value > 0.5;
+            runOnJS(rememberSidebarOpen)(opening);
             progress.value = withSpring(opening ? 1 : 0, SPRING_CONFIG);
           }
         }),
-    [maxTranslateX, progress]
+    [maxTranslateX, progress, rememberSidebarOpen]
   );
 
   /** 关抽屉手势 #1：挂在主页面 peek 卡片遮罩上（抽屉打开时主页面左滑回收） */
@@ -924,6 +945,7 @@ export function DrawerShell() {
     <DrawerProvider value={handle}>
       {tabletNavigation ? (
         <MainPaneProvider
+          onActiveChange={reportActive}
           fixedSidebar={sidebarShell}
           globalSidebarOpen={sidebarShell && sidebarOpen}
           globalSidebarAnimWidth={sidebarAnimWidth}

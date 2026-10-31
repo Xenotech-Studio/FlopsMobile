@@ -16,12 +16,15 @@ import React, {
   useState,
 } from 'react';
 import { CommonActions, useFocusEffect } from '@react-navigation/native';
+import type { DrawerActive } from '../../navigation/types';
 import type { SharedValue } from 'react-native-reanimated';
 
 /** 主区嵌套 navigation 的最小接口（避免到处引 MainPaneNavigation 造成循环依赖） */
 export type MainPaneNavRef = {
   dispatch: (action: unknown) => void;
   navigate: (name: string, params?: object) => void;
+  getState: () => { index: number; routes: { name: string; params?: any }[] };
+  addListener: (event: 'state', callback: () => void) => () => void;
   setOptions: (options: { gestureEnabled?: boolean }) => void;
 };
 
@@ -113,8 +116,10 @@ export function MainPaneProvider({
   globalSidebarAnimWidth,
   globalSidebarWidth,
   settleGlobalSidebarOpen,
+  onActiveChange,
 }: {
   children: React.ReactNode;
+  onActiveChange: (active: DrawerActive) => void;
   fixedSidebar?: boolean;
   /** 全局侧栏当前是否打开（DrawerShell 传入 → 下发给文档页）。 */
   globalSidebarOpen: boolean;
@@ -129,9 +134,27 @@ export function MainPaneProvider({
   const [isSecondary, setIsSecondary] = useState(false);
   const [docsTreeOpen, setDocsTreeOpen] = useState<boolean | null>(null);
 
+  const unsubscribeRef = useRef<(() => void) | null>(null);
   const bind = useCallback<BindFn>((nav) => {
+    unsubscribeRef.current?.();
     navRef.current = nav;
-  }, []);
+    const report = () => {
+      const state = nav.getState();
+      const route = state.routes[state.index];
+      const params = route?.params;
+      switch (route?.name) {
+        case 'Today': onActiveChange({ kind: 'today' }); break;
+        case 'Project': onActiveChange({ kind: 'project', ...params }); break;
+        case 'Chat': onActiveChange({ kind: 'chat', ...params }); break;
+        case 'Docs':
+        case 'DocPreview': onActiveChange({ kind: 'docs' }); break;
+        case 'MiniApps': onActiveChange({ kind: 'miniApps' }); break;
+      }
+    };
+    unsubscribeRef.current = nav.addListener('state', report);
+    report();
+  }, [onActiveChange]);
+  useEffect(() => () => unsubscribeRef.current?.(), []);
 
   /** 全局侧栏跟手驱动通道（对象 memo 稳定，避免无谓重渲染）。 */
   const globalSidebarDrive = useMemo<GlobalSidebarDrive>(
