@@ -477,6 +477,10 @@ function maybeNukeDerivedDataAfterPodInstall() {
  * （maccatalyst slice 不参与判定——我们不构建 Catalyst。）
  */
 function maybeRepairReactXcframework() {
+  // 当前 Pods 若从源码构建 RN Core，缺少预编译 xcframework 是正常状态。
+  const manifestPath = path.resolve(__dirname, '..', 'ios', 'Pods', 'Manifest.lock');
+  if (fs.existsSync(manifestPath) &&
+      !/^  - React-Core-prebuilt(?:[ /(:]|$)/m.test(fs.readFileSync(manifestPath, 'utf8'))) return;
   const xcframeworkDir = path.resolve(
     __dirname,
     '..',
@@ -566,6 +570,14 @@ function run() {
       if (device) {
         // 使用 --device UDID，避免 RN CLI 将 --udid 当作模拟器筛选。
         args.push('--device', device.udid);
+        // Workaround：绕过 RN CLI 早期 fallback 的硬编码 iPhone 14/13/12/11 列表。
+        // CLI 的 --device 分支优先于 --simulator，不影响真机选择；未来升级若两者
+        // 变为互斥参数，需重审此 workaround。没有 available iPhone 时维持原行为。
+        const fallbackSimulator = getFirstSimulatorOfKind('iphone');
+        if (fallbackSimulator) {
+          args.push('--simulator', fallbackSimulator.name);
+          console.log(`[ios:real] CLI fallback 模拟器: ${fallbackSimulator.name}（仍安装到真机）`);
+        }
         console.log(`[ios:real] 使用真机: ${device.name} (${device.udid})`);
       } else {
         const kind = process.env.FLOPS_IOS_DEVICE_KIND;
@@ -640,14 +652,48 @@ function run() {
      Android 不需要（Gradle 自己有 build 锁、且各 dev 可并行）。 */
   const needsBuildLock = target === 'ios' || target === 'ios:real';
   const spawnBuild = () => {
+    // 流式保留 stdout + stderr，避免海量编译输出占满内存；close 后才退出，确保尾部错误写完。
+    const logPath = target === 'ios:real' ? path.join(os.tmpdir(), 'flops-ios-run-last.log') : null;
+    let logFd = null;
+    if (logPath) {
+      try {
+        logFd = fs.openSync(logPath, 'w');
+        fs.writeSync(logFd, `${new Date().toISOString()}\nnpx ${args.map((arg) => JSON.stringify(arg)).join(' ')}\n`);
+        console.log(`[ios:real] 完整构建日志: ${logPath}`);
+      } catch (error) {
+        console.error(`[ios:real] 无法创建构建日志 ${logPath}: ${error.message}`);
+        releaseBuildLock();
+        process.exit(1);
+      }
+    }
     const child = spawn('npx', args, {
-      stdio: 'inherit',
+      stdio: logFd === null ? 'inherit' : ['inherit', 'pipe', 'pipe'],
       env,
-      shell: true,
+      // macOS 直接传 argv，保留带空格的模拟器名；Windows 的 npx.cmd 需要 shell。
+      shell: process.platform === 'win32',
     });
-    child.on('exit', (code, signal) => {
+    const forward = (output) => (chunk) => {
+      fs.writeSync(logFd, chunk);
+      output.write(chunk);
+    };
+    if (logFd !== null) {
+      child.stdout.on('data', forward(process.stdout));
+      child.stderr.on('data', forward(process.stderr));
+    }
+    child.on('error', (error) => {
+      const message = `[${target}] CLI 启动失败: ${error.message}\n`;
+      if (logFd !== null) fs.writeSync(logFd, message);
+      process.stderr.write(message);
+    });
+    child.on('close', (code, signal) => {
+      const exitCode = code !== null ? code : signal ? 1 : 0;
+      if (logFd !== null) {
+        fs.writeSync(logFd, `\n[${target}] CLI exit code=${exitCode}, signal=${signal || 'none'}\n`);
+        fs.closeSync(logFd);
+        if (exitCode !== 0) console.error(`[ios:real] 完整构建日志已保存到 ${logPath}`);
+      }
       if (needsBuildLock) releaseBuildLock(); // build/install/launch 完成，放锁让下一个 dev build
-      process.exit(code !== null ? code : signal ? 1 : 0);
+      process.exit(exitCode);
     });
   };
 
