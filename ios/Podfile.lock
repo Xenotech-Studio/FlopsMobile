@@ -1,5 +1,5 @@
 PODS:
-  - AppletCapsule (0.1.18):
+  - AppletCapsule (0.1.20):
     - hermes-engine
     - RCTRequired
     - RCTTypeSafety
@@ -21,7 +21,7 @@ PODS:
     - ReactNativeDependencies
     - Yoga
   - Argon2Swift (1.0.4)
-  - BouncyButton (0.1.18):
+  - BouncyButton (0.1.20):
     - hermes-engine
     - RCTRequired
     - RCTTypeSafety
@@ -42,7 +42,7 @@ PODS:
     - ReactCommon/turbomodule/core
     - ReactNativeDependencies
     - Yoga
-  - BouncyGlassCard (0.1.18):
+  - BouncyGlassCard (0.1.20):
     - hermes-engine
     - RCTRequired
     - RCTTypeSafety
@@ -63,7 +63,7 @@ PODS:
     - ReactCommon/turbomodule/core
     - ReactNativeDependencies
     - Yoga
-  - BouncySegmentedControl (0.1.18):
+  - BouncySegmentedControl (0.1.20):
     - hermes-engine
     - RCTRequired
     - RCTTypeSafety
@@ -84,7 +84,7 @@ PODS:
     - ReactCommon/turbomodule/core
     - ReactNativeDependencies
     - Yoga
-  - BouncyTabBar (0.1.18):
+  - BouncyTabBar (0.1.20):
     - hermes-engine
     - RCTRequired
     - RCTTypeSafety
@@ -108,7 +108,7 @@ PODS:
   - BVLinearGradient (2.8.3):
     - React-Core
   - FBLazyVector (0.84.0)
-  - FlowDocInput (0.1.18):
+  - FlowDocInput (0.1.20):
     - hermes-engine
     - iosMath
     - RCTRequired
@@ -2952,15 +2952,15 @@ EXTERNAL SOURCES:
     :path: "../node_modules/react-native/ReactCommon/yoga"
 
 SPEC CHECKSUMS:
-  AppletCapsule: e0be1f585a956da1f40098b1fd66102b4edd68bd
+  AppletCapsule: c2cdf9071c32de69372a27571d85dfda90d5e8d4
   Argon2Swift: 295b8bde7ba61434f227f5610b8813c42e866f74
-  BouncyButton: a7e53a5bc1ddcaece582798d103ab04dfd7181ff
-  BouncyGlassCard: 2b090e686a073ed95af2b89c3b2293a1b649aaf6
-  BouncySegmentedControl: 6243a44e7c3d74de6d2ae2c68b11b3ec772a3742
-  BouncyTabBar: 0ff7a01b7539aa5d9029d1d6a2852b24f0a59c0a
+  BouncyButton: b0c4268d183d2ae1030c2a40c555c7445622cafa
+  BouncyGlassCard: 0e51ae024f1372012eefdb286122279774c7e114
+  BouncySegmentedControl: 70867297aa911349b8fa69c0c9b274221c95691a
+  BouncyTabBar: f9149f84ff2269e690f9fac786337a042e67acfd
   BVLinearGradient: cb006ba232a1f3e4f341bb62c42d1098c284da70
   FBLazyVector: 974207232af1c5372a56239516ccc450a6420bfd
-  FlowDocInput: ef8ca3bec31214ec51ddac176042f7151df2b1a3
+  FlowDocInput: e6524e424253c4362e8c82d5d6a10b2ee1188159
   hermes-engine: 1b7206e7baefe6118616994a3e025455841a608b
   iosMath: f7a6cbadf9d836d2149c2a84c435b1effc244cba
   RCTDeprecation: 8ae59687fd548d481aa5ce8014ac7cd9b47e7316
