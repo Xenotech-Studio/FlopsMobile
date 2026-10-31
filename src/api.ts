@@ -1,3 +1,4 @@
+import { clearComposerDraft } from './utils/composerDraft';
 import {newInputId, retainInput, listInputs, acknowledgeInput, pendingInput, type InputResponse, type InputRecord} from './utils/inputOutbox';
 import { conversationRefNavigationKey, prepareConversationRefCredentials } from './chat/conversationReferences';
 /**
@@ -1821,6 +1822,7 @@ export async function deleteConversation(
     const err = await res.json().catch(() => ({}));
     throw new Error((err as { detail?: string }).detail || `删除对话失败: ${res.status}`);
   }
+  await clearComposerDraft(session, conversationId);
 }
 
 /**

@@ -1,3 +1,5 @@
+import { useComposerDraft } from '../hooks/useComposerDraft';
+import { composerDraftKey } from '../utils/composerDraft';
 import {injectionBlocks, reconcileInjections, upsertInjection} from '../utils/injectionIdentity';
 import {createRegenerateSnapshot, confirmedRegenerate, resolveRegenerateAnchor, findRegenerateTarget, MISSING_REGENERATE_ANCHOR, type RegenerateAnchor, type RegenerateSnapshot} from '../utils/regenerateRequest';
 import {newInputId, retainInput, listInputs, cancellationOutcome, type InputRecord} from '../utils/inputOutbox';
@@ -888,6 +890,19 @@ export function ChatScreen({
   useEffect(() => {
     composerDocRef.current = composerDoc;
   }, [composerDoc]);
+  const updateComposerDraft = useComposerDraft(
+    composerDraftKey(session, conversationId),
+    (text) => {
+      const doc: SlateDocument = text.split('\n').map(line => ({
+        type: 'paragraph', children: [{ text: line }],
+      }));
+      composerDocRef.current = doc;
+      setComposerDoc(doc);
+      composerRefDataByKeyRef.current = new Map();
+      composerAdapterRef.current?.setContent(slateDocumentToContent(doc));
+    },
+    JSON.stringify([session?.server_base_url, session?.user_id]),
+  );
   /* composer 是原生 FlowDocInputView（UITextView / EditText），不在 RN TextInputState 注册
    * 表里——Keyboard.dismiss() 找不到 first responder，且会另起一条 keyboard-will-hide 通知
    * 流跟 native blur 的键盘动画打架，所以这里只调 native blur。 */
@@ -3220,11 +3235,12 @@ export function ChatScreen({
    *  同一渲染批里清 pending 镜像——doc 已含 committed 文本，composerTall 无缝接力不闪帧。 */
   const handleComposerDocChange = useCallback((doc: SlateDocument) => {
     setComposerDoc(doc);
+    updateComposerDraft(serializeSlateDocumentToUserMessage(doc, composerRefDataByKeyRef.current).content);
     if (dictationCommitInFlightRef.current) {
       dictationCommitInFlightRef.current = false;
       setDictationPendingText('');
     }
-  }, []);
+  }, [updateComposerDraft]);
 
   /** 长按 mic（仅 idle 时）：Bottom Sheet 弹出音频输入源选择器。
    *  无耳机时也弹（仅「手机/iPhone 麦克风」一项），确保长按始终有反馈。 */
@@ -3443,6 +3459,7 @@ export function ChatScreen({
     queueSubmitPendingRef.current = true;
     startInputPresentation(record,() => {
       if (!isOverride) {
+        updateComposerDraft('', true);
         setComposerDoc([{type:'paragraph',children:[{text:''}]}]); composerRefDataByKeyRef.current = new Map();
         composerAdapterRef.current?.clear(); setPendingAttachments([]);
       }
@@ -3457,7 +3474,7 @@ export function ChatScreen({
       setSendQueue(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:true} : i));
       setError(e instanceof Error ? e.message : String(e));
     } finally {queueSubmitPendingRef.current = false;}
-  },[session,composerDoc,cancelActiveDictation,_extractQueueText]);
+  },[session,composerDoc,cancelActiveDictation,_extractQueueText,updateComposerDraft]);
   const deleteQueueItem = useCallback(async (itemId:string) => {
     const id = String(conversationIdRef.current || '').trim();
     if (!id || !session) return;
@@ -3547,6 +3564,7 @@ export function ChatScreen({
       /* 附件已随本次发送带走 → 清空待发附件 chips。 */
       if (readyAtts.length > 0) setPendingAttachments([]);
       /* 清空 composer：把 SlateDocument 重置为单段空 paragraph，refDataByKey 清空，再 bump key 强制 remount native */
+      updateComposerDraft('', true);
       setComposerDoc([{ type: 'paragraph', children: [{ text: '' }] }]);
       composerRefDataByKeyRef.current = new Map();
       /* 可靠清空：imperative 命令直接清 native 内容。不靠 keyed-remount 重读空 initialContent——
@@ -3711,6 +3729,7 @@ export function ChatScreen({
     session,
     conversationId,
     composerDoc,
+    updateComposerDraft,
     composerStats.hasContent,
     loading,
     conversationHistoryLoading,
