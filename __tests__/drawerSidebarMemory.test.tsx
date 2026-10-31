@@ -68,13 +68,16 @@ test('docs closes at 500ms, reopening does not close again, and Today is preserv
   act(() => mockHandle.open()); advance(); expect(mockWidth.value).toBe(300);
   act(() => mockHandle.close()); select('today'); expect(mockWidth.value).toBe(300);
 });
-test.each([true, false])('list → Chat → back restores separate memory (fixed=%s)', fixed => {
+test.each([true, false])('Chat defaults closed and remembers explicit choices independently (fixed=%s)', fixed => {
   mockFixed = fixed; act(() => renderer.update(<DrawerShell />));
   act(() => mockPane.onActiveChange({ kind: 'chat', conversationId: 'a' }));
-  expect(mockWidth.value).toBe(300);
+  expect(mockWidth.value).toBe(0);
+  act(() => mockHandle.open()); expect(mockWidth.value).toBe(300);
+  act(() => mockPane.onActiveChange({ kind: 'today' })); expect(mockWidth.value).toBe(300);
+  act(() => mockPane.onActiveChange({ kind: 'chat', conversationId: 'b' })); expect(mockWidth.value).toBe(300);
   act(() => mockHandle.close()); expect(mockWidth.value).toBe(0);
   act(() => mockPane.onActiveChange({ kind: 'today' })); expect(mockWidth.value).toBe(300);
-  act(() => mockPane.onActiveChange({ kind: 'chat', conversationId: 'b' })); expect(mockWidth.value).toBe(0);
+  act(() => mockPane.onActiveChange({ kind: 'chat', conversationId: 'a' })); expect(mockWidth.value).toBe(0);
 });
 test('rotation shares memory and project shares Today preference', () => {
   select('chat'); act(() => mockPane.settleGlobalSidebarOpen(false));
@@ -84,12 +87,16 @@ test('rotation shares memory and project shares Today preference', () => {
   act(() => mockHandle.close()); select('today'); expect(mockWidth.value).toBe(0);
   mockFixed = true; act(() => renderer.update(<DrawerShell />)); expect(mockWidth.value).toBe(0);
 });
-test('first Chat inherits a closed Today and a new shell forgets both preferences', () => {
-  act(() => mockHandle.close()); select('chat'); expect(mockWidth.value).toBe(0);
+test('first Chat defaults closed regardless of Today and a new shell forgets explicit choices', () => {
+  select('chat'); expect(mockWidth.value).toBe(0);
+  select('today'); expect(mockWidth.value).toBe(300);
+  select('chat'); expect(mockWidth.value).toBe(0);
+  act(() => mockHandle.open()); expect(mockWidth.value).toBe(300);
   act(() => renderer.unmount());
   act(() => { renderer = TestRenderer.create(<DrawerShell />); });
   expect(mockWidth.value).toBe(300);
-  select('chat'); expect(mockWidth.value).toBe(300);
+  act(() => mockHandle.close());
+  select('chat'); expect(mockWidth.value).toBe(0);
 });
 test('rapid docs re-entry gets a fresh deadline and repeated selection keeps it', () => {
   select('docs'); advance(200); select('today'); select('docs');

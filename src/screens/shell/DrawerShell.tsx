@@ -291,7 +291,8 @@ export function DrawerShell() {
   useLayoutEffect(() => {
     if (active.kind === 'docs') return;
     const key = active.kind === 'project' ? 'today' : active.kind;
-    const remembered = sidebarMemory.current[key] ?? sidebarMemory.current.today;
+    // First Chat entry defaults to focused reading; explicit choices still win.
+    const remembered = sidebarMemory.current[key] ?? (key === 'chat' ? false : sidebarMemory.current.today);
     sidebarMemory.current[key] = remembered;
     applySidebarOpen(remembered, false);
   }, [active, sidebarShell, applySidebarOpen]);
