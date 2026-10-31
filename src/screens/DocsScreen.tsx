@@ -90,7 +90,7 @@ export function DocsScreen() {
   const { session } = useSession();
   const { colors } = useAppTheme();
   // Master/detail depends on content capacity, independently of the global drawer.
-  const { expanded: wideDocs, sidebarShell, width: winWidth } = useResponsive();
+  const { expanded: wideDocs, isLandscape, sidebarShell, width: winWidth } = useResponsive();
   const styles = useMemo(() => createStyles(colors), [colors]);
 
   /** 手机端抽屉式预览：当前预览项 id（非空 → 渲染前景覆盖层）。 */
@@ -98,8 +98,19 @@ export function DocsScreen() {
   /** iPad master-detail：当前在右边正文区显示的项 id（点目录条目即时切换，不整页滑入）。 */
   const [selectedId, setSelectedId] = useState<string | null>(null);
   /** iPad：目录树侧栏收起/展开（左上角按钮切换；收起后正文区变宽沉浸阅读）。 */
-  const [treeOpen, setTreeOpen] = useState(true);
-  const treeW = useSharedValue(IPAD_TREE_WIDTH);
+  const treeDefaultOpen = wideDocs && isLandscape;
+  const [treeOpen, setTreeOpen] = useState(treeDefaultOpen);
+  const treeW = useSharedValue(treeDefaultOpen ? IPAD_TREE_WIDTH : 0);
+  const previousTreeDefaultOpen = useRef(treeDefaultOpen);
+  useEffect(() => {
+    // Only a window orientation/capacity crossing overrides the manual choice.
+    // Portrait iPads still use master/detail, so wideDocs alone is insufficient.
+    if (previousTreeDefaultOpen.current === treeDefaultOpen) return;
+    previousTreeDefaultOpen.current = treeDefaultOpen;
+    if (treeOpen === treeDefaultOpen) return;
+    treeW.value = withTiming(treeDefaultOpen ? IPAD_TREE_WIDTH : 0, { duration: 240 });
+    setTreeOpen(treeDefaultOpen);
+  }, [treeDefaultOpen, treeOpen, treeW]);
   const treeAnimStyle = useAnimatedStyle(() => ({ width: treeW.value }));
   const toggleTree = useCallback(() => {
     setTreeOpen((open) => {
