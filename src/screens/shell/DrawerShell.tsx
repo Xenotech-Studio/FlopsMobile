@@ -135,6 +135,16 @@ function triggerDrawerHaptic() {
 /** sidebarShell 侧栏收/展的布局过渡时长（ms）。Reanimated 在原生 UI 线程逐帧插值侧栏宽度（0↔SIDEBAR_WIDTH），
  *  主区 flex 自适应。直接写 shared value、不经 React → 零延迟。 */
 const SIDEBAR_ANIM_DURATION = 280;
+/** 文档页提交后先留出确认切换的时间，再启动侧栏收起动画。 */
+const DOCS_SIDEBAR_CLOSE_DELAY = 500;
+
+function isSameDocsTarget(current: DrawerActive, next: DrawerActive): boolean {
+  if (current.kind !== 'docs' || next.kind !== 'docs') return false;
+  // Today the global docs entry has no ID; preserve distinct targets if callers supply one.
+  const currentDoc = current as typeof current & { id?: string; docId?: string };
+  const nextDoc = next as typeof next & { id?: string; docId?: string };
+  return currentDoc.id === nextDoc.id && currentDoc.docId === nextDoc.docId;
+}
 
 /* 分界线切换钮的尺寸/位置常量 + 胶囊视觉 + 拦截带 style 抽到 ./DividerHandle 共享
  * （DrawerShell 的 全局↔主区 手柄、DocsScreen 的 目录↔预览 手柄都用同一份）。 */
@@ -257,12 +267,37 @@ export function DrawerShell() {
     },
     [sidebarAnimWidth, sidebarWidth]
   );
-  /** 进入固定侧栏时，文档阅读态保持全宽；overlay 的 progress 独立保留。
-   *  sidebarShell 已蕴含 expanded（DocsScreen 的 wideDocs），旋转时在绘制前启动同一收合动画。 */
+  const docsCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelDocsSidebarClose = useCallback(() => {
+    if (docsCloseTimer.current !== null) {
+      clearTimeout(docsCloseTimer.current);
+      docsCloseTimer.current = null;
+    }
+  }, []);
+  useEffect(() => cancelDocsSidebarClose, [cancelDocsSidebarClose]);
+
+  /** 非文档页进入固定侧栏时恢复默认布局；文档页交给提交后的延迟收起。 */
   useLayoutEffect(() => {
     if (!sidebarShell) return;
-    applySidebarOpen(activeRef.current.kind === 'docs' ? false : sidebarDefaultOpen);
+    if (activeRef.current.kind !== 'docs') applySidebarOpen(sidebarDefaultOpen);
   }, [sidebarShell, sidebarDefaultOpen, applySidebarOpen]);
+
+  const previousDocsEntry = useRef({ active, sidebarShell: false });
+  useEffect(() => {
+    const previous = previousDocsEntry.current;
+    previousDocsEntry.current = { active, sidebarShell };
+    if (!sidebarShell || active.kind !== 'docs' || !sidebarOpen) {
+      cancelDocsSidebarClose();
+      return;
+    }
+    // Reopening the sidebar while already reading must not schedule another close.
+    const enteredDocs = previous.active !== active || !previous.sidebarShell;
+    if (!enteredDocs || docsCloseTimer.current !== null) return;
+    docsCloseTimer.current = setTimeout(() => {
+      docsCloseTimer.current = null;
+      if (activeRef.current.kind === 'docs') applySidebarOpen(false);
+    }, DOCS_SIDEBAR_CLOSE_DELAY);
+  }, [active, sidebarShell, sidebarOpen, applySidebarOpen, cancelDocsSidebarClose]);
 
   /** ── 手柄拖动开合侧栏（完全跟手，类 iOS 抽屉手势）──
    *  拖动时 sidebarAnimWidth 直接跟手指走（UI 线程逐帧）；松手按位置过半 + 速度 flick 吸附到 0 / 满开。
@@ -460,10 +495,13 @@ export function DrawerShell() {
   /** DrawerContent 点条目：overlay 照常关闭；固定侧栏进入文档时收起，其他 tab 保持开合态。 */
   const setActiveAndClose = useCallback(
     (next: DrawerActive) => {
-      // Start the existing width animation before navigation mounts the reading layout.
-      if (sidebarShell && next.kind === 'docs' && sidebarOpen) {
-        applySidebarOpen(false);
+      if (isSameDocsTarget(activeRef.current, next)) {
+        // A pending entry delay keeps its original deadline; otherwise only close the sidebar.
+        if (docsCloseTimer.current === null) close();
+        return;
       }
+      cancelDocsSidebarClose();
+      activeRef.current = next;
       setActive(next);
       if (tabletNavigation) {
         /* sidebarShell：导航交给主区嵌套栈（push/reset，带右滑入动画 + 可返回），
@@ -501,7 +539,7 @@ export function DrawerShell() {
         close();
       }
     },
-    [close, tabletNavigation, sidebarShell, sidebarOpen, applySidebarOpen]
+    [close, tabletNavigation, sidebarShell, cancelDocsSidebarClose]
   );
 
   /** 左缘开抽屉手势：常挂载在覆盖手势条上，靠 openGestureWrapperProps 按 progress 切 pointerEvents 启停。 */
