@@ -1,4 +1,4 @@
-import { Platform, StyleSheet } from 'react-native';
+import { Dimensions, Platform, StyleSheet } from 'react-native';
 import { shadowCircleButtonThemed, shadowMenu, shadowSheet } from '../../theme/shadows';
 import {
   HEADER_CIRCLE_BTN_SIZE,
@@ -8,6 +8,7 @@ import {
 } from '../../theme/layout';
 import { TASK_FONT_SIZE_TITLE } from '../../theme/typography';
 import type { AppColors } from '../../theme/appColors';
+import { getResponsiveLayout, READING_MAX_WIDTH } from '../../hooks/useResponsive';
 
 /** 历史消息区水平内边距（略收窄左右留白） */
 const CHAT_SCROLL_PADDING_H = 5;
@@ -112,6 +113,32 @@ export const COMPOSER_TEXT_INSET_TALL = {
 };
 
 export function createChatStyles(c: AppColors) {
+  const compact = createChatStyleSheet(c, false);
+  const expanded = createChatStyleSheet(c, true);
+  function responsive<K extends keyof typeof compact>(key: K) {
+    const { width, height } = Dimensions.get('window');
+    return getResponsiveLayout(width, height).expanded ? expanded[key] : compact[key];
+  }
+  // ChatScreen memoizes this object by color, but already subscribes to window
+  // dimensions via useResponsive. Resolve these styles when that render reads
+  // them, so rotation / Split View do not retain the previous width tier.
+  // Keep the returned native style objects stable within each tier.
+  return {
+    ...compact,
+    get bottomOverlayInner() { return responsive('bottomOverlayInner'); },
+    get composerCardShort() { return responsive('composerCardShort'); },
+    get composerCardTall() { return responsive('composerCardTall'); },
+    get composerCardShortGlass() { return responsive('composerCardShortGlass'); },
+    get composerCardTallGlass() { return responsive('composerCardTallGlass'); },
+    get composerCardShortModern() { return responsive('composerCardShortModern'); },
+    get composerCardTallModern() { return responsive('composerCardTallModern'); },
+  };
+}
+
+function createChatStyleSheet(c: AppColors, wideChat: boolean) {
+  // Match the message column and its inner edges only in expanded layouts.
+  // Compact keeps the existing full-width composer and 16pt card margins.
+  const composerMarginH = wideChat ? CHAT_SCROLL_PADDING_H : COMPOSER_ROW_PADDING_H;
   return StyleSheet.create({
 
   container: { flex: 1, backgroundColor: c.chatScreenBackground },
@@ -264,6 +291,13 @@ export function createChatStyles(c: AppColors) {
     bottom: 0,
     left: 0,
     right: 0,
+    ...(wideChat && {
+      left: undefined,
+      right: undefined,
+      width: '100%' as const,
+      maxWidth: READING_MAX_WIDTH,
+      alignSelf: 'center' as const,
+    }),
     flexDirection: 'column',
     justifyContent: 'flex-end',
   },
@@ -1266,7 +1300,7 @@ export function createChatStyles(c: AppColors) {
     backgroundColor: c.inputBg,
     borderRadius: COMPOSER_PILL_SIZE / 2,
     minHeight: COMPOSER_PILL_SIZE,
-    marginHorizontal: COMPOSER_ROW_PADDING_H,
+    marginHorizontal: composerMarginH,
     marginTop: 12,
     marginBottom: 18,
     /** 跟今日页 searchInputBox 阴影规格对齐 —— 同款 shadowMenu（iOS opacity 0.1 radius 12 /
@@ -1279,7 +1313,7 @@ export function createChatStyles(c: AppColors) {
     backgroundColor: c.inputBg,
     /** 与 short 胶囊两端的半圆同半径，视觉一致 */
     borderRadius: COMPOSER_PILL_SIZE / 2,
-    marginHorizontal: COMPOSER_ROW_PADDING_H,
+    marginHorizontal: composerMarginH,
     marginTop: 12,
     marginBottom: 18,
     ...shadowMenu,
@@ -1296,14 +1330,14 @@ export function createChatStyles(c: AppColors) {
     flexDirection: 'row',
     alignItems: 'stretch',
     minHeight: COMPOSER_PILL_SIZE,
-    marginHorizontal: COMPOSER_ROW_PADDING_H,
+    marginHorizontal: composerMarginH,
     marginTop: 12,
     marginBottom: 18,
   },
   composerCardTallGlass: {
     position: 'relative',
     flexDirection: 'column',
-    marginHorizontal: COMPOSER_ROW_PADDING_H,
+    marginHorizontal: composerMarginH,
     marginTop: 12,
     marginBottom: 18,
   },
@@ -1319,7 +1353,7 @@ export function createChatStyles(c: AppColors) {
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: c.hairlineBorder,
     minHeight: COMPOSER_PILL_SIZE,
-    marginHorizontal: COMPOSER_ROW_PADDING_H,
+    marginHorizontal: composerMarginH,
     marginTop: 12,
     marginBottom: 18,
   },
@@ -1330,7 +1364,7 @@ export function createChatStyles(c: AppColors) {
     borderRadius: COMPOSER_CARD_RADIUS,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: c.hairlineBorder,
-    marginHorizontal: COMPOSER_ROW_PADDING_H,
+    marginHorizontal: composerMarginH,
     marginTop: 12,
     marginBottom: 18,
   },
