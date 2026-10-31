@@ -23,6 +23,7 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -169,6 +170,12 @@ export function DrawerShell() {
   const { colors, isDark } = useAppTheme();
   const styles = useMemo(() => createStyles(isDark), [isDark]);
   const { sidebarShell, sidebarDefaultOpen, sidebarWidth, expanded } = useResponsive();
+  /** active 顶层页（compact 用；sidebarShell 下导航由主区嵌套栈接管，active 仅用于 DrawerContent 高亮） */
+  const [active, setActive] = useState<DrawerActive>({ kind: 'today' });
+  // Read the selected tab on shell changes without resetting sidebar state on every tab switch.
+  const activeRef = useRef(active);
+  activeRef.current = active;
+
   // Navigation identity must survive rotation and narrow iPad multitasking windows.
   const [tabletNavigation] = useState(() => Platform.OS === 'ios' ? Platform.isPad : expanded);
 
@@ -250,14 +257,12 @@ export function DrawerShell() {
     },
     [sidebarAnimWidth, sidebarWidth]
   );
-  /** 进入固定侧栏时展开；overlay 的 progress 独立保留，不因旋转清空。 */
-  useEffect(() => {
+  /** 进入固定侧栏时，文档阅读态保持全宽；overlay 的 progress 独立保留。
+   *  sidebarShell 已蕴含 expanded（DocsScreen 的 wideDocs），旋转时在绘制前启动同一收合动画。 */
+  useLayoutEffect(() => {
     if (!sidebarShell) return;
-    sidebarAnimWidth.value = withTiming(sidebarDefaultOpen ? sidebarWidth : 0, {
-      duration: SIDEBAR_ANIM_DURATION,
-    });
-    setSidebarOpen(sidebarDefaultOpen);
-  }, [sidebarShell, sidebarDefaultOpen, sidebarAnimWidth, sidebarWidth]);
+    applySidebarOpen(activeRef.current.kind === 'docs' ? false : sidebarDefaultOpen);
+  }, [sidebarShell, sidebarDefaultOpen, applySidebarOpen]);
 
   /** ── 手柄拖动开合侧栏（完全跟手，类 iOS 抽屉手势）──
    *  拖动时 sidebarAnimWidth 直接跟手指走（UI 线程逐帧）；松手按位置过半 + 速度 flick 吸附到 0 / 满开。
@@ -357,9 +362,6 @@ export function DrawerShell() {
      animatedProps→box-none 已经不需要，前者改成 BackHandler 直接读 progress.value 也不需要。
      现在所有开/关判定都走 progress.value（UI 线程真实位置），JS state 完全多余。 */
 
-  /** active 顶层页（compact 用；sidebarShell 下导航由主区嵌套栈接管，active 仅用于 DrawerContent 高亮） */
-  const [active, setActive] = useState<DrawerActive>({ kind: 'today' });
-
   /** ProfileSheet 引用 */
   const profileSheetRef = useRef<BottomSheetModal>(null);
 
@@ -455,12 +457,13 @@ export function DrawerShell() {
     }, [open, close, progress])
   );
 
-  /** DrawerContent 点条目：切顶层页，然后收侧栏。
-   *  - compact：关闭覆盖式抽屉。
-   *  - sidebarShell：回到当前朝向的默认态——横屏默认展开（保持展开、不收）、竖屏默认收起（收回去，
-   *    像抽屉那样点完即收）。即「点条目后回到这个朝向本来的样子」。 */
+  /** DrawerContent 点条目：overlay 照常关闭；固定侧栏进入文档时收起，其他 tab 保持开合态。 */
   const setActiveAndClose = useCallback(
     (next: DrawerActive) => {
+      // Start the existing width animation before navigation mounts the reading layout.
+      if (sidebarShell && next.kind === 'docs' && sidebarOpen) {
+        applySidebarOpen(false);
+      }
       setActive(next);
       if (tabletNavigation) {
         /* sidebarShell：导航交给主区嵌套栈（push/reset，带右滑入动画 + 可返回），
@@ -491,7 +494,6 @@ export function DrawerShell() {
         }
         if (sidebarShell) {
           triggerDrawerHaptic();
-          applySidebarOpen(sidebarDefaultOpen);
         } else {
           close();
         }
@@ -499,7 +501,7 @@ export function DrawerShell() {
         close();
       }
     },
-    [close, tabletNavigation, sidebarShell, sidebarDefaultOpen, applySidebarOpen]
+    [close, tabletNavigation, sidebarShell, sidebarOpen, applySidebarOpen]
   );
 
   /** 左缘开抽屉手势：常挂载在覆盖手势条上，靠 openGestureWrapperProps 按 progress 切 pointerEvents 启停。 */
