@@ -117,9 +117,11 @@ export function MainPaneProvider({
   globalSidebarWidth,
   settleGlobalSidebarOpen,
   onActiveChange,
+  onNavigation,
 }: {
   children: React.ReactNode;
   onActiveChange: (active: DrawerActive) => void;
+  onNavigation?: () => void;
   fixedSidebar?: boolean;
   /** 全局侧栏当前是否打开（DrawerShell 传入 → 下发给文档页）。 */
   globalSidebarOpen: boolean;
@@ -151,9 +153,12 @@ export function MainPaneProvider({
         case 'MiniApps': onActiveChange({ kind: 'miniApps' }); break;
       }
     };
-    unsubscribeRef.current = nav.addListener('state', report);
+    unsubscribeRef.current = nav.addListener('state', () => {
+      onNavigation?.();
+      report();
+    });
     report();
-  }, [onActiveChange]);
+  }, [onActiveChange, onNavigation]);
   useEffect(() => () => unsubscribeRef.current?.(), []);
 
   /** 全局侧栏跟手驱动通道（对象 memo 稳定，避免无谓重渲染）。 */

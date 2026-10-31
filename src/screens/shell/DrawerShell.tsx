@@ -214,7 +214,7 @@ export function DrawerShell() {
   }, [nativeCornerRadius, insets.top]);
 
   /** 抽屉展开比例：0 = 关闭，1 = 完全展开。reanimated shared value，UI 线程驱动动画。
-   *  手机与 iPad overlay 共用；切到固定侧栏时保留它，回到 overlay 恢复开合态。 */
+   *  手机与 iPad overlay 共用；进入 overlay 或导航时归零，不参与横屏记忆。 */
   const progress = useSharedValue(0);
 
   /** 让位左缘开抽屉手势：文档板块（DocsScreen）focus 时置 true → iOS 左缘 strip 失活，
@@ -231,10 +231,14 @@ export function DrawerShell() {
   const [sidebarOpen, setSidebarOpen] = useState(sidebarDefaultOpen);
   // Desktop's historyDropdownOpen is session-only; do not persist these preferences.
   // Project shares the Today/list preference; miniApps has its own slot.
+  // Landscape defaults must not depend on whether the app started in portrait.
   const sidebarMemory = useRef<{ today: boolean; chat?: boolean; miniApps?: boolean }>({
-    today: sidebarDefaultOpen,
+    today: true,
   });
+  const sidebarShellRef = useRef(sidebarShell);
+  sidebarShellRef.current = sidebarShell;
   const rememberSidebarOpen = useCallback((next: boolean) => {
+    if (!sidebarShellRef.current) return;
     const kind = activeRef.current.kind;
     if (kind !== 'docs') sidebarMemory.current[kind === 'project' ? 'today' : kind] = next;
     setSidebarOpen(next);
@@ -269,14 +273,14 @@ export function DrawerShell() {
   /** 开合：UI 线程逐帧动画宽度（零延迟）+ setState 仅记逻辑态（旋转/DocBodyView/toggle 读）。 */
   const applySidebarOpen = useCallback(
     (next: boolean, remember = true) => {
+      if (!sidebarShellRef.current) return;
       sidebarAnimWidth.value = withTiming(next ? sidebarWidth : 0, {
         duration: SIDEBAR_ANIM_DURATION,
       });
-      progress.value = withSpring(next ? 1 : 0, SPRING_CONFIG);
       if (remember) rememberSidebarOpen(next);
       else setSidebarOpen(next);
     },
-    [sidebarAnimWidth, sidebarWidth, progress, rememberSidebarOpen]
+    [sidebarAnimWidth, sidebarWidth, rememberSidebarOpen]
   );
   const docsCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelDocsSidebarClose = useCallback(() => {
@@ -287,8 +291,21 @@ export function DrawerShell() {
   }, []);
   useEffect(() => cancelDocsSidebarClose, [cancelDocsSidebarClose]);
 
-  /** Restore the same page preference in both shells, using their existing animations. */
+  /** compact 是覆盖层：进入此模式或导航时立即关闭，绝不读写固定侧栏记忆。 */
+  const closeCompactOnNavigation = useCallback(() => {
+    if (!sidebarShellRef.current) progress.value = 0;
+  }, [progress]);
   useLayoutEffect(() => {
+    cancelDocsSidebarClose();
+    progress.value = 0;
+  }, [sidebarShell, progress, cancelDocsSidebarClose]);
+
+  // Phone routes can leave the shell through the root stack rather than MainPaneNavigator.
+  useFocusEffect(useCallback(() => closeCompactOnNavigation, [closeCompactOnNavigation]));
+
+  /** 只有固定侧栏恢复页面偏好。 */
+  useLayoutEffect(() => {
+    if (!sidebarShell) return;
     if (active.kind === 'docs') return;
     const key = active.kind === 'project' ? 'today' : active.kind;
     // First Chat entry defaults to focused reading; explicit choices still win.
@@ -445,13 +462,15 @@ export function DrawerShell() {
   const open = useCallback(() => {
     triggerDrawerHaptic();
     /** sidebarShell：命令原生立刻展开 push 侧栏（零延迟）；compact：拉开覆盖式抽屉（reanimated）。 */
-    applySidebarOpen(true);
-  }, [applySidebarOpen]);
+    if (sidebarShell) applySidebarOpen(true);
+    else progress.value = withSpring(1, SPRING_CONFIG);
+  }, [sidebarShell, applySidebarOpen, progress]);
 
   const close = useCallback(() => {
     triggerDrawerHaptic();
-    applySidebarOpen(false);
-  }, [applySidebarOpen]);
+    if (sidebarShell) applySidebarOpen(false);
+    else progress.value = withSpring(0, SPRING_CONFIG);
+  }, [sidebarShell, applySidebarOpen, progress]);
 
   /** 切换开合。汉堡按钮用它。sidebarShell 走原生 command（零延迟）；compact 走 progress（读 UI 线程真实位置）。 */
   const toggle = useCallback(() => {
@@ -459,7 +478,7 @@ export function DrawerShell() {
     if (sidebarShell) {
       applySidebarOpen(!sidebarOpen);
     } else {
-      applySidebarOpen(progress.value <= 0.5);
+      progress.value = withSpring(progress.value <= 0.5 ? 1 : 0, SPRING_CONFIG);
     }
   }, [progress, sidebarShell, applySidebarOpen, sidebarOpen]);
 
@@ -510,9 +529,10 @@ export function DrawerShell() {
     }, [open, close, progress])
   );
 
-  /** 切页恢复目标页记忆；文档仍沿用 overlay 立即关闭 / 固定侧栏延迟关闭。 */
+  /** compact 所有导航立即关；固定侧栏恢复目标页记忆，文档延迟关闭。 */
   const setActiveAndClose = useCallback(
     (next: DrawerActive) => {
+      closeCompactOnNavigation();
       if (isSameDocsTarget(activeRef.current, next)) {
         // A pending entry delay keeps its original deadline; otherwise only close the sidebar.
         if (docsCloseTimer.current === null) close();
@@ -550,14 +570,10 @@ export function DrawerShell() {
         }
         if (sidebarShell) {
           triggerDrawerHaptic();
-        } else if (next.kind === 'docs') {
-          close();
         }
-      } else if (next.kind === 'docs') {
-        close();
       }
     },
-    [close, tabletNavigation, sidebarShell, cancelDocsSidebarClose]
+    [close, tabletNavigation, sidebarShell, cancelDocsSidebarClose, closeCompactOnNavigation]
   );
 
   /** 左缘开抽屉手势：常挂载在覆盖手势条上，靠 openGestureWrapperProps 按 progress 切 pointerEvents 启停。 */
@@ -600,7 +616,6 @@ export function DrawerShell() {
           }
           /* 传 velocity 让 spring 继承手势离开瞬间的速度，避免 spring 从 0 开始加速的
              「先停一下再弹」感。velocityX(pt/s) ÷ maxTranslateX 换成 progress/s。 */
-          runOnJS(rememberSidebarOpen)(opening);
           progress.value = withSpring(opening ? 1 : 0, {
             ...SPRING_CONFIG,
             velocity: e.velocityX / maxTranslateX,
@@ -618,11 +633,10 @@ export function DrawerShell() {
           if (!openGestureMoved.value) return;
           if (progress.value > 0 && progress.value < 1) {
             const opening = progress.value > 0.5;
-            runOnJS(rememberSidebarOpen)(opening);
             progress.value = withSpring(opening ? 1 : 0, SPRING_CONFIG);
           }
         }),
-    [maxTranslateX, progress, rememberSidebarOpen]
+    [maxTranslateX, progress]
   );
 
   /** 关抽屉手势 builder：左滑 commit / flick / armed 反悔 一整套逻辑。
@@ -664,7 +678,6 @@ export function DrawerShell() {
             runOnJS(triggerDrawerHaptic)();
           }
           /* 同 openGesture：传 velocity 继承手势速度。 */
-          runOnJS(rememberSidebarOpen)(!closing);
           progress.value = withSpring(closing ? 0 : 1, {
             ...SPRING_CONFIG,
             velocity: e.velocityX / maxTranslateX,
@@ -679,11 +692,10 @@ export function DrawerShell() {
           if (!closeGestureMoved.value) return;
           if (progress.value > 0 && progress.value < 1) {
             const opening = progress.value > 0.5;
-            runOnJS(rememberSidebarOpen)(opening);
             progress.value = withSpring(opening ? 1 : 0, SPRING_CONFIG);
           }
         }),
-    [maxTranslateX, progress, rememberSidebarOpen]
+    [maxTranslateX, progress]
   );
 
   /** 关抽屉手势 #1：挂在主页面 peek 卡片遮罩上（抽屉打开时主页面左滑回收） */
@@ -947,6 +959,7 @@ export function DrawerShell() {
       {tabletNavigation ? (
         <MainPaneProvider
           onActiveChange={reportActive}
+          onNavigation={closeCompactOnNavigation}
           fixedSidebar={sidebarShell}
           globalSidebarOpen={sidebarShell && sidebarOpen}
           globalSidebarAnimWidth={sidebarAnimWidth}

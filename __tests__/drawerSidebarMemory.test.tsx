@@ -8,6 +8,8 @@ let mockFixed = true;
 let mockHandle: DrawerHandle;
 let mockPane: any;
 let mockWidth: any;
+let mockProgress: any;
+let mockSharedValues: any[] = [];
 jest.mock('../src/hooks/useResponsive', () => ({ useResponsive: () => ({ sidebarShell: mockFixed, sidebarDefaultOpen: mockFixed, sidebarWidth: 300, expanded: true }) }));
 jest.mock('../src/context/ThemeContext', () => ({ useAppTheme: () => ({ colors: {}, isDark: false }) }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0 }) }));
@@ -22,7 +24,7 @@ jest.mock('react-native-reanimated', () => {
   const { View } = require('react-native');
   return {
     __esModule: true, default: { View }, Extrapolation: { CLAMP: 'clamp' },
-    useSharedValue: (value: any) => ReactMock.useRef({ value }).current,
+    useSharedValue: (value: any) => { const shared = ReactMock.useRef({ value }).current; if (!mockSharedValues.includes(shared)) mockSharedValues.push(shared); return shared; },
     useAnimatedStyle: () => ({}), useAnimatedProps: () => ({}), useAnimatedReaction: () => {},
     withTiming: (value: any) => value, withSpring: (value: any) => value,
     runOnJS: (fn: any) => fn,
@@ -45,9 +47,10 @@ jest.mock('../src/screens/shell/MainPaneContext', () => ({
 }));
 let renderer: TestRenderer.ReactTestRenderer;
 beforeEach(async () => {
-  jest.useFakeTimers(); mockFixed = true;
+  jest.useFakeTimers(); mockFixed = true; mockSharedValues = [];
   Object.defineProperty(Platform, 'isPad', { configurable: true, get: () => true });
   await act(async () => { renderer = TestRenderer.create(<DrawerShell />); });
+  mockProgress = mockSharedValues[0];
 });
 afterEach(() => { act(() => renderer.unmount()); jest.useRealTimers(); });
 function select(kind: 'today' | 'chat' | 'docs') { act(() => mockHandle.setActive({ kind })); }
@@ -68,24 +71,51 @@ test('docs closes at 500ms, reopening does not close again, and Today is preserv
   act(() => mockHandle.open()); advance(); expect(mockWidth.value).toBe(300);
   act(() => mockHandle.close()); select('today'); expect(mockWidth.value).toBe(300);
 });
-test.each([true, false])('Chat defaults closed and remembers explicit choices independently (fixed=%s)', fixed => {
-  mockFixed = fixed; act(() => renderer.update(<DrawerShell />));
+test('Chat defaults closed and remembers explicit choices only in the fixed shell', () => {
   act(() => mockPane.onActiveChange({ kind: 'chat', conversationId: 'a' }));
   expect(mockWidth.value).toBe(0);
   act(() => mockHandle.open()); expect(mockWidth.value).toBe(300);
-  act(() => mockPane.onActiveChange({ kind: 'today' })); expect(mockWidth.value).toBe(300);
-  act(() => mockPane.onActiveChange({ kind: 'chat', conversationId: 'b' })); expect(mockWidth.value).toBe(300);
-  act(() => mockHandle.close()); expect(mockWidth.value).toBe(0);
-  act(() => mockPane.onActiveChange({ kind: 'today' })); expect(mockWidth.value).toBe(300);
-  act(() => mockPane.onActiveChange({ kind: 'chat', conversationId: 'a' })); expect(mockWidth.value).toBe(0);
-});
-test('rotation shares memory and project shares Today preference', () => {
-  select('chat'); act(() => mockPane.settleGlobalSidebarOpen(false));
-  mockFixed = false; act(() => renderer.update(<DrawerShell />)); expect(mockWidth.value).toBe(0);
   select('today'); expect(mockWidth.value).toBe(300);
+  select('chat'); expect(mockWidth.value).toBe(300);
+  act(() => mockHandle.close()); select('today'); expect(mockWidth.value).toBe(300);
+  select('chat'); expect(mockWidth.value).toBe(0);
+  expect(mockProgress.value).toBe(0);
+});
+test('rotation isolates overlay actions and navigation from Today/project and Chat memories', () => {
+  select('chat'); act(() => mockHandle.open()); select('today');
+  mockFixed = false; act(() => renderer.update(<DrawerShell />)); expect(mockProgress.value).toBe(0);
+  act(() => mockHandle.toggle()); expect(mockProgress.value).toBe(1);
+  select('chat'); expect(mockProgress.value).toBe(0);
+  act(() => mockHandle.open()); expect(mockProgress.value).toBe(1);
+  act(() => mockPane.onNavigation()); expect(mockProgress.value).toBe(0);
+  act(() => mockPane.settleGlobalSidebarOpen(false)); // A queued fixed-shell callback cannot write here.
+  mockFixed = true; act(() => renderer.update(<DrawerShell />)); expect(mockWidth.value).toBe(300);
+  act(() => mockHandle.close()); select('today'); expect(mockWidth.value).toBe(300);
   act(() => mockHandle.setActive({ kind: 'project', projectId: 'p' }));
   act(() => mockHandle.close()); select('today'); expect(mockWidth.value).toBe(0);
+  mockFixed = false; act(() => renderer.update(<DrawerShell />));
+  act(() => mockHandle.open()); select('today'); expect(mockProgress.value).toBe(0);
+  act(() => mockHandle.open()); act(() => mockHandle.close());
   mockFixed = true; act(() => renderer.update(<DrawerShell />)); expect(mockWidth.value).toBe(0);
+});
+test('portrait cold start stays closed and cannot initialize landscape preferences', () => {
+  act(() => renderer.unmount()); mockFixed = false; mockSharedValues = [];
+  act(() => { renderer = TestRenderer.create(<DrawerShell />); }); mockProgress = mockSharedValues[0];
+  expect(mockProgress.value).toBe(0);
+  act(() => mockHandle.toggle()); expect(mockProgress.value).toBe(1);
+  act(() => mockHandle.toggle()); expect(mockProgress.value).toBe(0);
+  select('chat'); act(() => mockHandle.open()); select('today'); expect(mockProgress.value).toBe(0);
+  mockFixed = true; act(() => renderer.update(<DrawerShell />)); expect(mockWidth.value).toBe(300);
+  select('chat'); expect(mockWidth.value).toBe(0);
+});
+test('rotation cancels docs collapse and compact docs selections close immediately', () => {
+  select('docs'); advance(200);
+  mockFixed = false; act(() => renderer.update(<DrawerShell />));
+  act(() => mockHandle.open()); advance(); expect(mockProgress.value).toBe(1);
+  expect(mockWidth.value).toBe(300);
+  select('docs'); expect(mockProgress.value).toBe(0);
+  select('today'); mockFixed = true; act(() => renderer.update(<DrawerShell />));
+  advance(); expect(mockWidth.value).toBe(300);
 });
 test('first Chat defaults closed regardless of Today and a new shell forgets explicit choices', () => {
   select('chat'); expect(mockWidth.value).toBe(0);
