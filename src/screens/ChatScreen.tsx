@@ -269,7 +269,7 @@ import { FlowDocWriteCard } from './chat-cards/FlowDocWriteCard';
 import { FlowDocReadCard } from './chat-cards/FlowDocReadCard';
 import { FlowDocGetTreeCard } from './chat-cards/FlowDocGetTreeCard';
 import { useResponsive } from '../hooks/useResponsive';
-import { useCollabColumns } from '../hooks/useCollabColumns';
+import { collabWorkspaceActive, useCollabColumns } from '../hooks/useCollabColumns';
 
 type ToolBlock = Extract<StreamBlock, { type: 'tool' }>;
 
@@ -584,7 +584,11 @@ export function ChatScreen({
   const ttsPlayback = useTtsPlayback();
   const insets = useSafeAreaInsets();
   /** 宽屏（iPad）下消息列限宽放大到桌面级（READING_MAX_WIDTH），而非手机的窄列（styles.scrollContent 写死 380）。 */
-  const { expanded: wideChat, sidebarShell: collabSideBySide } = useResponsive();
+  const { expanded: wideDocs, isLandscape } = useResponsive();
+  const wideChat = wideDocs;
+  // Width alone cannot identify an iPad rotation. Keep the fixed collaboration
+  // columns tied to both the wide-document capability and landscape geometry.
+  const collabSideBySide = wideDocs && isLandscape;
   const route = useRoute();
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList, 'Chat'>>();
   const { colors, isDark } = useAppTheme();
@@ -1509,14 +1513,34 @@ export function ChatScreen({
    * 「入口先冒出来、sheet 半秒后才跟上」。
    */
   const collabPresumedAvailable = collabAvailable || collabOptimisticOpen;
-  /** 手机端此刻要不要进协同布局；false = 普通聊天页原样。停在哪个 tab 归 WorkspaceBody 管。 */
-  const collabActive = collabPresumedAvailable && !collabDismissed;
+  /** 竖屏沿用手机端偏好；横屏只要有协同内容就恒定展开，且不改写该偏好。 */
+  const collabActive = collabWorkspaceActive(
+    collabPresumedAvailable,
+    collabDismissed,
+    collabSideBySide,
+  );
   useLayoutEffect(() => {
-    if (collabLastDirection.current === collabSideBySide) return;
+    const directionChanged = collabLastDirection.current !== collabSideBySide;
     collabLastDirection.current = collabSideBySide;
-    collabAwaitingHandleGesture.value = collabActive;
-    if (collabActive) collabDismissProgress.value = 0;
-  }, [collabActive, collabSideBySide, collabAwaitingHandleGesture, collabDismissProgress]);
+    if (directionChanged) {
+      collabAwaitingHandleGesture.value = collabActive;
+      collabDismissCommitted.value = false;
+    }
+    /* 横屏可能先于协同数据 hydrate：collabActive 之后才变 true，也要在上屏前清掉
+       竖屏关闭态留下的溶解进度。转回竖屏则按未被横屏改写的偏好恢复。 */
+    if (collabSideBySide && collabActive) {
+      collabDismissProgress.value = 0;
+    } else if (directionChanged && !collabSideBySide) {
+      collabDismissProgress.value = collabDismissed ? 1 : 0;
+    }
+  }, [
+    collabActive,
+    collabDismissed,
+    collabSideBySide,
+    collabAwaitingHandleGesture,
+    collabDismissCommitted,
+    collabDismissProgress,
+  ]);
   /** 乐观展开了、但协同数据还没到：工作区先摆一个 loading，别拿两个占位 tab 冒充内容。 */
   const collabWorkspacePending = collabActive && !collabAvailable;
   /** 挂载那一次：乐观展开时把档位 state 也对齐到目标档 —— 否则首帧聊天区仍按 mid 的高度算，
@@ -7630,4 +7654,3 @@ export function ChatScreen({
     </ConversationReferencesContext.Provider>
   );
 }
-
