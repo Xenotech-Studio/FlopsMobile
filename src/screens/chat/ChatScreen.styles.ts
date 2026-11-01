@@ -176,6 +176,13 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   },
   /** 工作区层里再套一层：溶解过渡拿它做淡出 + 微缩，底色留在外层（外层要插值成聊天页画布色）。 */
   collabWorkspaceInner: { flex: 1 },
+  collabColumnBackground: { borderRadius: 0, borderTopLeftRadius: 0, borderTopRightRadius: 0 },
+  collabColumnHidden: { display: 'none' },
+  collabColumnDivider: {
+    position: 'absolute', bottom: 0, width: 20, zIndex: 10,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  collabColumnGrip: { width: 4, height: 36, borderRadius: 2, backgroundColor: c.borderD4 },
   /** sheet 面：保持聊天页主画布色（消息气泡/工具卡都是照这个底调的，不能动），
    *  层次交给「底层更暗 + 上缘 hairline + 向上投影」三件套。 */
   collabSheetBackground: {

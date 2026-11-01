@@ -269,6 +269,7 @@ import { FlowDocWriteCard } from './chat-cards/FlowDocWriteCard';
 import { FlowDocReadCard } from './chat-cards/FlowDocReadCard';
 import { FlowDocGetTreeCard } from './chat-cards/FlowDocGetTreeCard';
 import { useResponsive } from '../hooks/useResponsive';
+import { useCollabColumns } from '../hooks/useCollabColumns';
 
 type ToolBlock = Extract<StreamBlock, { type: 'tool' }>;
 
@@ -583,7 +584,7 @@ export function ChatScreen({
   const ttsPlayback = useTtsPlayback();
   const insets = useSafeAreaInsets();
   /** 宽屏（iPad）下消息列限宽放大到桌面级（READING_MAX_WIDTH），而非手机的窄列（styles.scrollContent 写死 380）。 */
-  const { expanded: wideChat } = useResponsive();
+  const { expanded: wideChat, sidebarShell: collabSideBySide } = useResponsive();
   const route = useRoute();
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList, 'Chat'>>();
   const { colors, isDark } = useAppTheme();
@@ -599,6 +600,7 @@ export function ChatScreen({
   /** containerInner 实测高度（= BottomSheet 那个 hosting container 的父盒）。用实测而不是
    *  useWindowDimensions：sheet 档位和消息区可视高度补偿是同一组数做减法，差一点就露馅。 */
   const [collabHostHeight, setCollabHostHeight] = useState(0);
+  const { width: collabColumnWidth, setHostWidth: setCollabHostWidth, panHandlers: collabDividerHandlers } = useCollabColumns();
   /** sheet 当前停在第几档（onAnimate 给目标档、onChange 收尾确认）。 */
   const [collabSheetIndex, setCollabSheetIndex] = useState(1);
   /** 键盘是否弹起 + 弹起高度：协同模式下聊天区高度要按键盘上沿截断（见 collabSheetChatHeight）。 */
@@ -657,7 +659,11 @@ export function ChatScreen({
     const max = Math.max(mid + 1, Math.round(collabSheetContainerHeight * COLLAB_SHEET_MAX_RATIO));
     return [collabSheetPeekHeight, mid, max];
   }, [collabSheetPeekHeight, collabSheetContainerHeight]);
-  const collabSheetSnapPoints = collabSheetSnapHeights;
+  // Keep BottomSheet and its message list mounted across rotation. In landscape
+  // all three indices occupy the full column; portrait detents remain untouched.
+  const collabSheetSnapPoints = useMemo(() => collabSideBySide
+    ? [Math.max(1, collabSheetContainerHeight - 2), Math.max(2, collabSheetContainerHeight - 1), Math.max(3, collabSheetContainerHeight)]
+    : collabSheetSnapHeights, [collabSideBySide, collabSheetContainerHeight, collabSheetSnapHeights]);
   /** sheet 顶沿此刻的 y —— 走马灯指示器贴着它上方浮动（见 WorkspaceBody 的 sheetTopY）。
    *  gorhom 往外抛这个值时已经加过 topInset（lib 内 useAnimatedReaction: `内部位置 + topInset`），
    *  于是它与 collabWorkspaceLayer（containerInner 里的 absoluteFill）同一套坐标，可以直接用。
@@ -1212,6 +1218,11 @@ export function ChatScreen({
   );
   /** 松手已判定为「要关」：补完动画接管进度，逐帧那条 reaction 不再插手。 */
   const collabDismissCommitted = useSharedValue(false);
+  // A rotation is geometry, not an over-drag. Ignore the old sheet position
+  // until the next handle gesture, otherwise geometry animations briefly dissolve it.
+  const collabAwaitingHandleGesture = useSharedValue(false);
+  const collabLastDirection = useRef(collabSideBySide);
+
   /**
    * 「从关闭态点入口重开」的那一帧：sheet 要无动画地直接落在最高档（= 用户此刻看到的全屏），
    * 下一帧再把 index 改回 mid，靠那次 prop 变化收下来 —— 倒放。
@@ -1261,7 +1272,7 @@ export function ChatScreen({
       });
     };
     const tick = () => {
-      if (maxTop > 0 && Math.abs(collabSheetPosition.value - maxTop) < 4) {
+      if (collabSideBySide || (maxTop > 0 && Math.abs(collabSheetPosition.value - maxTop) < 4)) {
         start();
         return;
       }
@@ -1277,6 +1288,7 @@ export function ChatScreen({
     };
   }, [
     collabReopenPhase,
+    collabSideBySide,
     collabSheetHighestTopY,
     collabSheetPosition,
     collabDismissProgress,
@@ -1499,6 +1511,12 @@ export function ChatScreen({
   const collabPresumedAvailable = collabAvailable || collabOptimisticOpen;
   /** 手机端此刻要不要进协同布局；false = 普通聊天页原样。停在哪个 tab 归 WorkspaceBody 管。 */
   const collabActive = collabPresumedAvailable && !collabDismissed;
+  useLayoutEffect(() => {
+    if (collabLastDirection.current === collabSideBySide) return;
+    collabLastDirection.current = collabSideBySide;
+    collabAwaitingHandleGesture.value = collabActive;
+    if (collabActive) collabDismissProgress.value = 0;
+  }, [collabActive, collabSideBySide, collabAwaitingHandleGesture, collabDismissProgress]);
   /** 乐观展开了、但协同数据还没到：工作区先摆一个 loading，别拿两个占位 tab 冒充内容。 */
   const collabWorkspacePending = collabActive && !collabAvailable;
   /** 挂载那一次：乐观展开时把档位 state 也对齐到目标档 —— 否则首帧聊天区仍按 mid 的高度算，
@@ -1614,6 +1632,7 @@ export function ChatScreen({
    * peek / mid 这些常用档位留白足够，实际就是完整跟随。
    */
   const collabSheetKbShift = useDerivedValue(() => {
+    if (collabSideBySide) return 0;
     const kb = Math.max(0, -kbAnimHeight.value); // kbAnimHeight 是负数偏移语义
     const room = Math.max(0, collabSheetPosition.value - headerHeight);
     return Math.min(kb, room);
@@ -1622,15 +1641,40 @@ export function ChatScreen({
    *  档位判定（顶部淡出带、回底热区、过顶溶解）一律仍用未平移的 collabSheetPosition ——
    *  键盘只是把 sheet 整体挪了一下，它停在哪一档没变。 */
   const collabSheetVisualTopY = useDerivedValue(
-    () => collabSheetPosition.value - collabSheetKbShift.value,
+    () => collabSideBySide ? collabHostHeight + kbAnimHeight.value - bottomInset : collabSheetPosition.value - collabSheetKbShift.value,
   );
   /** sheet 整体跟随键盘的位移。挂在 BottomSheet 外面一层，gorhom 内部坐标系不受影响 ——
    *  拖拽用的是手势位移增量，常量父级 transform 不会让它算错。 */
   const collabSheetKbStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: -collabSheetKbShift.value }],
   }));
+  const collabColumnContentStyle = useAnimatedStyle(() => ({
+    height: collabSideBySide
+      ? Math.max(1, collabSheetContainerHeight + kbAnimHeight.value)
+      : collabSheetChatHeight || undefined,
+    marginTop: collabSideBySide ? 0 : -COLLAB_SHEET_HANDLE_H,
+    borderTopLeftRadius: collabSideBySide ? 0 : 32,
+    borderTopRightRadius: collabSideBySide ? 0 : 32,
+  }));
+  const collabWorkspaceKeyboardStyle = useAnimatedStyle(() => ({
+    bottom: collabSideBySide ? Math.max(0, -kbAnimHeight.value) : 0,
+  }));
   /** 协同模式下装聊天消息区的 sheet，留在这里供程序化展开 / 折叠。 */
   const collabSheetRef = useRef<BottomSheet>(null);
+  useEffect(() => {
+    if (!collabActive || !collabAwaitingHandleGesture.value || collabHostHeight <= 0) return;
+    // Gorhom normalizes detents on the UI thread. Its index effect can run
+    // against the previous orientation's detents; reapply after layout commits.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        collabSheetRef.current?.snapToIndex(
+          collabSideBySide ? COLLAB_SHEET_MAX_INDEX : collabOpenIndex,
+          COLLAB_SHEET_INSTANT_ANIM,
+        );
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [collabActive, collabSideBySide, collabHostHeight, collabOpenIndex, collabAwaitingHandleGesture]);
   /** sheet 停在最低档（peek）时顶沿的 y = 指示器能落到的最低处。首帧还没量到高度时退化成
    *  header 下沿，onLayout 一到就回到真实值。 */
   const collabSheetLowestTopY = Math.max(headerHeight, collabHostHeight - collabSheetPeekHeight);
@@ -1654,7 +1698,8 @@ export function ChatScreen({
   useAnimatedReaction(
     () => collabSheetPosition.value,
     (y) => {
-      if (!collabActive || collabSheetHighestTopY < 0) return;
+      if (collabSideBySide || !collabActive || collabSheetHighestTopY < 0) return;
+      if (collabAwaitingHandleGesture.value) return;
       /* 松手已判定关闭：进度交给补完动画，别再被位置带跑。 */
       if (collabDismissCommitted.value) return;
       /* 键盘弹起时 interactive 会把 sheet 抬到「最高档 - 键盘高」，那不是用户在拖。
@@ -1667,7 +1712,7 @@ export function ChatScreen({
       /* 只更新进度，**不切状态** —— 切与不切归松手那一刻判。 */
       collabDismissProgress.value = Math.min(1, Math.max(0, over / COLLAB_SHEET_DISMISS_TRAVEL));
     },
-    [collabActive, collabSheetHighestTopY],
+    [collabActive, collabSideBySide, collabSheetHighestTopY],
   );
   /**
    * sheet 手势：只截「松手」这一下，其余原样交回 gorhom 默认实现。
@@ -1682,6 +1727,11 @@ export function ChatScreen({
     return useMemo(
       () => ({
         ...defaults,
+        handleOnStart: (source, payload) => {
+          'worklet';
+          collabAwaitingHandleGesture.value = false;
+          defaults.handleOnStart(source, payload);
+        },
         handleOnEnd: (source, payload) => {
           'worklet';
           if (
@@ -6097,7 +6147,7 @@ export function ChatScreen({
          顶沿起画的（负 marginTop 顶进了把手区），得自己空出把手那一条，否则静止时最上面
          那条消息会压在握把底下。给把手高 = 内容静止位置与改动前完全一致
          （原来是「内容盒从把手下沿开始 + paddingTop 20」，现在是「从顶沿开始 + 24 + 20」）。 */
-      headerHeight={collabActive ? COLLAB_SHEET_HANDLE_H : headerHeight}
+      headerHeight={collabActive ? (collabSideBySide ? 0 : COLLAB_SHEET_HANDLE_H) : headerHeight}
       scrollBottomPadding={scrollBottomPadding}
       wideChat={wideChat}
       historyOverlayBottomOverflow={insets.bottom + 32}
@@ -6294,6 +6344,7 @@ export function ChatScreen({
       onLayout={(e) => {
         const h = Math.round(e.nativeEvent.layout.height);
         setCollabHostHeight((prev) => (prev === h ? prev : h));
+        setCollabHostWidth(e.nativeEvent.layout.width);
       }}
     >
       {useManualEdgeBack ? (
@@ -6365,7 +6416,7 @@ export function ChatScreen({
 
       {/* ── 协同工作模式：工作区主体（最底层，被 sheet 与 composer 盖住的部分靠 inset 让位）── */}
       {collabActive ? (
-        <Reanimated.View style={[styles.collabWorkspaceLayer, collabWorkspaceCanvasStyle]}>
+        <Reanimated.View testID="collab-workspace" style={[styles.collabWorkspaceLayer, collabWorkspaceCanvasStyle, collabWorkspaceKeyboardStyle, collabSideBySide && { right: undefined, width: collabColumnWidth }]}>
           <Reanimated.View style={[styles.collabWorkspaceInner, collabWorkspaceContentStyle]}>
             <WorkspaceBody
               layout={collabLayout}
@@ -6386,12 +6437,12 @@ export function ChatScreen({
               /* 用户主动切走马灯 → 回写服务端（见 handleCollabSelectTab）。 */
               onSelectTab={handleCollabSelectTab}
               topInset={headerHeight}
-              bottomInset={collabSheetPeekHeight}
+              bottomInset={collabSideBySide ? bottomInset : collabSheetPeekHeight}
               /* 当前档真正占掉的高度：居中类页面按它算可视区（sheet 一展开就得往上让） */
-              viewportBottomInset={collabSheetVisibleHeight}
+              viewportBottomInset={collabSideBySide ? bottomInset : collabSheetVisibleHeight}
               /* 走马灯指示器贴着 sheet 上沿走：sheet 拖到哪档，tabs 就跟到哪 */
               sheetTopY={collabSheetVisualTopY}
-              sheetTopYMax={collabSheetLowestTopY}
+              sheetTopYMax={collabSideBySide ? collabHostHeight : collabSheetLowestTopY}
             />
           </Reanimated.View>
         </Reanimated.View>
@@ -6405,7 +6456,7 @@ export function ChatScreen({
        * 浮层 box-none：它铺满整页，不能把触摸从底下的工作区抢走。 */}
       {collabActive ? (
         <Reanimated.View
-          style={[StyleSheet.absoluteFill, collabSheetKbStyle]}
+          style={[StyleSheet.absoluteFill, collabSheetKbStyle, collabSideBySide && { left: collabColumnWidth }]}
           pointerEvents="box-none"
         >
         <BottomSheet
@@ -6422,14 +6473,14 @@ export function ChatScreen({
              sheet 永远停在 INITIAL_POSITION（屏幕底外），实测就是「sheet 根本不出现、
              走马灯被钳在 peek 顶沿」。改走 animationConfigs 是因为 animate() 只看 configs
              里有没有 duration 来决定走 timing 还是 spring，duration:0 即瞬时落位。 */
-          index={collabReopenPhase === 'placing' ? COLLAB_SHEET_MAX_INDEX : collabOpenIndex}
+          index={collabSideBySide ? COLLAB_SHEET_MAX_INDEX : collabReopenPhase === 'placing' ? COLLAB_SHEET_MAX_INDEX : collabOpenIndex}
           /* placing：0ms 瞬时落位；settling：跟 progress 同时长的 timing，两条动画同步；
              instantMount：按记忆恢复的那次挂载，同样 0ms —— 直接出现在目标档，不从屏底升起。
              其余一律 undefined，交还 gorhom 默认弹簧 —— **这个 prop 是所有动画的默认配置**
              （animateToPosition 内 `configs || _providedAnimationConfigs`），赖着不还的话
              用户拖拽松手的回弹也会变瞬时。 */
           animationConfigs={
-            collabReopenPhase === 'placing'
+            collabSideBySide || collabReopenPhase === 'placing'
               ? COLLAB_SHEET_INSTANT_ANIM
               : collabReopenPhase === 'settling'
                 ? COLLAB_SHEET_REOPEN_ANIM
@@ -6441,10 +6492,10 @@ export function ChatScreen({
              onAnimate 给的是**目标**档，动画一开始就把 ScrollView 调到位（展开时新露出来的
              那块当场就有内容）；onChange 是收尾确认，兜住拖拽甩到别档的情况。 */
           onAnimate={(_from, to) => {
-            if (to >= 0) setCollabSheetIndex(to);
+            if (!collabSideBySide && !collabAwaitingHandleGesture.value && to >= 0) setCollabSheetIndex(to);
           }}
           onChange={(index) => {
-            if (index < 0) return;
+            if (collabSideBySide || collabAwaitingHandleGesture.value || index < 0) return;
             setCollabSheetIndex(index);
             /* 落位了 → 交还默认弹簧。onChange 由 animateToPositionCompleted 触发，
                此刻那次 0ms 动画早已把 configs 取走用完，收回是安全的。 */
@@ -6503,20 +6554,23 @@ export function ChatScreen({
              注意面画的圆角只管**面自己**：内容顶进把手区之后会盖到弧线上，那份裁剪归
              collabSheetContent 自己做（同半径 32，两层弧叠住才看不出接缝）。
              把手容器高度仍钉死在 collabSheetHandleBar 上，gorhom 拿它当 handleHeight。 */
-          backgroundStyle={styles.collabSheetBackground}
+          backgroundStyle={[styles.collabSheetBackground, collabSideBySide && styles.collabColumnBackground]}
           backgroundComponent={renderCollabSheetBackground}
-          handleComponent={renderCollabSheetHandle}
+          handleComponent={collabSideBySide ? null : renderCollabSheetHandle}
+          enableHandlePanningGesture={!collabSideBySide}
         >
           {/* 用普通 View 而非 BottomSheetView：后者是给「内容自己量高」的动态尺寸场景用的
               （position:absolute + 无 bottom → 高度由内容决定），塞一个 flex:1 的 ScrollView
               进去会量成 0 高。这里也不用 flex:1 —— 高度按当前档位显式给死
               （见 collabSheetChatHeight），彻底不参与父级那条高度传递链。 */}
-          <View
+          <Reanimated.View
+            testID="collab-chat-content"
             style={[
               styles.collabSheetContent,
               collabSheetChatHeight > 0
                 ? { height: collabSheetChatHeight }
                 : styles.collabSheetContentFill,
+              collabColumnContentStyle,
             ]}
           >
             {chatMessageArea}
@@ -6527,7 +6581,7 @@ export function ChatScreen({
                 它也是 sheet 的「壳」的一部分：溶解时要跟着面一起淡掉，否则 sheet 都化没了
                 还剩一条 sheet 色的横带压在消息上。 */}
             <Reanimated.View
-              style={[styles.collabSheetTopFade, collabSheetChromeStyle, collabFadeShiftStyle]}
+              style={[styles.collabSheetTopFade, collabSheetChromeStyle, collabFadeShiftStyle, collabSideBySide && styles.collabColumnHidden]}
               pointerEvents="none"
             >
               <LinearGradient
@@ -6551,13 +6605,22 @@ export function ChatScreen({
                 pointerEvents="none"
               />
             </Reanimated.View>
-          </View>
+          </Reanimated.View>
         </BottomSheet>
         </Reanimated.View>
       ) : null}
 
+      {collabActive && collabSideBySide ? (
+        <View
+          accessibilityLabel="调整协同分栏宽度"
+          {...collabDividerHandlers}
+          style={[styles.collabColumnDivider, { top: headerHeight, left: collabColumnWidth - 10 }]}
+        >
+          <View style={styles.collabColumnGrip} />
+        </View>
+      ) : null}
       <KeyboardAvoidingView
-        style={styles.keyboardView}
+        style={[styles.keyboardView, collabActive && collabSideBySide && { marginLeft: collabColumnWidth }]}
         /* lib KAV 两端都用 'padding'：lib 内部用 WindowInsets.ime / UIKeyboardLayoutGuide 拿
          *  键盘 frame，paddingBottom 由 lib worklet 直接驱动。Android 不再走 adjustResize
          *  那条路（lib 不依赖它，传 undefined 会走 default no-op，content 完全不动），且
