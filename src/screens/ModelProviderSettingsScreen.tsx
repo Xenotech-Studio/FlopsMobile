@@ -6,7 +6,7 @@
  * 「添加订阅」→ 选供应商弹窗 →（新建）填 key 弹窗；点卡头「配置」→（管理）改 key/删除弹窗。
  * 弹窗只管 API Key；白名单编辑在卡片内联，不在弹窗里。
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -21,6 +21,7 @@ import {
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { MenuView } from '@react-native-menu/menu';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import type { RootStackParamList } from '../navigation/types';
 import { useAppTheme } from '../context/ThemeContext';
@@ -28,6 +29,7 @@ import { useSession } from '../context/SessionContext';
 import { shadowSoftSubtle } from '../theme/shadows';
 import {
   getModelsConfig,
+  selectModel,
   setProviderKey,
   setModelAllowlist,
   setProviderAllowlist,
@@ -52,6 +54,30 @@ export function ModelProviderSettingsScreen() {
 
   const [config, setConfig] = useState<ModelsConfigResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [defaultModelSaving, setDefaultModelSaving] = useState(false);
+  const [defaultModelError, setDefaultModelError] = useState('');
+  const defaultModelBusy = useRef(false);
+  const defaultModelOptions = Object.entries(config?.available_models || {});
+  const defaultModelDisabled = loading || defaultModelSaving || !session || !config || defaultModelOptions.length === 0;
+
+  async function handleDefaultModelChange(model: string) {
+    if (!session || defaultModelDisabled || defaultModelBusy.current || model === config?.selected_model) return;
+    if (!defaultModelOptions.some(([, value]) => value === model)) return;
+    defaultModelBusy.current = true;
+    setDefaultModelSaving(true);
+    setDefaultModelError('');
+    try {
+      // 不传 conversationId：始终修改用户默认模型。
+      const result = await selectModel(session, model);
+      if ((result as { ok?: boolean }).ok === false) throw new Error('保存失败');
+      setConfig((prev) => ({ ...prev, ...result, selected_model: result.selected_model || model }));
+    } catch (error) {
+      setDefaultModelError(`保存默认模型失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      defaultModelBusy.current = false;
+      setDefaultModelSaving(false);
+    }
+  }
 
   // 添加/管理供应商弹窗状态
   const [step, setStep] = useState<AddProviderStep>('');
@@ -323,6 +349,39 @@ export function ModelProviderSettingsScreen() {
         </View>
       ) : (
         <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+          <View style={[styles.card, { backgroundColor: colors.surface }, shadowSoftSubtle]}>
+            <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>默认模型</Text>
+            <Text style={[styles.cardDesc, { color: colors.textMuted }]}>
+              选择后自动保存，新建对话将使用此模型。已有对话仍可在聊天页单独切换模型。
+            </Text>
+            <View pointerEvents={defaultModelDisabled ? 'none' : 'auto'}>
+              <MenuView
+                title="默认模型"
+                actions={defaultModelDisabled ? [] : defaultModelOptions.map(([label, value]) => ({
+                  id: value, title: label, state: value === config?.selected_model ? 'on' : 'off',
+                }))}
+                onPressAction={({ nativeEvent }) => { void handleDefaultModelChange(nativeEvent.event); }}
+              >
+                <TouchableOpacity
+                  disabled={defaultModelDisabled}
+                  accessibilityRole="button"
+                  accessibilityLabel="更改默认模型"
+                  accessibilityState={{ disabled: defaultModelDisabled, busy: defaultModelSaving }}
+                  style={[styles.allowlistRow, defaultModelDisabled && styles.allowlistRowDim]}
+                >
+                  <Text style={[styles.allowlistRowLabel, { color: colors.textPrimary }]}>
+                    {defaultModelOptions.find(([, value]) => value === config?.selected_model)?.[0]
+                      || (defaultModelOptions.length ? '请选择默认模型' : '暂无可用模型')}
+                  </Text>
+                  <Ionicons name="chevron-down" size={18} color={colors.textSecondary} />
+                </TouchableOpacity>
+              </MenuView>
+            </View>
+            {defaultModelSaving ? <Text accessibilityLiveRegion="polite" style={[styles.cardDesc, { color: colors.textMuted }]}>保存中…</Text> : null}
+            {defaultModelError ? <Text accessibilityRole="alert" style={[styles.cardDesc, { color: '#dc2626' }]}>{defaultModelError}</Text> : null}
+            {defaultModelOptions.length === 0 ? <Text style={[styles.cardDesc, { color: colors.textMuted }]}>暂无可用模型，请在下方检查供应商配置与模型勾选。</Text> : null}
+          </View>
+
           <Text style={[styles.hint, { color: colors.textMuted }]}>
             订阅由平台后台提供（需管理员开通）。其余供应商点「添加订阅」填入你自己的 API Key 即可使用。
             展开供应商可勾选要在聊天页出现的模型；当前可切换模型 {availableCount} 个。
@@ -336,7 +395,6 @@ export function ModelProviderSettingsScreen() {
             const isByok = BYOK_PROVIDER_KEYS.includes(pk);
             const vendorChecked = providerAllowKeys.includes(pk);
             const vBusy = providerBusy === pk;
-            const st = providerKeyStatus[pk];
             return (
               <View key={pk} style={[styles.card, styles.providerCard, { backgroundColor: colors.surface }, shadowSoftSubtle]}>
                 <View style={styles.providerHeader}>
