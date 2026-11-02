@@ -7,9 +7,19 @@ export function collabColumnWidth(width: number, ratio: number): number {
   return Math.max(minimum, Math.min(width - minimum, width * ratio));
 }
 
+export function collabWorkspaceActive(
+  presumedAvailable: boolean,
+  dismissedPreference: boolean,
+  sideBySide: boolean,
+): boolean {
+  return presumedAvailable && (sideBySide || !dismissedPreference);
+}
+
 export function useCollabColumns() {
   const [hostWidth, setHostWidth] = useState(0);
-  const [ratio, setRatio] = useState(0.5);
+  // The collaborative workspace is the primary pane, so it gets three fifths
+  // on first layout. Dragging remains session-local, as before.
+  const [ratio, setRatio] = useState(3 / 5);
   const width = collabColumnWidth(hostWidth, ratio);
   const currentWidth = useRef(width);
   currentWidth.current = width;
