@@ -9,6 +9,7 @@
  * 重连后用「当前已应用的 seq」重新 sync_since（getSeq 访问器实时取），避免漏帧或重复。
  */
 import type { Session } from '../../api';
+import { attributedWebSocketUrl } from '../../utils/deviceAttribution';
 
 export type RtOp = 'insert' | 'update' | 'delete' | 'schema_changed';
 
@@ -89,10 +90,12 @@ export class TableSocket {
     private readonly handlers: TableSocketHandlers,
   ) {}
 
-  connect() {
+  async connect() {
     if (this.closed) return;
     try {
-      this.ws = new WebSocket(buildWsUrl(this.session, this.tableId));
+      const url = await attributedWebSocketUrl(buildWsUrl(this.session, this.tableId));
+      if (this.closed) return;
+      this.ws = new WebSocket(url);
     } catch {
       this.scheduleReconnect();
       return;

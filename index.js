@@ -6,8 +6,10 @@ require('./saveFetch');
 require('react-native-polyfill-globals/auto');
 const polyfillFetch = global.fetch;
 const originalFetch = global.__rnOriginalFetch;
+const {withDeviceAttribution} = require('./src/utils/deviceAttribution');
 
-global.fetch = function fetchWithStreamingSupport(input, init) {
+global.fetch = async function fetchWithStreamingSupport(input, init) {
+  init = await withDeviceAttribution(input, init);
   if (init?.reactNative?.textStreaming) return polyfillFetch(input, init);
   return originalFetch(input, init);
 };

@@ -8,6 +8,7 @@
  */
 
 import { APP_VERSION } from '../appVersion';
+import { withDeviceAttribution } from './deviceAttribution';
 import { notifyClientOutdated } from './clientCompatBus';
 
 const TAG = '[FlopsMobile HTTP]';
@@ -138,7 +139,7 @@ export async function fetchWithDebugLog(
 ): Promise<Response> {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   const method = (init?.method || 'GET').toUpperCase();
-  const initWithHeaders = withCompatHeaders(init);
+  const initWithHeaders = withCompatHeaders(await withDeviceAttribution(input, init));
   const reqHeaders = headersToObject(initWithHeaders.headers as Headers | Record<string, string> | undefined);
   let reqBody: string | null = null;
   if (initWithHeaders.body != null) {

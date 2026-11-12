@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { TaskApiAuth } from '../taskApi';
 import { buildProjectWebSocketUrl } from '../taskApi';
+import { attributedWebSocketUrl } from '../utils/deviceAttribution';
 import { getOrCreateClientInstanceId } from '../utils/clientInstanceId';
 import { sha256Hex } from '../utils/sha256Hex';
 
@@ -137,11 +138,12 @@ export function useProjectCollabSocket(options: {
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let closedByUnmount = false;
 
-    const connect = () => {
-      const url = buildProjectWebSocketUrl(projectId, {
+    const connect = async () => {
+      const url = await attributedWebSocketUrl(buildProjectWebSocketUrl(projectId, {
         userId: auth.userId,
         clientInstanceId: localClientInstanceId,
-      });
+      }));
+      if (closedByUnmount) return;
       ws = new WebSocket(url);
 
       ws.onmessage = (event) => {
