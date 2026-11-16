@@ -47,3 +47,36 @@ index ecf9fa6..46a03ae 100644
    }
  };
  var _default = createRun;
+diff --git a/node_modules/@react-native-community/cli-platform-apple/build/commands/runCommand/runOnSimulator.js b/node_modules/@react-native-community/cli-platform-apple/build/commands/runCommand/runOnSimulator.js
+--- a/node_modules/@react-native-community/cli-platform-apple/build/commands/runCommand/runOnSimulator.js
++++ b/node_modules/@react-native-community/cli-platform-apple/build/commands/runCommand/runOnSimulator.js
+@@ -39,10 +39,27 @@
+    * it will not boot the "default" device, but the one we set. If the app is already running,
+    * this flag has no effect.
+    */
+-  const activeDeveloperDir = _child_process().default.execFileSync('xcode-select', ['-p'], {
++  const fs = require('fs');
++  const path = require('path');
++  // Keep the UI in the same Xcode as xcrun/build tools, including per-process overrides.
++  const selectedDeveloperDir = process.env.DEVELOPER_DIR || _child_process().default.execFileSync('xcode-select', ['-p'], {
+     encoding: 'utf8'
+   }).trim();
+-  _child_process().default.execFileSync('open', [`${activeDeveloperDir}/Applications/Simulator.app`, '--args', '-CurrentDeviceUDID', simulator.udid]);
++  const selectedDeveloperPath = path.resolve(selectedDeveloperDir);
++  const activeDeveloperDir = selectedDeveloperPath.endsWith('.app') ? path.join(selectedDeveloperPath, 'Contents/Developer') : selectedDeveloperPath;
++  const simulatorApp = [
++    path.join(activeDeveloperDir, 'Applications/Simulator.app'),
++    path.resolve(activeDeveloperDir, '../Applications/Simulator.app')
++  ].find(app => fs.existsSync(app));
++  const deviceHubApp = path.resolve(activeDeveloperDir, '../Applications/DeviceHub.app');
++  if (simulatorApp) {
++    _child_process().default.execFileSync('open', [simulatorApp, '--args', '-CurrentDeviceUDID', simulator.udid]);
++  } else if (fs.existsSync(deviceHubApp)) {
++    // Xcode 27 replaces Simulator.app with DeviceHub and its devices URL scheme.
++    _child_process().default.execFileSync('open', ['-a', deviceHubApp, `devices://device/open?id=${encodeURIComponent(simulator.udid)}`]);
++  } else {
++    throw new Error(`Cannot find Simulator.app or DeviceHub.app in selected Xcode: ${activeDeveloperDir}`);
++  }
+   if (simulator.state !== 'Booted') {
+     bootSimulator(simulator);
+   }
