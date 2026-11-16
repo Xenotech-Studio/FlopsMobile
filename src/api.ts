@@ -7,6 +7,7 @@ import { conversationRefNavigationKey, prepareConversationRefCredentials } from 
  */
 import { convProfileLog } from './debug/conversationLoadProfile';
 import { fetchWithDebugLog } from './utils/httpDebugLog';
+import { httpErrorMessage } from './utils/httpErrorMessage';
 import type { VideoPreview } from './flowdoc-native-input/previewApi';
 import {
   SrpClientSession,
@@ -438,9 +439,16 @@ export class ApiHttpError extends Error {
   }
 }
 
-async function throwHttpError(res: Response, fallback: string): Promise<never> {
-  const err = (await res.json().catch(() => ({}))) as { detail?: string };
-  throw new ApiHttpError(res.status, (err.detail || '').trim(), `${fallback}: ${res.status}`);
+async function throwHttpError(
+  res: Response,
+  fallback: string,
+  options: { includeStatus?: boolean; sensitiveValues?: readonly string[] } = {},
+): Promise<never> {
+  const body: unknown = await res.json().catch(() => null);
+  const detail = httpErrorMessage(body, options.sensitiveValues);
+  const error = new ApiHttpError(res.status, detail, `${fallback}: ${res.status}`);
+  if (options.includeStatus && detail) error.message = `HTTP ${res.status}: ${detail}`;
+  throw error;
 }
 
 /**
@@ -3068,8 +3076,10 @@ export async function selectModel(
     body: JSON.stringify(cid ? { model: m, conversation_id: cid } : { model: m }),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error((err as { detail?: string }).detail || `切换模型失败: ${res.status}`);
+    await throwHttpError(res, '切换模型失败', {
+      includeStatus: true,
+      sensitiveValues: [session.access_token],
+    });
   }
   return (await res.json()) as ModelsConfigResponse;
 }
