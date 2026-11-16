@@ -1,3 +1,18 @@
+jest.mock('react-native-reanimated', () => ({
+  __esModule: true,
+  default: { View: require('react-native').View },
+  useSharedValue: (initial: unknown) => require('react').useRef({ value: initial }).current,
+  runOnUI: (fn: unknown) => fn,
+  runOnJS: (fn: unknown) => fn,
+}));
+jest.mock('react-native-gesture-handler', () => ({ Gesture: { Pan: () => {
+  const builder: any = { handlers: {} };
+  builder.enabled = builder.minDistance = () => builder;
+  for (const name of ['onBegin', 'onUpdate', 'onFinalize']) {
+    builder[name] = (fn: unknown) => { builder.handlers[name] = fn; return builder; };
+  }
+  return builder;
+} } }));
 import { collabColumnWidth, collabWorkspaceActive } from '../src/hooks/useCollabColumns';
 
 test('three-to-two default gives the collaborative workspace the wider column', () => {

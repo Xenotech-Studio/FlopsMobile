@@ -1,3 +1,10 @@
+jest.mock('react-native-reanimated', () => ({
+  __esModule: true,
+  default: { View: require('react-native').View },
+  useSharedValue: (initial: unknown) => require('react').useRef({ value: initial }).current,
+  runOnUI: (fn: unknown) => fn,
+  runOnJS: (fn: unknown) => fn,
+}));
 import React from 'react';
 import { View, StyleSheet } from 'react-native';
 import renderer, { act } from 'react-test-renderer';
@@ -120,4 +127,63 @@ test('ignores nonpositive layouts and clears pending work on unmount', () => {
   resize(500);
   expect(jest.getTimerCount()).toBe(1);
   // afterEach unmounts with this settlement still pending.
+});
+
+test('gesture-controlled widths ignore viewport changes and preserve the content instance across commit and rotation', () => {
+  let bodyMounts = 0;
+  function Body() {
+    React.useEffect(() => { bodyMounts++; }, []);
+    return <View />;
+  }
+  const render = (controlledWidth?: number) => (
+    <DeferredWidthView controlledWidth={controlledWidth} anchor="right"><Body /></DeferredWidthView>
+  );
+  act(() => root.update(render(484)));
+  for (const next of [500, 550, 604]) {
+    resize(next);
+    advance(1000);
+    expect(width()).toBe(484);
+  }
+  act(() => root.update(render(604)));
+  expect(width()).toBe(604);
+  act(() => root.update(render()));
+  resize(834);
+  expect(width()).toBe('100%');
+  expect(bodyMounts).toBe(1);
+});
+
+test.each(['left', 'right'] as const)('controlled %s content scales into its viewport without remounting or changing layout width', anchor => {
+  let bodyMounts = 0;
+  function Body() {
+    React.useEffect(() => { bodyMounts++; }, []);
+    return <View />;
+  }
+  const render = (content: number | undefined, viewport?: number) => (
+    <DeferredWidthView controlledWidth={content} viewportWidth={viewport} anchor={anchor}><Body /></DeferredWidthView>
+  );
+  for (const live of [320, 484, 664, 890, 330]) {
+    act(() => root.update(render(484, live)));
+    resize(live);
+    advance(1000);
+    const style = StyleSheet.flatten(root.root.findAllByType(View)[1].props.style);
+    expect(style.width).toBe(484);
+    const [translation, scale] = style.transform ?? [{ translateX: 0 }, { scaleX: 1 }];
+    // Verify the actual edge geometry for center-origin scaling, both anchors.
+    const baseX = anchor === 'left' ? 0 : live - 484;
+    const left = baseX + 484 / 2 + translation.translateX - 484 * scale.scaleX / 2;
+    expect(left).toBeCloseTo(0);
+    expect(left + 484 * scale.scaleX).toBeCloseTo(live);
+    expect(jest.getTimerCount()).toBe(0);
+  }
+  act(() => root.update(render(330, 330)));
+  expect(width()).toBe(330);
+  expect(StyleSheet.flatten(root.root.findAllByType(View)[1].props.style).transform).toBeUndefined();
+  act(() => root.update(render(undefined)));
+  expect(StyleSheet.flatten(root.root.findAllByType(View)[1].props.style).transform).toBeUndefined();
+  act(() => root.update(render(424, 484)));
+  const returnedStyle = StyleSheet.flatten(root.root.findAllByType(View)[1].props.style);
+  expect(returnedStyle.width).toBe(424);
+  // A numeric right-anchored width must clear portrait's left: 0 constraint.
+  expect(returnedStyle.left).toBe(anchor === 'right' ? 'auto' : 0);
+  expect(bodyMounts).toBe(1);
 });

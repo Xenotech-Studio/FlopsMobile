@@ -175,6 +175,7 @@ function MainPaneControllerGrabber({
 }
 
 export function DrawerShell() {
+  const [sidebarHandleHidden, setSidebarHandleHidden] = useState(false);
   const { width: winWidth } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useAppTheme();
@@ -798,6 +799,7 @@ export function DrawerShell() {
       setActive: setActiveAndClose,
       presentProfileSheet,
       setOpenGestureSuppressed,
+      setSidebarHandleHidden,
     }),
     [open, close, toggle, active, setActiveAndClose, presentProfileSheet, setOpenGestureSuppressed]
   );
@@ -935,7 +937,7 @@ export function DrawerShell() {
             <Animated.View style={[dividerHandleStyles.edgeIntercept, edgeInterceptStyle]} />
           </GestureDetector>
 
-          <Animated.View
+          {!sidebarHandleHidden ? <Animated.View
             style={[
               dividerHandleStyles.dividerToggle,
               dividerToggleStyle,
@@ -946,7 +948,7 @@ export function DrawerShell() {
             <GestureDetector gesture={handlePanGesture}>
               <DividerHandle onPress={toggle} iconColor={colors.textSecondary} />
             </GestureDetector>
-          </Animated.View>
+          </Animated.View> : null}
         </>
         ) : null}
 

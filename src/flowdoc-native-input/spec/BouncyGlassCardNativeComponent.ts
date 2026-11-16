@@ -26,6 +26,15 @@ interface NativeProps extends ViewProps {
   /** 是否启用 interactive glass（按下时 system 自带 scale + 折光 + onPress emit）。
    *  默认 true。设 false 时纯展示玻璃材质、无按下反馈、不发 onPress。 */
   interactive?: WithDefault<boolean, true>;
+  /** Noninteractive backdrop blur, independent of Liquid Glass support. */
+  resizeBlur?: WithDefault<boolean, false>;
+  blurVisible?: WithDefault<boolean, false>;
+  /** Resize mode only: background tint opacity, clamped to 0..1. */
+  resizeBlurOverlayOpacity?: WithDefault<Double, 0.10>;
+  /** Resize mode only: public UIKit blur animator progress, clamped to 0..1. */
+  resizeBlurIntensity?: WithDefault<Double, 0.02>;
+  /** Resize mode only: cubic recovery in milliseconds (0 clears immediately). */
+  resizeBlurRecoveryDurationMs?: WithDefault<Double, 180>;
   /** 卡片圆角（pt）。默认 0。Capsule 形状传 height/2 即可。 */
   cornerRadius?: WithDefault<Double, 0>;
   /** 玻璃 tint 色，"#RRGGBB" / "#AARRGGBB" hex。空 = 系统默认（无 tint）。 */

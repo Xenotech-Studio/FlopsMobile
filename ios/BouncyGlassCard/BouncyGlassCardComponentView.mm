@@ -1,4 +1,5 @@
 #import "BouncyGlassCardComponentView.h"
+#include <cmath>
 
 #import <React/RCTConversions.h>
 #import <react/renderer/components/FlopsMobileSpec/ComponentDescriptors.h>
@@ -60,6 +61,16 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
   UIVisualEffectView *_effectView;
   /* 配置缓存 */
   BOOL _interactive;
+  BOOL _resizeBlur;
+  BOOL _blurVisible;
+  UIViewPropertyAnimator *_blurAnimator;
+  CADisplayLink *_blurFade;
+  CFTimeInterval _blurFadeStarted;
+  CGFloat _resizeBlurEnvelope;
+  CGFloat _resizeBlurIntensity;
+  CGFloat _resizeBlurOverlayOpacity;
+  NSTimeInterval _resizeBlurRecoveryDuration;
+  UIColor *_resizeBlurCanvas;
   CGFloat _cornerRadius;
   NSString *_tintColorHex;
   /* press 检测 */
@@ -75,6 +86,9 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
     static const auto defaultProps = std::make_shared<const BouncyGlassCardProps>();
     _props = defaultProps;
     _interactive = YES;
+    _resizeBlurIntensity = defaultProps->resizeBlurIntensity;
+    _resizeBlurOverlayOpacity = defaultProps->resizeBlurOverlayOpacity;
+    _resizeBlurRecoveryDuration = defaultProps->resizeBlurRecoveryDurationMs / 1000.0;
     _cornerRadius = 0;
 
     _effectView = [[UIVisualEffectView alloc] initWithEffect:nil];
@@ -103,6 +117,7 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
 - (void)didMoveToWindow {
   [super didMoveToWindow];
   if (self.window != nil) [self refreshEffect];
+  else if (_resizeBlur) [self resetResizeBlur];
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
@@ -120,6 +135,9 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
 - (void)prepareForRecycle {
   [super prepareForRecycle];
   _interactive = YES;
+  _resizeBlur = NO;
+  _blurVisible = NO;
+  [self resetResizeBlur];
   _cornerRadius = 0;
   _tintColorHex = nil;
   [self applyCornerShape];
@@ -127,6 +145,9 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
   [self refreshTap];
   static const auto defaultProps = std::make_shared<const BouncyGlassCardProps>();
   _props = defaultProps;
+  _resizeBlurIntensity = defaultProps->resizeBlurIntensity;
+  _resizeBlurOverlayOpacity = defaultProps->resizeBlurOverlayOpacity;
+  _resizeBlurRecoveryDuration = defaultProps->resizeBlurRecoveryDurationMs / 1000.0;
 }
 
 // MARK: - Props
@@ -136,6 +157,33 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
   const auto &newP = *std::static_pointer_cast<const BouncyGlassCardProps>(props);
 
   BOOL effectDirty = NO;
+  if (oldP.resizeBlurIntensity != newP.resizeBlurIntensity ||
+      oldP.resizeBlurOverlayOpacity != newP.resizeBlurOverlayOpacity ||
+      oldP.resizeBlurRecoveryDurationMs != newP.resizeBlurRecoveryDurationMs) {
+    // Preserve normalized fade progress when duration changes mid-recovery.
+    CFTimeInterval now = CACurrentMediaTime();
+    CGFloat progress = _blurFade == nil ? 0 :
+        (_resizeBlurRecoveryDuration > 0 ?
+         MAX(0, MIN(1, (now - _blurFadeStarted) / _resizeBlurRecoveryDuration)) : 1);
+    _resizeBlurIntensity = std::isfinite(newP.resizeBlurIntensity) ?
+        MAX(0, MIN(1, newP.resizeBlurIntensity)) : 0.02;
+    _resizeBlurOverlayOpacity = std::isfinite(newP.resizeBlurOverlayOpacity) ?
+        MAX(0, MIN(1, newP.resizeBlurOverlayOpacity)) : 0.10;
+    _resizeBlurRecoveryDuration = std::isfinite(newP.resizeBlurRecoveryDurationMs) ?
+        MAX(0, MIN(60000, newP.resizeBlurRecoveryDurationMs)) / 1000.0 : 0.18;
+    if (_blurFade != nil) _blurFadeStarted = now - progress * _resizeBlurRecoveryDuration;
+    effectDirty = newP.resizeBlur;
+  }
+  if (oldP.resizeBlur != newP.resizeBlur || oldP.blurVisible != newP.blurVisible) {
+    if (oldP.resizeBlur != newP.resizeBlur && newP.resizeBlur) {
+      // This view starts life as a glass card; entering overlay mode must not
+      // briefly show that default glass during the first clear frame.
+      _effectView.effect = nil;
+    }
+    _resizeBlur = newP.resizeBlur;
+    _blurVisible = newP.blurVisible;
+    effectDirty = YES;
+  }
   if (oldP.interactive != newP.interactive) {
     _interactive = newP.interactive;
     effectDirty = YES;
@@ -197,7 +245,66 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
 
 // MARK: - Glass effect + tap setup
 
+// Public UIViewPropertyAnimator scrubbing controls the actual blur effect, not
+// view opacity. UIKit's blur response is nonlinear: use a small fraction to keep text readable.
+
+- (void)resetResizeBlur {
+  [_blurFade invalidate];
+  _blurFade = nil;
+  [_blurAnimator stopAnimation:YES];
+  _blurAnimator = nil;
+  _effectView.effect = nil;
+  _resizeBlurEnvelope = 0;
+  _effectView.contentView.backgroundColor = UIColor.clearColor;
+}
+
+- (void)setResizeBlurEnvelope:(CGFloat)envelope {
+  _resizeBlurEnvelope = envelope;
+  _blurAnimator.fractionComplete = _resizeBlurIntensity * envelope;
+  _effectView.contentView.backgroundColor =
+      [_resizeBlurCanvas colorWithAlphaComponent:_resizeBlurOverlayOpacity * envelope];
+}
+
+- (void)updateResizeBlurFadeAtTime:(CFTimeInterval)time {
+  CGFloat t = _resizeBlurRecoveryDuration > 0 ?
+      MAX(0, MIN(1, (time - _blurFadeStarted) / _resizeBlurRecoveryDuration)) : 1;
+  [self setResizeBlurEnvelope:pow(1 - t, 3)];
+  if (t >= 1) [self resetResizeBlur];
+}
+
+- (void)advanceResizeBlurFade:(CADisplayLink *)link {
+  [self updateResizeBlurFadeAtTime:link.timestamp];
+}
+
 - (void)refreshEffect {
+  _effectView.clipsToBounds = _resizeBlur;
+  if (_resizeBlur) {
+    _resizeBlurCanvas = _bgc_uiColorFromHex(_tintColorHex);
+    if (_blurVisible) {
+      [_blurFade invalidate];
+      _blurFade = nil;
+      if (_blurAnimator == nil) {
+        _effectView.effect = nil;
+        __weak UIVisualEffectView *effectView = _effectView;
+        _blurAnimator = [[UIViewPropertyAnimator alloc] initWithDuration:1
+            curve:UIViewAnimationCurveLinear animations:^{
+          effectView.effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleRegular];
+        }];
+        _blurAnimator.scrubsLinearly = YES;
+        [_blurAnimator startAnimation];
+        [_blurAnimator pauseAnimation];
+      }
+      [self setResizeBlurEnvelope:1];
+    } else if (_blurAnimator != nil && _blurFade == nil) {
+      _blurFadeStarted = CACurrentMediaTime();
+      _blurFade = [CADisplayLink displayLinkWithTarget:self selector:@selector(advanceResizeBlurFade:)];
+      [_blurFade addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    }
+    if (_blurFade != nil) [self updateResizeBlurFadeAtTime:CACurrentMediaTime()];
+    return;
+  }
+  if (_blurAnimator != nil || _blurFade != nil) [self resetResizeBlur];
+  _effectView.contentView.backgroundColor = UIColor.clearColor;
   if (@available(iOS 26.0, *)) {
     [self.traitCollection performAsCurrentTraitCollection:^{
       UIGlassEffect *glass = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
@@ -226,7 +333,7 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
     [_effectView removeGestureRecognizer:_tapRecognizer];
     _tapRecognizer = nil;
   }
-  if (_interactive) {
+  if (_interactive && !_resizeBlur) {
     _tapRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self
                                                              action:@selector(handleTap)];
     _tapRecognizer.cancelsTouchesInView = NO;

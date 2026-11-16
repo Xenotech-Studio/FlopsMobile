@@ -150,6 +150,9 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   container: { flex: 1, backgroundColor: c.chatScreenBackground },
   containerInner: { flex: 1 },
   keyboardView: { flex: 1 },
+  collabClip: { overflow: 'hidden' },
+  collabContentRight: { alignSelf: 'flex-end' },
+  collabResizeBlur: { zIndex: 20 },
   scrollAndGradientWrap: { flex: 1, position: 'relative' },
   /* ── 协同工作模式（见 ChatScreen 的 collabActive 分叉）──
    * 层序（containerInner 内的兄弟顺序即 z 序，topBar 靠 zIndex:30 恒在最上）：
@@ -176,13 +179,22 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   },
   /** 工作区层里再套一层：溶解过渡拿它做淡出 + 微缩，底色留在外层（外层要插值成聊天页画布色）。 */
   collabWorkspaceInner: { flex: 1 },
-  collabColumnBackground: { borderRadius: 0, borderTopLeftRadius: 0, borderTopRightRadius: 0 },
-  collabColumnHidden: { display: 'none' },
-  collabColumnDivider: {
-    position: 'absolute', bottom: 0, width: 20, zIndex: 10,
-    alignItems: 'center', justifyContent: 'center',
+  collabColumnBackground: {
+    borderRadius: 0, borderTopLeftRadius: 0, borderTopRightRadius: 0,
+    borderWidth: 0, shadowOpacity: 0, elevation: 0,
   },
-  collabColumnGrip: { width: 4, height: 36, borderRadius: 2, backgroundColor: c.borderD4 },
+  collabColumnHidden: { display: 'none' },
+  collabFullWidth: { width: '100%' },
+  collabHeaderTitle: { flex: 0 },
+  collabChatTitle: { paddingLeft: HEADER_MARGIN_H },
+  // Same hairline and theme token as DocsScreen's directory/content boundary.
+  collabColumnDivider: {
+    // Only this pointerEvents="none" hairline sits above topBar (30), so its
+    // gradient cannot erase the seam. Keep the handle's hit area independent.
+    // This decorative seam includes both safe areas; content and controls do not.
+    position: 'absolute', top: 0, bottom: 0, width: StyleSheet.hairlineWidth, zIndex: 31,
+    backgroundColor: c.borderMuted,
+  },
   /** sheet 面：保持聊天页主画布色（消息气泡/工具卡都是照这个底调的，不能动），
    *  层次交给「底层更暗 + 上缘 hairline + 向上投影」三件套。 */
   collabSheetBackground: {
@@ -564,6 +576,12 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
     width: '100%',
     maxWidth: 380,
     alignSelf: 'center',
+  },
+  // 手机 402pt 下的实际外沿为 (402 - 380) / 2 + 5 = 16pt。
+  // 分栏不再居中限宽；直接复用顶栏边距，拖宽后仍与菜单按钮外沿对齐。
+  collabScrollContent: {
+    maxWidth: '100%',
+    paddingHorizontal: HEADER_MARGIN_H,
   },
   emptyStage: {
     flex: 1,

@@ -53,6 +53,7 @@ import Reanimated, {
   interpolateColor,
   runOnJS,
   useAnimatedReaction,
+  useAnimatedProps,
   useAnimatedStyle,
   useDerivedValue,
   useSharedValue,
@@ -158,6 +159,8 @@ import {
 } from '../theme/appColors';
 import { useAppTheme } from '../context/ThemeContext';
 import { HamburgerButton } from './shell/HamburgerButton';
+import { DividerHandle, dividerHandleStyles, DIVIDER_TOGGLE_W } from './shell/DividerHandle';
+import { useReportSidebarHandleHidden } from './shell/DrawerContext';
 import {
   AnimatedCircleButton,
   IS_IOS_LIQUID_GLASS,
@@ -269,7 +272,14 @@ import { FlowDocWriteCard } from './chat-cards/FlowDocWriteCard';
 import { FlowDocReadCard } from './chat-cards/FlowDocReadCard';
 import { FlowDocGetTreeCard } from './chat-cards/FlowDocGetTreeCard';
 import { useResponsive } from '../hooks/useResponsive';
+import ResizeBlurNative from '../flowdoc-native-input/spec/BouncyGlassCardNativeComponent';
+import {COLLAB_RESIZE_BLUR_CONFIG} from './chat/collabResizeBlurConfig';
+import { DeferredWidthView } from './docs/DeferredWidthView';
+import { GestureDetector } from 'react-native-gesture-handler';
 import { collabWorkspaceActive, useCollabColumns } from '../hooks/useCollabColumns';
+
+const AnimatedResizeBlur = Reanimated.createAnimatedComponent(ResizeBlurNative);
+const AnimatedKeyboardAvoidingView = Reanimated.createAnimatedComponent(KeyboardAvoidingView);
 
 type ToolBlock = Extract<StreamBlock, { type: 'tool' }>;
 
@@ -600,11 +610,13 @@ export function ChatScreen({
    */
   const [convLockedReason, setConvLockedReason] = useState<'need_parent' | null>(null);
   const headerHeight = insets.top + 8 + 12 + HEADER_CIRCLE_BTN_SIZE;
+  // Landscape columns fill the safe viewport. The page header remains an
+  // overlay at the overall top left, rather than reserving a row above both.
+  const collabSheetTopInset = collabSideBySide ? insets.top : headerHeight;
   /* ── 协同模式 sheet 的几何输入（都要在下面算档位时用上，故提到这里）── */
   /** containerInner 实测高度（= BottomSheet 那个 hosting container 的父盒）。用实测而不是
    *  useWindowDimensions：sheet 档位和消息区可视高度补偿是同一组数做减法，差一点就露馅。 */
   const [collabHostHeight, setCollabHostHeight] = useState(0);
-  const { width: collabColumnWidth, setHostWidth: setCollabHostWidth, panHandlers: collabDividerHandlers } = useCollabColumns();
   /** sheet 当前停在第几档（onAnimate 给目标档、onChange 收尾确认）。 */
   const [collabSheetIndex, setCollabSheetIndex] = useState(1);
   /** 键盘是否弹起 + 弹起高度：协同模式下聊天区高度要按键盘上沿截断（见 collabSheetChatHeight）。 */
@@ -647,10 +659,10 @@ export function ChatScreen({
    * 正好压在它最下面 bottomOverlayHeight 那段上，所以最矮一档 = composer 高度 + 一点 handle
    * 余量 —— 折叠后 sheet 只在 composer 上方露出一条把手，文档区几乎整屏可读。 */
   const collabSheetPeekHeight = bottomOverlayHeight + 56;
-  /** sheet 容器高度 = containerInner 实测高 - topInset(headerHeight)，与 gorhom 给
+  /** sheet 容器高度 = containerInner 实测高 - topInset，与 gorhom 给
    *  hosting container 的 `top: topInset, bottom: 0` 是同一个盒子。还没量到时为 0，
    *  下面的档位有兜底、补偿也会归零，onLayout 一到就回到真实值。 */
-  const collabSheetContainerHeight = Math.max(0, collabHostHeight - headerHeight);
+  const collabSheetContainerHeight = Math.max(0, collabHostHeight - collabSheetTopInset);
   /** 三档的**像素**高度。刻意不用 '58%' 这种百分比字符串：下面的可视高度补偿要拿这几个数
    *  做减法，只有两边同源才不会差一截（百分比由 lib 按它自己量到的容器高解析，我们看不见）。 */
   const collabSheetSnapHeights = useMemo(() => {
@@ -748,6 +760,7 @@ export function ChatScreen({
       : ((route.params ?? undefined) as ChatRouteParams | undefined);
   const [conversationId, setConversationId] = useState(params?.conversationId ?? '');
   const [conversationTitle, setConversationTitle] = useState(params?.conversationTitle ?? '');
+  const [workspaceTitle, setWorkspaceTitle] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -1518,6 +1531,51 @@ export function ChatScreen({
     collabPresumedAvailable,
     collabDismissed,
     collabSideBySide,
+  );
+  const { presentation: collabPresentation, gesture: collabColumnGesture,
+    setHostWidth: setCollabHostWidth, onContentLayout: onCollabContentLayout,
+  } = useCollabColumns(collabActive && collabSideBySide, Platform.OS === 'ios');
+  const collabLeftShellStyle = useAnimatedStyle(() => ({
+    width: collabPresentation.value.enabled ? collabPresentation.value.live : '100%',
+  }));
+  // The legacy gradient rasterizes on React layout. Starting at zero width
+  // leaves its bitmap empty when subsequent widths arrive only on the UI thread.
+  const collabLeftHeaderStyle = useAnimatedStyle(() => ({
+    width: collabPresentation.value.enabled && collabPresentation.value.live > 0
+      ? collabPresentation.value.live : '100%',
+  }));
+  const collabRightShellStyle = useAnimatedStyle(() => ({
+    left: collabPresentation.value.enabled ? collabPresentation.value.live : 0,
+  }));
+  const collabComposerShellStyle = useAnimatedStyle(() => ({
+    marginLeft: collabPresentation.value.enabled ? collabPresentation.value.live : 0,
+  }));
+  const collabTitleWidthStyle = useAnimatedStyle(() => collabPresentation.value.enabled
+    ? { width: collabPresentation.value.live - HEADER_CIRCLE_BTN_SIZE - 16 } : { width: 'auto' });
+  const collabHandlePositionStyle = useAnimatedStyle(() => ({
+    left: collabPresentation.value.live - DIVIDER_TOGGLE_W / 2,
+  }));
+  const collabLeftContentStyle = useAnimatedStyle(() => {
+    const s = collabPresentation.value;
+    return { width: s.enabled ? s.left : '100%', transform: [
+      { translateX: s.enabled ? (s.live - s.left) / 2 : 0 },
+      { scaleX: s.enabled && s.left > 0 ? s.live / s.left : 1 },
+    ] };
+  });
+  const collabRightContentStyle = useAnimatedStyle(() => {
+    const s = collabPresentation.value;
+    const live = s.host - s.live;
+    return { width: s.enabled ? s.right : '100%', transform: [
+      { translateX: s.enabled ? (s.right - live) / 2 : 0 },
+      { scaleX: s.enabled && s.right > 0 ? live / s.right : 1 },
+    ] };
+  });
+  const collabBlurProps = useAnimatedProps(() => ({
+    blurVisible: collabPresentation.value.enabled && collabPresentation.value.defer &&
+      collabPresentation.value.phase !== 'idle',
+  }));
+  useReportSidebarHandleHidden(
+    mainPane && Platform.OS === 'ios' && Platform.isPad && collabActive && collabSideBySide,
   );
   useLayoutEffect(() => {
     const directionChanged = collabLastDirection.current !== collabSideBySide;
@@ -6174,6 +6232,7 @@ export function ChatScreen({
       headerHeight={collabActive ? (collabSideBySide ? 0 : COLLAB_SHEET_HANDLE_H) : headerHeight}
       scrollBottomPadding={scrollBottomPadding}
       wideChat={wideChat}
+      sideBySide={collabActive && collabSideBySide}
       historyOverlayBottomOverflow={insets.bottom + 32}
     />
   );
@@ -6378,7 +6437,7 @@ export function ChatScreen({
           pointerEvents="box-only"
         />
       ) : null}
-      <View style={[styles.topBar, { paddingTop: insets.top + 8 }]}>
+      <View pointerEvents={collabActive && collabSideBySide ? 'box-none' : 'auto'} style={[styles.topBar, { paddingTop: insets.top + 8 }]}>
         {/* 渐变基色必须跟顶栏**背后那块画布**同色，否则实色段与画布错开一档、渐变尾巴
             也会浮出一层灰。普通聊天页背后是消息区（chatScreenBackground）；协同模式下
             顶栏压的是工作区层，而它是 drawerBackground（见 collabWorkspaceLayer）。
@@ -6388,23 +6447,30 @@ export function ChatScreen({
             sheet 壳淡出、胶囊回缩）全是跟着 progress 连续走的，只有这里是硬切，实测就是
             「推到顶那一下顶部颜色瞬变」。下层恒为画布色（= 溶解终点），上层抽屉色按
             1-progress 淡出，于是顶栏底色跟工作区画布**同一条曲线**变过去。 */}
-        <BlurHeaderBackground
-          style={StyleSheet.absoluteFill}
-          topSolidHeight={insets.top + 8}
-          gradientBaseHex={colors.chatScreenBackground}
-        />
-        {collabPresumedAvailable ? (
-          <Reanimated.View
-            style={[StyleSheet.absoluteFill, collabHeaderBaseStyle]}
-            pointerEvents="none"
-          >
+        <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+          <Reanimated.View pointerEvents="none" style={[StyleSheet.absoluteFill, collabRightShellStyle]}>
             <BlurHeaderBackground
               style={StyleSheet.absoluteFill}
               topSolidHeight={insets.top + 8}
-              gradientBaseHex={colors.drawerBackground}
+              gradientBaseHex={colors.chatScreenBackground}
             />
           </Reanimated.View>
-        ) : null}
+          {collabPresumedAvailable ? (
+            // 分栏时仅工作区叠加抽屉底色；聊天侧保留完整的原有顶部渐变。
+            <Reanimated.View pointerEvents="none" style={[StyleSheet.absoluteFill, collabLeftHeaderStyle]}>
+              <Reanimated.View
+                style={[StyleSheet.absoluteFill, collabHeaderBaseStyle]}
+                pointerEvents="none"
+              >
+                <BlurHeaderBackground
+                  style={StyleSheet.absoluteFill}
+                  topSolidHeight={insets.top + 8}
+                  gradientBaseHex={colors.drawerBackground}
+                />
+              </Reanimated.View>
+            </Reanimated.View>
+          ) : null}
+        </View>
         {/* inDrawer（compact 覆盖式抽屉顶层）= 永远汉堡；否则能返回就显返回箭头（mainPane pop 嵌套栈 /
          *  iPhone pop 根栈），不能返回（mainPane 栈底）兜底汉堡。 */}
         {/* 左上角按钮槽：返回箭头 / 汉堡 / 占位，其余对话有未读时右上角挂微信式红点数字 badge。 */}
@@ -6430,20 +6496,33 @@ export function ChatScreen({
             </View>
           ) : null}
         </View>
-        <View style={styles.headerTitleWrap}>
+        <Reanimated.View pointerEvents="none" testID="chat-header-title" style={[styles.headerTitleWrap, collabActive && collabSideBySide && styles.collabHeaderTitle, collabTitleWidthStyle]}>
           <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
-            {conversationId ? (conversationTitle || '新对话') : 'Flops'}
+            {collabActive && collabSideBySide ? workspaceTitle : (conversationId ? (conversationTitle || '新对话') : 'Flops')}
           </Text>
-        </View>
+        </Reanimated.View>
+        {collabActive && collabSideBySide ? (
+          <View style={[styles.headerTitleWrap, styles.collabChatTitle]} pointerEvents="none" testID="collab-chat-title">
+            <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
+              {conversationId ? (conversationTitle || '新对话') : 'Flops'}
+            </Text>
+          </View>
+        ) : null}
         {headerActions}
       </View>
 
       {/* ── 协同工作模式：工作区主体（最底层，被 sheet 与 composer 盖住的部分靠 inset 让位）── */}
       {collabActive ? (
-        <Reanimated.View testID="collab-workspace" style={[styles.collabWorkspaceLayer, collabWorkspaceCanvasStyle, collabWorkspaceKeyboardStyle, collabSideBySide && { right: undefined, width: collabColumnWidth }]}>
+        // Explicitly restore width on rotation: removing an animated view's
+        // numeric width can leave the native workspace unbounded in portrait.
+        <Reanimated.View testID="collab-workspace" style={[styles.collabWorkspaceLayer, collabWorkspaceCanvasStyle, collabWorkspaceKeyboardStyle, collabLeftShellStyle, collabSideBySide ? styles.collabClip : styles.collabFullWidth]}>
+          <DeferredWidthView controlledWidth={collabSideBySide ? 0 : undefined} contentStyle={collabLeftContentStyle}
+            testID="collab-frozen-left" onContentLayout={e => onCollabContentLayout('left', e.nativeEvent.layout.width)}>
           <Reanimated.View style={[styles.collabWorkspaceInner, collabWorkspaceContentStyle]}>
             <WorkspaceBody
               layout={collabLayout}
+              useDocumentPageWidth={collabSideBySide}
+              onTitleChange={collabSideBySide ? setWorkspaceTitle : undefined}
               /* 乐观展开、数据还没到：先转圈。见 collabWorkspacePending。 */
               pending={collabWorkspacePending}
               /**
@@ -6469,6 +6548,7 @@ export function ChatScreen({
               sheetTopYMax={collabSideBySide ? collabHostHeight : collabSheetLowestTopY}
             />
           </Reanimated.View>
+          </DeferredWidthView>
         </Reanimated.View>
       ) : null}
       {/* ── 协同工作模式：聊天消息区落进 bottom sheet ──
@@ -6480,9 +6560,11 @@ export function ChatScreen({
        * 浮层 box-none：它铺满整页，不能把触摸从底下的工作区抢走。 */}
       {collabActive ? (
         <Reanimated.View
-          style={[StyleSheet.absoluteFill, collabSheetKbStyle, collabSideBySide && { left: collabColumnWidth }]}
+          style={[StyleSheet.absoluteFill, collabSheetKbStyle, collabRightShellStyle, collabSideBySide && styles.collabClip]}
           pointerEvents="box-none"
         >
+        <DeferredWidthView controlledWidth={collabSideBySide ? 0 : undefined} contentStyle={collabRightContentStyle} anchor="right"
+          testID="collab-frozen-right" onContentLayout={e => onCollabContentLayout('right', e.nativeEvent.layout.width)}>
         <BottomSheet
           ref={collabSheetRef}
           snapPoints={collabSheetSnapPoints}
@@ -6536,9 +6618,8 @@ export function ChatScreen({
           animatedPosition={collabSheetPosition}
           /* 只为截住「松手」这一下（见 useCollabSheetGestureHandlers）；其余手势行为不变。 */
           gestureEventsHandlersHook={useCollabSheetGestureHandlers}
-          /* 顶到 header 下沿为止：百分比档位按「header 以下」这块算，
-             最高档也不会把 handle 藏到顶栏毛玻璃后面。 */
-          topInset={headerHeight}
+          /* 竖屏最高档止于 header 下沿；横屏从安全区顶部开始，顶栏只是浮层。 */
+          topInset={collabSheetTopInset}
           /**
            * 【让滚动内容顶进把手区的那把钥匙】——这里要的**只是 overflow**。
            *
@@ -6631,20 +6712,33 @@ export function ChatScreen({
             </Reanimated.View>
           </Reanimated.View>
         </BottomSheet>
+        </DeferredWidthView>
         </Reanimated.View>
       ) : null}
 
       {collabActive && collabSideBySide ? (
-        <View
-          accessibilityLabel="调整协同分栏宽度"
-          {...collabDividerHandlers}
-          style={[styles.collabColumnDivider, { top: headerHeight, left: collabColumnWidth - 10 }]}
-        >
-          <View style={styles.collabColumnGrip} />
-        </View>
+        <>
+          <Reanimated.View
+            pointerEvents="none"
+            style={[styles.collabColumnDivider, collabRightShellStyle]}
+          />
+          <GestureDetector gesture={collabColumnGesture}>
+          <Reanimated.View
+            testID="collab-column-handle"
+            accessibilityLabel="调整协同分栏宽度"
+            // Let the native button receive presses; retain this wrapper's
+            // existing hitSlop for drags starting beside the capsule.
+            pointerEvents="auto"
+            hitSlop={{ top: 28, bottom: 28, left: 28, right: 28 }}
+            style={[dividerHandleStyles.dividerToggle, collabHandlePositionStyle]}
+          >
+            <DividerHandle onPress={() => {}} iconColor={colors.textSecondary} />
+          </Reanimated.View>
+          </GestureDetector>
+        </>
       ) : null}
-      <KeyboardAvoidingView
-        style={[styles.keyboardView, collabActive && collabSideBySide && { marginLeft: collabColumnWidth }]}
+      <AnimatedKeyboardAvoidingView
+        style={[styles.keyboardView, collabComposerShellStyle, collabActive && collabSideBySide && styles.collabClip]}
         /* lib KAV 两端都用 'padding'：lib 内部用 WindowInsets.ime / UIKeyboardLayoutGuide 拿
          *  键盘 frame，paddingBottom 由 lib worklet 直接驱动。Android 不再走 adjustResize
          *  那条路（lib 不依赖它，传 undefined 会走 default no-op，content 完全不动），且
@@ -6665,8 +6759,10 @@ export function ChatScreen({
         ) : null}
 
         {/* 协同模式下这层只剩 composer 有内容：其余区域一律让位，触摸落到底下的 sheet / 工作区。 */}
-        <View
-          style={styles.scrollAndGradientWrap}
+        <Reanimated.View
+          testID="collab-frozen-composer"
+          onLayout={e => onCollabContentLayout('composer', e.nativeEvent.layout.width)}
+          style={[styles.scrollAndGradientWrap, collabActive && collabSideBySide && styles.collabContentRight, collabRightContentStyle]}
           pointerEvents={collabActive ? 'box-none' : 'auto'}
         >
           {collabActive ? null : chatMessageArea}
@@ -7239,8 +7335,23 @@ export function ChatScreen({
               })()}
             </Reanimated.View>
           </Reanimated.View>
+        </Reanimated.View>
+      </AnimatedKeyboardAvoidingView>
+      {collabActive && collabSideBySide && Platform.OS === 'ios' ? (
+        <View testID="collab-resize-blur" pointerEvents="none" accessible={false}
+          style={[StyleSheet.absoluteFill, styles.collabResizeBlur]}>
+          <AnimatedResizeBlur testID="collab-resize-blur-left" pointerEvents="none" accessible={false}
+            {...COLLAB_RESIZE_BLUR_CONFIG}
+            resizeBlur animatedProps={collabBlurProps} interactive={false}
+            tintColorHex={colors.drawerBackground}
+            style={[StyleSheet.absoluteFill, collabLeftShellStyle]} />
+          <AnimatedResizeBlur testID="collab-resize-blur-right" pointerEvents="none" accessible={false}
+            {...COLLAB_RESIZE_BLUR_CONFIG}
+            resizeBlur animatedProps={collabBlurProps} interactive={false}
+            tintColorHex={colors.chatScreenBackground}
+            style={[StyleSheet.absoluteFill, collabRightShellStyle]} />
         </View>
-      </KeyboardAvoidingView>
+      ) : null}
     </View>
 
     <ReadPagesDetailSheet

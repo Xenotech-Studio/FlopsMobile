@@ -139,6 +139,8 @@ export type ChatMessageAreaProps = {
   headerHeight: number;
   scrollBottomPadding: number;
   wideChat: boolean;
+  /** 协同分栏使用整栏宽度，消息外缘与顶部按钮对齐。 */
+  sideBySide?: boolean;
   /** 历史 loading 遮罩往下延伸的像素数（盖住溢出到 safe-area 的 composer chips）。 */
   historyOverlayBottomOverflow: number;
 };
@@ -188,6 +190,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
       headerHeight,
       scrollBottomPadding,
       wideChat,
+      sideBySide = false,
       historyOverlayBottomOverflow,
     },
     ref
@@ -333,6 +336,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
             { paddingTop: headerHeight + 20, paddingBottom: scrollBottomPadding },
             /* 宽屏：消息列限宽放大到桌面级（仍居中、两侧留白），覆盖 styles.scrollContent 的窄列 380。 */
             wideChat && { maxWidth: READING_MAX_WIDTH },
+            sideBySide && styles.collabScrollContent,
           ]}
           /* 点击触发：touchStart capture，绕过消息子组件（TouchableOpacity / RNGH）
            * 抢 responder 导致 ScrollView 自身 onTouchStart 不 fire 的情形。

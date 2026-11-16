@@ -66,6 +66,8 @@ import {
 
 export type WorkspaceBodyProps = {
   layout: CollabLayoutState;
+  /** 横屏分栏沿用 DocBodyView 的文档页宽度策略；上下布局保留聊天列限宽。 */
+  useDocumentPageWidth?: boolean;
   /**
    * 协同数据还没到，但布局已经按本地记录乐观展开了 —— 先摆 loading，别用走马灯里那两个
    * 常驻占位 tab（cocoder / cobrowser）冒充内容：它们恒存在，不摆 loading 的话用户看到的
@@ -88,6 +90,8 @@ export type WorkspaceBodyProps = {
    * **不发** —— 否则会把桌面端的切换原样回弹给服务端，变成一次无意义的写、还平白 +1 seq。
    */
   onSelectTab?: (tab: CollabTabRef) => void;
+  /** 实际显示页的标题，包含服务端跟随与异步名称解析。 */
+  onTitleChange?: (title: string) => void;
   /** 顶部 header 高度：内容从它下方开始（header 是绝对定位浮层）。 */
   topInset: number;
   /**
@@ -123,7 +127,7 @@ type IoniconName = React.ComponentProps<typeof Ionicons>['name'];
  *  - 14   ：对齐 MarkdownContent.body.fontSize；六级标题按 14/16 等比缩（32→28、24→21…），
  *           层级比例自动保持，不用逐级决定
  *  - 1.45 ：14 × 1.45 ≈ 20，与 MarkdownContent.body.lineHeight 完全一致
- *  - 380  ：对齐聊天消息列的 maxWidth（ChatScreen.styles scrollContent）。不限宽的话同样
+ *  - 380  ：仅上下布局对齐聊天消息列的 maxWidth。横屏分栏沿用文档页自身的宽度规则。不限宽的话同样
  *           字号下文档一行字数明显更多，"排版不一致"有一半来自行宽而不是字号
  *
  * 没有跟着缩的：块间距 / 缩进步长 / 代码块 padding 这些固定 px，以及**表格**（它内部另有
@@ -148,9 +152,11 @@ const MODE_LABEL: Record<MobileCollabMode, string> = {
 
 export function WorkspaceBody({
   layout,
+  useDocumentPageWidth = false,
   pending,
   onUserTouch,
   onSelectTab,
+  onTitleChange,
   topInset,
   bottomInset,
   viewportBottomInset,
@@ -267,6 +273,11 @@ export function WorkspaceBody({
     },
     [names, docItems, projectNameOf],
   );
+
+  const displayedTitle = !pending && tabs[selectedIndex] ? labelOf(tabs[selectedIndex]) : '';
+  useEffect(() => {
+    onTitleChange?.(displayedTitle);
+  }, [displayedTitle, onTitleChange]);
 
   /* ─────────────────────────── 自绘翻页轨道 ─────────────────────────── */
   /**
@@ -519,7 +530,7 @@ export function WorkspaceBody({
                       /* 排版向聊天正文对齐，见 DOC_* 常量。 */
                       baseFontSize={DOC_BASE_FONT_SIZE}
                       bodyLineHeightRatio={DOC_BODY_LH_RATIO}
-                      maxContentWidth={DOC_MAX_CONTENT_WIDTH}
+                      maxContentWidth={useDocumentPageWidth ? undefined : DOC_MAX_CONTENT_WIDTH}
                     />
                   ) : (
                     <CoplannerPage
