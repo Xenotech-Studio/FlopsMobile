@@ -16,6 +16,7 @@ import {
 import { SafeAreaProvider, initialWindowMetrics } from 'react-native-safe-area-context';
 import { ThemeProvider, useAppTheme } from './src/context/ThemeContext';
 import { SessionProvider, useSession } from './src/context/SessionContext';
+import { TimeZoneProvider } from './src/context/TimeZoneContext';
 import { TaskProvider } from './src/context/TaskContext';
 import { ConversationProvider } from './src/context/ConversationContext';
 import { VersionWelcomeProvider } from './src/context/VersionWelcomeContext';
@@ -124,15 +125,16 @@ export default function App() {
         <SafeAreaProvider initialMetrics={initialWindowMetrics}>
           <ThemeProvider>
             <SessionProvider>
-              <PushTokenLifecycle />
-              <BeaconReporter />
-              <TtsRealtimeController />
+              <TimeZoneProvider>
+                <PushTokenLifecycle />
+                <BeaconReporter />
+                <TtsRealtimeController />
               {/* 播报 Live Activity「停止」按钮深链（flops://broadcast/stop）→ 关播报。UI-less，
                   与 TtsRealtimeController 同级常驻。 */}
               <BroadcastLinkRouter />
               {/* 全局对话列表 + inbox SSE 保活单例：常驻在 SessionProvider 下、NavigationContainer 外，
                   让 Today / Project / Drawer 三处零加载即用，SSE 不随页面卸载断开。 */}
-              <ConversationProvider>
+                <ConversationProvider>
                 {/* 播报激活时把页面树底部 inset 顶高，让所有页面内容为底部横条让路（不逐页改）。 */}
                 <BroadcastInsetProvider>
                   {/* 全屏看图的唯一宿主：对话正文 / 文档 image 块等各处都靠 useImageViewer()
@@ -154,7 +156,8 @@ export default function App() {
                 <RemoteMicInviteOverlay />
                 {/* 档 B 对话访问授权 / 批量标题解密授权：已改真挂起 + 对话流内嵌卡（在 ChatScreen 消息流
                     尾部渲染 ConversationAccessRequestCard / ConversationTitlesRequestCard），不再挂根级全屏 Modal。 */}
-              </ConversationProvider>
+                </ConversationProvider>
+              </TimeZoneProvider>
             </SessionProvider>
           </ThemeProvider>
         </SafeAreaProvider>

@@ -3,6 +3,11 @@
  */
 import type { TaskItem } from '../taskApi';
 import type { StatusLevel } from '../components/TaskFilterSheet';
+import {
+  civilDateForEarlyMorning,
+  civilDayKey,
+  DEFAULT_USER_TIME_ZONE,
+} from './userTime';
 
 export function filterTasksByStatusLevel(tasks: TaskItem[], level: StatusLevel): TaskItem[] {
   return tasks.filter((task) => {
@@ -25,48 +30,32 @@ export function filterTasksByShowOnlyMine(tasks: TaskItem[], showOnlyMine: boole
   return tasks.filter((t) => !!t.ismine);
 }
 
-/** 凌晨 4 点前算前一天，与 FlowTaskIOS adjustEarlyMorning 一致 */
-function adjustEarlyMorning(d: Date): Date {
-  if (d.getHours() < 4) {
-    const next = new Date(d);
-    next.setDate(next.getDate() - 1);
-    return next;
-  }
-  return d;
-}
-
 /** 任务归属日期：完成时间 > 开始时间 > 结束时间，与 FlowTaskIOS getTaskBelongDate 一致 */
-export function getTaskBelongDate(task: TaskItem): Date | null {
-  const parse = (s: string | null | undefined): Date | null => {
-    if (!s) return null;
-    try {
-      return new Date(s);
-    } catch {
-      return null;
-    }
-  };
+export function getTaskBelongDate(
+  task: TaskItem,
+  timeZone = DEFAULT_USER_TIME_ZONE,
+): Date | null {
   if (task.done && task.completed_time) {
-    const d = parse(task.completed_time);
-    if (d) return adjustEarlyMorning(d);
+    const day = civilDateForEarlyMorning(task.completed_time, timeZone);
+    if (day) return day;
   }
   if (task.startdatetime) {
-    const d = parse(task.startdatetime);
-    if (d) return adjustEarlyMorning(d);
+    const day = civilDateForEarlyMorning(task.startdatetime, timeZone);
+    if (day) return day;
   }
   if (task.enddatetime) {
-    const d = parse(task.enddatetime);
-    if (d) return adjustEarlyMorning(d);
+    const day = civilDateForEarlyMorning(task.enddatetime, timeZone);
+    if (day) return day;
   }
   return null;
 }
 
 /** 判断任务是否属于某一天（按归属日期，凌晨 4 点规则） */
-export function isTaskBelongToDay(task: TaskItem, day: Date): boolean {
-  const belong = getTaskBelongDate(task);
-  if (!belong) return false;
-  return (
-    belong.getFullYear() === day.getFullYear() &&
-    belong.getMonth() === day.getMonth() &&
-    belong.getDate() === day.getDate()
-  );
+export function isTaskBelongToDay(
+  task: TaskItem,
+  day: Date,
+  timeZone = DEFAULT_USER_TIME_ZONE,
+): boolean {
+  const belong = getTaskBelongDate(task, timeZone);
+  return Boolean(belong && civilDayKey(belong) === civilDayKey(day));
 }

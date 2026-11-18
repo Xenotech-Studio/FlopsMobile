@@ -177,6 +177,30 @@ function authHeaders(accessToken: string): Record<string, string> {
   };
 }
 
+export async function getUserTimeZonePreference(session: Session): Promise<string> {
+  const response = await fetchWithDebugLog(`${ensureSlash(session.server_base_url)}api/user/timezone`, {
+    method: 'GET',
+    headers: authHeaders(session.access_token),
+  });
+  if (!response.ok) throw new Error(`读取时区失败: ${response.status}`);
+  const data = (await response.json()) as { time_zone?: string; timeZone?: string };
+  return String(data.time_zone ?? data.timeZone ?? 'Asia/Shanghai');
+}
+
+export async function saveUserTimeZonePreference(session: Session, timeZone: string): Promise<string> {
+  const response = await fetchWithDebugLog(`${ensureSlash(session.server_base_url)}api/user/timezone`, {
+    method: 'PUT',
+    headers: authHeaders(session.access_token),
+    body: JSON.stringify({ time_zone: timeZone }),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({})) as { detail?: string };
+    throw new Error(data.detail || `保存时区失败: ${response.status}`);
+  }
+  const data = (await response.json()) as { time_zone?: string; timeZone?: string };
+  return String(data.time_zone ?? data.timeZone ?? timeZone);
+}
+
 /**
  * 登录：SRP-6a 两步握手 + 互验证（POST /api/srp/login/{challenge,proof}）。
  * 明文密码不出本进程；与 backend/user_system/srp_apis.py + FlopsWeb 的 SDK 字节级互通。

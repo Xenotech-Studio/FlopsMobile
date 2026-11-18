@@ -5,7 +5,7 @@
  * （移动端标准做法：网格给概览，下方列表可完整访问当天所有记录）。点事件 → onRowPress 编辑。
  * 数据/实时走 useTableRows（全量 + WS）。
  */
-import React, { forwardRef, useImperativeHandle, useMemo, useState } from 'react';
+import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   ScrollView,
@@ -20,6 +20,8 @@ import type { Field, RowRecord, View as FbView } from '../types';
 import { useTableRows } from '../hooks/useTableRows';
 import { formatValue } from '../fields/formatValue';
 import type { TableViewHandle } from './viewHandle';
+import { useTimeZone } from '../../context/TimeZoneContext';
+import { civilDateFromInstant, civilDateParts, civilDayKey, todayCivilDate } from '../../utils/userTime';
 
 export type CalendarViewProps = {
   baseId: string;
@@ -48,13 +50,12 @@ function pickDateField(schema: Field[], view?: FbView | null): Field | null {
 }
 
 /** 把一行的日期字段值归一到 'YYYY-MM-DD'。 */
-function dayKey(field: Field, value: unknown): string | null {
+function dayKey(field: Field, value: unknown, timeZone: string): string | null {
   if (value == null || value === '') return null;
   const s = String(value);
   if (field.type === 'date') return s.slice(0, 10);
-  const d = new Date(s);
-  if (Number.isNaN(d.getTime())) return s.slice(0, 10);
-  return keyOf(d.getFullYear(), d.getMonth(), d.getDate());
+  const day = civilDateFromInstant(s, timeZone);
+  return day ? civilDayKey(day) : s.slice(0, 10);
 }
 
 export const CalendarView = forwardRef<TableViewHandle, CalendarViewProps>(function CalendarView(
@@ -62,6 +63,7 @@ export const CalendarView = forwardRef<TableViewHandle, CalendarViewProps>(funct
   ref,
 ) {
   const { colors } = useAppTheme();
+  const { timeZone } = useTimeZone();
   const styles = useMemo(() => createStyles(colors), [colors]);
 
   const { rows, loading, error, presenceByRow, applyRowUpdate, prependRow, removeRow, setLocalPresence } =
@@ -81,33 +83,34 @@ export const CalendarView = forwardRef<TableViewHandle, CalendarViewProps>(funct
   );
 
   const [{ y, m }, setMonth] = useState(() => {
-    const d = new Date();
-    return { y: d.getFullYear(), m: d.getMonth() };
+    const parts = civilDateParts(todayCivilDate(timeZone))!;
+    return { y: parts.year, m: parts.month - 1 };
   });
-  const [selected, setSelected] = useState(() => {
-    const d = new Date();
-    return keyOf(d.getFullYear(), d.getMonth(), d.getDate());
-  });
-  const todayKey = useMemo(() => {
-    const d = new Date();
-    return keyOf(d.getFullYear(), d.getMonth(), d.getDate());
-  }, []);
+  const [selected, setSelected] = useState(() => civilDayKey(todayCivilDate(timeZone)));
+  const todayKey = civilDayKey(todayCivilDate(timeZone));
+
+  useEffect(() => {
+    const today = todayCivilDate(timeZone);
+    const parts = civilDateParts(today)!;
+    setMonth({ y: parts.year, m: parts.month - 1 });
+    setSelected(civilDayKey(today));
+  }, [timeZone]);
 
   const byDay = useMemo(() => {
     const map = new Map<string, RowRecord[]>();
     if (!dateField) return map;
     for (const r of rows) {
-      const k = dayKey(dateField, r.data[dateField.id]);
+      const k = dayKey(dateField, r.data[dateField.id], timeZone);
       if (!k) continue;
       if (!map.has(k)) map.set(k, []);
       map.get(k)!.push(r);
     }
     return map;
-  }, [rows, dateField]);
+  }, [rows, dateField, timeZone]);
 
   const cells = useMemo(() => {
-    const startWeekday = new Date(y, m, 1).getDay();
-    const daysInMonth = new Date(y, m + 1, 0).getDate();
+    const startWeekday = new Date(Date.UTC(y, m, 1)).getUTCDay();
+    const daysInMonth = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
     const weeks = Math.ceil((startWeekday + daysInMonth) / 7);
     const out: Array<{ day: number; key: string } | null> = [];
     for (let i = 0; i < weeks * 7; i++) {
@@ -212,9 +215,9 @@ export const CalendarView = forwardRef<TableViewHandle, CalendarViewProps>(funct
               >
                 {barColor ? <View style={[styles.presenceBar, { backgroundColor: barColor }]} /> : null}
                 <Text style={styles.eventTitle} numberOfLines={1}>
-                  {(titleField && formatValue(titleField, r.data[titleField.id])) || '未命名'}
+                  {(titleField && formatValue(titleField, r.data[titleField.id], timeZone)) || '未命名'}
                 </Text>
-                <Text style={styles.eventTime}>{formatValue(dateField, r.data[dateField.id])}</Text>
+                <Text style={styles.eventTime}>{formatValue(dateField, r.data[dateField.id], timeZone)}</Text>
               </TouchableOpacity>
             );
           })

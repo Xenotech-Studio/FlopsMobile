@@ -9,6 +9,7 @@ import {
   StyleSheet,
   ScrollView,
   ActivityIndicator,
+  TextInput,
   PanResponder,
   useWindowDimensions,
 } from 'react-native';
@@ -35,6 +36,7 @@ import { formatUsdCnyEstimate } from '../utils/usageDisplay';
 import { IOSStyleSwitch } from '../components/IOSStyleSwitch';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
+import { useTimeZone } from '../context/TimeZoneContext';
 
 const EDGE_WIDTH = 24;
 const SWIPE_THRESHOLD = 60;
@@ -114,6 +116,21 @@ function createUsageSettingsStyles(c: AppColors) {
     muted: { fontSize: 14, color: c.placeholder },
     errText: { fontSize: 14, color: c.danger, marginBottom: 8 },
     loader: { marginVertical: 16 },
+    timeZoneInput: {
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+      borderRadius: 10,
+      color: c.textPrimary,
+      backgroundColor: c.background,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      fontSize: 15,
+    },
+    timeZoneActions: { flexDirection: 'row', alignItems: 'center', marginTop: 10, gap: 12 },
+    timeZoneSave: { backgroundColor: c.primary, borderRadius: 9, paddingHorizontal: 18, paddingVertical: 9 },
+    timeZoneSaveDisabled: { opacity: 0.55 },
+    timeZoneSaveText: { color: c.onPrimary, fontSize: 14, fontWeight: '700' },
+    timeZoneCurrent: { flex: 1, color: c.textMuted, fontSize: 12 },
   });
 }
 
@@ -123,6 +140,7 @@ export function UsageSettingsScreen() {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createUsageSettingsStyles(colors), [colors]);
   const { session } = useSession();
+  const { timeZone, isLoading: timeZoneLoading, saveTimeZone } = useTimeZone();
   const { width: screenWidth } = useWindowDimensions();
   const gestureStartX = React.useRef(0);
 
@@ -133,6 +151,26 @@ export function UsageSettingsScreen() {
   const [usageSummary, setUsageSummary] = useState<UsageSummaryResponse | null>(null);
   const [usageErr, setUsageErr] = useState('');
   const [usageLoading, setUsageLoading] = useState(false);
+  const [timeZoneDraft, setTimeZoneDraft] = useState(timeZone);
+  const [timeZoneSaving, setTimeZoneSaving] = useState(false);
+  const [timeZoneError, setTimeZoneError] = useState('');
+
+  useEffect(() => {
+    setTimeZoneDraft(timeZone);
+  }, [timeZone]);
+
+  const persistTimeZone = useCallback(async () => {
+    setTimeZoneSaving(true);
+    setTimeZoneError('');
+    try {
+      const saved = await saveTimeZone(timeZoneDraft);
+      setTimeZoneDraft(saved);
+    } catch (error) {
+      setTimeZoneError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTimeZoneSaving(false);
+    }
+  }, [saveTimeZone, timeZoneDraft]);
 
   const loadPrefs = useCallback(async () => {
     if (!session) return;
@@ -242,6 +280,38 @@ export function UsageSettingsScreen() {
             <Text style={styles.switchLabel}>在对话中显示 token 用量</Text>
             <IOSStyleSwitch value={showTokenUsageInChat} onValueChange={persistShowUsage} />
           </View>
+        </View>
+
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>时区</Text>
+          <Text style={styles.cardDesc}>
+            按账户保存 IANA 时区，用于任务日期分界、定时日程和按日记忆；绝对时刻仍以 UTC 保存。
+          </Text>
+          <TextInput
+            style={styles.timeZoneInput}
+            value={timeZoneDraft}
+            onChangeText={setTimeZoneDraft}
+            autoCapitalize="none"
+            autoCorrect={false}
+            placeholder="Asia/Shanghai"
+            placeholderTextColor={colors.placeholder}
+            editable={!timeZoneLoading && !timeZoneSaving}
+            onSubmitEditing={() => void persistTimeZone()}
+          />
+          <View style={styles.timeZoneActions}>
+            <TouchableOpacity
+              style={[
+                styles.timeZoneSave,
+                (timeZoneLoading || timeZoneSaving) && styles.timeZoneSaveDisabled,
+              ]}
+              disabled={timeZoneLoading || timeZoneSaving}
+              onPress={() => void persistTimeZone()}
+            >
+              <Text style={styles.timeZoneSaveText}>{timeZoneSaving ? '保存中…' : '保存'}</Text>
+            </TouchableOpacity>
+            <Text style={styles.timeZoneCurrent}>当前：{timeZone}</Text>
+          </View>
+          {timeZoneError ? <Text style={styles.errText}>{timeZoneError}</Text> : null}
         </View>
 
         <View style={styles.card}>

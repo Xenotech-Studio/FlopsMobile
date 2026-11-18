@@ -92,6 +92,8 @@ import { NativeTabBar } from '../components/NativeTabBar';
 import { useResponsive } from '../hooks/useResponsive';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
+import { useTimeZone } from '../context/TimeZoneContext';
+import { formatUserInstant, todayCivilDate } from '../utils/userTime';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 type Tab = 'chats' | 'tasks' | 'calendar' | 'flow';
@@ -103,14 +105,10 @@ const MIN_REFRESH_DURATION_MS = 1000;
 const TAB_CAPSULE_PADDING = 4;
 const TAB_ACTIVE_ANIM_DURATION = 200;
 
-function formatConvTime(isoString: string): string {
-  try {
-    const d = new Date(isoString);
-    if (Number.isNaN(d.getTime())) return isoString;
-    return d.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
-  } catch {
-    return isoString;
-  }
+function formatConvTime(isoString: string, timeZone: string): string {
+  return formatUserInstant(isoString, timeZone, {
+    year: '2-digit', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  }) || isoString;
 }
 
 export type ProjectScreenProps = {
@@ -122,6 +120,7 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
   const navigation = useNavigation<Nav>();
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const { timeZone } = useTimeZone();
   /** iPad 主区更宽，底部 tab/FAB 两侧需要更大边距（手机的 paddingLeft 太贴边）。 */
   const { sidebarShell } = useResponsive();
   const insets = useSafeAreaInsets();
@@ -181,7 +180,10 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
 
   /* ---------- tab 状态与设置 ---------- */
   const [tab, setTab] = useState<Tab>('chats');
-  const [selectedDate, setSelectedDate] = useState(() => new Date());
+  const [selectedDate, setSelectedDate] = useState(() => todayCivilDate(timeZone));
+  useEffect(() => {
+    setSelectedDate(todayCivilDate(timeZone));
+  }, [timeZone]);
 
   const [filterVisible, setFilterVisible] = useState(false);
   const [showOnlyMine, setShowOnlyMine] = useState(false);
@@ -315,8 +317,8 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
   const calendarTasks = useMemo(() => {
     const byMine = filterTasksByShowOnlyMine(listTasks, showOnlyMineCalendar);
     const byStatus = filterTasksByStatusLevel(byMine, statusLevelCalendar);
-    return byStatus.filter((t) => isTaskBelongToDay(t, selectedDate));
-  }, [listTasks, showOnlyMineCalendar, statusLevelCalendar, selectedDate]);
+    return byStatus.filter((t) => isTaskBelongToDay(t, selectedDate, timeZone));
+  }, [listTasks, showOnlyMineCalendar, statusLevelCalendar, selectedDate, timeZone]);
 
   useEffect(() => {
     (async () => {
@@ -606,7 +608,7 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
                         <ConversationRow
                           key={c.id}
                           title={(c.title && c.title.trim()) || '新对话'}
-                          timeLabel={c.updated_at ? formatConvTime(c.updated_at) : null}
+                          timeLabel={c.updated_at ? formatConvTime(c.updated_at, timeZone) : null}
                           running={runningByConv[c.id]}
                           bgRunning={bgTaskRunningByConv[c.id]}
                           unread={unreadByConv[c.id]}

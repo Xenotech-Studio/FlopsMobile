@@ -7,6 +7,7 @@ import { StyleSheet, Text, View } from 'react-native';
 import type { AppColors } from '../../theme/appColors';
 import type { Field } from '../types';
 import { formatValue, selectChoiceColor } from './formatValue';
+import { useTimeZone } from '../../context/TimeZoneContext';
 
 export function CellContent({
   field,
@@ -18,6 +19,7 @@ export function CellContent({
   colors: AppColors;
 }) {
   const styles = getStyles(colors);
+  const { timeZone } = useTimeZone();
 
   if (field.type === 'checkbox') {
     return (
@@ -44,7 +46,7 @@ export function CellContent({
     );
   }
 
-  const text = formatValue(field, value);
+  const text = formatValue(field, value, timeZone);
   const numeric = field.type === 'number';
   const muted = field.type === 'formula';
   return (

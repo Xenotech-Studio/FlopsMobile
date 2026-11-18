@@ -16,6 +16,8 @@ import type { AppColors } from '../../theme/appColors';
 import { parseWechatSender, type TaskEventPayload } from '../../utils/chatLocalMessages';
 import { UserMessageContent } from '../../chat/UserMessageContent';
 import { flopsRefsUnavailable, type FlopsRefsView } from '../../chat/flopsRefsState';
+import { useTimeZone } from '../../context/TimeZoneContext';
+import { userInstantParts } from '../../utils/userTime';
 
 /** subagent_kind → 人读标签（与 Web/Desktop TaskEventCard 同款）。 */
 const SUBAGENT_KIND_LABEL: Record<string, string> = {
@@ -48,12 +50,12 @@ function formatBytes(n?: number): string | null {
   return i === 0 ? `${Math.round(v)} B` : `${v.toFixed(1)} ${units[i]}`;
 }
 
-function formatClock(iso?: string): string {
+function formatClock(iso: string | undefined, timeZone: string): string {
   if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
+  const parts = userInstantParts(iso, timeZone);
+  if (!parts) return '';
+  const hh = String(parts.hour).padStart(2, '0');
+  const mm = String(parts.minute).padStart(2, '0');
   return `${hh}:${mm}`;
 }
 
@@ -83,6 +85,7 @@ function TaskEventCardViewImpl({
   onOpenConversation?: (conversationId: string) => void;
 }) {
   const { colors } = useAppTheme();
+  const { timeZone } = useTimeZone();
   const styles = createStyles(colors);
   const [open, setOpen] = useState(false);
   // 箭头展开/收起 180° 旋转过渡（有按钮的卡才用外置箭头按钮，见 headWithView）。
@@ -357,7 +360,7 @@ function TaskEventCardViewImpl({
     );
 
   if (trigger) {
-    const timeStr = formatClock(ev.ended_at);
+    const timeStr = formatClock(ev.ended_at, timeZone);
     const copyText =
       typeof content === 'string' && content.trim()
         ? content

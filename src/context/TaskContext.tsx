@@ -24,71 +24,28 @@ import {
   readTaskSnapshotSync,
   schedulePersistTaskSnapshot,
 } from '../utils/taskSnapshot';
+import { useTimeZone } from './TimeZoneContext';
+import {
+  addCivilDays,
+  baseTaskDay,
+  civilDate,
+  civilDateForEarlyMorning,
+  civilDayKey,
+  userInstantParts,
+} from '../utils/userTime';
 
-const ENDED_TODAY_KEY = '@FlopsMobile/endedTodayDate';
+const ENDED_TODAY_KEY_PREFIX = '@FlopsMobile/endedTodayDate:';
 const DEDUPE_MS = 2000;
 
-function parseISO(s: string | null | undefined): Date | null {
-  if (!s) return null;
-  const d = new Date(s);
-  return isNaN(d.getTime()) ? null : d;
-}
-
-/** 凌晨 4 点前算前一天 */
-function getBaseToday(): Date {
-  const now = new Date();
-  const h = now.getHours();
-  if (h < 4) {
-    const d = new Date(now);
-    d.setDate(d.getDate() - 1);
-    return d;
-  }
-  return now;
-}
-
-function formatYYYYMMDD(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+function endedTodayKey(serverBaseUrl: string, userId: string): string {
+  return `${ENDED_TODAY_KEY_PREFIX}${encodeURIComponent(serverBaseUrl)}:${encodeURIComponent(userId)}`;
 }
 
 /** 任务归属日期（与 iOS getTaskBelongDate 一致） */
-function getTaskBelongDate(task: TaskItem): Date | null {
-  const formatter = (s: string) => parseISO(s);
-  if (task.done && task.completed_time) {
-    const completed = formatter(task.completed_time);
-    if (completed) {
-      if (completed.getHours() < 4) {
-        const d = new Date(completed);
-        d.setDate(d.getDate() - 1);
-        return d;
-      }
-      return completed;
-    }
-  }
-  if (task.startdatetime) {
-    const start = formatter(task.startdatetime);
-    if (start) {
-      if (start.getHours() < 4) {
-        const d = new Date(start);
-        d.setDate(d.getDate() - 1);
-        return d;
-      }
-      return start;
-    }
-  }
-  if (task.enddatetime) {
-    const end = formatter(task.enddatetime);
-    if (end) {
-      if (end.getHours() < 4) {
-        const d = new Date(end);
-        d.setDate(d.getDate() - 1);
-        return d;
-      }
-      return end;
-    }
-  }
+function getTaskBelongDate(task: TaskItem, timeZone: string): Date | null {
+  if (task.done && task.completed_time) return civilDateForEarlyMorning(task.completed_time, timeZone);
+  if (task.startdatetime) return civilDateForEarlyMorning(task.startdatetime, timeZone);
+  if (task.enddatetime) return civilDateForEarlyMorning(task.enddatetime, timeZone);
   return null;
 }
 
@@ -99,24 +56,19 @@ function isDefaultDatetime(s: string | null | undefined): boolean {
   return s === DEFAULT_END || s === DEFAULT_START;
 }
 
-function isTaskInTodayByDate(task: TaskItem, today: Date): boolean {
-  const belong = getTaskBelongDate(task);
-  if (!belong) return false;
-  return (
-    belong.getFullYear() === today.getFullYear() &&
-    belong.getMonth() === today.getMonth() &&
-    belong.getDate() === today.getDate()
-  );
+function isTaskInTodayByDate(task: TaskItem, today: Date, timeZone: string): boolean {
+  const belong = getTaskBelongDate(task, timeZone);
+  return Boolean(belong && civilDayKey(belong) === civilDayKey(today));
 }
 
 /** 今日任务过滤（与 iOS todayTasks 一致） */
-function filterTodayTasks(tasks: TaskItem[], today: Date): TaskItem[] {
+function filterTodayTasks(tasks: TaskItem[], today: Date, timeZone: string): TaskItem[] {
   const list = tasks.filter((task) => {
     if (task.done && task.completed_time) return true;
     if (!task.startdatetime && !task.enddatetime) return false;
     if (task.enddatetime && isDefaultDatetime(task.enddatetime) && !task.startdatetime) return false;
     return true;
-  }).filter((task) => isTaskInTodayByDate(task, today));
+  }).filter((task) => isTaskInTodayByDate(task, today, timeZone));
 
   const doingIds = new Set(
     tasks.filter((t) => !t.done && t.doing).map((t) => t.id)
@@ -181,6 +133,12 @@ const TaskContext = createContext<TaskContextValue | null>(null);
 
 export function TaskProvider({ children }: { children: React.ReactNode }) {
   const { session } = useSession();
+  const { timeZone } = useTimeZone();
+  const [clockNow, setClockNow] = useState(() => new Date());
+  React.useEffect(() => {
+    const timer = setInterval(() => setClockNow(new Date()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
   /* ---- 本地快照 seed ----
    * TaskProvider 挂在 App.tsx 的 `session ?` 分支里 —— 登出即卸载、登录重新挂载，
    * 所以「首次 render 就同步取快照」用 useState 初始化器就够了，换账号那条路走的是重新挂载。
@@ -208,8 +166,8 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
 
   const auth = useMemo((): taskApi.TaskApiAuth | null => {
     if (!session?.user_id || !session?.access_token) return null;
-    return { userId: session.user_id, accessToken: session.access_token };
-  }, [session?.user_id, session?.access_token]);
+    return { userId: session.user_id, accessToken: session.access_token, timeZone };
+  }, [session?.user_id, session?.access_token, timeZone]);
 
   /* A→B 直接切号（不经过登出、Provider 不重挂）时的 re-seed：渲染期同步换成新账号的快照，
    * 没有快照就清空——否则新账号的今日页会先显示上一个账号的任务。 */
@@ -221,47 +179,40 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
   }
 
   const loadEndedToday = useCallback(async () => {
+    if (!session?.user_id || !session.server_base_url) {
+      setEndedTodayDate(null);
+      return;
+    }
     try {
-      const s = await AsyncStorage.getItem(ENDED_TODAY_KEY);
+      const s = await AsyncStorage.getItem(endedTodayKey(session.server_base_url, session.user_id));
       setEndedTodayDate(s);
     } catch {
       setEndedTodayDate(null);
     }
-  }, []);
+  }, [session?.server_base_url, session?.user_id]);
+
+  const baseTodayKey = civilDayKey(baseTaskDay(timeZone, clockNow));
 
   const todayDate = useMemo(() => {
-    const base = getBaseToday();
-    let adjusted = new Date(base);
+    const [year, month, day] = baseTodayKey.split('-').map(Number);
+    const base = civilDate(year, month - 1, day);
+    let adjusted = base;
     if (endedTodayDate) {
-      const ended = new Date(endedTodayDate + 'T12:00:00');
-      if (
-        ended.getFullYear() === base.getFullYear() &&
-        ended.getMonth() === base.getMonth() &&
-        ended.getDate() === base.getDate()
-      ) {
-        adjusted.setDate(adjusted.getDate() + 1);
+      if (endedTodayDate === civilDayKey(base)) {
+        adjusted = addCivilDays(base, 1) ?? base;
       }
     }
     return adjusted;
-  }, [endedTodayDate]);
+  }, [baseTodayKey, endedTodayDate]);
 
   const todayTasks = useMemo(
-    () => filterTodayTasks(tasks, todayDate),
-    [tasks, todayDate]
+    () => filterTodayTasks(tasks, todayDate, timeZone),
+    [tasks, todayDate, timeZone]
   );
 
   const isAheadOfToday = useMemo(() => {
-    const base = getBaseToday();
-    if (!endedTodayDate) return false;
-    const ended = new Date(endedTodayDate + 'T12:00:00');
-    if (
-      ended.getFullYear() === base.getFullYear() &&
-      ended.getMonth() === base.getMonth() &&
-      ended.getDate() === base.getDate()
-    )
-      return true;
-    return false;
-  }, [endedTodayDate]);
+    return Boolean(endedTodayDate && endedTodayDate === baseTodayKey);
+  }, [baseTodayKey, endedTodayDate]);
 
   const loadTasks = useCallback(
     async (forceRefresh = false) => {
@@ -424,32 +375,34 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
   );
 
   const endToday = useCallback(() => {
-    const base = getBaseToday();
-    const str = formatYYYYMMDD(base);
-    AsyncStorage.setItem(ENDED_TODAY_KEY, str);
+    if (!session?.user_id || !session.server_base_url) return;
+    const str = civilDayKey(baseTaskDay(timeZone));
+    AsyncStorage.setItem(endedTodayKey(session.server_base_url, session.user_id), str);
     setEndedTodayDate(str);
-  }, []);
+  }, [session?.server_base_url, session?.user_id, timeZone]);
 
   const cancelAheadOfToday = useCallback(() => {
-    AsyncStorage.removeItem(ENDED_TODAY_KEY);
+    if (session?.user_id && session.server_base_url) {
+      AsyncStorage.removeItem(endedTodayKey(session.server_base_url, session.user_id));
+    }
     setEndedTodayDate(null);
-  }, []);
+  }, [session?.server_base_url, session?.user_id]);
 
   const shouldShowEndTodayButton = useCallback(() => {
     const now = new Date();
-    const h = now.getHours();
+    const h = userInstantParts(now, timeZone)?.hour ?? 12;
     if (h >= 22 || h < 4) {
-      const base = getBaseToday();
-      const todayStr = formatYYYYMMDD(base);
+      const base = baseTaskDay(timeZone, now);
+      const todayStr = civilDayKey(base);
       if (endedTodayDate === todayStr) return false;
-      const list = filterTodayTasks(tasks, base);
+      const list = filterTodayTasks(tasks, base, timeZone);
       const doing = tasks.filter((t) => !t.done && t.doing);
       const ids = new Set(list.map((t) => t.id));
       doing.forEach((t) => { if (!ids.has(t.id)) list.push(t); });
       return list.every((t) => t.done);
     }
     return false;
-  }, [endedTodayDate, tasks]);
+  }, [endedTodayDate, tasks, timeZone]);
 
   const clearError = useCallback(() => setErrorMessage(null), []);
 

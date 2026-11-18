@@ -20,6 +20,7 @@ import type { Field, RowRecord, View as FbView } from '../types';
 import { useTableRows } from '../hooks/useTableRows';
 import { choiceOptions, formatValue } from '../fields/formatValue';
 import type { TableViewHandle } from './viewHandle';
+import { useTimeZone } from '../../context/TimeZoneContext';
 
 export type KanbanViewProps = {
   baseId: string;
@@ -48,6 +49,7 @@ export const KanbanView = forwardRef<TableViewHandle, KanbanViewProps>(function 
   ref,
 ) {
   const { colors } = useAppTheme();
+  const { timeZone } = useTimeZone();
   const styles = useMemo(() => createStyles(colors), [colors]);
 
   const { rows, loading, error, presenceByRow, applyRowUpdate, prependRow, removeRow, setLocalPresence } =
@@ -141,10 +143,10 @@ export const KanbanView = forwardRef<TableViewHandle, KanbanViewProps>(function 
                 >
                   {barColor ? <View style={[styles.presenceBar, { backgroundColor: barColor }]} /> : null}
                   <Text style={styles.cardTitle} numberOfLines={2}>
-                    {(titleField && formatValue(titleField, r.data[titleField.id])) || '未命名'}
+                    {(titleField && formatValue(titleField, r.data[titleField.id], timeZone)) || '未命名'}
                   </Text>
                   {summaryFields.map((f) => {
-                    const v = formatValue(f, r.data[f.id]);
+                    const v = formatValue(f, r.data[f.id], timeZone);
                     if (!v) return null;
                     return (
                       <Text key={f.id} style={styles.cardMeta} numberOfLines={1}>

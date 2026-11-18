@@ -4,8 +4,13 @@
  * checkbox / select / multi_select 在 CellRenderer 里有专门的视觉呈现，这里给纯文本兜底。
  */
 import type { Field } from '../types';
+import { DEFAULT_USER_TIME_ZONE, formatUserInstant } from '../../utils/userTime';
 
-export function formatValue(field: Field, value: unknown): string {
+export function formatValue(
+  field: Field,
+  value: unknown,
+  timeZone = DEFAULT_USER_TIME_ZONE,
+): string {
   if (value == null || value === '') return '';
   switch (field.type) {
     case 'checkbox':
@@ -18,18 +23,17 @@ export function formatValue(field: Field, value: unknown): string {
       // "YYYY-MM-DD"，后端已是该形态，直接展示
       return String(value);
     case 'datetime':
-      return formatDateTime(String(value));
+      return formatDateTime(String(value), timeZone);
     default:
       return String(value);
   }
 }
 
 /** ISO-8601 → 本地「MM-DD HH:mm」；解析失败则原样返回。 */
-function formatDateTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+function formatDateTime(iso: string, timeZone: string): string {
+  return formatUserInstant(iso, timeZone, {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }) || iso;
 }
 
 /** select 选项配色（若 field.options.choices 里带 color）；否则返回 undefined 走默认底色。 */

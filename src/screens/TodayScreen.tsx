@@ -126,6 +126,8 @@ import {
   TASK_FONT_SIZE_TITLE,
   TASK_FONT_SIZE_BODY,
 } from '../theme/typography';
+import { useTimeZone } from '../context/TimeZoneContext';
+import { civilDateParts, formatUserInstant, userInstantParts } from '../utils/userTime';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 const PULL_RING_THRESHOLD = 120;
@@ -134,22 +136,17 @@ const STATUS_KEY = 'statusLevel_todayTasks';
 const SHOW_TIME_KEY = 'showTimeLabels_todayTasks';
 const SHOW_PROJECT_KEY = 'showProjectName_todayTasks';
 
-function formatTodayDate(d: Date): string {
-  const m = d.getMonth() + 1;
-  const day = d.getDate();
-  const h = d.getHours();
-  const min = d.getMinutes();
-  return `${m}月${day}日 ${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+function formatTodayDate(dayToken: Date, timeZone: string): string {
+  const day = civilDateParts(dayToken);
+  const now = userInstantParts(new Date(), timeZone);
+  if (!day || !now) return '';
+  return `${day.month}月${day.day}日 ${String(now.hour).padStart(2, '0')}:${String(now.minute).padStart(2, '0')}`;
 }
 
-function formatTime(isoString: string): string {
-  try {
-    const d = new Date(isoString);
-    if (Number.isNaN(d.getTime())) return isoString;
-    return d.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
-  } catch {
-    return isoString;
-  }
+function formatTime(isoString: string, timeZone: string): string {
+  return formatUserInstant(isoString, timeZone, {
+    year: '2-digit', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  }) || isoString;
 }
 
 /** 渲染条目类型：DraggableFlatList 主区只渲染 task；conv 在 footer 里. */
@@ -169,6 +166,7 @@ export function TodayScreen() {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const { session } = useSession();
+  const { timeZone } = useTimeZone();
   const {
     todayTasks,
     todayDate,
@@ -740,7 +738,7 @@ export function TodayScreen() {
             <ConversationRow
               key={c.id}
               title={c.title?.trim() || '新对话'}
-              timeLabel={c.updated_at ? formatTime(c.updated_at) : null}
+              timeLabel={c.updated_at ? formatTime(c.updated_at, timeZone) : null}
               running={chatV2RunningByConv[c.id]}
               bgRunning={bgTaskRunningByConv[c.id]}
               unread={chatV2UnreadByConv[c.id]}
@@ -933,7 +931,7 @@ export function TodayScreen() {
             <ConversationRow
               key={c.id}
               title={(c.title && c.title.trim()) || '新对话'}
-              timeLabel={c.updated_at ? formatTime(c.updated_at) : null}
+              timeLabel={c.updated_at ? formatTime(c.updated_at, timeZone) : null}
               running={chatV2RunningByConv[c.id]}
               bgRunning={bgTaskRunningByConv[c.id]}
               unread={chatV2UnreadByConv[c.id]}
@@ -1001,7 +999,7 @@ export function TodayScreen() {
           />
           <HamburgerButton />
           <View style={styles.topBarCenter} pointerEvents="none">
-            <Text style={styles.todayTitle}>{formatTodayDate(todayDate)}</Text>
+            <Text style={styles.todayTitle}>{formatTodayDate(todayDate, timeZone)}</Text>
             {isAheadOfToday ? (
               <TouchableOpacity onPress={cancelAheadOfToday} activeOpacity={0.7}>
                 <Text style={styles.aheadHint}>预览明日 · 点取消</Text>
@@ -1706,4 +1704,3 @@ function createStyles(c: AppColors) {
     deleteBtnDangerText: { fontSize: 16, fontWeight: '600', color: c.danger },
   });
 }
-

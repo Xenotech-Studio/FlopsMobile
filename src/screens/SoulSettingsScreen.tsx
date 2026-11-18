@@ -43,6 +43,8 @@ import { shadowSheet } from '../theme/shadows';
 import { TASK_FONT_SIZE_BODY } from '../theme/typography';
 import { MonthCalendarScroll } from '../components/MonthCalendar';
 import type { AppColors } from '../theme/appColors';
+import { useTimeZone } from '../context/TimeZoneContext';
+import { civilDayKey, todayCivilDate } from '../utils/userTime';
 
 const EDGE_WIDTH = 24;
 const SWIPE_THRESHOLD = 60;
@@ -55,10 +57,7 @@ type FileTab = 'soul' | 'memory' | 'recent' | 'daily';
 type SettingsTab = 'basic' | FileTab | 'memoryHistory';
 
 function formatLocalDateKey(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return civilDayKey(d);
 }
 
 function createSoulSettingsStyles(c: AppColors) {
@@ -675,6 +674,7 @@ export function SoulSettingsScreen() {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createSoulSettingsStyles(colors), [colors]);
   const { session } = useSession();
+  const { timeZone } = useTimeZone();
   const { width: screenWidth } = useWindowDimensions();
   const gestureStartX = React.useRef(0);
 
@@ -703,7 +703,7 @@ export function SoulSettingsScreen() {
   const [savedHint, setSavedHint] = useState(false);
   const [agentSheetOpen, setAgentSheetOpen] = useState(false);
   const [agentDisplayNameById, setAgentDisplayNameById] = useState<Record<string, string>>({});
-  const [memoryHistoryDate, setMemoryHistoryDate] = useState(() => new Date());
+  const [memoryHistoryDate, setMemoryHistoryDate] = useState(() => todayCivilDate(timeZone));
   const agentSheetRef = useRef<BottomSheetModal>(null);
 
   const dismissAgentSheet = useCallback(() => {
@@ -727,7 +727,7 @@ export function SoulSettingsScreen() {
     setAgentSheetOpen(index >= 0);
   }, []);
 
-  const todayKey = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const todayKey = civilDayKey(todayCivilDate(timeZone));
   const resolveFilePath = useCallback(
     (agentId: string, tab: FileTab) => {
       const base = String(agentId || '').trim();
@@ -858,8 +858,8 @@ export function SoulSettingsScreen() {
   }, [selectedAgentId, selectedTab, loadCurrentFile]);
 
   useEffect(() => {
-    setMemoryHistoryDate(new Date());
-  }, [selectedAgentId]);
+    setMemoryHistoryDate(todayCivilDate(timeZone));
+  }, [selectedAgentId, timeZone]);
 
   useEffect(() => {
     setFileEditing(false);

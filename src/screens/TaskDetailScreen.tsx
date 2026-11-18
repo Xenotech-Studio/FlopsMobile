@@ -49,6 +49,15 @@ import type { AppColors } from '../theme/appColors';
 import { useAppTheme } from '../context/ThemeContext';
 import { shadowCircleButtonThemed, shadowCardThemed } from '../theme/shadows';
 import { TASK_FONT_SIZE_BODY, TASK_FONT_SIZE_SMALL, TASK_FONT_SIZE_TITLE } from '../theme/typography';
+import { useTimeZone } from '../context/TimeZoneContext';
+import {
+  endOfUserDay,
+  formatUserInstant,
+  instantToPickerDate,
+  mergePickerDate,
+  parseUserInstant,
+  userInstantParts,
+} from '../utils/userTime';
 
 type Route = RouteProp<RootStackParamList, 'TaskDetail'>;
 
@@ -91,31 +100,23 @@ const NOTE_MIN_LINES_EXPANDED = 3;
 const NOTE_MIN_LINES_COLLAPSED = 5;
 
 /** 时间折叠行用：MM-dd HH:mm */
-function formatDateTimeShort(d: Date): string {
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  const h = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
-  return `${m}-${day} ${h}:${min}`;
+function formatDateTimeShort(value: unknown, timeZone: string): string {
+  const parts = userInstantParts(value, timeZone);
+  if (!parts) return '';
+  return `${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')} ${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')}`;
 }
 
 /** 时间卡片内药丸用：Nov 26, 2025 / 23:59 */
-function formatDatePill(d: Date): string {
-  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+function formatDatePill(value: unknown, timeZone: string): string {
+  return formatUserInstant(value, timeZone, { month: 'short', day: 'numeric', year: 'numeric' }, 'en-US');
 }
-function formatTimePill(d: Date): string {
-  const h = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
-  return `${h}:${min}`;
+function formatTimePill(value: unknown, timeZone: string): string {
+  const parts = userInstantParts(value, timeZone);
+  return parts ? `${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')}` : '';
 }
 
-function formatCompletedTime(iso: string): string {
-  try {
-    const d = new Date(iso);
-    return formatDateTimeShort(d);
-  } catch {
-    return iso;
-  }
+function formatCompletedTime(iso: string, timeZone: string): string {
+  return formatDateTimeShort(iso, timeZone) || iso;
 }
 
 const PRIORITY_OPTIONS = [
@@ -141,6 +142,7 @@ export function TaskDetailScreen() {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const { tasks, projects, updateTask, addTask, getAuth, todayDate } = useTask();
+  const { timeZone } = useTimeZone();
 
   const routeParams = params as RootStackParamList['TaskDetail'];
   const { colors } = useAppTheme();
@@ -219,19 +221,6 @@ export function TaskDetailScreen() {
     []
   );
 
-  /** 把新选的日期合并进原 Date（保留原时间） */
-  const mergeDateInto = useCallback((base: Date, newDate: Date) => {
-    const d = new Date(base);
-    d.setFullYear(newDate.getFullYear(), newDate.getMonth(), newDate.getDate());
-    return d;
-  }, []);
-  /** 把新选的时间合并进原 Date（保留原日期） */
-  const mergeTimeInto = useCallback((base: Date, newTime: Date) => {
-    const d = new Date(base);
-    d.setHours(newTime.getHours(), newTime.getMinutes(), newTime.getSeconds(), newTime.getMilliseconds());
-    return d;
-  }, []);
-
   useEffect(() => {
     setTitleLineCount(1);
     titleMarginTopAnim.setValue(-2);
@@ -245,20 +234,12 @@ export function TaskDetailScreen() {
       setEditedType(task.type);
       setEditedDoneQuality(task.done_quality ?? 'reviewing');
       if (task.enddatetime && task.enddatetime !== '2025-02-28T23:59:59Z') {
-        try {
-          setEditedEndDateTime(new Date(task.enddatetime));
-        } catch {
-          setEditedEndDateTime(null);
-        }
+        setEditedEndDateTime(parseUserInstant(task.enddatetime));
       } else {
         setEditedEndDateTime(null);
       }
       if (task.startdatetime && task.startdatetime !== '2025-02-28T00:00:00Z') {
-        try {
-          setEditedStartDateTime(new Date(task.startdatetime));
-        } catch {
-          setEditedStartDateTime(null);
-        }
+        setEditedStartDateTime(parseUserInstant(task.startdatetime));
       } else {
         setEditedStartDateTime(null);
       }
@@ -271,11 +252,9 @@ export function TaskDetailScreen() {
       setEditedType('task');
       setEditedDoneQuality('reviewing');
       setEditedStartDateTime(null);
-      const d = new Date(todayDate);
-      d.setHours(23, 59, 0, 0);
-      setEditedEndDateTime(d);
+      setEditedEndDateTime(endOfUserDay(todayDate, timeZone));
     }
-  }, [task?.id, isCreate, projectId, todayDate]);
+  }, [task?.id, isCreate, projectId, timeZone, todayDate]);
 
   useEffect(() => {
     const marginTarget = titleLineCount <= 1 ? -1 : -3;
@@ -371,13 +350,13 @@ export function TaskDetailScreen() {
       parts.push(editedPriority === 'now' ? '立即完成' : '不着急');
     if (editedEndDateTime) {
       if (editedStartDateTime) {
-        parts.push(`${formatDateTimeShort(editedStartDateTime)} ~ ${formatDateTimeShort(editedEndDateTime)}`);
+        parts.push(`${formatDateTimeShort(editedStartDateTime, timeZone)} ~ ${formatDateTimeShort(editedEndDateTime, timeZone)}`);
       } else {
-        parts.push(`截止 ${formatDateTimeShort(editedEndDateTime)}`);
+        parts.push(`截止 ${formatDateTimeShort(editedEndDateTime, timeZone)}`);
       }
     }
     if (editedDone && task?.completed_time)
-      parts.push(`完成于 ${formatCompletedTime(task.completed_time)}`);
+      parts.push(`完成于 ${formatCompletedTime(task.completed_time, timeZone)}`);
     if (task?.users?.length) parts.push(task.users.join(', '));
     return parts.join(' · ');
   }, [
@@ -390,6 +369,7 @@ export function TaskDetailScreen() {
     editedStartDateTime,
     task?.completed_time,
     task?.users,
+    timeZone,
   ]);
 
   const handleCreate = useCallback(async () => {
@@ -500,10 +480,8 @@ export function TaskDetailScreen() {
   }, [navigation]);
 
   const setEndToToday = useCallback(() => {
-    const d = new Date(todayDate);
-    d.setHours(23, 59, 0, 0);
-    setEditedEndDateTime(d);
-  }, [todayDate]);
+    setEditedEndDateTime(endOfUserDay(todayDate, timeZone));
+  }, [timeZone, todayDate]);
 
   if (!isCreate && !task) {
     return (
@@ -755,8 +733,8 @@ export function TaskDetailScreen() {
                   <Text style={styles.timeRowValue} numberOfLines={1}>
                     {editedEndDateTime
                       ? editedStartDateTime
-                        ? `${formatDateTimeShort(editedStartDateTime)} ~ ${formatDateTimeShort(editedEndDateTime)}`
-                        : formatDateTimeShort(editedEndDateTime)
+                        ? `${formatDateTimeShort(editedStartDateTime, timeZone)} ~ ${formatDateTimeShort(editedEndDateTime, timeZone)}`
+                        : formatDateTimeShort(editedEndDateTime, timeZone)
                       : '未设置'}
                   </Text>
                 </TouchableOpacity>
@@ -786,7 +764,7 @@ export function TaskDetailScreen() {
                                 activeOpacity={0.7}
                               >
                                 <Text style={styles.timePillText} numberOfLines={1}>
-                                  {formatDatePill(editedStartDateTime)}
+                                  {formatDatePill(editedStartDateTime, timeZone)}
                                 </Text>
                               </TouchableOpacity>
                             </View>
@@ -797,7 +775,7 @@ export function TaskDetailScreen() {
                                 activeOpacity={0.7}
                               >
                                 <Text style={styles.timePillText} numberOfLines={1}>
-                                  {formatTimePill(editedStartDateTime)}
+                                  {formatTimePill(editedStartDateTime, timeZone)}
                                 </Text>
                               </TouchableOpacity>
                             </View>
@@ -813,7 +791,7 @@ export function TaskDetailScreen() {
                                 activeOpacity={0.7}
                               >
                                 <Text style={styles.timePillText} numberOfLines={1}>
-                                  {formatDatePill(editedEndDateTime)}
+                                  {formatDatePill(editedEndDateTime, timeZone)}
                                 </Text>
                               </TouchableOpacity>
                             </View>
@@ -824,7 +802,7 @@ export function TaskDetailScreen() {
                                 activeOpacity={0.7}
                               >
                                 <Text style={styles.timePillText} numberOfLines={1}>
-                                  {formatTimePill(editedEndDateTime)}
+                                  {formatTimePill(editedEndDateTime, timeZone)}
                                 </Text>
                               </TouchableOpacity>
                             </View>
@@ -880,7 +858,7 @@ export function TaskDetailScreen() {
                                 activeOpacity={0.7}
                               >
                                 <Text style={styles.timePillText} numberOfLines={1}>
-                                  {formatDatePill(editedEndDateTime)}
+                                  {formatDatePill(editedEndDateTime, timeZone)}
                                 </Text>
                               </TouchableOpacity>
                             </View>
@@ -891,7 +869,7 @@ export function TaskDetailScreen() {
                                 activeOpacity={0.7}
                               >
                                 <Text style={styles.timePillText} numberOfLines={1}>
-                                  {formatTimePill(editedEndDateTime)}
+                                  {formatTimePill(editedEndDateTime, timeZone)}
                                 </Text>
                               </TouchableOpacity>
                             </View>
@@ -932,7 +910,7 @@ export function TaskDetailScreen() {
                       <View style={[styles.row, styles.rowLast]}>
                         <Text style={styles.rowLabel}>完成时间</Text>
                         <Text style={[styles.rowValue, { color: colors.success }]}>
-                          {formatCompletedTime(task.completed_time)}
+                          {formatCompletedTime(task.completed_time, timeZone)}
                         </Text>
                       </View>
                     )}
@@ -1000,10 +978,11 @@ export function TaskDetailScreen() {
 
       {/* 日期/时间选择器：第一个药丸选日期、第二个选时间，与 iOS 一致 */}
       {timePicker != null && (() => {
-        const value =
+        const instantValue =
           timePicker.field === 'start'
             ? (editedStartDateTime ?? new Date())
             : (editedEndDateTime ?? new Date());
+        const value = instantToPickerDate(instantValue, timeZone) ?? new Date();
         const handleChange = (event: { type: string }, date?: Date) => {
           if (Platform.OS === 'android' && event.type === 'dismissed') {
             setTimePicker(null);
@@ -1012,14 +991,10 @@ export function TaskDetailScreen() {
           if (date) {
             if (timePicker.field === 'start') {
               const base = editedStartDateTime ?? new Date();
-              setEditedStartDateTime(
-                timePicker.mode === 'date' ? mergeDateInto(base, date) : mergeTimeInto(base, date)
-              );
+              setEditedStartDateTime(mergePickerDate(base, date, timePicker.mode, timeZone));
             } else {
               const base = editedEndDateTime ?? new Date();
-              setEditedEndDateTime(
-                timePicker.mode === 'date' ? mergeDateInto(base, date) : mergeTimeInto(base, date)
-              );
+              setEditedEndDateTime(mergePickerDate(base, date, timePicker.mode, timeZone));
             }
           }
           // Android 选完即关；iOS 保持打开，由用户点「完成」或遮罩关闭

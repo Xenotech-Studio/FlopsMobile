@@ -17,6 +17,8 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import type { AppColors } from '../theme/appColors';
 import { useAppTheme } from '../context/ThemeContext';
 import { TASK_FONT_SIZE_BODY, TASK_FONT_SIZE_SMALL } from '../theme/typography';
+import { useTimeZone } from '../context/TimeZoneContext';
+import { civilDate, civilDateParts, civilDayKey, todayCivilDate } from '../utils/userTime';
 
 function createMonthCalendarStyles(c: AppColors) {
   return StyleSheet.create({
@@ -108,15 +110,11 @@ type CellDay = {
 };
 
 function getDaysInMonth(year: number, month: number): number {
-  return new Date(year, month + 1, 0).getDate();
+  return new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
 }
 
 function isSameDay(a: Date, b: Date): boolean {
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
+  return civilDayKey(a) !== '' && civilDayKey(a) === civilDayKey(b);
 }
 
 /** 生成当月日历网格：最多 6 行 × 7 列；若最后一行全是下个月则只返回 5 行 */
@@ -126,15 +124,15 @@ function buildMonthGrid(
   selected: Date,
   today: Date
 ): { cells: CellDay[]; rowCount: number } {
-  const first = new Date(viewYear, viewMonth, 1);
-  const startWeekday = first.getDay();
+  const startWeekday = new Date(Date.UTC(viewYear, viewMonth, 1)).getUTCDay();
   const daysInMonth = getDaysInMonth(viewYear, viewMonth);
   const cells: CellDay[] = [];
 
-  const push = (date: Date, isCurrentMonth: boolean) => {
+  const push = (year: number, month: number, day: number, isCurrentMonth: boolean) => {
+    const date = civilDate(year, month, day);
     cells.push({
-      date: new Date(date.getFullYear(), date.getMonth(), date.getDate()),
-      day: date.getDate(),
+      date,
+      day,
       isCurrentMonth,
       isToday: isSameDay(date, today),
       isSelected: isSameDay(date, selected),
@@ -146,15 +144,16 @@ function buildMonthGrid(
   const prevDays = getDaysInMonth(prevYear, prevMonth);
 
   for (let i = startWeekday - 1; i >= 0; i--) {
-    const d = new Date(prevYear, prevMonth, prevDays - i);
-    push(d, false);
+    push(prevYear, prevMonth, prevDays - i, false);
   }
   for (let d = 1; d <= daysInMonth; d++) {
-    push(new Date(viewYear, viewMonth, d), true);
+    push(viewYear, viewMonth, d, true);
   }
   const remaining = 42 - cells.length;
+  const nextMonth = viewMonth === 11 ? 0 : viewMonth + 1;
+  const nextYear = viewMonth === 11 ? viewYear + 1 : viewYear;
   for (let d = 1; d <= remaining; d++) {
-    push(new Date(viewYear, viewMonth + 1, d), false);
+    push(nextYear, nextMonth, d, false);
   }
   const lastRowStart = 35;
   const lastRowHasCurrent = cells.slice(lastRowStart, 42).some((c) => c.isCurrentMonth);
@@ -164,8 +163,7 @@ function buildMonthGrid(
 
 /** 仅返回该月需要几行（5 或 6），用于计算月份高度 */
 function getRowCountForMonth(year: number, month: number): number {
-  const first = new Date(year, month, 1);
-  const startWeekday = first.getDay();
+  const startWeekday = new Date(Date.UTC(year, month, 1)).getUTCDay();
   const daysInMonth = getDaysInMonth(year, month);
   const nextMonthDays = 42 - startWeekday - daysInMonth;
   const lastRowAllNextMonth = nextMonthDays >= 7;
@@ -202,10 +200,12 @@ export function MonthCalendar({
   rowHeight: propRowHeight,
 }: MonthCalendarProps) {
   const { colors } = useAppTheme();
+  const { timeZone } = useTimeZone();
   const styles = useMemo(() => createMonthCalendarStyles(colors), [colors]);
-  const today = useMemo(() => new Date(), []);
-  const viewYear = propDisplayYear ?? selectedDate.getFullYear();
-  const viewMonth = propDisplayMonth ?? selectedDate.getMonth();
+  const today = todayCivilDate(timeZone);
+  const selectedParts = civilDateParts(selectedDate) ?? civilDateParts(today)!;
+  const viewYear = propDisplayYear ?? selectedParts.year;
+  const viewMonth = propDisplayMonth ?? selectedParts.month - 1;
 
   const { cells: grid, rowCount } = useMemo(
     () => buildMonthGrid(viewYear, viewMonth, selectedDate, today),
@@ -213,24 +213,22 @@ export function MonthCalendar({
   );
 
   const goPrevMonth = () => {
+    const selectedDay = selectedParts.day;
     if (viewMonth === 0) {
-      onSelectDate(new Date(viewYear - 1, 11, Math.min(selectedDate.getDate(), 31)));
+      onSelectDate(civilDate(viewYear - 1, 11, Math.min(selectedDay, 31)));
     } else {
       const daysInPrev = getDaysInMonth(viewYear, viewMonth - 1);
-      onSelectDate(
-        new Date(viewYear, viewMonth - 1, Math.min(selectedDate.getDate(), daysInPrev))
-      );
+      onSelectDate(civilDate(viewYear, viewMonth - 1, Math.min(selectedDay, daysInPrev)));
     }
   };
 
   const goNextMonth = () => {
+    const selectedDay = selectedParts.day;
     if (viewMonth === 11) {
-      onSelectDate(new Date(viewYear + 1, 0, Math.min(selectedDate.getDate(), 31)));
+      onSelectDate(civilDate(viewYear + 1, 0, Math.min(selectedDay, 31)));
     } else {
       const daysInNext = getDaysInMonth(viewYear, viewMonth + 1);
-      onSelectDate(
-        new Date(viewYear, viewMonth + 1, Math.min(selectedDate.getDate(), daysInNext))
-      );
+      onSelectDate(civilDate(viewYear, viewMonth + 1, Math.min(selectedDay, daysInNext)));
     }
   };
 
@@ -359,27 +357,15 @@ export const CALENDAR_MONTH_HEIGHT_MIN = getMonthHeight(5);
 
 type MonthItem = { year: number; month: number };
 
-function buildMonths(): MonthItem[] {
-  const now = new Date();
-  const start = new Date(now.getFullYear(), now.getMonth() - MONTHS_RANGE, 1);
+function buildMonths(center: Date): MonthItem[] {
+  const centerParts = civilDateParts(center)!;
+  const start = new Date(Date.UTC(centerParts.year, centerParts.month - 1 - MONTHS_RANGE, 1));
   const items: MonthItem[] = [];
   for (let i = 0; i < MONTHS_RANGE * 2 + 1; i++) {
-    const d = new Date(start.getFullYear(), start.getMonth() + i, 1);
-    items.push({ year: d.getFullYear(), month: d.getMonth() });
+    const d = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + i, 1));
+    items.push({ year: d.getUTCFullYear(), month: d.getUTCMonth() });
   }
   return items;
-}
-
-const MONTHS_LIST = buildMonths();
-
-const MONTH_HEIGHTS = MONTHS_LIST.map((item) =>
-  getMonthHeight(getRowCountForMonth(item.year, item.month))
-);
-const CUMULATIVE_OFFSETS: number[] = [];
-let sum = 0;
-for (let i = 0; i < MONTH_HEIGHTS.length; i++) {
-  CUMULATIVE_OFFSETS[i] = sum;
-  sum += MONTH_HEIGHTS[i];
 }
 
 export type MonthCalendarScrollProps = {
@@ -388,22 +374,16 @@ export type MonthCalendarScrollProps = {
   getDayExtra?: (date: Date) => { hasTask?: boolean; count?: number } | null;
 };
 
-const SNAP_THRESHOLD = 8;
-
-function getSnappedIndexFromScrollY(y: number): number {
-  for (let i = 0; i < MONTH_HEIGHTS.length; i++) {
-    const end = CUMULATIVE_OFFSETS[i] + MONTH_HEIGHTS[i];
+function getSnappedIndexFromScrollY(y: number, heights: number[], offsets: number[]): number {
+  for (let i = 0; i < heights.length; i++) {
+    const end = offsets[i] + heights[i];
     if (y < end) return i;
   }
-  return MONTH_HEIGHTS.length - 1;
+  return heights.length - 1;
 }
 
 function isSameDayScroll(a: Date, b: Date): boolean {
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
+  return isSameDay(a, b);
 }
 
 function createScrollMonthTitleStyle(c: AppColors) {
@@ -423,19 +403,42 @@ export function MonthCalendarScroll({
   getDayExtra,
 }: MonthCalendarScrollProps) {
   const { colors } = useAppTheme();
+  const { timeZone } = useTimeZone();
   const scrollStyles = useMemo(() => createScrollMonthTitleStyle(colors), [colors]);
+  const today = todayCivilDate(timeZone);
+  const todayKey = civilDayKey(today);
+  const monthsList = useMemo(() => {
+    const [year, month, day] = todayKey.split('-').map(Number);
+    return buildMonths(civilDate(year, month - 1, day));
+  }, [todayKey]);
+  const monthHeights = useMemo(
+    () => monthsList.map((item) => getMonthHeight(getRowCountForMonth(item.year, item.month))),
+    [monthsList],
+  );
+  const cumulativeOffsets = useMemo(() => {
+    let sum = 0;
+    return monthHeights.map((height) => {
+      const offset = sum;
+      sum += height;
+      return offset;
+    });
+  }, [monthHeights]);
 
   const initialIndex = useMemo(() => {
-    const y = selectedDate.getFullYear();
-    const m = selectedDate.getMonth();
-    const i = MONTHS_LIST.findIndex((x) => x.year === y && x.month === m);
+    const parts = civilDateParts(selectedDate) ?? civilDateParts(today)!;
+    const i = monthsList.findIndex((x) => x.year === parts.year && x.month === parts.month - 1);
     return Math.max(0, i >= 0 ? i : MONTHS_RANGE);
-  }, []);
+  }, [monthsList, selectedDate, today]);
 
-  const [currentHeight, setCurrentHeight] = useState(() => MONTH_HEIGHTS[initialIndex]);
+  const [currentHeight, setCurrentHeight] = useState(() => monthHeights[initialIndex]);
   const [optimisticDate, setOptimisticDate] = useState<Date | null>(null);
   const lastSnappedIndexRef = useRef(initialIndex);
   const displaySelected = optimisticDate ?? selectedDate;
+
+  useEffect(() => {
+    setCurrentHeight(monthHeights[initialIndex]);
+    lastSnappedIndexRef.current = initialIndex;
+  }, [initialIndex, monthHeights]);
 
   useEffect(() => {
     if (
@@ -460,35 +463,35 @@ export function MonthCalendarScroll({
   const onScrollEnd = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       const y = e.nativeEvent.contentOffset.y;
-      const idx = getSnappedIndexFromScrollY(y);
-      setCurrentHeight(MONTH_HEIGHTS[idx]);
+      const idx = getSnappedIndexFromScrollY(y, monthHeights, cumulativeOffsets);
+      setCurrentHeight(monthHeights[idx]);
       if (idx !== lastSnappedIndexRef.current) {
         lastSnappedIndexRef.current = idx;
-        const item = MONTHS_LIST[idx];
-        const today = new Date();
+        const item = monthsList[idx];
+        const todayParts = civilDateParts(today)!;
         const isCurrentMonth =
-          item.year === today.getFullYear() && item.month === today.getMonth();
+          item.year === todayParts.year && item.month === todayParts.month - 1;
         const dateToSelect = isCurrentMonth
-          ? new Date(today.getFullYear(), today.getMonth(), today.getDate())
-          : new Date(item.year, item.month, 1);
+          ? today
+          : civilDate(item.year, item.month, 1);
         setOptimisticDate(dateToSelect);
         onSelectDate(dateToSelect);
       }
     },
-    [onSelectDate]
+    [cumulativeOffsets, monthHeights, monthsList, onSelectDate, today]
   );
 
   const getItemLayout = useCallback((_: unknown, index: number) => {
     return {
-      length: MONTH_HEIGHTS[index],
-      offset: CUMULATIVE_OFFSETS[index],
+      length: monthHeights[index],
+      offset: cumulativeOffsets[index],
       index,
     };
-  }, []);
+  }, [cumulativeOffsets, monthHeights]);
 
   const renderItem = useCallback(
     ({ item, index }: ListRenderItemInfo<MonthItem>) => {
-      const h = MONTH_HEIGHTS[index];
+      const h = monthHeights[index];
       const calendarHeight = h - CALENDAR_TITLE_HEIGHT;
       return (
         <View style={{ height: h }}>
@@ -511,19 +514,19 @@ export function MonthCalendarScroll({
         </View>
       );
     },
-    [displaySelected, handleSelectDate, getDayExtra, scrollStyles]
+    [displaySelected, handleSelectDate, getDayExtra, monthHeights, scrollStyles]
   );
 
   return (
     <View style={{ height: currentHeight }}>
       <FlatList<MonthItem>
-        data={MONTHS_LIST}
+        data={monthsList}
         keyExtractor={(item) => `${item.year}-${item.month}`}
         renderItem={renderItem}
         getItemLayout={getItemLayout}
         initialScrollIndex={initialIndex}
         initialNumToRender={3}
-        snapToOffsets={CUMULATIVE_OFFSETS}
+        snapToOffsets={cumulativeOffsets}
         snapToAlignment="start"
         decelerationRate="fast"
         showsVerticalScrollIndicator={false}

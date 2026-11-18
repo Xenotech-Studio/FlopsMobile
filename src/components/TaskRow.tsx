@@ -6,6 +6,8 @@ import type { TaskItem } from '../taskApi';
 import { TaskRowContextMenu, type RowPreview } from './TaskRowContextMenu';
 import { TaskRowContent } from './TaskRowContent';
 import { SHADOW_COLOR } from '../theme/shadows';
+import { useTimeZone } from '../context/TimeZoneContext';
+import { civilDateParts, todayCivilDate, userInstantParts } from '../utils/userTime';
 
 const priorityColors: Record<string, string> = {
   now: '#dc2626',
@@ -40,35 +42,29 @@ function getTaskColor(task: TaskItem): string {
 }
 
 /** 与 FlowTaskIOS 一致：今天/明天/昨天 + 时间，其它显示 M月d日 HH:mm */
-function formatDateAndTime(d: Date): string {
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const dDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  const timeStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  const dayDiff = Math.round((dDate.getTime() - today.getTime()) / (24 * 60 * 60 * 1000));
+function formatDateAndTime(value: unknown, timeZone: string): string {
+  const parts = userInstantParts(value, timeZone);
+  const today = civilDateParts(todayCivilDate(timeZone));
+  if (!parts || !today) return '';
+  const timeStr = `${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')}`;
+  const dayDiff = Math.round(
+    (Date.UTC(parts.year, parts.month - 1, parts.day) - Date.UTC(today.year, today.month - 1, today.day))
+      / 86_400_000,
+  );
   if (dayDiff === 0) return `今天 ${timeStr}`;
   if (dayDiff === 1) return `明天 ${timeStr}`;
   if (dayDiff === -1) return `昨天 ${timeStr}`;
-  return `${d.getMonth() + 1}月${d.getDate()}日 ${timeStr}`;
+  return `${parts.month}月${parts.day}日 ${timeStr}`;
 }
 
-function formatTimeLabel(task: TaskItem): string {
+function formatTimeLabel(task: TaskItem, timeZone: string): string {
   if (task.done && task.completed_time) {
-    try {
-      const d = new Date(task.completed_time);
-      return `完成于 ${formatDateAndTime(d)}`;
-    } catch {
-      return '';
-    }
+    const text = formatDateAndTime(task.completed_time, timeZone);
+    return text ? `完成于 ${text}` : '';
   }
   const raw = task.enddatetime || task.startdatetime;
   if (!raw || raw === '2025-02-28T23:59:59Z' || raw === '2025-02-28T00:00:00Z') return '';
-  try {
-    const d = new Date(raw);
-    return formatDateAndTime(d);
-  } catch {
-    return '';
-  }
+  return formatDateAndTime(raw, timeZone);
 }
 
 type TaskRowProps = {
@@ -103,6 +99,7 @@ export function TaskRow({
   rowPaddingLeft,
 }: TaskRowProps) {
   const { colors } = useAppTheme();
+  const { timeZone } = useTimeZone();
   const rowDragReadyStyle = useMemo(
     () => ({
       backgroundColor: colors.surface,
@@ -175,7 +172,7 @@ export function TaskRow({
   ).current;
 
   const color = getTaskColor({ ...task, done: visualDone });
-  const timeStr = showTimeLabel ? formatTimeLabel(task) : null;
+  const timeStr = showTimeLabel ? formatTimeLabel(task, timeZone) : null;
   const priority = task.priority && task.priority !== 'default' ? task.priority : null;
   const parts: string[] = [];
   if (showProjectName && projectName) parts.push(projectName);

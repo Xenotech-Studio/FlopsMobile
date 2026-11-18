@@ -22,6 +22,8 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import { AudioContext, type AudioBuffer, type AudioBufferSourceNode } from 'react-native-audio-api';
 import { useAppTheme } from '../context/ThemeContext';
 import { useSession } from '../context/SessionContext';
+import { useTimeZone } from '../context/TimeZoneContext';
+import { formatUserInstant } from '../utils/userTime';
 import type { AppColors } from '../theme/appColors';
 import type { RootStackParamList } from '../navigation/types';
 import { setPendingRevisit } from './DevTestScreen';
@@ -42,6 +44,7 @@ interface RecordingDetail extends RecordingListItem {
 export function RecordingLibraryScreen() {
   const { colors } = useAppTheme();
   const { session, serverBaseUrl } = useSession();
+  const { timeZone } = useTimeZone();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<StackNavigationProp<RootStackParamList>>();
   const styles = useMemo(() => createStyles(colors, insets), [colors, insets]);
@@ -298,7 +301,12 @@ export function RecordingLibraryScreen() {
                 {formatBytes(item.audio_bytes)}
               </Text>
               <Text style={[styles.metaText, { color: colors.textMuted }]}>·</Text>
-              <Text style={[styles.metaText, { color: colors.textMuted }]}>{item.created_at}</Text>
+              <Text style={[styles.metaText, { color: colors.textMuted }]}>
+                {formatUserInstant(item.created_at, timeZone, {
+                  year: 'numeric', month: '2-digit', day: '2-digit',
+                  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+                }) || item.created_at}
+              </Text>
             </View>
             {dlErr ? <Text style={[styles.dlErrText, { color: colors.danger }]}>{dlErr}</Text> : null}
           </View>
@@ -326,7 +334,7 @@ export function RecordingLibraryScreen() {
         </Pressable>
       );
     },
-    [playItem, deleteItem, revisitItem, playingId, busyId, downloading, dlError, colors, styles],
+    [playItem, deleteItem, revisitItem, playingId, busyId, downloading, dlError, colors, styles, timeZone],
   );
 
   return (

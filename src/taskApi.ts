@@ -218,7 +218,15 @@ function ensureArray<T>(raw: unknown, keys: string[] = ['data', 'tasks', 'projec
   return [];
 }
 
-export type TaskApiAuth = { userId: string; accessToken: string };
+export type TaskApiAuth = { userId: string; accessToken: string; timeZone: string };
+
+function taskAuthHeaders(auth: TaskApiAuth | null): Record<string, string> {
+  if (!auth) return {};
+  return {
+    Authorization: `Bearer ${auth.accessToken}`,
+    'X-Flops-Time-Zone': auth.timeZone,
+  };
+}
 
 /**
  * 获取任务列表。
@@ -237,7 +245,7 @@ export async function fetchTasks(
     params.access_token = auth.accessToken;
   }
   const url = buildUrl('/api/tasks', Object.keys(params).length ? params : undefined);
-  const raw = await request<unknown>(url);
+  const raw = await request<unknown>(url, { headers: taskAuthHeaders(auth) });
   return ensureArray<unknown>(raw)
     .map((row) => normalizeTaskFromApi(row))
     .filter((t): t is TaskItem => t != null);
@@ -249,7 +257,7 @@ export async function fetchProjects(auth: TaskApiAuth): Promise<Project[]> {
     user_id: auth.userId,
     access_token: auth.accessToken,
   });
-  const raw = await request<unknown>(url);
+  const raw = await request<unknown>(url, { headers: taskAuthHeaders(auth) });
   return ensureArray<Project>(raw);
 }
 
@@ -262,7 +270,7 @@ export async function allocateTaskIds(auth: TaskApiAuth | null, count = 1): Prom
     params.access_token = auth.accessToken;
   }
   const url = buildUrl('/api/allocate_task_ids', params);
-  const raw = await request<{ ids?: unknown }>(url);
+  const raw = await request<{ ids?: unknown }>(url, { headers: taskAuthHeaders(auth) });
   const ids = raw && typeof raw === 'object' && raw !== null ? (raw as { ids?: unknown }).ids : undefined;
   return Array.isArray(ids) ? ids.map((x) => String(x)) : [];
 }
@@ -276,6 +284,7 @@ export async function addTask(auth: TaskApiAuth | null, payload: NewTaskPayload)
   }
   const res = await request<{ task: unknown; message?: string }>(url, {
     method: 'POST',
+    headers: taskAuthHeaders(auth),
     body: JSON.stringify(body),
   });
   const row = (res as { task: unknown }).task;
@@ -287,6 +296,7 @@ export async function updateTask(auth: TaskApiAuth | null, task: TaskItem): Prom
   const url = buildUrl('/api/update_tasks');
   await request(url, {
     method: 'POST',
+    headers: taskAuthHeaders(auth),
     body: JSON.stringify(task),
     parseJson: false,
   });
@@ -297,6 +307,7 @@ export async function deleteTask(auth: TaskApiAuth | null, taskId: string): Prom
   const url = buildUrl('/api/delete_task');
   await request(url, {
     method: 'POST',
+    headers: taskAuthHeaders(auth),
     body: JSON.stringify({ task_id: taskId }),
     parseJson: false,
   });

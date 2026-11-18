@@ -1,7 +1,7 @@
 /**
  * 日历视图：从今日页左下角进入，按日期查看任务（跨项目）
  */
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View,
   Text,
@@ -17,7 +17,6 @@ import type { StackNavigationProp } from '@react-navigation/stack';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useTask } from '../context/TaskContext';
 import type { RootStackParamList } from '../navigation/types';
-import type { TaskItem } from '../taskApi';
 import { TaskRow } from '../components/TaskRow';
 import { BlurHeaderBackground } from '../components/BlurHeaderBackground';
 import { MonthCalendarScroll } from '../components/MonthCalendar';
@@ -27,6 +26,8 @@ import { useAppTheme } from '../context/ThemeContext';
 import { shadowCircleButtonThemed } from '../theme/shadows';
 import { TASK_FONT_SIZE_SMALL, TASK_FONT_SIZE_TITLE } from '../theme/typography';
 import { isTaskBelongToDay } from '../utils/taskFilters';
+import { useTimeZone } from '../context/TimeZoneContext';
+import { todayCivilDate } from '../utils/userTime';
 
 type Nav = StackNavigationProp<RootStackParamList, 'TasksCalendar'>;
 
@@ -73,8 +74,12 @@ export function TasksCalendarScreen() {
   const insets = useSafeAreaInsets();
   const { colors } = useAppTheme();
   const styles = useMemo(() => createTasksCalendarStyles(colors), [colors]);
+  const { timeZone } = useTimeZone();
   const { tasks, projects, loadTasks, toggleTaskCompletion } = useTask();
-  const [selectedDate, setSelectedDate] = useState(() => new Date());
+  const [selectedDate, setSelectedDate] = useState(() => todayCivilDate(timeZone));
+  useEffect(() => {
+    setSelectedDate(todayCivilDate(timeZone));
+  }, [timeZone]);
   const [refreshing, setRefreshing] = useState(false);
 
   const onRefresh = useCallback(async () => {
@@ -85,8 +90,8 @@ export function TasksCalendarScreen() {
 
   const calendarTasks = useMemo(() => {
     const list = tasks.filter((t) => t.type !== 'milestone');
-    return list.filter((t) => isTaskBelongToDay(t, selectedDate));
-  }, [tasks, selectedDate]);
+    return list.filter((t) => isTaskBelongToDay(t, selectedDate, timeZone));
+  }, [tasks, selectedDate, timeZone]);
 
   const onBack = useCallback(() => {
     navigation.dispatch(StackActions.pop(1));
