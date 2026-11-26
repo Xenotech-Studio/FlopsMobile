@@ -1,5 +1,29 @@
 import { useComposerDraft } from '../hooks/useComposerDraft';
-import { composerDraftKey } from '../utils/composerDraft';
+import {
+  composerDraftKey,
+  draftFromEditorState,
+  draftToSlateDocument,
+  EMPTY_COMPOSER_DRAFT,
+} from '../utils/composerDraft';
+import {
+  cancelAllDraftUploadsForKey,
+  cancelDraftAttachmentUpload,
+  cleanupStagedAttachmentFile,
+  pendingFromDraftAttachment,
+  rebindTransientDraftUploads,
+  reconcileRestoredAttachments,
+  startDraftAttachmentUpload,
+  subscribeDraftUploadUpdates,
+} from '../chat/draftAttachments';
+import {
+  PendingImageMarkupModal,
+  type AnnotatedImageConfirmResult,
+  type PendingImageMarkupTarget,
+} from '../components/imageViewer/PendingImageMarkupModal';
+import {
+  applyAnnotatedAttachmentReplacement,
+  resolvePendingImagePreviewUri,
+} from '../components/imageViewer/imageMarkupMath';
 import {injectionBlocks, reconcileInjections, upsertInjection} from '../utils/injectionIdentity';
 import {createRegenerateSnapshot, confirmedRegenerate, resolveRegenerateAnchor, findRegenerateTarget, MISSING_REGENERATE_ANCHOR, type RegenerateAnchor, type RegenerateSnapshot} from '../utils/regenerateRequest';
 import {newInputId, retainInput, listInputs, cancellationOutcome, type InputRecord} from '../utils/inputOutbox';
@@ -259,7 +283,6 @@ import { UserMessageContent } from '../chat/UserMessageContent';
 import { flopsRefsForView, flopsRefsUnavailable, requireReadableFlopsRefs, requireReadableQueueMessage } from '../chat/flopsRefsState';
 import { FlowDocPickerModal } from '../chat/FlowDocPickerModal';
 import {
-  uploadComposerFile,
   buildOutboundChatMessage,
   readyAttachmentsToFlops,
   formatFileSize,
@@ -913,19 +936,121 @@ export function ChatScreen({
   useEffect(() => {
     composerDocRef.current = composerDoc;
   }, [composerDoc]);
+  /** 「发送文件」待发附件（上传中 / 就绪 / 失败）；发送时就绪项进 flops_attachment 数组消息。 */
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  useEffect(() => {
+    pendingAttachmentsRef.current = pendingAttachments;
+  }, [pendingAttachments]);
+  /** 草稿恢复过程中若遇到损坏引用 / 损坏草稿 / 失效本地资源，给出可理解的提示（不静默丢弃或伪造可发）。 */
+  const [draftRestoreWarning, setDraftRestoreWarning] = useState('');
+  /** 附件图片缩略图降级状态：localFailed → 退回远端 url；remoteFailed → 显示破图图标提示。 */
+  const [attachThumbFallback, setAttachThumbFallback] = useState<
+    Record<string, { localFailed?: boolean; remoteFailed?: boolean }>
+  >({});
+  /** 待发送图片附件的全屏预览 / 红线标注弹窗目标（含归属草稿 key，防切会话串写）。 */
+  const [pendingImageMarkupTarget, setPendingImageMarkupTarget] =
+    useState<PendingImageMarkupTarget | null>(null);
+
+  const composerDraftStorageKey = useMemo(
+    () => composerDraftKey(session, conversationId),
+    [session, conversationId],
+  );
+  const composerDraftKeyRef = useRef<string | null>(composerDraftStorageKey);
+  composerDraftKeyRef.current = composerDraftStorageKey;
+  useEffect(() => {
+    setPendingImageMarkupTarget(null);
+  }, [composerDraftStorageKey]);
+
   const updateComposerDraft = useComposerDraft(
-    composerDraftKey(session, conversationId),
-    (text) => {
-      const doc: SlateDocument = text.split('\n').map(line => ({
-        type: 'paragraph', children: [{ text: line }],
-      }));
+    composerDraftStorageKey,
+    (restored, meta) => {
+      const { doc, refDataByKey, content } = draftToSlateDocument(restored.draft);
+      const nextAttachments = restored.draft.attachments.map(pendingFromDraftAttachment);
       composerDocRef.current = doc;
+      composerRefDataByKeyRef.current = refDataByKey;
+      pendingAttachmentsRef.current = nextAttachments;
       setComposerDoc(doc);
-      composerRefDataByKeyRef.current = new Map();
-      composerAdapterRef.current?.setContent(slateDocumentToContent(doc));
+      setPendingAttachments(nextAttachments);
+      setAttachThumbFallback({});
+      setDraftRestoreWarning(meta.isReset ? '' : restored.warning || '');
+      composerAdapterRef.current?.setContent(content);
     },
     JSON.stringify([session?.server_base_url, session?.user_id]),
+    async (draft, key) => {
+      if (!draft.attachments.length) return { draft };
+      const reconciled = await reconcileRestoredAttachments(key, draft.attachments);
+      return {
+        draft: { ...draft, attachments: reconciled.draftAttachments },
+        ...(reconciled.warning ? { warning: reconciled.warning } : {}),
+      };
+    },
+    newKey => {
+      rebindTransientDraftUploads(newKey);
+    },
   );
+
+  const commitPendingAttachments = useCallback(
+    (
+      updater: (prev: PendingAttachment[]) => PendingAttachment[],
+      persist = true,
+    ) => {
+      const next = updater(pendingAttachmentsRef.current);
+      pendingAttachmentsRef.current = next;
+      setPendingAttachments(next);
+      if (persist) {
+        updateComposerDraft(
+          draftFromEditorState(
+            composerDocRef.current,
+            composerRefDataByKeyRef.current,
+            next,
+          ),
+          { immediate: true },
+        );
+      }
+    },
+    [updateComposerDraft],
+  );
+
+  // 订阅当前对话草稿的附件上传进展（与 useComposerDraft 同在 useLayoutEffect，防切会话瞬间串写）。
+  useLayoutEffect(() => {
+    const subscribedKey = composerDraftStorageKey;
+    return subscribeDraftUploadUpdates(subscribedKey, (attId, patch) => {
+      if (composerDraftKeyRef.current !== subscribedKey) return false;
+      if (!pendingAttachmentsRef.current.some(a => a.id === attId)) return false;
+      commitPendingAttachments(prev =>
+        prev.map(a => {
+          if (a.id !== attId) return a;
+          const next: PendingAttachment = { ...a };
+          if ('status' in patch && patch.status !== undefined) next.status = patch.status;
+          if ('url' in patch) next.url = patch.url;
+          if ('uri' in patch) next.uri = patch.uri;
+          if ('localRelPath' in patch) next.localRelPath = patch.localRelPath;
+          if ('error' in patch) next.error = patch.error;
+          if ('canRetry' in patch) next.canRetry = patch.canRetry;
+          return next;
+        }),
+      );
+      if ('uri' in patch) {
+        setAttachThumbFallback(prev => {
+          if (!prev[attId]) return prev;
+          const copy = { ...prev };
+          delete copy[attId];
+          return copy;
+        });
+      }
+      return true;
+    });
+  }, [composerDraftStorageKey, commitPendingAttachments]);
+
+  // 欢迎页（未创建会话）不做跨重启草稿持久化：卸载时中止其临时在途上传并清理临时文件。
+  useEffect(() => {
+    return () => {
+      if (!composerDraftKeyRef.current) {
+        cancelAllDraftUploadsForKey(null);
+      }
+    };
+  }, []);
   /* composer 是原生 FlowDocInputView（UITextView / EditText），不在 RN TextInputState 注册
    * 表里——Keyboard.dismiss() 找不到 first responder，且会另起一条 keyboard-will-hide 通知
    * 流跟 native blur 的键盘动画打架，所以这里只调 native blur。 */
@@ -1003,12 +1128,6 @@ export function ChatScreen({
   }, [composerPressScale]);
   const [composerPickerOpen, setComposerPickerOpen] = useState(false);
   const [conversationRefPicker, setConversationRefPicker] = useState<'composer' | 'edit' | null>(null);
-  /** 「发送文件」待发附件（上传中 / 就绪 / 失败）；发送时就绪项进 flops_attachment 数组消息。 */
-  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
-  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
-  useEffect(() => {
-    pendingAttachmentsRef.current = pendingAttachments;
-  }, [pendingAttachments]);
   /** Android popover 锚点：composer 卡片本体（菜单在卡片原位左下对齐长出，见
    *  openAndroidComposerAttachMenu）。composerAttachMenuShow 声明提前到 composerPressAnimStyle
    *  上方（worklet 依赖顺序）。 */
@@ -3366,8 +3485,19 @@ export function ChatScreen({
   /** adapter onChange：native 内容为 truth 反向同步进 composerDoc。若有听写 commit 在途，
    *  同一渲染批里清 pending 镜像——doc 已含 committed 文本，composerTall 无缝接力不闪帧。 */
   const handleComposerDocChange = useCallback((doc: SlateDocument) => {
+    const pillKeys = (d: SlateDocument) =>
+      d.flatMap(p =>
+        p.children
+          .filter(n => (n as Record<string, unknown>).type === 'ref-pill')
+          .map(n => String((n as Record<string, unknown>).refKey || '')),
+      ).join('\0');
+    const pillsChanged = pillKeys(doc) !== pillKeys(composerDocRef.current);
+    composerDocRef.current = doc;
     setComposerDoc(doc);
-    updateComposerDraft(serializeSlateDocumentToUserMessage(doc, composerRefDataByKeyRef.current).content);
+    updateComposerDraft(
+      draftFromEditorState(doc, composerRefDataByKeyRef.current, pendingAttachmentsRef.current),
+      { immediate: pillsChanged },
+    );
     if (dictationCommitInFlightRef.current) {
       dictationCommitInFlightRef.current = false;
       setDictationPendingText('');
@@ -3578,11 +3708,19 @@ export function ChatScreen({
     if (!id || !session || queueSubmitPendingRef.current) return;
     const retry = opts?.retry;
     const isOverride = Boolean(opts?.overrideText || retry);
-    if (!isOverride && pendingAttachmentsRef.current.some(a => a.status !== 'ready')) {
-      setError('附件尚未上传完成，请处理后再发送'); return;
+    const unreadyQueueAtts = isOverride
+      ? []
+      : pendingAttachmentsRef.current.filter(a => a.status !== 'ready' || !a.url);
+    if (unreadyQueueAtts.length > 0) {
+      setError(
+        unreadyQueueAtts.some(a => a.status === 'error')
+          ? '有附件上传失败或已失效，请重试、重选或移除后再发送'
+          : '附件尚未上传完成，请处理后再发送',
+      );
+      return;
     }
     const ser = isOverride ? {content:opts?.overrideText || '',flops_refs:[]}
-      : serializeSlateDocumentToUserMessage(composerDoc,composerRefDataByKeyRef.current);
+      : serializeSlateDocumentToUserMessage(composerDocRef.current,composerRefDataByKeyRef.current);
     const ready = isOverride ? [] : readyAttachmentsToFlops(pendingAttachmentsRef.current);
     const text = (ser.content + (isOverride ? '' : cancelActiveDictation())).trim();
     if (!retry && !text && !ser.flops_refs.length && !ready.length) return;
@@ -3591,9 +3729,19 @@ export function ChatScreen({
     queueSubmitPendingRef.current = true;
     startInputPresentation(record,() => {
       if (!isOverride) {
-        updateComposerDraft('', true);
-        setComposerDoc([{type:'paragraph',children:[{text:''}]}]); composerRefDataByKeyRef.current = new Map();
-        composerAdapterRef.current?.clear(); setPendingAttachments([]);
+        for (const att of pendingAttachmentsRef.current) {
+          cancelDraftAttachmentUpload(composerDraftKeyRef.current, att.id, att.localRelPath);
+        }
+        pendingAttachmentsRef.current = [];
+        setPendingAttachments([]);
+        setDraftRestoreWarning('');
+        setAttachThumbFallback({});
+        const emptyDoc: SlateDocument = [{type:'paragraph',children:[{text:''}]}];
+        composerDocRef.current = emptyDoc;
+        composerRefDataByKeyRef.current = new Map();
+        updateComposerDraft(EMPTY_COMPOSER_DRAFT, { explicitClear: true, immediate: true });
+        setComposerDoc(emptyDoc);
+        composerAdapterRef.current?.clear();
       }
     }, item => setSendQueue(current => [...current.filter(i => i.id !== item.id),{
       id:item.id,content:item.message,text:_extractQueueText(item.message),metadata:{flops_refs:item.flops_refs},pending:true,
@@ -3670,35 +3818,63 @@ export function ChatScreen({
       return;
     }
     /* 「发送文件」就绪附件：即便正文为空也可发送（对齐 web —— 会自动补一句提示文案）。 */
+    const unreadyAtts = isOverride
+      ? []
+      : pendingAttachmentsRef.current.filter(a => a.status !== 'ready' || !a.url);
     const readyAtts = isOverride ? [] : readyAttachmentsToFlops(pendingAttachmentsRef.current);
     if (
       !session ||
-      (!isOverride && !composerStats.hasContent && !hasDictationTail && readyAtts.length === 0) ||
       loading ||
       conversationHistoryLoading
     )
       return;
+    if (!isOverride && unreadyAtts.length > 0 && !composerStats.hasContent && !hasDictationTail && readyAtts.length === 0) {
+      setError(
+        unreadyAtts.some(a => a.status === 'error')
+          ? '有附件上传失败或已失效，请重试、重选或移除后再发送'
+          : '附件尚未上传完成，请处理后再发送',
+      );
+      return;
+    }
+    if (!isOverride && !composerStats.hasContent && !hasDictationTail && readyAtts.length === 0)
+      return;
+    /* 有未就绪/失败附件时拦截发送，保留草稿且不打断听写。 */
+    if (!isOverride && unreadyAtts.length > 0) {
+      setError(
+        unreadyAtts.some(a => a.status === 'error')
+          ? '有附件上传失败或已失效，请重试、重选或移除后再发送'
+          : '附件尚未上传完成，请处理后再发送',
+      );
+      return;
+    }
     /* 序列化 composerDoc → content（pill 还原为 mention_text）+ flops_refs（按 pill 出现顺序） */
     const { content: rawContent, flops_refs } = isOverride
       ? { content: retry ? _extractQueueText(retry.message) : overrideText, flops_refs: (retry?.flops_refs || []) as FlopsRef[] }
-      : serializeSlateDocumentToUserMessage(composerDoc, composerRefDataByKeyRef.current);
+      : serializeSlateDocumentToUserMessage(composerDocRef.current, composerRefDataByKeyRef.current);
     /* 确定发送 → 立刻打断听写（cancel 会话 + 丢 native 灰字），pending 文字通过 dictationTail 并进 content。 */
     if (!isOverride) cancelActiveDictation();
     const nextMessage = (rawContent + dictationTail).trim();
     if (!nextMessage && flops_refs.length === 0 && readyAtts.length === 0) return;
     /* 有附件 → message 走多模态数组（text + flops_attachment parts）；无附件保持纯字符串旧行为。 */
-    if (!isOverride && pendingAttachmentsRef.current.some(a => a.status !== 'ready')) {setError('附件尚未上传完成，请处理后再发送');return;}
     const outboundMessage = retry?.message || buildOutboundChatMessage(nextMessage, readyAtts);
     const record: InputRecord = retry || {id:newInputId(),conversationId:conversationId || '',message:outboundMessage,
       flops_refs,direct_input:true,createdAt:Date.now(),historyLength:messagesRef.current.length};
     startInputPresentation(record,() => {
     if (!isOverride) {
-      /* 附件已随本次发送带走 → 清空待发附件 chips。 */
-      if (readyAtts.length > 0) setPendingAttachments([]);
-      /* 清空 composer：把 SlateDocument 重置为单段空 paragraph，refDataByKey 清空，再 bump key 强制 remount native */
-      updateComposerDraft('', true);
-      setComposerDoc([{ type: 'paragraph', children: [{ text: '' }] }]);
+      /* 附件已随本次发送带走 → 清空待发附件 chips 并清理临时文件。 */
+      for (const att of pendingAttachmentsRef.current) {
+        cancelDraftAttachmentUpload(composerDraftKeyRef.current, att.id, att.localRelPath);
+      }
+      pendingAttachmentsRef.current = [];
+      setPendingAttachments([]);
+      setDraftRestoreWarning('');
+      setAttachThumbFallback({});
+      /* 清空 composer：把 SlateDocument 重置为单段空 paragraph，refDataByKey 清空。 */
+      const emptyDoc: SlateDocument = [{ type: 'paragraph', children: [{ text: '' }] }];
+      composerDocRef.current = emptyDoc;
       composerRefDataByKeyRef.current = new Map();
+      updateComposerDraft(EMPTY_COMPOSER_DRAFT, { explicitClear: true, immediate: true });
+      setComposerDoc(emptyDoc);
       /* 可靠清空：imperative 命令直接清 native 内容。不靠 keyed-remount 重读空 initialContent——
          Fabric view 回收 + initialContentApplied 守卫让 remount 清空不可靠（旧文本残留）；
          保持同一 native view + setContent('[]') 是可靠路径。切页回来重对齐也是同一套（见 useFocusEffect）。 */
@@ -4491,41 +4667,190 @@ export function ChatScreen({
     ],
     [colors.textPrimary],
   );
-  const removePendingAttachment = useCallback((id: string) => {
-    setPendingAttachments((prev) => prev.filter((a) => a.id !== id));
-  }, []);
-  /** 单个文件/资源 → 入队 pendingAttachments 并上传到 /api/file_to_url。相册 / 拍照 / 文件三条
-   *  路径共用。文件走 flops_attachment 通道（发送时拼进数组 message），与 FlowDoc 的 flops_refs 无关。 */
+  const removePendingAttachment = useCallback(
+    (id: string) => {
+      const target = pendingAttachmentsRef.current.find(a => a.id === id);
+      cancelDraftAttachmentUpload(composerDraftKeyRef.current, id, target?.localRelPath);
+      commitPendingAttachments(prev => prev.filter(a => a.id !== id));
+      setPendingImageMarkupTarget(prev => (prev?.attachment.id === id ? null : prev));
+      setAttachThumbFallback(prev => {
+        if (!prev[id]) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
+    },
+    [commitPendingAttachments],
+  );
+  const openPendingImageMarkup = useCallback(
+    (attachment: PendingAttachment, initialMode: 'preview' | 'draw') => {
+      setPendingImageMarkupTarget({
+        attachment,
+        draftKey: composerDraftKeyRef.current,
+        initialMode,
+      });
+    },
+    [],
+  );
+  /** 确认手绘红线标注：校验当前会话与附件仍有效后，原地替换、清旧 URL 并触发新图上传与草稿持久化。 */
+  const handleConfirmAnnotatedAttachment = useCallback(
+    (result: AnnotatedImageConfirmResult) => {
+      const outcome = applyAnnotatedAttachmentReplacement({
+        activeDraftKey: composerDraftKeyRef.current,
+        targetDraftKey: result.draftKey,
+        attachments: pendingAttachmentsRef.current,
+        attachmentId: result.attachmentId,
+        annotatedUri: result.localUri,
+        annotatedLocalRelPath: result.localRelPath,
+        annotatedSize: result.size,
+        annotatedMime: result.mime,
+      });
+      if (!outcome.applied || !outcome.updatedItem) {
+        cleanupStagedAttachmentFile(result.localRelPath).catch(() => undefined);
+        return;
+      }
+      const oldRelPath =
+        outcome.previousLocalRelPath && outcome.previousLocalRelPath !== result.localRelPath
+          ? outcome.previousLocalRelPath
+          : undefined;
+      cancelDraftAttachmentUpload(result.draftKey, result.attachmentId, oldRelPath);
+      if (!session) {
+        const failedItem: PendingAttachment = {
+          ...outcome.updatedItem,
+          status: 'error',
+          error: '登录状态已失效，请重新登录后重试',
+          canRetry: true,
+        };
+        commitPendingAttachments(
+          () => outcome.nextAttachments.map(a => (a.id === result.attachmentId ? failedItem : a)),
+          true,
+        );
+        return;
+      }
+      commitPendingAttachments(() => outcome.nextAttachments, true);
+      setAttachThumbFallback(prev => {
+        if (!prev[result.attachmentId]) return prev;
+        const copy = { ...prev };
+        delete copy[result.attachmentId];
+        return copy;
+      });
+      void startDraftAttachmentUpload({
+        draftKey: result.draftKey,
+        session,
+        attachment: outcome.updatedItem,
+      });
+    },
+    [session, commitPendingAttachments],
+  );
+  /** 单个文件/资源 → 入队 pendingAttachments 并通过模块级协调器上传到 /api/file_to_url。
+   *  支持切会话/回退后在后台完成并安全回写原会话草稿；若指定 replaceId 则原地替换保序。 */
   const enqueueAttachmentUpload = useCallback(
-    (file: { uri: string; name: string; mime: string; size?: number }) => {
+    (
+      file: { uri: string; name: string; mime: string; size?: number },
+      replaceId?: string,
+    ) => {
       const sess = session;
       if (!sess) return;
-      const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const draftKey = composerDraftKeyRef.current;
+      const id = replaceId || `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const name = (file.name && file.name.trim()) || 'attachment';
       const mime = (file.mime && file.mime.trim()) || 'application/octet-stream';
       const size = typeof file.size === 'number' ? file.size : undefined;
-      setPendingAttachments((prev) => [
-        ...prev,
-        { id, name, mime, size, uri: file.uri, status: 'uploading' },
-      ]);
-      void (async () => {
-        try {
-          const { url } = await uploadComposerFile(sess, { uri: file.uri, name, mime });
-          setPendingAttachments((prev) =>
-            prev.map((a) => (a.id === id ? { ...a, status: 'ready', url } : a)),
-          );
-        } catch (e) {
-          setPendingAttachments((prev) =>
-            prev.map((a) =>
-              a.id === id
-                ? { ...a, status: 'error', error: e instanceof Error ? e.message : '上传失败' }
-                : a,
-            ),
-          );
-        }
-      })();
+      if (replaceId) {
+        const old = pendingAttachmentsRef.current.find(a => a.id === replaceId);
+        cancelDraftAttachmentUpload(draftKey, replaceId, old?.localRelPath);
+      }
+      const nextItem: PendingAttachment = {
+        id,
+        name,
+        mime,
+        size,
+        uri: file.uri,
+        status: 'uploading',
+      };
+      commitPendingAttachments(prev =>
+        replaceId ? prev.map(a => (a.id === replaceId ? nextItem : a)) : [...prev, nextItem],
+      );
+      setAttachThumbFallback(prev => {
+        if (!prev[id]) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
+      void startDraftAttachmentUpload({
+        draftKey,
+        session: sess,
+        attachment: nextItem,
+      });
     },
-    [session],
+    [session, commitPendingAttachments],
+  );
+  /** 失败态且本地文件仍可用的附件：一键重试上传，保持原顺序。 */
+  const retryPendingAttachment = useCallback(
+    (id: string) => {
+      const sess = session;
+      if (!sess) return;
+      const target = pendingAttachmentsRef.current.find(a => a.id === id);
+      if (!target || target.status !== 'error' || !target.canRetry) return;
+      const draftKey = composerDraftKeyRef.current;
+      commitPendingAttachments(prev =>
+        prev.map(a => (a.id === id ? { ...a, status: 'uploading', error: undefined } : a)),
+      );
+      void startDraftAttachmentUpload({
+        draftKey,
+        session: sess,
+        attachment: target,
+      });
+    },
+    [session, commitPendingAttachments],
+  );
+  /** 失败态且本地文件已失效/损坏/过期的附件：按原类型重新选择并原地替换（保留原顺序）。 */
+  const repickPendingAttachment = useCallback(
+    async (target: PendingAttachment) => {
+      if (!session) return;
+      if (target.mime.startsWith('image/')) {
+        try {
+          const result = await launchImageLibrary({ mediaType: 'photo', selectionLimit: 1 });
+          if (result?.didCancel) return;
+          if (result?.errorCode) {
+            setError(result.errorMessage || '相册出错');
+            return;
+          }
+          const asset = (result?.assets || []).find(a => a?.uri);
+          if (!asset?.uri) return;
+          enqueueAttachmentUpload(
+            {
+              uri: asset.uri,
+              name: asset.fileName || `image-${Date.now()}.jpg`,
+              mime: asset.type || 'image/jpeg',
+              size: asset.fileSize,
+            },
+            target.id,
+          );
+        } catch (err) {
+          setError(err instanceof Error ? err.message : '打开相册失败');
+        }
+        return;
+      }
+      try {
+        const picked = await pick({ type: [types.allFiles], allowMultiSelection: false });
+        const f = (picked || []).find(x => x && x.uri);
+        if (!f?.uri) return;
+        enqueueAttachmentUpload(
+          {
+            uri: f.uri,
+            name: (f.name && f.name.trim()) || 'attachment',
+            mime: (f.type && f.type.trim()) || 'application/octet-stream',
+            size: typeof f.size === 'number' ? f.size : undefined,
+          },
+          target.id,
+        );
+      } catch (err) {
+        if (isErrorWithCode(err) && err.code === errorCodes.OPERATION_CANCELED) return;
+        setError(err instanceof Error ? err.message : '选择文件失败');
+      }
+    },
+    [session, enqueueAttachmentUpload],
   );
   /** react-native-image-picker 结果 → 逐个资源入队上传（相册 / 拍照共用）。 */
   const processImagePickerResult = useCallback(
@@ -6896,22 +7221,35 @@ export function ChatScreen({
                   </Text>
                 </View>
               ) : null}
+              {/* 草稿恢复部分异常提示（损坏草稿/引用/失效附件，不伪造可发送状态） */}
+              {draftRestoreWarning ? (
+                <View style={styles.composerDraftWarningBar} accessibilityRole="alert">
+                  <Ionicons name="alert-circle-outline" size={16} color={colors.danger} />
+                  <Text style={styles.composerDraftWarningText} numberOfLines={2}>
+                    {draftRestoreWarning}
+                  </Text>
+                  <TouchableOpacity
+                    onPress={() => setDraftRestoreWarning('')}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityLabel="关闭草稿提示"
+                  >
+                    <Ionicons name="close" size={14} color={colors.textSecondary} />
+                  </TouchableOpacity>
+                </View>
+              ) : null}
               {/* 「发送文件」待发附件 chips（对齐 Desktop）：圆角卡片 + 48 缩略图（图片直接预览 /
-                  文件按类型彩色图标）+ 文件名 + 大小；上传中暗蒙层转圈、失败红蒙层；右上角 × 移除。 */}
+                  文件按类型彩色图标）+ 文件名 + 大小；上传中暗蒙层转圈、失败红蒙层 + 重试/重选；右上角 × 移除。 */}
               {pendingAttachments.length > 0 ? (
                 <View style={styles.composerAttachRow}>
                   {pendingAttachments.map((a) => {
-                    const isImage = a.mime.startsWith('image/') && !!a.uri;
+                    const fb = attachThumbFallback[a.id];
+                    const isImgMime = a.mime.startsWith('image/');
+                    const thumbUri = resolvePendingImagePreviewUri(a, fb);
+                    const isImage = isImgMime && !!thumbUri;
                     const ft = fileTypeMeta(a.mime, a.name);
                     const sizeLabel = formatFileSize(a.size);
-                    return (
-                      <View
-                        key={a.id}
-                        style={[
-                          styles.composerAttachChip,
-                          a.status === 'error' ? styles.composerAttachChipError : null,
-                        ]}
-                      >
+                    const cardBody = (
+                      <>
                         <View
                           style={[
                             styles.composerAttachThumb,
@@ -6919,10 +7257,22 @@ export function ChatScreen({
                           ]}
                         >
                           {isImage ? (
-                            <Image source={{ uri: a.uri }} style={styles.composerAttachThumbImg} />
+                            <Image
+                              source={{ uri: thumbUri }}
+                              style={styles.composerAttachThumbImg}
+                              onError={() => {
+                                setAttachThumbFallback(prev => {
+                                  const cur = prev[a.id] || {};
+                                  if (thumbUri === a.uri && a.url && !cur.localFailed) {
+                                    return { ...prev, [a.id]: { ...cur, localFailed: true } };
+                                  }
+                                  return { ...prev, [a.id]: { localFailed: true, remoteFailed: true } };
+                                });
+                              }}
+                            />
                           ) : (
                             <Ionicons
-                              name={ft.icon as React.ComponentProps<typeof Ionicons>['name']}
+                              name={(isImgMime ? 'image-outline' : ft.icon) as React.ComponentProps<typeof Ionicons>['name']}
                               size={22}
                               color={ft.color}
                             />
@@ -6955,12 +7305,72 @@ export function ChatScreen({
                             <Text numberOfLines={1} style={styles.composerAttachSize}>
                               上传中…
                             </Text>
+                          ) : isImgMime && fb?.remoteFailed ? (
+                            <Text numberOfLines={1} style={styles.composerAttachSize}>
+                              预览加载失败
+                            </Text>
                           ) : sizeLabel ? (
                             <Text numberOfLines={1} style={styles.composerAttachSize}>
                               {sizeLabel}
                             </Text>
                           ) : null}
                         </View>
+                      </>
+                    );
+                    return (
+                      <View
+                        key={a.id}
+                        style={[
+                          styles.composerAttachChip,
+                          a.status === 'error' ? styles.composerAttachChipError : null,
+                        ]}
+                      >
+                        {isImage ? (
+                          <Pressable
+                            style={({ pressed }) => [
+                              styles.composerAttachPreviewHit,
+                              pressed ? styles.composerAttachPreviewHitPressed : null,
+                            ]}
+                            onPress={() => openPendingImageMarkup(a, 'preview')}
+                            accessibilityRole="button"
+                            accessibilityLabel={`预览图片 ${a.name}`}
+                            testID={`pending-attach-preview-${a.id}`}
+                          >
+                            {cardBody}
+                          </Pressable>
+                        ) : (
+                          <View style={styles.composerAttachPreviewHit}>{cardBody}</View>
+                        )}
+                        {a.status === 'error' ? (
+                          <TouchableOpacity
+                            onPress={() =>
+                              a.canRetry
+                                ? retryPendingAttachment(a.id)
+                                : void repickPendingAttachment(a)
+                            }
+                            hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                            accessibilityLabel={a.canRetry ? '重试上传附件' : '重新选择附件'}
+                            activeOpacity={0.7}
+                            style={styles.composerAttachActionBtn}
+                          >
+                            <Text style={styles.composerAttachActionText}>
+                              {a.canRetry ? '重试' : '重选'}
+                            </Text>
+                          </TouchableOpacity>
+                        ) : null}
+                        {isImage ? (
+                          <TouchableOpacity
+                            onPress={() => openPendingImageMarkup(a, 'draw')}
+                            hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+                            accessibilityRole="button"
+                            accessibilityLabel={`标注图片 ${a.name}`}
+                            activeOpacity={0.7}
+                            style={styles.composerAttachEditBtn}
+                            testID={`pending-attach-pencil-${a.id}`}
+                          >
+                            <Ionicons name="pencil" size={13} color={colors.textSecondary} />
+                          </TouchableOpacity>
+                        ) : null}
                         <TouchableOpacity
                           onPress={() => removePendingAttachment(a.id)}
                           hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
@@ -7528,7 +7938,7 @@ export function ChatScreen({
       onClose={() => setConversationRefPicker(null)}
       onPick={ref => {
         composerRefDataByKeyRef.current.set(ref.key, ref);
-        composerAdapterRef.current?.insertPill(ref.key, ref.mention_text || `@${ref.title}`,  ref.title || '', true);
+        composerAdapterRef.current?.insertPill(ref.key, ref.mention_text || `@${ref.title}`, ref.title || '', !ref.content_md);
         pendingComposerFocusRef.current = true;
       }}
       onDismiss={() => { if (pendingComposerFocusRef.current) { pendingComposerFocusRef.current = false; composerAdapterRef.current?.focus(); } }} />
@@ -7539,7 +7949,7 @@ export function ChatScreen({
         const ref = buildFlowDocFullRef(docId, name);
         composerRefDataByKeyRef.current.set(ref.key, ref);
         const mention = ref.mention_text || `@${ref.title || ''}`;
-        composerAdapterRef.current?.insertPill(ref.key, mention, ref.title || '', true);
+        composerAdapterRef.current?.insertPill(ref.key, mention, ref.title || '', !ref.content_md);
         /* 等模态彻底 dismiss 动画结束之后再 focus，否则 modal 还盖着 textView，
            focus 调用会被忽略 → 光标视觉上消失。native insertPill 已经把 selectedRange
            设到了 pill 之后那个位置，所以 focus() 即可，不需要 focusAtOffset。 */
@@ -7762,6 +8172,11 @@ export function ChatScreen({
         </Reanimated.View>
       </>
     ) : null}
+    <PendingImageMarkupModal
+      target={pendingImageMarkupTarget}
+      onClose={() => setPendingImageMarkupTarget(null)}
+      onConfirmAnnotated={handleConfirmAnnotatedAttachment}
+    />
     </ConversationReferencesContext.Provider>
   );
 }

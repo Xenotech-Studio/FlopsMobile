@@ -1479,12 +1479,12 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
     paddingHorizontal: 12,
     paddingBottom: 6,
   },
-  /** 附件卡片：缩略图 + 文件名/大小 + × 移除。圆角 + 淡底 + 细边，对齐 Desktop attachment-chip-image。 */
+  /** 附件卡片：缩略图 + 文件名/大小 + 标注铅笔（图片）+ × 移除。圆角 + 淡底 + 细边，对齐 Desktop attachment-chip-image。 */
   composerAttachChip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    maxWidth: 240,
+    maxWidth: 268,
     paddingVertical: 6,
     paddingLeft: 6,
     paddingRight: 8,
@@ -1492,6 +1492,26 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
     borderWidth: 1,
     borderColor: c.borderMuted,
     backgroundColor: c.surfaceMuted,
+  },
+  composerAttachPreviewHit: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  composerAttachPreviewHitPressed: {
+    opacity: 0.72,
+  },
+  composerAttachEditBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: c.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: c.borderMuted,
   },
   composerAttachChipError: {
     borderColor: c.danger,
@@ -1538,6 +1558,37 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   },
   composerAttachErrText: {
     fontSize: 11,
+    color: c.danger,
+  },
+  composerAttachActionBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+    borderRadius: 8,
+    backgroundColor: c.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: c.borderMuted,
+  },
+  composerAttachActionText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: c.primary,
+  },
+  composerDraftWarningBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginHorizontal: 12,
+    marginBottom: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: c.danger,
+    backgroundColor: c.surfaceMuted,
+  },
+  composerDraftWarningText: {
+    flex: 1,
+    fontSize: 12,
     color: c.danger,
   },
   /** × 移除键：小圆按钮，靠右。 */

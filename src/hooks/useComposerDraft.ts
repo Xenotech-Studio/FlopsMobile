@@ -1,47 +1,91 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { AppState } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
-import { ComposerDraftSession } from '../utils/composerDraft';
+import {
+  ComposerDraftSession,
+  EMPTY_COMPOSER_DRAFT,
+  isComposerDraftEmpty,
+  type ComposerDraft,
+  type ComposerDraftChangeOptions,
+  type ComposerDraftReconciler,
+  type RestoredComposerDraft,
+} from '../utils/composerDraft';
 
-/** Keep persistence independent of composer rendering, dictation and attachment state. */
-export function useComposerDraft(key: string | null, apply: (text: string) => void, accountScope = '') {
+export type ApplyComposerDraft = (
+  restored: RestoredComposerDraft,
+  meta: { isReset: boolean },
+) => void;
+
+/** Keep multimodal draft persistence (text, refs, attachments) synchronized across switches and restarts. */
+export function useComposerDraft(
+  key: string | null,
+  apply: ApplyComposerDraft,
+  accountScope = '',
+  reconcile?: ComposerDraftReconciler,
+  onCarry?: (newKey: string, carried: ComposerDraft) => void,
+) {
   const current = useRef<ComposerDraftSession | null>(null);
   const previous = useRef<{ key: string | null; scope: string } | null>(null);
-  const latestText = useRef('');
+  const latestDraft = useRef<ComposerDraft>(EMPTY_COMPOSER_DRAFT);
   const applyRef = useRef(apply);
   applyRef.current = apply;
+  const reconcileRef = useRef(reconcile);
+  reconcileRef.current = reconcile;
+  const onCarryRef = useRef(onCarry);
+  onCarryRef.current = onCarry;
+
   useLayoutEffect(() => {
-    // Assigning a newly created conversation ID must retain typing during first send.
-    const carry = previous.current?.key === null && key &&
-      previous.current.scope === accountScope ? latestText.current : '';
+    // Assigning a newly created conversation ID must retain typing/refs/attachments during first send.
+    const carry =
+      previous.current?.key === null &&
+      key &&
+      previous.current.scope === accountScope &&
+      !isComposerDraftEmpty(latestDraft.current)
+        ? latestDraft.current
+        : null;
     previous.current = { key, scope: accountScope };
     if (!carry) {
-      latestText.current = '';
-      applyRef.current('');
+      latestDraft.current = EMPTY_COMPOSER_DRAFT;
+      applyRef.current({ draft: EMPTY_COMPOSER_DRAFT }, { isReset: true });
     }
     if (!key) return;
     const draft = new ComposerDraftSession(key);
     current.current = draft;
-    if (carry) draft.change(carry);
-    else draft.restore(text => {
-      latestText.current = text;
-      applyRef.current(text);
-    });
+    if (carry) {
+      onCarryRef.current?.(key, carry);
+      draft.change(carry, { immediate: true });
+    } else {
+      draft
+        .restore(
+          restored => {
+            latestDraft.current = restored.draft;
+            applyRef.current(restored, { isReset: false });
+          },
+          reconcileRef.current,
+        )
+        .catch(() => undefined);
+    }
     return () => {
       draft.close();
       current.current = null;
     };
   }, [key, accountScope]);
-  const flush = useCallback(() => { current.current?.flush(); }, []);
+
+  const flush = useCallback(() => {
+    current.current?.flush().catch(() => undefined);
+  }, []);
+
   useFocusEffect(useCallback(() => flush, [flush]));
+
   useEffect(() => {
     const sub = AppState.addEventListener('change', state => {
       if (state !== 'active') flush();
     });
     return () => sub.remove();
   }, [flush]);
-  return useCallback((text: string, explicitClear = false) => {
-    latestText.current = text;
-    current.current?.change(text, explicitClear);
+
+  return useCallback((draft: ComposerDraft, opts?: ComposerDraftChangeOptions) => {
+    latestDraft.current = draft;
+    current.current?.change(draft, opts);
   }, []);
 }

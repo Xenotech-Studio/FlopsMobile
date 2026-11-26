@@ -22,10 +22,89 @@ export type PendingAttachment = {
   status: 'uploading' | 'ready' | 'error';
   /** 本地源 URI（file:// / content://）：图片附件用它直接渲染缩略图，无需等 COS 上传完。 */
   uri?: string;
+  /** 应用沙盒内相对路径（DocumentDir/flops-composer-drafts/...），跨重启与 iOS 容器路径变化稳定。 */
+  localRelPath?: string;
   /** 上传成功后的 COS URL */
   url?: string;
   error?: string;
+  /** 失败态是否保留了可用本地文件，允许一键重试上传（false 时需重新选择）。 */
+  canRetry?: boolean;
 };
+
+/** 校验附件远端 URL 是否为合法 http(s) 地址（拒绝空串、file://、javascript: 等非法值）。 */
+export function isValidAttachmentUrl(url?: string): boolean {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  return /^https?:\/\/[^\s]+$/i.test(trimmed);
+}
+
+/** 从查询串提取参数（不依赖全局 URL 实现差异）。 */
+function parseQueryParams(url: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const qIdx = url.indexOf('?');
+  if (qIdx < 0) return out;
+  const hashIdx = url.indexOf('#', qIdx);
+  const query = hashIdx >= 0 ? url.slice(qIdx + 1, hashIdx) : url.slice(qIdx + 1);
+  for (const part of query.split('&')) {
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    const rawKey = eq >= 0 ? part.slice(0, eq) : part;
+    const rawVal = eq >= 0 ? part.slice(eq + 1) : '';
+    try {
+      const k = decodeURIComponent(rawKey).toLowerCase();
+      const v = decodeURIComponent(rawVal);
+      if (!out.has(k)) out.set(k, v);
+    } catch {
+      out.set(rawKey.toLowerCase(), rawVal);
+    }
+  }
+  return out;
+}
+
+/** 解析常见对象存储签名 URL（Tencent COS / AWS S3 / OSS）的过期时间；非签名永久链接返回 false。 */
+export function isExpiredSignedUrl(url?: string, nowMs = Date.now()): boolean {
+  if (!isValidAttachmentUrl(url)) return false;
+  const params = parseQueryParams(url!.trim());
+
+  // Tencent COS: q-sign-time=<startUnix>;<endUnix>
+  const qSignTime = params.get('q-sign-time');
+  if (qSignTime) {
+    const parts = qSignTime.split(';');
+    const endSec = Number(parts[1]);
+    if (Number.isFinite(endSec) && endSec > 0 && endSec * 1000 <= nowMs) {
+      return true;
+    }
+  }
+
+  // AWS S3 / COS SigV4: X-Amz-Date=YYYYMMDDTHHMMSSZ + X-Amz-Expires=<sec>
+  const amzDate = params.get('x-amz-date');
+  const amzExpires = Number(params.get('x-amz-expires'));
+  if (amzDate && Number.isFinite(amzExpires) && amzExpires >= 0) {
+    const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/i.exec(amzDate.trim());
+    if (m) {
+      const startMs = Date.UTC(
+        Number(m[1]),
+        Number(m[2]) - 1,
+        Number(m[3]),
+        Number(m[4]),
+        Number(m[5]),
+        Number(m[6]),
+      );
+      if (startMs + amzExpires * 1000 <= nowMs) return true;
+    }
+  }
+
+  // Legacy S3 / OSS / COS: Expires=<unixSec>
+  const expiresRaw = params.get('expires');
+  if (expiresRaw && /^\d+$/.test(expiresRaw.trim())) {
+    const expSec = Number(expiresRaw.trim());
+    if (Number.isFinite(expSec) && expSec > 1_000_000_000 && expSec * 1000 <= nowMs) {
+      return true;
+    }
+  }
+
+  return false;
+}
 
 /** 字节数格式化成 B / KB / MB / GB（对齐 Desktop 附件大小展示）。空/非法 → 空串。 */
 export function formatFileSize(bytes?: number): string {
@@ -109,16 +188,21 @@ export async function uploadComposerFile(
     signal,
   });
   if (!res.ok) {
-    let detail = `上传失败: ${res.status}`;
+    let detail =
+      res.status === 401 || res.status === 403
+        ? '登录状态已失效，请重新登录后重试'
+        : `上传失败: ${res.status}`;
     try {
       const j = (await res.json()) as { detail?: unknown };
-      if (j?.detail) {
+      if (j?.detail && res.status !== 401 && res.status !== 403) {
         detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail);
       }
     } catch {
       /* 响应不是 JSON，保留 HTTP 状态兜底文案 */
     }
-    throw new Error(detail);
+    const err = new Error(detail) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   const data = (await res.json()) as { url?: string };
   if (!data?.url) throw new Error('上传未返回 URL');
