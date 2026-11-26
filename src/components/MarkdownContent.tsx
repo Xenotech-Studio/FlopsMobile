@@ -5,18 +5,17 @@ import React, { useContext, useMemo, useState } from 'react';
 import {
   View,
   Text,
-  Pressable,
   TouchableOpacity,
   StyleSheet,
   type ViewStyle,
   type TextStyle,
 } from 'react-native';
 import Markdown from 'react-native-markdown-display';
-import FitImage from 'react-native-fit-image';
+import { AssistantMarkdownImage } from './AssistantMarkdownImage';
+import { stableMarkdownTree } from './stableMarkdownTree';
 import Clipboard from '@react-native-clipboard/clipboard';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { FlowDocAttachment } from '../flowdoc-native-input/FlowDocBlocks';
-import { filenameFromUrl, isSaveableUrl, useImageViewer } from './imageViewer';
 import { ConversationAttachmentsContext } from '../chat/ConversationAttachmentsContext';
 import type { ConversationAttachment } from '../api';
 
@@ -149,11 +148,17 @@ function AttachmentAwareTextgroup({
   return <View style={attachmentBlockStyles.split}>{out}</View>;
 }
 
-/* 默认 image 规则的实现里 imageProps 包含 key 然后做 spread，React 18+ 会 warn。
-   我们这里自己实现一份等价规则、把 key 单独传，避免 console 噪声。
-   规则签名跟 react-native-markdown-display 的 RenderRule 一致：
-   (node, children, parent, styles, allowedImageHandlers, defaultImageHandler) */
+/* Images use a measured, full-width frame with visible loading/error states. */
 const MD_RENDER_RULES = {
+  // AstRenderer also creates a random root key; preserve the root across stream chunks.
+  body: (
+    _node: MdNode,
+    children: React.ReactNode,
+    _parent: unknown,
+    styles: Record<string, unknown>,
+  ) => (
+    <View key="markdown-body" style={styles._VIEW_SAFE_body as ViewStyle}>{children}</View>
+  ),
   /* inline 内容容器：命中会话附件的链接 → 抽成块级文件卡片（display='card'），其余文本原样。
      textgroup 覆盖 paragraph / 紧凑列表项 / 表格单元格等所有 inline 场景，故列表/表格/句中的附件
      链接都能出卡片。非附件段原样返回库默认 inline <Text>，不改布局。 */
@@ -174,71 +179,18 @@ const MD_RENDER_RULES = {
     node: { key: string; attributes: { src?: string; alt?: string } },
     _children: unknown,
     _parent: unknown,
-    styles: Record<string, unknown>,
-    allowedImageHandlers: string[],
-    defaultImageHandler: string | null,
+    _styles: Record<string, unknown>,
   ) => {
-    const src = String(node.attributes?.src ?? '');
-    const alt = node.attributes?.alt;
-    const show =
-      allowedImageHandlers.some((v) => src.toLowerCase().startsWith(String(v).toLowerCase()));
-    if (!show && defaultImageHandler == null) return null;
-    const uri = show ? src : `${defaultImageHandler}${src}`;
     return (
-      <TappableMarkdownImage
+      <AssistantMarkdownImage
         key={node.key}
-        uri={uri}
-        alt={alt}
-        imageStyle={(styles as { _VIEW_SAFE_image?: unknown })._VIEW_SAFE_image}
+        source={String(node.attributes?.src ?? '')}
+        alt={node.attributes?.alt}
       />
     );
   },
 };
 
-/** 正文内嵌图：点开全屏看图、长按出保存面板。
- *
- *  规则函数是模块级常量、不能用 hook，所以单独抽成组件在这里拿 useImageViewer()。
- *
- *  用 RN 的 Pressable 而不是 gesture-handler：用户气泡外层已经套了一个
- *  `Pressable onLongPress`（ChatScreen 的消息操作菜单）。RN 响应者系统里**最深的
- *  响应者优先**，所以图片自己的长按会赢、外层消息菜单不会同时弹出；换成 GH 手势就要
- *  额外处理跨体系的优先级。helper 文案用"图片"而非文件名，和微信那套观感一致。 */
-function TappableMarkdownImage({
-  uri,
-  alt,
-  imageStyle,
-}: {
-  uri: string;
-  alt?: string;
-  imageStyle?: unknown;
-}) {
-  const viewer = useImageViewer();
-  const image = React.useMemo(
-    () => ({ url: uri, filename: (alt ?? '').trim() || filenameFromUrl(uri) }),
-    [uri, alt],
-  );
-
-  /* key 必须直接传 JSX 不能 spread；剩下 props 走 spread */
-  const props: Record<string, unknown> = {
-    indicator: true,
-    style: imageStyle,
-    source: { uri },
-  };
-  if (alt) {
-    props.accessible = true;
-    props.accessibilityLabel = alt;
-  }
-
-  return (
-    <Pressable
-      onPress={() => viewer.open({ images: [image] })}
-      onLongPress={isSaveableUrl(uri) ? () => viewer.openActions(image) : undefined}
-      delayLongPress={380}
-    >
-      <FitImage {...props} />
-    </Pressable>
-  );
-}
 import { UsageDetailModal } from './UsageDetailModal';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
@@ -441,6 +393,7 @@ function MarkdownContentImpl({
   const [usageDetailOpen, setUsageDetailOpen] = useState(false);
 
   const source = String(text ?? '').trim();
+  const markdownTree = useMemo(() => stableMarkdownTree(source), [source]);
   const hasUsage = typeof usageHint === 'string' && usageHint.trim().length > 0;
   const hasCompress = typeof compressHint === 'string' && compressHint.trim().length > 0;
   const detailText =
@@ -477,7 +430,7 @@ function MarkdownContentImpl({
       <View style={[styles.content, contentWrapperStyle]}>
         {source ? (
           <Markdown style={markdownStyles} rules={MD_RENDER_RULES}>
-            {source}
+            {markdownTree}
           </Markdown>
         ) : showToolbar ? null : (
           <Text style={styles.placeholder}>（无内容）</Text>

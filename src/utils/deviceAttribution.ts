@@ -17,7 +17,12 @@ export async function withDeviceAttribution(input: RequestInfo | URL, init?: Req
   try { identity = (await getBeaconDeviceId()).replace(/[\s\u0000-\u001f\u007f]/g, '').slice(0, 128); } catch {}
   headers.delete('X-Flops-Device-Id');
   if (identity) headers.set('X-Flops-Device-Id', identity);
-  return { ...init, headers, ...(identity ? { redirect: 'error' as const } : {}) };
+  // index.js keeps RN's original fetch alongside the streaming polyfill. Their
+  // Headers classes differ: passing the polyfill instance to RN loses real
+  // headers and turns a JSON body into text/plain. Plain entries work in both.
+  const headerValues: Record<string, string> = {};
+  headers.forEach((value, key) => { headerValues[key] = value; });
+  return { ...init, headers: headerValues, ...(identity ? { redirect: 'error' as const } : {}) };
 }
 
 export async function attributedWebSocketUrl(rawUrl: string): Promise<string> {
