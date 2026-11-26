@@ -45,19 +45,28 @@ import { useTask } from '../context/TaskContext';
 import { useSession } from '../context/SessionContext';
 import {
   createConversation,
+  deleteConversation,
   listFlowtaskFolders,
   placeConversation,
   type ConversationListItem,
   type FlowtaskFolder,
 } from '../api';
 import {
+  useConversationActions,
+  usePinnedConversations,
   useProjectConversations,
   useProjectConversationsStatus,
   useRunningConvMap,
   useBgTaskRunningConvMap,
   useUnreadConvMap,
 } from '../context/ConversationContext';
-import { ConversationRow } from '../components/ConversationRow';
+import { ConversationDeleteModal } from '../components/ConversationDeleteModal';
+import {
+  ConversationSwipeProvider,
+  SwipeableConversationRow,
+  useConversationSwipeController,
+  type ConversationSwipeAction,
+} from '../components/SwipeableConversationRow';
 import { ConversationListSkeleton } from '../components/Skeleton';
 import type { RootStackParamList } from '../navigation/types';
 import { fetchTasks, type TaskItem } from '../taskApi';
@@ -92,6 +101,7 @@ import { NativeTabBar } from '../components/NativeTabBar';
 import { useResponsive } from '../hooks/useResponsive';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
+import { getProjectTabBarColors } from '../theme/projectTabBarColors';
 import { useTimeZone } from '../context/TimeZoneContext';
 import { formatUserInstant, todayCivilDate } from '../utils/userTime';
 
@@ -118,8 +128,9 @@ export type ProjectScreenProps = {
 
 export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
   const navigation = useNavigation<Nav>();
-  const { colors } = useAppTheme();
+  const { colors, isDark } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const tabBarColors = useMemo(() => getProjectTabBarColors(isDark, colors), [isDark, colors]);
   const { timeZone } = useTimeZone();
   /** iPad 主区更宽，底部 tab/FAB 两侧需要更大边距（手机的 paddingLeft 太贴边）。 */
   const { sidebarShell } = useResponsive();
@@ -269,6 +280,62 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
       return fid === activeFolderId;
     });
   }, [projectConvs, activeFolderId]);
+
+  const { pinnedConversations, pinConversation, unpinConversation } = usePinnedConversations();
+  const pinnedIdSet = useMemo(
+    () => new Set(pinnedConversations.map((c) => c.id)),
+    [pinnedConversations],
+  );
+  const { removeConversationOptimistic } = useConversationActions();
+  const swipeController = useConversationSwipeController();
+  const [deleteConvTarget, setDeleteConvTarget] = useState<ConversationListItem | null>(null);
+  const closeDeleteConvModal = useCallback(() => setDeleteConvTarget(null), []);
+  const requestDeleteConversation = useCallback(
+    (conv: ConversationListItem) => {
+      swipeController.closeOpenRow();
+      setDeleteConvTarget(conv);
+    },
+    [swipeController],
+  );
+  const confirmDeleteConversation = useCallback(async () => {
+    if (!session || !deleteConvTarget) return;
+    const conv = deleteConvTarget;
+    setDeleteConvTarget(null);
+    try {
+      await deleteConversation(session, conv.id);
+      removeConversationOptimistic(conv.id);
+    } catch (e) {
+      Alert.alert('删除失败', e instanceof Error ? e.message : '请稍后重试');
+    }
+  }, [session, deleteConvTarget, removeConversationOptimistic]);
+  const buildConvSwipeActions = useCallback(
+    (conv: ConversationListItem): ConversationSwipeAction[] => {
+      const isPinned = pinnedIdSet.has(conv.id);
+      return [
+        {
+          id: isPinned ? 'unpin' : 'pin',
+          label: isPinned ? '取消 Pin' : 'Pin',
+          icon: isPinned ? 'pin-outline' : 'pin',
+          tone: 'neutral',
+          onPress: () => {
+            if (isPinned) unpinConversation(conv.id);
+            else pinConversation(conv.id);
+          },
+        },
+        {
+          id: 'delete',
+          label: '删除',
+          icon: 'trash-outline',
+          tone: 'strong',
+          onPress: () => requestDeleteConversation(conv),
+        },
+      ];
+    },
+    [pinnedIdSet, pinConversation, unpinConversation, requestDeleteConversation],
+  );
+  useEffect(() => {
+    swipeController.closeOpenRow();
+  }, [tab, activeFolderId, projectId, swipeController]);
 
   const onConvPress = useCallback(
     (conv: ConversationListItem) => {
@@ -506,7 +573,11 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
       <ScreenErrorBoundary key={`project-${projectId}-${tab}`} title="当前标签页加载异常">
         <View style={styles.mainContent}>
           {tab === 'chats' && (
-            <View style={[styles.tabRoot, { paddingTop: headerHeight }]}>
+            <ConversationSwipeProvider controller={swipeController}>
+            <View
+              style={[styles.tabRoot, { paddingTop: headerHeight }]}
+              onTouchStart={swipeController.handleOutsideTouchStart}
+            >
               {convLoading && projectConvs.length === 0 ? (
                 <View style={styles.centered}>
                   <ActivityIndicator size="small" color={colors.primary} />
@@ -577,6 +648,8 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
                   <ScrollView
                     style={styles.convScrollOuter}
                     contentContainerStyle={styles.convScrollContent}
+                    onTouchStart={swipeController.handleOutsideTouchStart}
+                    onScrollBeginDrag={() => swipeController.closeOpenRow()}
                     /* 内容刚好够长触发滚动时 iOS 默认 contentInsetAdjustmentBehavior 会回调
                      * 一次 inset 调整 → 触发整个 tabRoot layout pass → folder tabs 高度抖
                      * 1-2pt（用户报告的「滚动触发上下抖动」）。设 never 关掉自动调整。
@@ -605,14 +678,17 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
                       </View>
                     ) : (
                       visibleConvs.map((c) => (
-                        <ConversationRow
+                        <SwipeableConversationRow
                           key={c.id}
+                          rowId={`proj:${c.id}`}
                           title={(c.title && c.title.trim()) || '新对话'}
                           timeLabel={c.updated_at ? formatConvTime(c.updated_at, timeZone) : null}
                           running={runningByConv[c.id]}
                           bgRunning={bgTaskRunningByConv[c.id]}
                           unread={unreadByConv[c.id]}
                           onPress={() => onConvPress(c)}
+                          onLongPress={() => requestDeleteConversation(c)}
+                          actions={buildConvSwipeActions(c)}
                         />
                       ))
                     )}
@@ -620,6 +696,7 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
                 </>
               )}
             </View>
+            </ConversationSwipeProvider>
           )}
 
           {tab === 'tasks' && (
@@ -775,7 +852,7 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
               style={styles.nativeTabs}
               iconSize={14}
               titleSize={9}
-              selectedTintColor="#3a3a3c"
+              selectedTintColor={tabBarColors.nativeSelectedTint}
               items={[
                 { key: 'chats', title: 'Chats', sfSymbol: 'bubble.left.and.bubble.right' },
                 { key: 'tasks', title: 'Tasks', sfSymbol: 'list.bullet' },
@@ -801,7 +878,9 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
                   icon={icon}
                   active={tab === t}
                   onPress={() => setTab(t)}
-                  colors={colors}
+                  activeBg={tabBarColors.fallbackActiveBg}
+                  activeFg={tabBarColors.fallbackActiveFg}
+                  inactiveFg={tabBarColors.fallbackInactiveFg}
                 />
               ))}
             </View>
@@ -820,6 +899,13 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
           />
         </View>
       </View>
+
+      <ConversationDeleteModal
+        visible={deleteConvTarget != null}
+        conversationTitle={deleteConvTarget?.title}
+        onCancel={closeDeleteConvModal}
+        onConfirm={confirmDeleteConversation}
+      />
 
       <TaskFilterSheet
         visible={filterVisible}
@@ -850,21 +936,18 @@ function TabBtn({
   icon,
   active,
   onPress,
-  colors,
+  activeBg,
+  activeFg,
+  inactiveFg,
 }: {
   label: string;
   icon: string;
   active: boolean;
   onPress: () => void;
-  colors: AppColors;
+  activeBg: string;
+  activeFg: string;
+  inactiveFg: string;
 }) {
-  /* active bg 用深灰 '#3a3a3c'（iOS tertiary system fill 色值，比 colors.userBubble 浅一档
-     —— userBubble 在浅色主题下是 #1c1c1c 接近纯黑、用户觉得太重）。这个色值在浅色 + 深色
-     主题下都跟 surface 形成足够对比：浅色 surface=白时它是深灰显眼；深色 surface=#1f1f1f
-     时它略亮看着"高亮"。 */
-  const activeBg = '#3a3a3c';
-  const activeFg = colors.onUserBubble;
-  const inactiveFg = colors.textMuted;
   const fg = active ? activeFg : inactiveFg;
 
   const v = useSharedValue(active ? 1 : 0);

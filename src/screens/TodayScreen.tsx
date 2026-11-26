@@ -26,9 +26,7 @@ import {
   ActivityIndicator,
   Alert,
   Keyboard,
-  Modal,
   Platform,
-  Pressable,
   RefreshControl,
   StyleSheet,
   Text,
@@ -97,7 +95,13 @@ import { filterTasksByStatusLevel } from '../utils/taskFilters';
 import { BlurHeaderBackground, BlurFooterBackground } from '../components/BlurHeaderBackground';
 import { PullToRefreshRing } from '../components/PullToRefreshRing';
 import { InboxRunSpinner, InboxUnreadCheck } from '../components/InboxListIndicators';
-import { ConversationRow } from '../components/ConversationRow';
+import { ConversationDeleteModal } from '../components/ConversationDeleteModal';
+import {
+  ConversationSwipeProvider,
+  SwipeableConversationRow,
+  useConversationSwipeController,
+  type ConversationSwipeAction,
+} from '../components/SwipeableConversationRow';
 import { ConversationListSkeleton, TodayContentSkeleton } from '../components/Skeleton';
 import { HamburgerButton } from './shell/HamburgerButton';
 import {
@@ -238,7 +242,12 @@ export function TodayScreen() {
   const searchActive = searchFocused || searchQuery.trim().length > 0;
   const { rows: searchIndexRows, ensureFresh, syncing, error: searchIndexError } = useSearchIndex();
   const search = useConversationSearch(searchIndexRows, searchQuery);
-  const { pinnedConversations, unpinConversation } = usePinnedConversations();
+  const { pinnedConversations, pinConversation, unpinConversation } = usePinnedConversations();
+  const pinnedIdSet = useMemo(
+    () => new Set(pinnedConversations.map((c) => c.id)),
+    [pinnedConversations],
+  );
+  const swipeController = useConversationSwipeController();
   const chatV2RunningByConv = useRunningConvMap();
   /** agent 没跑但后台任务在跑的会话（只有 inbox SSE 有这份，列表接口没这个字段） */
   const bgTaskRunningByConv = useBgTaskRunningConvMap();
@@ -383,10 +392,10 @@ export function TodayScreen() {
   /* ---------- 跳转 ---------- */
   const onTaskPress = useCallback(
     (task: TaskItem) => {
-      if (isRowTapSuppressed()) return;
+      if (isRowTapSuppressed() || swipeController.isTapSuppressed()) return;
       navigation.navigate('TaskDetail', { taskId: task.id });
     },
-    [navigation, isRowTapSuppressed]
+    [navigation, isRowTapSuppressed, swipeController]
   );
 
   /** 对话行点击：作为二级页 push 出来，返回箭头回到今日页（与抽屉 Recents 的「顶层切换」区分开）。
@@ -697,6 +706,41 @@ export function TodayScreen() {
 
   /* ---------- 对话删除 ---------- */
   const closeDeleteConvModal = useCallback(() => setDeleteConvTarget(null), []);
+  const requestDeleteConversation = useCallback(
+    (conv: ConversationListItem) => {
+      swipeController.closeOpenRow();
+      setDeleteConvTarget(conv);
+    },
+    [swipeController],
+  );
+  const buildConvSwipeActions = useCallback(
+    (conv: ConversationListItem, forcePinned?: boolean): ConversationSwipeAction[] => {
+      const isPinned = forcePinned ?? pinnedIdSet.has(conv.id);
+      return [
+        {
+          id: isPinned ? 'unpin' : 'pin',
+          label: isPinned ? '取消 Pin' : 'Pin',
+          icon: isPinned ? 'pin-outline' : 'pin',
+          tone: 'neutral',
+          onPress: () => {
+            if (isPinned) unpinConversation(conv.id);
+            else pinConversation(conv.id);
+          },
+        },
+        {
+          id: 'delete',
+          label: '删除',
+          icon: 'trash-outline',
+          tone: 'strong',
+          onPress: () => requestDeleteConversation(conv),
+        },
+      ];
+    },
+    [pinnedIdSet, pinConversation, unpinConversation, requestDeleteConversation],
+  );
+  useEffect(() => {
+    swipeController.closeOpenRow();
+  }, [searchActive, searchQuery, showUnreadOnly, refreshing, swipeController]);
   const confirmDeleteConversation = useCallback(async () => {
     if (!session || !deleteConvTarget) return;
     const conv = deleteConvTarget;
@@ -735,8 +779,9 @@ export function TodayScreen() {
             <Text style={styles.sectionTitle}>Pin 的对话</Text>
           </View>
           {pinnedConversations.map(c => (
-            <ConversationRow
+            <SwipeableConversationRow
               key={c.id}
+              rowId={`pin:${c.id}`}
               title={c.title?.trim() || '新对话'}
               timeLabel={c.updated_at ? formatTime(c.updated_at, timeZone) : null}
               running={chatV2RunningByConv[c.id]}
@@ -747,6 +792,7 @@ export function TodayScreen() {
                 { text: '取消', style: 'cancel' },
                 { text: '取消 Pin', onPress: () => unpinConversation(c.id) },
               ])}
+              actions={buildConvSwipeActions(c, true)}
             />
           ))}
         </View>
@@ -928,15 +974,17 @@ export function TodayScreen() {
       ) : (
         <>
           {visibleConvs.map((c) => (
-            <ConversationRow
+            <SwipeableConversationRow
               key={c.id}
+              rowId={`conv:${c.id}`}
               title={(c.title && c.title.trim()) || '新对话'}
               timeLabel={c.updated_at ? formatTime(c.updated_at, timeZone) : null}
               running={chatV2RunningByConv[c.id]}
               bgRunning={bgTaskRunningByConv[c.id]}
               unread={chatV2UnreadByConv[c.id]}
               onPress={() => onConvPress(c)}
-              onLongPress={() => setDeleteConvTarget(c)}
+              onLongPress={() => requestDeleteConversation(c)}
+              actions={buildConvSwipeActions(c)}
             />
           ))}
           {/* 还有更多：占位加载行（滚到底由 onEndReached 触发 loadMoreConvs 放出下一页）。
@@ -958,9 +1006,11 @@ export function TodayScreen() {
    * 避免 SafeAreaView 吃 safe-area 首帧 0 的 insets 导致"先贴底后上移"闪。bottomInset 在 iOS 仍跟随
    * insets.bottom（键盘弹起时归 0、padding 自动消失，行为不变）。 */
   return (
+    <ConversationSwipeProvider controller={swipeController}>
     <SafeAreaView
       style={[styles.container, { paddingBottom: bottomInset }]}
       edges={[]}
+      onTouchStart={swipeController.handleOutsideTouchStart}
       /* 量本屏容器实际宽度：iPad 侧栏模式下 = 主区 pane 宽（非全屏），底部搜索框据此算宽，避免戳出 pane。 */
       onLayout={(e) => {
         const w = e.nativeEvent.layout.width;
@@ -1027,11 +1077,16 @@ export function TodayScreen() {
           containerStyle={{ flex: 1 }}
           data={search.searching ? [] : localTaskOrder}
           keyExtractor={(item) => item.id}
+          onDragBegin={() => swipeController.closeOpenRow()}
           onDragEnd={({ data }) => setLocalTaskOrder(data)}
-          /* 任何 list 区域的 touchStart 都让输入框失焦 —— tap 跟滚动都从 touchStart 起步,
+          /* 任何 list 区域的 touchStart 都让输入框失焦并收起展开的对话左滑项 —— tap 跟滚动都从 touchStart 起步,
            * 覆盖两种交互。keyboardDismissMode 是 RN 内置的滚动 dismiss 双保险（特别是 iOS
            * 上的 interactive dismiss）。 */
-          onTouchStart={Keyboard.dismiss}
+          onTouchStart={(e) => {
+            Keyboard.dismiss();
+            swipeController.handleOutsideTouchStart(e);
+          }}
+          onScrollBeginDrag={() => swipeController.closeOpenRow()}
           keyboardDismissMode="on-drag"
           ListHeaderComponent={ListHeader}
           ListFooterComponent={ListFooter}
@@ -1230,40 +1285,12 @@ export function TodayScreen() {
     </KeyboardAvoidingView>
 
       {/* 删除对话确认 */}
-      <Modal
+      <ConversationDeleteModal
         visible={deleteConvTarget != null}
-        transparent
-        animationType="fade"
-        onRequestClose={closeDeleteConvModal}
-      >
-        <Pressable style={styles.deleteOverlay} onPress={closeDeleteConvModal}>
-          <View style={styles.deleteCenter} pointerEvents="box-none">
-            <View style={styles.deleteCard} onStartShouldSetResponder={() => true}>
-              <Text style={styles.deleteTitle}>删除对话</Text>
-              <Text style={styles.deleteBody}>
-                确定要删除「
-                {(deleteConvTarget?.title && deleteConvTarget.title.trim()) || '新对话'}」吗？
-              </Text>
-              <View style={styles.deleteActions}>
-                <TouchableOpacity
-                  style={[styles.deleteBtn, styles.deleteBtnCancel]}
-                  onPress={closeDeleteConvModal}
-                  activeOpacity={0.75}
-                >
-                  <Text style={styles.deleteBtnCancelText}>取消</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.deleteBtn, styles.deleteBtnDanger]}
-                  onPress={confirmDeleteConversation}
-                  activeOpacity={0.75}
-                >
-                  <Text style={styles.deleteBtnDangerText}>删除</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          </View>
-        </Pressable>
-      </Modal>
+        conversationTitle={deleteConvTarget?.title}
+        onCancel={closeDeleteConvModal}
+        onConfirm={confirmDeleteConversation}
+      />
 
       {/* 新建任务的两个 sheet（沿用 TasksHomeScreen） */}
       <ProjectSelectSheet
@@ -1402,6 +1429,7 @@ export function TodayScreen() {
         </>
       ) : null}
     </SafeAreaView>
+    </ConversationSwipeProvider>
   );
 }
 

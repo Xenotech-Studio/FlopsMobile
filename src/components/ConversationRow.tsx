@@ -4,7 +4,14 @@
  * 自带 paddingHorizontal:16，外层 list 容器不要再加横向 padding（各内容自 padding 架构）。
  */
 import React, { useMemo } from 'react';
-import { View, Text, Pressable, StyleSheet } from 'react-native';
+import {
+  View,
+  Text,
+  Pressable,
+  StyleSheet,
+  type AccessibilityActionEvent,
+  type AccessibilityActionInfo,
+} from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useAppTheme } from '../context/ThemeContext';
 import { useRowTapGuard } from '../context/ConversationContext';
@@ -23,6 +30,12 @@ type Props = {
   unread?: boolean;
   onPress: () => void;
   onLongPress?: () => void;
+  /** 额外实时点击/按下高亮抑制函数（如左滑菜单已展开或刚收起时） */
+  suppressTap?: () => boolean;
+  /** 点击前拦截（返回 true 表示本次点击已被消费，不再触发 onPress） */
+  onRowPressOverride?: () => boolean;
+  accessibilityActions?: AccessibilityActionInfo[];
+  onAccessibilityAction?: (event: AccessibilityActionEvent) => void;
 };
 
 export function ConversationRow({
@@ -33,6 +46,10 @@ export function ConversationRow({
   unread,
   onPress,
   onLongPress,
+  suppressTap,
+  onRowPressOverride,
+  accessibilityActions,
+  onAccessibilityAction,
 }: Props) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -41,13 +58,20 @@ export function ConversationRow({
   const { isRowTapSuppressed } = useRowTapGuard();
   return (
     <Pressable
-      style={({ pressed }) => [styles.row, pressed && !isRowTapSuppressed() && styles.rowPressed]}
+      style={({ pressed }) => [
+        styles.row,
+        pressed && !isRowTapSuppressed() && !suppressTap?.() && styles.rowPressed,
+      ]}
       onPress={() => {
         if (isRowTapSuppressed()) return;
+        if (onRowPressOverride?.()) return;
         onPress();
       }}
       onLongPress={onLongPress}
       android_ripple={{ color: colors.surfaceMuted }}
+      accessibilityRole="button"
+      accessibilityActions={accessibilityActions}
+      onAccessibilityAction={onAccessibilityAction}
     >
       <View style={styles.main}>
         <View style={styles.titleRow}>

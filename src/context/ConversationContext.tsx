@@ -92,6 +92,7 @@ type LoadOpts = {
 type ConversationContextValue = {
   searchIndex: ReturnType<typeof useConversationSearchIndex>;
   pinnedConversations: ConversationListItem[];
+  pinConversation: (id: string) => void;
   unpinConversation: (id: string) => void;
   convList: ConversationListItem[];
   runningMap: BoolMap;
@@ -187,6 +188,10 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   const [collapsedPinIds, setCollapsedPinIds] = useState<string[]>([]);
   const [pinIds, setPinIds] = useState<string[]>([]);
   const [pinRows, setPinRows] = useState<ConversationListItem[]>([]);
+  const pinIdsRef = useRef<string[]>([]);
+  const collapsedPinIdsRef = useRef<string[]>([]);
+  pinIdsRef.current = pinIds;
+  collapsedPinIdsRef.current = collapsedPinIds;
   const pinSyncRef = useRef<ReturnType<typeof createPinSync> | null>(null);
   const [convList, setConvList] = useState<ConversationListItem[]>([]);
   const [runningMap, setRunningMap] = useState<BoolMap>({});
@@ -802,6 +807,9 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       delete next[id];
       return next;
     });
+    setPinIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : prev));
+    setCollapsedPinIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : prev));
+    setPinRows((prev) => (prev.some((c) => c.id === id) ? prev.filter((c) => c.id !== id) : prev));
   }, []);
 
   // Pins can reference older conversations outside the paged Today feed. Fetch list metadata
@@ -826,6 +834,16 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     const rows = new Map([...pinRows, ...convList].map(c => [c.id, c]));
     return pinIds.filter(id => !collapsedPinIds.includes(id)).map(id => rows.get(id) || { id, title: '新对话' } as ConversationListItem);
   }, [pinIds, pinRows, convList, collapsedPinIds]);
+  const pinConversation = useCallback((id: string) => {
+    if (!id) return;
+    if (collapsedPinIdsRef.current.includes(id)) {
+      pinSyncRef.current?.mutate([{ op: 'set_collapsed', id, collapsed: false }]);
+      return;
+    }
+    if (!pinIdsRef.current.includes(id)) {
+      pinSyncRef.current?.mutate([{ op: 'add', id }]);
+    }
+  }, []);
   const unpinConversation = useCallback((id: string) => {
     pinSyncRef.current?.mutate([{ op: 'remove', id }]);
   }, []);
@@ -842,6 +860,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   const value: ConversationContextValue = {
     searchIndex,
     pinnedConversations,
+    pinConversation,
     unpinConversation,
     convList,
     runningMap,
@@ -988,8 +1007,8 @@ export function useConversationActions(): Pick<
 }
 
 export function usePinnedConversations() {
-  const { pinnedConversations, unpinConversation } = useConversationContext();
-  return { pinnedConversations, unpinConversation };
+  const { pinnedConversations, pinConversation, unpinConversation } = useConversationContext();
+  return { pinnedConversations, pinConversation, unpinConversation };
 }
 
 export function useSearchIndex() {
