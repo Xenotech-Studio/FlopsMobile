@@ -26,6 +26,8 @@
 		F095001000000000000000AA /* FlopsCryptoModule.swift in Sources */ = {isa = PBXBuildFile; fileRef = F095001000000000000000A9 /* FlopsCryptoModule.swift */; };
 		F095001000000000000000B2 /* FlopsAudioModule.swift in Sources */ = {isa = PBXBuildFile; fileRef = F095001000000000000000B1 /* FlopsAudioModule.swift */; };
 		F095001000000000000000B4 /* FlopsAudioModule.m in Sources */ = {isa = PBXBuildFile; fileRef = F095001000000000000000B3 /* FlopsAudioModule.m */; };
+		F095001000000000000000C2 /* FlopsPhotoLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F095001000000000000000C1 /* FlopsPhotoLibrary.swift */; };
+		F095001000000000000000C4 /* FlopsPhotoLibrary.m in Sources */ = {isa = PBXBuildFile; fileRef = F095001000000000000000C3 /* FlopsPhotoLibrary.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -77,6 +79,8 @@
 		F095001000000000000000A9 /* FlopsCryptoModule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FlopsCryptoModule.swift; path = FlopsMobile/FlopsCryptoModule.swift; sourceTree = "<group>"; };
 		F095001000000000000000B1 /* FlopsAudioModule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FlopsAudioModule.swift; path = FlopsMobile/FlopsAudioModule.swift; sourceTree = "<group>"; };
 		F095001000000000000000B3 /* FlopsAudioModule.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = FlopsAudioModule.m; path = FlopsMobile/FlopsAudioModule.m; sourceTree = "<group>"; };
+		F095001000000000000000C1 /* FlopsPhotoLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FlopsPhotoLibrary.swift; path = FlopsMobile/FlopsPhotoLibrary.swift; sourceTree = "<group>"; };
+		F095001000000000000000C3 /* FlopsPhotoLibrary.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = FlopsPhotoLibrary.m; path = FlopsMobile/FlopsPhotoLibrary.m; sourceTree = "<group>"; };
 		F682D4E7AE626DAEA454F660 /* FlopsBroadcastAttributes.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FlopsBroadcastAttributes.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -110,7 +114,9 @@
 				F095001000000000000000A3 /* FlopsPushModule.m */,
 				F095001000000000000000A5 /* FlopsMobile.entitlements */,
 				F095001000000000000000A7 /* FlopsCryptoModule.m */,
+				F095001000000000000000C3 /* FlopsPhotoLibrary.m */,
 				F095001000000000000000A9 /* FlopsCryptoModule.swift */,
+				F095001000000000000000C1 /* FlopsPhotoLibrary.swift */,
 				F095001000000000000000B1 /* FlopsAudioModule.swift */,
 				F095001000000000000000B3 /* FlopsAudioModule.m */,
 				13B07FB61A68108700A75B9A /* Info.plist */,
@@ -374,7 +380,9 @@
 				F095001000000000000000A2 /* FlopsPushModule.swift in Sources */,
 				F095001000000000000000A4 /* FlopsPushModule.m in Sources */,
 				F095001000000000000000AA /* FlopsCryptoModule.swift in Sources */,
+				F095001000000000000000C2 /* FlopsPhotoLibrary.swift in Sources */,
 				F095001000000000000000A8 /* FlopsCryptoModule.m in Sources */,
+				F095001000000000000000C4 /* FlopsPhotoLibrary.m in Sources */,
 				F095001000000000000000B2 /* FlopsAudioModule.swift in Sources */,
 				F095001000000000000000B4 /* FlopsAudioModule.m in Sources */,
 				4D4B93D5F92A75211573B62D /* FlopsBroadcastAttributes.swift in Sources */,

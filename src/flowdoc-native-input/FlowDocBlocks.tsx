@@ -47,6 +47,7 @@ import Video, { type VideoRef } from 'react-native-video';
 import Pdf from 'react-native-pdf';
 import { WebView } from 'react-native-webview';
 import Orientation from 'react-native-orientation-locker';
+import { downloadImage, saveImageToPhotos } from '../components/imageViewer/downloadImage';
 import {
   downloadAttachment,
   downloadToSandbox,
@@ -2205,7 +2206,7 @@ function AttachmentPreviewBody({
     ? () => {
         if (downloading) return;
         setDownloading(true);
-        downloadAttachment(url, current?.filename)
+        (kind === 'image' ? saveImageToPhotos : downloadAttachment)(url, current?.filename)
           .catch(() => {})
           .finally(() => setDownloading(false));
       }
@@ -2218,7 +2219,10 @@ function AttachmentPreviewBody({
      不 useMemo：数组只在面板可见时被读一次，identity 无意义。 */
   const [sheetOpen, setSheetOpen] = React.useState(false);
   const sheetActions: ImageAction[] = handleDownload
-    ? [{ label: '保存图片', onPress: handleDownload }]
+    ? [
+        { label: '保存到相册', onPress: handleDownload },
+        { label: '在其他 App 中打开', onPress: () => { void downloadImage(url, current?.filename).catch(() => {}); } },
+      ]
     : [];
   const iconColor = '#fff';
 

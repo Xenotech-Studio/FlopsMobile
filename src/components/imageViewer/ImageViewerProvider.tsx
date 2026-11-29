@@ -10,9 +10,7 @@
  * 和"长按保存"只有一份实现；没有把它整体合并，是因为那边还绑着转屏、视频播放器、PDF 翻页，
  * 合并的收益不抵回归风险（评估记录在这里，别重复纠结）。
  *
- * 保存：复用 attachmentDownload.downloadAttachment —— iOS 走系统分享菜单（里面就有「存储图像」，
- * 由系统自己向相册写入，**不需要相册写权限、不需要新原生模块**），Android 走 DownloadManager
- * 存进「下载」目录并 scanFile 注册到媒体库。因此本功能是纯 JS 改动，不必重新打包安装。
+ * 保存到相册与打开其他 App 分开，复用下载与图片校验；普通附件保持独立下载器。
  */
 import React from 'react';
 import {
@@ -35,7 +33,7 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import Orientation from 'react-native-orientation-locker';
 import { useAppTheme } from '../../context/ThemeContext';
 import { useSession } from '../../context/SessionContext';
-import { downloadAttachment } from '../../flowdoc-native-input/attachmentDownload';
+import { downloadImage, saveImageToPhotos } from './downloadImage';
 import { ImageActionSheet, type ImageAction } from './ImageActionSheet';
 import { ZoomableImage } from './ZoomableImage';
 import { ZoomableVisual } from './ZoomableVisual';
@@ -105,10 +103,16 @@ export function buildImageSaveActions(
   const name = (image?.filename ?? '').trim() || filenameFromUrl(url);
   return [
     {
-      label: '保存图片',
+      label: '保存到相册',
+      icon: 'download-outline',
       onPress: () => {
-        void downloadAttachment(url, name, baseUrl).catch(() => {});
+        void saveImageToPhotos(url, name, baseUrl).catch(() => {});
       },
+    },
+    {
+      label: '在其他 App 中打开',
+      icon: 'share-outline',
+      onPress: () => { void downloadImage(url, name, baseUrl).catch(() => {}); },
     },
   ];
 }
@@ -255,7 +259,7 @@ function ViewerBody({
 
   const handleSave = React.useCallback(() => {
     if (!canSave) return;
-    void downloadAttachment(url, name, session?.server_base_url).catch(() => {});
+    void saveImageToPhotos(url, name, session?.server_base_url).catch(() => {});
   }, [canSave, url, name, session?.server_base_url]);
 
   const actions = React.useMemo<ImageAction[]>(
@@ -303,7 +307,7 @@ function ViewerBody({
             style={styles.iconBtn}
             onPress={handleSave}
             onPressIn={suppressTap}
-            accessibilityLabel="保存图片"
+            accessibilityLabel="保存到相册"
           >
             <Ionicons name="download-outline" size={20} color="#fff" />
           </Pressable>
