@@ -36,6 +36,11 @@ type Props = {
   onRowPressOverride?: () => boolean;
   accessibilityActions?: AccessibilityActionInfo[];
   onAccessibilityAction?: (event: AccessibilityActionEvent) => void;
+  /**
+   * 仅由 SwipeableConversationRow 使用：在内容差速层内保留右缘状态图标与箭头的精确排版占位，
+   * 视觉本体由前景右缘固定层 1:1 跟手渲染（避免双重挂载 spinner，非左滑用法不传则走原路径）。
+   */
+  hideTrailingIcons?: boolean;
 };
 
 export function ConversationRow({
@@ -50,12 +55,14 @@ export function ConversationRow({
   onRowPressOverride,
   accessibilityActions,
   onAccessibilityAction,
+  hideTrailingIcons = false,
 }: Props) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   /* 菜单开/刚关时的行点击守卫。必须在 style callback / onPress 里**实时**调用（读 ref 现值），
    *  不能用 render 快照——iOS 原生 UIMenu dismiss→穿透全程不触发 re-render，快照永远滞后而闪一下。 */
   const { isRowTapSuppressed } = useRowTapGuard();
+  const hasIndicator = Boolean(running || bgRunning || unread);
   return (
     <Pressable
       style={({ pressed }) => [
@@ -81,7 +88,11 @@ export function ConversationRow({
           {/* 优先级 agent 在跑 > 后台任务在跑 > 未读，与 Desktop 的 tab 一致。
               三种状态三个图标：转圈（agent 正在答）/ 时钟（agent 没跑但挂着后台任务）/ 对勾（未读）。
               后台任务不能也用转圈——那会让人以为 agent 在答。 */}
-          {running ? (
+          {hideTrailingIcons ? (
+            hasIndicator ? (
+              <View style={running ? styles.spinnerPlaceholder : styles.indicatorPlaceholder} />
+            ) : null
+          ) : running ? (
             <InboxRunSpinner />
           ) : bgRunning ? (
             <InboxBgTaskIcon />
@@ -95,7 +106,11 @@ export function ConversationRow({
           </Text>
         ) : null}
       </View>
-      <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+      {hideTrailingIcons ? (
+        <View style={styles.chevronPlaceholder} />
+      ) : (
+        <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+      )}
     </Pressable>
   );
 }
@@ -119,5 +134,8 @@ function createStyles(c: AppColors) {
     title: { flex: 1, minWidth: 0, fontSize: LIST_ROW_TITLE_SIZE, color: c.textPrimary, fontWeight: '400' },
     /** 灰色跟任务副标题同一个灰（placeholder） */
     meta: { fontSize: 12, color: c.placeholder, marginTop: 2 },
+    spinnerPlaceholder: { width: 14, height: 14 },
+    indicatorPlaceholder: { width: 18, height: 18 },
+    chevronPlaceholder: { width: 18, height: 18 },
   });
 }

@@ -39,9 +39,12 @@ import Animated, {
   withSpring,
 } from 'react-native-reanimated';
 import Ionicons from 'react-native-vector-icons/Ionicons';
+import LinearGradient from 'react-native-linear-gradient';
 import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 import { useAppTheme } from '../context/ThemeContext';
+import { LIST_ROW_TITLE_SIZE } from '../theme/typography';
 import { ConversationRow } from './ConversationRow';
+import { InboxBgTaskIcon, InboxRunSpinner, InboxUnreadCheck } from './InboxListIndicators';
 
 export type ConversationSwipeActionTone = 'neutral' | 'strong';
 
@@ -64,6 +67,40 @@ export const SWIPE_CLOSE_VELOCITY = 380;
 export const SWIPE_OPEN_RATIO = 0.42;
 export const SWIPE_VELOCITY_PROJECTION = 0.06;
 export const SWIPE_TAP_SUPPRESS_MS = 350;
+
+/**
+ * 差速视差（参考微信左滑）：前景裁剪框 1:1 跟手左移，内部文字以约 20% 比例随手指左移
+ * （全开净移约 33pt、上限 34pt，超滑上限再缓增 5pt），既有明显跟手滑动感，
+ * 又保留清晰可辨的标题片段与时间信息，不会把整段短标题推出屏外。
+ */
+export const SWIPE_CONTENT_DRIFT_RATIO = 0.2;
+export const SWIPE_CONTENT_MAX_DRIFT = 34;
+export const SWIPE_CONTENT_OVERSCROLL_DRIFT_FACTOR = 0.14;
+export const SWIPE_CONTENT_OVERSCROLL_MAX_DRIFT = 5;
+
+/**
+ * 半划开右侧边缘柔和渐变蒙版几何：
+ *  - 外缘羽化带（盖在动作槽上方、前景层下方）：含 2pt 实色重叠堵缝，避免亚像素 1px 裂纹，
+ *    半划开时柔和化开露出的按钮边缘，全展开前平滑淡出归零，绝不在全开按钮上残留遮罩。
+ *  - 内缘淡出带（前景层内部右缘，位于固定右缘图标下方）：实色平台盖住右缘图标正下方，
+ *    其左侧 28pt 柔化差速移过的长标题，避免文字撞上 1:1 左移的箭头与状态图标；收起态 opacity=0。
+ */
+export const SWIPE_EDGE_REVEAL_FEATHER_MAX_WIDTH = 38;
+export const SWIPE_EDGE_REVEAL_FEATHER_MIN_WIDTH = 24;
+export const SWIPE_EDGE_REVEAL_OVERLAP = 2;
+export const SWIPE_INNER_TEXT_FADE_WIDTH = 28;
+export const SWIPE_TRAILING_CHEVRON_RIGHT_INSET = 18;
+export const SWIPE_TRAILING_CHEVRON_SIZE = 18;
+export const SWIPE_TRAILING_ICON_GAP = 8;
+export const SWIPE_TRAILING_SPINNER_SIZE = 14;
+export const SWIPE_TRAILING_INDICATOR_SIZE = 18;
+const SWIPE_TRAILING_SHIELD_PAD = 4;
+
+const EDGE_FADE_STEPS = 12;
+const EDGE_FADE_GAMMA_LIGHT = 2.5;
+const EDGE_FADE_GAMMA_DARK = 2.2;
+const HORIZONTAL_START = { x: 0, y: 0.5 } as const;
+const HORIZONTAL_END = { x: 1, y: 0.5 } as const;
 
 const SWIPE_SPRING_CONFIG = {
   damping: 28,
@@ -110,6 +147,144 @@ export function computeSwipeSnapTarget(
   if (velocityX > SWIPE_CLOSE_VELOCITY) return 0;
   const projected = currentX + velocityX * SWIPE_VELOCITY_PROJECTION;
   return projected < -trayWidth * SWIPE_OPEN_RATIO ? -trayWidth : 0;
+}
+
+/**
+ * 差速反向位移（UI 线程 worklet）：加在前景裁剪框内部包裹层上。
+ * 前景容器位移 tx ∈ [-trayWidth - overscroll, 0] 时，返回 counterX >= 0，
+ * 使文字在屏幕空间的净位移仅为 tx + counterX ≈ -0.065 * |tx|（最多约 -11pt，超滑最多 -13pt），
+ * 与原 18pt 左边距结合后首字始终保留在视野内，绝不把短标题整段推出屏幕。
+ */
+export function computeContentParallaxOffset(translateX: number, trayWidth: number): number {
+  'worklet';
+  if (trayWidth <= 0 || translateX >= 0) return 0;
+  const effectiveRatio = Math.min(
+    SWIPE_CONTENT_DRIFT_RATIO,
+    SWIPE_CONTENT_MAX_DRIFT / trayWidth,
+  );
+  const absTx = -translateX;
+  if (absTx <= trayWidth) {
+    const netDrift = translateX * effectiveRatio;
+    return netDrift - translateX;
+  }
+  const baseDrift = -trayWidth * effectiveRatio;
+  const over = absTx - trayWidth;
+  const overDrift = -Math.min(
+    over * SWIPE_CONTENT_OVERSCROLL_DRIFT_FACTOR,
+    SWIPE_CONTENT_OVERSCROLL_MAX_DRIFT,
+  );
+  return baseDrift + overDrift - translateX;
+}
+
+/** 半划开外缘渐变遮罩透明度：收起(0)与全开(>=0.99)严格为 0，仅在半滑露出按钮边缘阶段生效。 */
+export function computeSwipeEdgeRevealOpacity(progress: number): number {
+  'worklet';
+  if (progress <= 0 || progress >= 0.99) return 0;
+  if (progress < 0.06) return progress / 0.06;
+  if (progress <= 0.86) return 1;
+  return Math.max(0, (0.99 - progress) / (0.99 - 0.86));
+}
+
+/** 前景内右缘文字淡出透明度：收起(0)严格为 0（不影响 chevron 与正文），滑动即渐显柔化右缘裁剪。 */
+export function computeSwipeInnerFadeOpacity(progress: number): number {
+  'worklet';
+  if (progress <= 0) return 0;
+  if (progress >= 0.12) return 1;
+  return progress / 0.12;
+}
+
+/**
+ * 计算前景内右缘文字淡出带的宽度与实色平台占比：
+ * 实色平台刚好衬在 1:1 跟手左移的箭头/状态图标下方，其左侧 SWIPE_INNER_TEXT_FADE_WIDTH(28pt)
+ * 为柔和渐隐段，确保差速文字在到达箭头/状态图标前平滑化开、不与图标重叠。
+ */
+export function computeInnerRightFadeLayout(
+  hasStatusIcon: boolean,
+  isRunning = false,
+): { totalWidth: number; plateauWidth: number; plateauFraction: number } {
+  const chevronSpan = SWIPE_TRAILING_CHEVRON_RIGHT_INSET + SWIPE_TRAILING_CHEVRON_SIZE;
+  const statusSpan = hasStatusIcon
+    ? SWIPE_TRAILING_ICON_GAP +
+      (isRunning ? SWIPE_TRAILING_SPINNER_SIZE : SWIPE_TRAILING_INDICATOR_SIZE)
+    : 0;
+  const plateauWidth = chevronSpan + statusSpan + SWIPE_TRAILING_SHIELD_PAD;
+  const totalWidth = plateauWidth + SWIPE_INNER_TEXT_FADE_WIDTH;
+  return {
+    totalWidth,
+    plateauWidth,
+    plateauFraction: plateauWidth / totalWidth,
+  };
+}
+
+/** 按操作槽宽度自适应外缘羽化带宽度（兼容 1~3 个操作钮与不同屏幕宽度）。 */
+export function computeRevealFeatherWidth(trayWidth: number): number {
+  if (trayWidth <= 0) return 0;
+  return Math.round(
+    Math.min(
+      SWIPE_EDGE_REVEAL_FEATHER_MAX_WIDTH,
+      Math.max(SWIPE_EDGE_REVEAL_FEATHER_MIN_WIDTH, trayWidth * 0.35),
+    ),
+  );
+}
+
+function rgbaFromHex(hex: string, alpha: number): string {
+  const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex.trim());
+  if (!m) return `rgba(0,0,0,${alpha})`;
+  const clamped = Math.max(0, Math.min(1, alpha));
+  const a = Number(clamped.toFixed(4));
+  return `rgba(${parseInt(m[1], 16)},${parseInt(m[2], 16)},${parseInt(m[3], 16)},${a})`;
+}
+
+/**
+ * 水平边缘渐变停靠点（感知明度 smoothstep + 主题对称 gamma，同色 RGB 仅变 alpha 杜绝泛灰）。
+ *  - direction='solid-to-clear'：左实右透（外缘盖住半露出的按钮左边界）
+ *  - direction='clear-to-solid'：左透右实（内缘柔化差速裁剪后的长标题右边界，并在右侧衬住固定图标）
+ */
+export function buildHorizontalEdgeFadeStops(
+  baseHex: string,
+  isDark: boolean,
+  direction: 'solid-to-clear' | 'clear-to-solid',
+  plateauFraction = 0,
+): { colors: string[]; locations: number[] } {
+  const clampedPlateau = Math.max(0, Math.min(0.85, plateauFraction));
+  const alphas: number[] = [];
+  const locs: number[] = [];
+
+  if (direction === 'solid-to-clear') {
+    if (clampedPlateau > 0) {
+      alphas.push(1);
+      locs.push(0);
+    }
+    for (let i = 0; i <= EDGE_FADE_STEPS; i++) {
+      const t = i / EDGE_FADE_STEPS;
+      const s = t * t * (3 - 2 * t);
+      const alpha = isDark
+        ? 1 - Math.pow(s, EDGE_FADE_GAMMA_DARK)
+        : Math.pow(1 - s, EDGE_FADE_GAMMA_LIGHT);
+      alphas.push(alpha);
+      locs.push(Number((clampedPlateau + (1 - clampedPlateau) * t).toFixed(4)));
+    }
+  } else {
+    for (let i = 0; i <= EDGE_FADE_STEPS; i++) {
+      const t = i / EDGE_FADE_STEPS;
+      const u = 1 - t;
+      const s = u * u * (3 - 2 * u);
+      const alpha = isDark
+        ? 1 - Math.pow(s, EDGE_FADE_GAMMA_DARK)
+        : Math.pow(1 - s, EDGE_FADE_GAMMA_LIGHT);
+      alphas.push(alpha);
+      locs.push(Number(((1 - clampedPlateau) * t).toFixed(4)));
+    }
+    if (clampedPlateau > 0) {
+      alphas.push(1);
+      locs.push(1);
+    }
+  }
+
+  return {
+    colors: alphas.map((a) => rgbaFromHex(baseHex, a)),
+    locations: locs,
+  };
 }
 
 export type SwipeActionPalette = {
@@ -401,9 +576,64 @@ export function SwipeableConversationRow({
       });
   }, [trayWidth, isOpen, translateX, startX, wasOpenAtStart, notifyOpeningJs, markOpenedJs, markClosedJs]);
 
+  const revealFeatherWidth = useMemo(() => computeRevealFeatherWidth(trayWidth), [trayWidth]);
+  const hasStatusIcon = Boolean(running || bgRunning || unread);
+  const innerRightFadeLayout = useMemo(
+    () => computeInnerRightFadeLayout(hasStatusIcon, Boolean(running)),
+    [hasStatusIcon, running],
+  );
+  const outerRevealFadeStops = useMemo(
+    () =>
+      buildHorizontalEdgeFadeStops(
+        colors.chatScreenBackground,
+        isDark,
+        'solid-to-clear',
+        revealFeatherWidth > 0 ? SWIPE_EDGE_REVEAL_OVERLAP / revealFeatherWidth : 0,
+      ),
+    [colors.chatScreenBackground, isDark, revealFeatherWidth],
+  );
+  const innerRightFadeStops = useMemo(
+    () =>
+      buildHorizontalEdgeFadeStops(
+        colors.chatScreenBackground,
+        isDark,
+        'clear-to-solid',
+        innerRightFadeLayout.plateauFraction,
+      ),
+    [colors.chatScreenBackground, isDark, innerRightFadeLayout.plateauFraction],
+  );
+
   const foregroundStyle = useAnimatedStyle(() => ({
     transform: [{ translateX: translateX.value }],
   }));
+
+  const contentParallaxStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: computeContentParallaxOffset(translateX.value, trayWidth) }],
+  }));
+
+  const actionRevealEdgeStyle = useAnimatedStyle(() => {
+    if (trayWidth <= 0) {
+      return { opacity: 0, transform: [{ translateX: 0 }] };
+    }
+    const progress = interpolate(-translateX.value, [0, trayWidth], [0, 1], Extrapolation.CLAMP);
+    const retract = interpolate(progress, [0.86, 0.99], [0, -8], Extrapolation.CLAMP);
+    return {
+      opacity: computeSwipeEdgeRevealOpacity(progress),
+      transform: [{ translateX: translateX.value + retract }],
+    };
+  });
+
+  const innerRightFadeStyle = useAnimatedStyle(() => {
+    if (trayWidth <= 0) {
+      return { opacity: 0 };
+    }
+    const progress = interpolate(-translateX.value, [0, trayWidth], [0, 1], Extrapolation.CLAMP);
+    return {
+      opacity: computeSwipeInnerFadeOpacity(progress),
+    };
+  });
+
+  const pinTrailingIconsToEdge = actions.length > 0;
 
   const actionsContainerAnimStyle = useAnimatedStyle(() => {
     if (trayWidth <= 0) {
@@ -522,28 +752,121 @@ export function SwipeableConversationRow({
         </Animated.View>
       ) : null}
 
-      {/* 前景对话行：不透明底色盖住背后操作区，跟手左滑 */}
+      {/* 半划开外缘柔和渐变蒙版：位于操作槽之上、前景之下，含 2pt 实色重叠堵缝；全开/收起时 opacity=0 不留遮罩 */}
+      {actions.length > 0 && revealFeatherWidth > 0 ? (
+        <Animated.View
+          testID={testID ? `${testID}-edge-reveal-fade` : undefined}
+          style={[
+            styles.edgeRevealFade,
+            {
+              width: revealFeatherWidth,
+              right: -(revealFeatherWidth - SWIPE_EDGE_REVEAL_OVERLAP),
+            },
+            actionRevealEdgeStyle,
+          ]}
+          pointerEvents="none"
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+        >
+          <LinearGradient
+            colors={outerRevealFadeStops.colors}
+            locations={outerRevealFadeStops.locations}
+            start={HORIZONTAL_START}
+            end={HORIZONTAL_END}
+            style={StyleSheet.absoluteFill}
+            pointerEvents="none"
+          />
+        </Animated.View>
+      ) : null}
+
+      {/* 前景对话行：不透明底色 + overflow:hidden 裁剪右界；文字差速左移，右缘箭头/状态图标固定在前景右缘 1:1 随边缘左移 */}
       <GestureDetector gesture={panGesture}>
         <Animated.View
+          testID={testID ? `${testID}-foreground` : undefined}
           style={[
             styles.foreground,
             { backgroundColor: colors.chatScreenBackground },
             foregroundStyle,
           ]}
         >
-          <ConversationRow
-            title={title}
-            timeLabel={timeLabel}
-            running={running}
-            bgRunning={bgRunning}
-            unread={unread}
-            onPress={onPress}
-            onLongPress={onLongPress ? handleSafeLongPress : undefined}
-            suppressTap={suppressRowTap}
-            onRowPressOverride={handleRowPressOverride}
-            accessibilityActions={accessibilityActions.length > 0 ? accessibilityActions : undefined}
-            onAccessibilityAction={accessibilityActions.length > 0 ? handleAccessibilityAction : undefined}
-          />
+          <Animated.View style={[styles.foregroundContent, contentParallaxStyle]}>
+            <ConversationRow
+              title={title}
+              timeLabel={timeLabel}
+              running={running}
+              bgRunning={bgRunning}
+              unread={unread}
+              onPress={onPress}
+              onLongPress={onLongPress ? handleSafeLongPress : undefined}
+              suppressTap={suppressRowTap}
+              onRowPressOverride={handleRowPressOverride}
+              accessibilityActions={accessibilityActions.length > 0 ? accessibilityActions : undefined}
+              onAccessibilityAction={accessibilityActions.length > 0 ? handleAccessibilityAction : undefined}
+              hideTrailingIcons={pinTrailingIconsToEdge}
+            />
+          </Animated.View>
+          {/* 前景内右缘淡出带：位于固定右缘图标下方，右侧实色平台衬住图标、左侧 28pt 柔化差速长标题，收起态 opacity=0 */}
+          {pinTrailingIconsToEdge ? (
+            <Animated.View
+              testID={testID ? `${testID}-inner-right-fade` : undefined}
+              style={[
+                styles.innerRightFade,
+                { width: innerRightFadeLayout.totalWidth },
+                innerRightFadeStyle,
+              ]}
+              pointerEvents="none"
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+            >
+              <LinearGradient
+                colors={innerRightFadeStops.colors}
+                locations={innerRightFadeStops.locations}
+                start={HORIZONTAL_START}
+                end={HORIZONTAL_END}
+                style={StyleSheet.absoluteFill}
+                pointerEvents="none"
+              />
+            </Animated.View>
+          ) : null}
+          {/* 右缘箭头与状态图标：直接挂在 foreground 内（不走文字差速），与前景右边界及渐变遮挡边缘保持恒定相对间距、1:1 左移 */}
+          {pinTrailingIconsToEdge ? (
+            <View
+              testID={testID ? `${testID}-trailing-icons` : undefined}
+              style={styles.trailingIconsOverlay}
+              pointerEvents="none"
+            >
+              <View style={styles.trailingIconsMainMirror}>
+                <View style={styles.trailingIconsTitleMirror}>
+                  <Text
+                    style={styles.trailingIconsHiddenTitle}
+                    numberOfLines={1}
+                    accessibilityElementsHidden
+                    importantForAccessibility="no"
+                  >
+                    {' '}
+                  </Text>
+                  {running ? (
+                    <InboxRunSpinner />
+                  ) : bgRunning ? (
+                    <InboxBgTaskIcon />
+                  ) : unread ? (
+                    <InboxUnreadCheck />
+                  ) : null}
+                </View>
+                {timeLabel ? (
+                  <Text
+                    style={styles.trailingIconsHiddenMeta}
+                    numberOfLines={1}
+                    accessibilityElementsHidden
+                    importantForAccessibility="no"
+                  >
+                    {' '}
+                  </Text>
+                ) : null}
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+            </View>
+          ) : null}
         </Animated.View>
       </GestureDetector>
     </View>
@@ -557,6 +880,52 @@ const styles = StyleSheet.create({
   },
   foreground: {
     width: '100%',
+    overflow: 'hidden',
+  },
+  foregroundContent: {
+    width: '100%',
+  },
+  edgeRevealFade: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+  },
+  innerRightFade: {
+    position: 'absolute',
+    top: 0,
+    bottom: StyleSheet.hairlineWidth,
+    right: 0,
+  },
+  trailingIconsOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 12,
+    paddingHorizontal: 18,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'transparent',
+  },
+  trailingIconsMainMirror: {
+    flex: 1,
+    minWidth: 0,
+  },
+  trailingIconsTitleMirror: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  trailingIconsHiddenTitle: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: LIST_ROW_TITLE_SIZE,
+    fontWeight: '400',
+    opacity: 0,
+  },
+  trailingIconsHiddenMeta: {
+    fontSize: 12,
+    marginTop: 2,
+    opacity: 0,
   },
   actionsTray: {
     position: 'absolute',
