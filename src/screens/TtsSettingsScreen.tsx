@@ -22,6 +22,13 @@ import { useNavigation } from '@react-navigation/native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useSession } from '../context/SessionContext';
 import { getLayoutPreferences, setLayoutPreferences } from '../api';
+import { IOSStyleSwitch } from '../components/IOSStyleSwitch';
+import {
+  hydrateLocalTtsPrefs,
+  setTtsDeviceEnabled,
+  useBroadcastMode,
+  useTtsDeviceEnabled,
+} from '../audio/ttsRealtime';
 import {
   TTS_MIXING_MODE_PREF_KEY,
   DEFAULT_TTS_MIXING_MODE,
@@ -74,6 +81,19 @@ function createTtsSettingsStyles(c: AppColors) {
     },
     cardTitle: { fontSize: 16, fontWeight: '700', color: c.textHeader, marginBottom: 8 },
     cardDesc: { fontSize: 14, color: c.textMuted, lineHeight: 20, marginBottom: 12 },
+    switchRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 12,
+    },
+    switchLabel: { flex: 1, fontSize: 15, fontWeight: '600', color: c.textPrimary },
+    broadcastHint: {
+      marginTop: 10,
+      fontSize: 13,
+      color: c.primary,
+      lineHeight: 18,
+    },
     radioGroup: { gap: 14 },
     radioRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
     radioOuter: {
@@ -104,6 +124,12 @@ export function TtsSettingsScreen() {
   const gestureStartX = React.useRef(0);
 
   const [mixingMode, setMixingMode] = useState<TtsMixingMode>(DEFAULT_TTS_MIXING_MODE);
+  const deviceTtsEnabled = useTtsDeviceEnabled();
+  const broadcastMode = useBroadcastMode();
+
+  useEffect(() => {
+    void hydrateLocalTtsPrefs();
+  }, []);
 
   const loadPrefs = useCallback(async () => {
     if (!session) return;
@@ -169,6 +195,22 @@ export function TtsSettingsScreen() {
       </View>
 
       <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>本机语音朗读</Text>
+          <Text style={styles.cardDesc}>
+            仅控制当前设备在对话页内是否自动朗读新回复，不会同步或影响其他设备（默认关闭，离线也可切换）。多台已启用设备同时在线时，系统仍会按智能选声规则只选一台设备播放。
+          </Text>
+          <View style={styles.switchRow}>
+            <Text style={styles.switchLabel}>本机启用自动朗读</Text>
+            <IOSStyleSwitch value={deviceTtsEnabled} onValueChange={setTtsDeviceEnabled} />
+          </View>
+          {broadcastMode ? (
+            <Text style={styles.broadcastHint}>
+              当前本机正处于播报模式（全局监听所有对话），可在屏幕底部横条退出。
+            </Text>
+          ) : null}
+        </View>
+
         <View style={styles.card}>
           <Text style={styles.cardTitle}>混音方式</Text>
           <Text style={styles.cardDesc}>

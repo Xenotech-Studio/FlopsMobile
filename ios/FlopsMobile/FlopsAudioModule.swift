@@ -204,6 +204,9 @@ class FlopsAudioModule: RCTEventEmitter {
 
   /// 外部录音（听写）正持有共享 session。true 期间本模块不激活 / 不启引擎 / 不吃 PCM。
   private var externalRecording = false
+  /// 本段实时朗读因开麦而被打断或屏蔽：即便在 speak_end 前关麦，该段剩余 PCM 仍继续丢弃，
+  /// 杜绝关麦后积压补播/半截续播，直到下一段新 speak_start 才恢复。
+  private var suppressedStreamBurst = false
 
   /// 让出 session：暂停回放、停保活引擎、真正 deactivate。JS 须在
   /// AudioManager.setAudioSessionActivity(false) **之前**调——引擎还跑着时那次
@@ -211,8 +214,14 @@ class FlopsAudioModule: RCTEventEmitter {
   @objc(beginExternalRecording:rejecter:)
   func beginExternalRecording(_ resolve: @escaping RCTPromiseResolveBlock,
                               rejecter reject: @escaping RCTPromiseRejectBlock) {
+    let wasSpeaking = realtimeSpeaking
     player?.pause() // 播放器还在出声时 setActive(false) 会 busy 失败
-    stopEngineForCycle()
+    stopEngine()
+    suppressedStreamBurst = true
+    updateBroadcastActivity(active: false)
+    if wasSpeaking {
+      emitRealtime("ended")
+    }
     // notifyOthers: false —— 让路不是收尾，紧接着就要抢回来打断对方，别先递一句「你可以恢复了」
     configureSession(active: false, notifyOthers: false) // 置 flag 前调：否则被自己的 guard 挡住
     externalRecording = true
@@ -713,6 +722,12 @@ class FlopsAudioModule: RCTEventEmitter {
     case "speak_start":
       let rid = obj["run_id"] as? String ?? ""
       let cid = obj["conversation_id"] as? String ?? ""
+      if externalRecording {
+        // 开麦期间新产生的朗读：整段标记抑制并丢弃，不激活引擎/不推 speaking，关麦后也不补播。
+        suppressedStreamBurst = true
+        return
+      }
+      suppressedStreamBurst = false
       if !streamRunId.isEmpty, rid != streamRunId {
         flushRealtimePlayback() // 改口：冲掉上一 run 未播的 PCM
       }
@@ -723,6 +738,10 @@ class FlopsAudioModule: RCTEventEmitter {
       updateBroadcastActivity(active: true) // 灵动岛/锁屏反映"正在朗读"（无活动时 no-op）
       emitRealtime("speaking", runId: rid, convId: cid)
     case "speak_end":
+      if externalRecording || suppressedStreamBurst {
+        suppressedStreamBurst = false
+        return
+      }
       // 不清队列：已排队的尾音自然播完；播完后退出朗读窗口（解除 duck、降回 mix 保活）
       scheduleSessionReleaseAfterTail()
       updateBroadcastActivity(active: false) // 回落"监听中"
@@ -740,8 +759,8 @@ class FlopsAudioModule: RCTEventEmitter {
   }
 
   private func handlePcm(_ incoming: Data) {
-    // 听写期间到的 PCM 直接丢：此刻用户在说话、引擎已停，排队只会在录完后炸出一段陈音。
-    guard !externalRecording else { return }
+    // 听写期间或已抑制的旧段 PCM 直接丢弃：关麦后绝不积压补播/半截续播。
+    guard !externalRecording, !suppressedStreamBurst else { return }
     tailGeneration += 1 // 还有 PCM 进来 = 还在朗读，作废挂起的「尾音播完→降回保活态」
     enterSpeakingSessionIfNeeded()
     var bytes = incoming

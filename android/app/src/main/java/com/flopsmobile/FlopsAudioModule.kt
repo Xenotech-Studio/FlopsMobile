@@ -122,6 +122,9 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
   //      与朗读焦点各持一份请求、互不干扰——录音与朗读窗口理论上可重叠，状态机分开最稳。 ----
   private var recordFocusHeld = false
   private var recordFocusRequest: AudioFocusRequest? = null
+  /** 外部录音（听写）占用态：true 期间立即停播并丢弃一切新朗读，关麦后对已抑制旧段仍不补播。 */
+  @Volatile private var externalRecording = false
+  @Volatile private var suppressedStreamBurst = false
 
   // ---- 麦克风输入源（ctrl 线程状态）：听写选耳机麦时启用蓝牙 SCO 路由（库的 setInputDevice
   //      在 Android 是 noop、Oboe 录音流跟随系统默认路由，只能系统级切）。等 SCO connected
@@ -288,6 +291,31 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
   fun setRecordingDuck(active: Boolean, promise: Promise) {
     ctrl.post { if (active) requestRecordDuckFocus() else abandonRecordDuckFocus() }
     promise.resolve(true)
+  }
+
+  /** 听写开麦互斥（对齐 iOS）：立即停掉本机回放与实时朗读、冲掉 AudioTrack 队列并丢弃开麦期间全部帧。 */
+  @ReactMethod
+  fun beginExternalRecording(promise: Promise) {
+    externalRecording = true
+    suppressedStreamBurst = true
+    main.post { replayPlayer?.pause() }
+    ctrl.post {
+      val wasSpeaking = inSpeakWindow
+      inSpeakWindow = false
+      currentRunId = ""
+      focusGeneration += 1
+      abandonSpeakFocus()
+      audioExecutor.execute { flushAudio() }
+      if (wasSpeaking) emitRealtime("ended")
+      promise.resolve(null)
+    }
+  }
+
+  /** 听写关麦恢复（对齐 iOS）：仅允许后续新 speak_start 恢复朗读，保留 suppressedStreamBurst 防止旧段补播。 */
+  @ReactMethod
+  fun endExternalRecording(promise: Promise) {
+    externalRecording = false
+    promise.resolve(null)
   }
 
   /** 听写麦克风输入源："headset" → 启动蓝牙 SCO（拿耳机麦，输出同时降为通话音质）并等
@@ -564,10 +592,12 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
     }
 
     override fun onMessage(ws: WebSocket, bytes: ByteString) {
-      // PCM：直接送音频线程，不占 ctrl。stale 判断读 @Volatile webSocket。
-      if (ws !== webSocket) return
+      // PCM：直接送音频线程，不占 ctrl。开麦或已抑制旧段直接丢弃，不积压也不补播。
+      if (ws !== webSocket || externalRecording || suppressedStreamBurst) return
       val arr = bytes.toByteArray()
-      audioExecutor.execute { writePcm(arr) }
+      audioExecutor.execute {
+        if (!externalRecording && !suppressedStreamBurst) writePcm(arr)
+      }
     }
 
     override fun onClosing(ws: WebSocket, code: Int, reason: String) {
@@ -610,6 +640,11 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
         emitRealtime("ready")
       }
       "speak_start" -> {
+        if (externalRecording) {
+          suppressedStreamBurst = true
+          return
+        }
+        suppressedStreamBurst = false
         val rid = obj.optString("run_id")
         val cid = obj.optString("conversation_id")
         // 改口 / 抢占：run_id 变了冲掉上一 run 未播的 PCM，避免叠音
@@ -625,6 +660,10 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
         emitRealtime("speaking", runId = rid, convId = cid)
       }
       "speak_end" -> {
+        if (externalRecording || suppressedStreamBurst) {
+          suppressedStreamBurst = false
+          return
+        }
         // 不清队列：已排队的尾音自然播完；尾音出声完毕再释放焦点（恢复他人音量）
         inSpeakWindow = false
         scheduleFocusReleaseAfterTail()

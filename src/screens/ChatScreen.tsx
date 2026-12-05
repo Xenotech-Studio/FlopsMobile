@@ -95,7 +95,8 @@ import { useTtsPlayback, togglePlayback, isTtsPlaybackSupported } from '../audio
 import {
   setActiveConversation as setRealtimeActiveConversation,
   clearActiveConversation as clearRealtimeActiveConversation,
-  setRealtimeEnabled,
+  setTtsDeviceEnabled,
+  useTtsDeviceEnabled,
   setBroadcastMode,
 } from '../audio/ttsRealtime';
 import { bytesToBase64, getCachedKAgent, getCachedKConv } from '../lib/srp';
@@ -841,9 +842,9 @@ export function ChatScreen({
   /** 会话级附件（助手/任务产出文件）：assistant markdown 里指向这些 url 的链接段落会渲染成文件卡片。 */
   const [conversationAttachments, setConversationAttachments] = useState<ConversationAttachment[]>([]);
   const [showTokenUsageInChat, setShowTokenUsageInChat] = useState(true);
-  /** 语音「自动播报」(tts_autoplay) 当前值：⋯ 菜单里那行开关的勾选态（iOS UIMenu state / Android Switch）。
-   *  播报模式(tts_broadcast_mode) 是全局态、由 ttsRealtime 单例 + BroadcastModeOverlay 管，这里不本地镜像。 */
-  const [ttsAutoplay, setTtsAutoplay] = useState(false);
+  /** 本机朗读开关（per-device AsyncStorage，不跨设备同步）：直接订阅 ttsRealtime 单一真相源。
+   *  播报模式(tts_broadcast_mode_local) 同为本机级全局态、由 ttsRealtime + BroadcastModeOverlay 管。 */
+  const ttsAutoplay = useTtsDeviceEnabled();
   const [usageCurrencyDisplay, setUsageCurrencyDisplay] = useState<UsageCurrencyMode>(() =>
     normalizeUsageCurrencyMode(undefined)
   );
@@ -2409,9 +2410,6 @@ export function ChatScreen({
       .then((prefs) => {
         if (typeof prefs.show_token_usage_in_chat === 'boolean') {
           setShowTokenUsageInChat(prefs.show_token_usage_in_chat);
-        }
-        if (typeof prefs.tts_autoplay === 'boolean') {
-          setTtsAutoplay(prefs.tts_autoplay);
         }
         if (prefs.usage_currency_display != null) {
           setUsageCurrencyDisplay(normalizeUsageCurrencyMode(prefs.usage_currency_display));
@@ -4395,16 +4393,10 @@ export function ChatScreen({
   }, [conversationId, session]);
 
   /** iOS MenuView 的 actions（SF Symbol image），id → handler 分发 */
-  /** 自动播报开关：即时驱动 ttsRealtime 单例（连/断本对话流）+ 写回服务端偏好。无二次确认。 */
-  const persistTtsAutoplay = useCallback(
-    (next: boolean) => {
-      setTtsAutoplay(next);
-      setRealtimeEnabled(next);
-      if (!session) return;
-      setLayoutPreferences(session, { tts_autoplay: next }).catch(() => {});
-    },
-    [session],
-  );
+  /** 本机朗读开关：仅影响本机（per-device AsyncStorage 持久化 + 即时驱动 ttsRealtime），不写账号级偏好。 */
+  const persistTtsAutoplay = useCallback((next: boolean) => {
+    setTtsDeviceEnabled(next);
+  }, []);
   /** 「开启播报模式」：弹二次确认 Alert，确认后开全局播报（沉浸式 overlay 由 BroadcastModeOverlay 呈现）。
    *  开关本身 per-device 存本机（由 setBroadcastMode 落 AsyncStorage）。退出播报走 overlay 底部横条，不在这里管。 */
   const handleEnableBroadcast = useCallback(() => {
@@ -4443,7 +4435,7 @@ export function ChatScreen({
         subactions: [
           {
             id: 'tts',
-            title: '语音合成',
+            title: '本机朗读',
             image: 'speaker.wave.2',
             state: ttsAutoplay ? 'on' : 'off',
           },
@@ -8150,10 +8142,10 @@ export function ChatScreen({
             <Text style={styles.convMenuItemText}>复制诊断资料</Text>
           </TouchableOpacity>
           <View style={styles.convMenuSectionDivider} />
-          {/* 语音合成：带 Switch 的行（不关菜单，方便看开关翻转 / 连续操作） */}
+          {/* 本机朗读：带 Switch 的行（不关菜单，方便看开关翻转 / 连续操作） */}
           <View style={styles.convMenuItem}>
             <Ionicons name="volume-high-outline" size={20} color={colors.textPrimary} />
-            <Text style={[styles.convMenuItemText, styles.convMenuItemTextGrow]}>语音合成</Text>
+            <Text style={[styles.convMenuItemText, styles.convMenuItemTextGrow]}>本机朗读</Text>
             <IOSStyleSwitch value={ttsAutoplay} onValueChange={persistTtsAutoplay} />
           </View>
           <View style={styles.convMenuDivider} />

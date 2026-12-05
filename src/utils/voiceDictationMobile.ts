@@ -11,6 +11,8 @@
  */
 import { AppState, NativeModules, Platform } from 'react-native';
 import { AudioManager, AudioRecorder } from 'react-native-audio-api';
+import { acquireVoiceMicGuard, releaseVoiceMicGuard } from '../audio/ttsRealtime';
+import { pausePlayback as pauseTtsReplay } from '../audio/ttsPlayer';
 
 const TARGET_SAMPLE_RATE = 16000;
 const CHUNK_BYTES = 6400; // 200ms @ 16k/16bit/mono
@@ -328,18 +330,10 @@ function setRecordingDuck(active: boolean): void {
     .catch((e: any) => console.log('[dictation] recording duck 调用失败:', e?.message || e));
 }
 
-/** iOS：让 FlopsAudio 让出共享 AVAudioSession（暂停回放 + 停实时保活引擎 + 真 setActive(false)）。
- *
- *  iOS 只在 setActive(true) 那一刻做音频仲裁；session 已经是 active 时，光换 category /
- *  options 既压不低也打断不了别人。而实时朗读的保活态（播报模式开、或对话内朗读开着）会把
- *  session 长期摁在 active，于是下面那次非混音 playAndRecord 激活退化成空操作——
- *  表现为画中画视频既不停也不压低。先让路，后面的激活才是一次真正的 inactive→active 跃迁。
- *
- *  必须在 AudioManager.setAudioSessionActivity(false) 之前调：保活引擎还跑着时那次
- *  deactivate 会拿到 AVAudioSessionErrorCodeIsBusy 被静默吞掉。
- *  Android / 未重建的旧包缺方法即 no-op（录音本身不受影响）。 */
+/** iOS / Android：让 FlopsAudio 立即停止朗读并进入外部录音互斥态（暂停回放 + 冲掉实时 PCM +
+ *  丢弃开麦期间后续帧；iOS 同时让出共享 AVAudioSession）。未重建的旧包缺方法返回 false，
+ *  由 ttsRealtime 的 JS 兜底路径暂断实时流保护。 */
 async function beginExternalRecording(): Promise<boolean> {
-  if (Platform.OS !== 'ios') return false;
   const native = (NativeModules as any).FlopsAudio;
   if (!native?.beginExternalRecording) {
     console.log('[dictation] FlopsAudio.beginExternalRecording 不可用（原生未重建到设备？）');
@@ -451,7 +445,9 @@ export class VoiceDictationSession {
   private _appStateSub: { remove: () => void } | null = null;
   /** 本会话在屏幕常亮引用计数里的持有标识 */
   private readonly _keepAwakeTag = `dictation-session-${++sessionSeq}`;
-  /** iOS：本会话是否已让 FlopsAudio 让出 session（_stopCapture 可重入，靠它保证只还一次）。 */
+  /** 本会话在朗读麦克风互斥闸门里的持有标识 */
+  private readonly _micGuardTag = `mobile-dictation-${sessionSeq}`;
+  /** 本会话是否已让 FlopsAudio 进入外部录音态（_stopCapture 可重入，靠它保证只还一次）。 */
   private _externalRecordingHeld = false;
 
   constructor(opts: VoiceDictationOptions) {
@@ -474,6 +470,9 @@ export class VoiceDictationSession {
   async start(): Promise<void> {
     if (this.state !== 'idle') return;
     this.state = 'starting';
+    // 开麦准备说话瞬间立即登记本机麦克风占用并停掉本机回放/实时朗读。
+    acquireVoiceMicGuard(this._micGuardTag);
+    void pauseTtsReplay();
     console.log('[dictation] start() preferredMicSource=', this.preferredMicSource);
     // 每次会话独立攒一份 PCM 用于回放/落库
     this._pcmChunks = [];
@@ -859,6 +858,7 @@ export class VoiceDictationSession {
     this._appStateSub?.remove();
     this._appStateSub = null;
     releaseKeepScreenOn(this._keepAwakeTag);
+    releaseVoiceMicGuard(this._micGuardTag);
     // 先 deactivate（notifyOthersOnDeactivation 默认 true → 被打断的 App 收到 .shouldResume
     // 恢复播放），再把 session 还给 FlopsAudio 重建保活；顺序反了对方会一直停着不恢复。
     const held = this._externalRecordingHeld;
