@@ -35,7 +35,7 @@ export const FALLBACK_TTS_VOICES: ReadonlyArray<TtsVoiceOption> = [
     gender: 'female',
     language: 'zh',
     style: '台湾腔 · 温柔自然',
-    description: '自然亲切，带轻微台湾腔（默认音色）',
+    description: '自然亲切，带轻微台湾腔',
     isDefault: true,
   },
   {
@@ -161,6 +161,18 @@ export function normalizeVoiceList(
       style: String(rec.style || ''),
       description: String(rec.description || ''),
       isDefault: Boolean(rec.is_default || rec.isDefault || id === defaultSpeaker),
+    });
+  }
+  const cleanDefault = String(defaultSpeaker || '').trim();
+  if (cleanDefault && !seen.has(cleanDefault)) {
+    out.unshift({
+      id: cleanDefault,
+      name: cleanDefault,
+      gender: 'other',
+      language: 'zh',
+      style: '',
+      description: '',
+      isDefault: true,
     });
   }
   return out;

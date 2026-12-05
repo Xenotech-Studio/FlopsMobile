@@ -61,5 +61,28 @@ describe('ttsVoice', () => {
     );
     expect(fallback.selectedSpeaker).toBe('zh_male_yangguangqingnian_moon_bigtts');
     expect(fallback.effectiveSpeaker).toBe('zh_male_yangguangqingnian_moon_bigtts');
+
+    const emptyPref = normalizeTtsVoicesState({
+      configured: true,
+      default_speaker: 'zh_female_vv_uranus_bigtts',
+      selected_speaker: null,
+      voices: [
+        { id: 'zh_female_vv_uranus_bigtts', name: 'Vivi 2.0', gender: 'female', is_default: true },
+        { id: 'zh_male_m191_uranus_bigtts', name: '云舟 2.0', gender: 'male' },
+      ],
+    });
+    expect(emptyPref.selectedSpeaker).toBe('');
+    expect(emptyPref.effectiveSpeaker).toBe('zh_female_vv_uranus_bigtts');
+  });
+
+  it('Mobile TtsSettingsScreen lists default voice as an ordinary option without server-default label', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const screenSrc = fs.readFileSync(
+      path.join(__dirname, '../src/screens/TtsSettingsScreen.tsx'),
+      'utf8',
+    );
+    expect(screenSrc).toContain('voiceState.effectiveSpeaker === voice.id');
+    expect(screenSrc).not.toMatch(/跟随服务端默认|服务端默认/);
   });
 });

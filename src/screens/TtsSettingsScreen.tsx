@@ -206,11 +206,6 @@ export function TtsSettingsScreen() {
     }
   };
 
-  const defaultVoiceName = useMemo(() => {
-    const found = voiceState.voices.find((v) => v.id === voiceState.defaultSpeaker);
-    return found ? found.name : voiceState.defaultSpeaker;
-  }, [voiceState.voices, voiceState.defaultSpeaker]);
-
   const rightEdgeClose = React.useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
@@ -303,25 +298,8 @@ export function TtsSettingsScreen() {
             <Text style={[styles.cardDesc, { color: colors.danger }]}>{voiceSaveError}</Text>
           ) : null}
           <View style={styles.radioGroup}>
-            <TouchableOpacity
-              key="default"
-              style={styles.radioRow}
-              onPress={() => persistSpeaker('')}
-              activeOpacity={0.7}
-            >
-              <View
-                style={[styles.radioOuter, voiceState.selectedSpeaker === '' && styles.radioOuterOn]}
-              >
-                {voiceState.selectedSpeaker === '' ? <View style={styles.radioInner} /> : null}
-              </View>
-              <View style={styles.radioTextWrap}>
-                <Text style={styles.radioLabel}>跟随服务端默认（{defaultVoiceName}）</Text>
-                <Text style={styles.radioSub}>使用服务端默认配置的豆包音色（{voiceState.defaultSpeaker}）</Text>
-              </View>
-            </TouchableOpacity>
-
             {voiceState.voices.map((voice) => {
-              const selected = voiceState.selectedSpeaker === voice.id;
+              const selected = voiceState.effectiveSpeaker === voice.id;
               return (
                 <TouchableOpacity
                   key={voice.id}
