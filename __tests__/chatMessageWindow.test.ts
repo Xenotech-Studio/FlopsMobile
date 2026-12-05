@@ -59,3 +59,12 @@ test('不改原数组', () => {
   truncateMessagesAfterLastUser(input as never);
   expect(roles(input)).toEqual(before);
 });
+
+test('重放后台轮时保留前一轮答复与完成卡，仅去掉当前轮已落库的回复', () => {
+  const user = { role: 'user' as const, content: 'input' };
+  const previous = { role: 'assistant' as const, run_id: 'previous', content: 'completed' };
+  const completed = { role: 'task_event' as const, _msg_id: 'task-1', content: '', task_event: null };
+  const partial = { role: 'assistant' as const, run_id: 'active', content: 'partial' };
+  expect(truncateMessagesAfterLastUser([user, previous, completed, partial], 'active'))
+    .toEqual([user, previous, completed]);
+});

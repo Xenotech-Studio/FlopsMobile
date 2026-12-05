@@ -143,6 +143,7 @@ export type ChatStreamEvent =
   | { type: 'step_complete' }
   | {
       type: 'history_revision';
+      before_output?: boolean;
       conversation_id?: string;
       seq?: number;
       reason?: string;
@@ -1232,11 +1233,12 @@ export async function runInboxStream(
   if (!reader) return;
 
   const g = (typeof globalThis !== 'undefined' ? globalThis : {}) as Record<string, unknown>;
-  const TD = g.TextDecoder as (new (label?: string) => { decode(d: Uint8Array): string }) | undefined;
+  const TD = g.TextDecoder as (new (label?: string) => { decode(d: Uint8Array, options?: { stream: boolean }): string }) | undefined;
+  const decoder = TD ? new TD('utf-8') : undefined;
   const decodeChunk = (b: Uint8Array | undefined): string => {
     if (!b) return '';
-    if (!TD) return Array.from(b).map((c) => String.fromCharCode(c)).join('');
-    return new TD('utf-8').decode(b);
+    if (!decoder) return Array.from(b).map((c) => String.fromCharCode(c)).join('');
+    return decoder.decode(b, { stream: true });
   };
   let buffer = '';
 
@@ -1792,6 +1794,7 @@ export async function getConversation(
   /** 不传 = 全量（保持老调用方行为）；路由打开会显式传 CHAT_MESSAGES_INITIAL_LIMIT 走尾窗 */
   messagesLimit?: number,
   markRead = true,
+  signal?: AbortSignal,
 ): Promise<{ conversation: Conversation; messagesWindow: MessageWindow | null }> {
   const base = session.server_base_url;
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -1799,6 +1802,7 @@ export async function getConversation(
   const limitQuery = query ? `?${query}` : '';
   const res = await fetchWithDebugLog(`${base}api/conversations/${conversationId}${limitQuery}`, {
     method: 'GET',
+    signal,
     headers: authHeaders(session.access_token),
   });
   const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -2590,7 +2594,7 @@ export async function streamChatV2Loop(
   start: ChatV2StreamStart,
   /** 第二参给出该帧的投递元信息：`replayed` = 这是回放段（服务端未注入游标）。
    *  调用方可据此把回放段攒起来批量渲染，实时段维持逐帧。可选，不读也不影响正确性。 */
-  onEvent: (event: ChatStreamEvent, meta?: ChatStreamFrameMeta) => void,
+  onEvent: (event: ChatStreamEvent, meta?: ChatStreamFrameMeta) => void | Promise<void>,
   signal?: AbortSignal,
   options?: StreamChatV2LoopOptions
 ): Promise<void> {
@@ -2753,7 +2757,9 @@ export async function streamChatV2Loop(
         if ('error' in data && data.error) {
           throw new Error(String(data.error));
         }
-        onEvent(data as ChatStreamEvent, { replayed: isReplayFrame });
+        const handled = onEvent(data as ChatStreamEvent, { replayed: isReplayFrame });
+        if (data.type === 'history_revision' && 'before_output' in data && data.before_output === true) await handled;
+        if (signal?.aborted || !alive()) return;
         if ('done' in data && data.done === true) {
           streamCompleted = true;
           return;

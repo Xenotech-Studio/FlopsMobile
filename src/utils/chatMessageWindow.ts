@@ -21,7 +21,10 @@ import type { ChatMessage } from './chatLocalMessages';
  * 所以：切到最后一个边界（user 或 task_event），但真 user 之后只放行 task_event 灰条，
  * 助手内容一律丢掉 —— 它马上会由流重新渲染出来。
  */
-export function truncateMessagesAfterLastUser(messages: ChatMessage[]): ChatMessage[] {
+export function truncateMessagesAfterLastUser(messages: ChatMessage[], activeRunId?: string): ChatMessage[] {
+  if (activeRunId) {
+    return messages.filter(message => message.role !== 'assistant' || message.run_id !== activeRunId);
+  }
   let lastUserIdx = -1;
   let lastBoundaryIdx = -1;
   for (let i = 0; i < messages.length; i++) {

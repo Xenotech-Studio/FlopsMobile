@@ -112,6 +112,7 @@ type ConversationContextValue = {
   loading: boolean;
   error: string | null;
   streamConnected: boolean;
+  subscribeHistoryInvalidation: (listener: (conversationId?: string) => void) => () => void;
   /** 本账号的首次列表请求已跑完（成功/失败都算） */
   everLoaded: boolean;
   /** 服务端在已加载页之后还有更多会话（今日页据此决定滚到底要不要继续拉） */
@@ -243,6 +244,11 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   collapsedPinIdsRef.current = collapsedPinIds;
   const pinSyncRef = useRef<ReturnType<typeof createPinSync> | null>(null);
   const [convList, setConvList] = useState<ConversationListItem[]>([]);
+  const historyListeners = useRef(new Set<(conversationId?: string) => void>());
+  const subscribeHistoryInvalidation = useCallback((listener: (conversationId?: string) => void) => {
+    historyListeners.current.add(listener);
+    return () => { historyListeners.current.delete(listener); };
+  }, []);
   const [runningMap, setRunningMap] = useState<BoolMap>({});
   const [unreadMap, setUnreadMap] = useState<BoolMap>({});
   /** 「有后台任务在跑」的会话 → 任务 id 集合。**只由 inbox SSE 维护**：
@@ -609,6 +615,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       const type = msg.type;
 
       if (type === 'inbox_snapshot') {
+        for (const listener of historyListeners.current) listener();
+
         if (msg.running && typeof msg.running === 'object') {
           setRunningMap(snapshotToMap(msg.running));
         }
@@ -640,8 +648,13 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         });
         return;
       }
+      if (type === 'conversation_history_changed' && msg.conversation_id != null) {
+        for (const listener of historyListeners.current) listener(String(msg.conversation_id));
+        return;
+      }
       if (type === 'conversation_run' && msg.conversation_id != null) {
         const id = String(msg.conversation_id);
+        for (const listener of historyListeners.current) listener(id);
         setRunningMap((prev) => {
           const next = { ...prev };
           if (msg.running) next[id] = true;
@@ -764,15 +777,19 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       if (AppState.currentState !== 'active') return;
       const localAc = new AbortController();
       ac = localAc;
-      runInboxStream(session, localAc.signal, handleMsg)
+      runInboxStream(session, localAc.signal, msg => {
+        if (ac === localAc && !localAc.signal.aborted) handleMsg(msg);
+      })
         .then(() => {
           // server 关流 → 视为断线，退避重连
-          if (ac === localAc) ac = null;
+          if (ac !== localAc || stopped) return;
+          ac = null;
           setStreamConnected(false);
           scheduleReconnect();
         })
         .catch((e: unknown) => {
-          if (ac === localAc) ac = null;
+          if (ac !== localAc || stopped) return;
+          ac = null;
           setStreamConnected(false);
           const name = e && typeof e === 'object' && 'name' in e ? (e as { name?: string }).name : '';
           if (name === 'AbortError') return; // 主动 abort（后台 / 卸载），不重连
@@ -1061,6 +1078,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     loading,
     error,
     streamConnected,
+    subscribeHistoryInvalidation,
     everLoaded,
     hasMoreConversations,
     loadingMoreConversations,
@@ -1231,4 +1249,8 @@ export function usePinnedConversations() {
 
 export function useSearchIndex() {
   return useConversationContext().searchIndex;
+}
+
+export function useSubscribeHistoryInvalidation() {
+  return useConversationContext().subscribeHistoryInvalidation;
 }

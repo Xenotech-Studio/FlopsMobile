@@ -85,12 +85,12 @@ import Reanimated, {
   withTiming,
 } from 'react-native-reanimated';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useRoute, useNavigation, useFocusEffect } from '@react-navigation/native';
+import { useRoute, useNavigation, useFocusEffect, useIsFocused } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { convProfileLog } from '../debug/conversationLoadProfile';
 import { PRESS_SPRING_CONFIG } from '../constants/animation';
 import { useSession } from '../context/SessionContext';
-import { useSetActiveConversation, useUnreadConvMap } from '../context/ConversationContext';
+import { useSetActiveConversation, useSubscribeHistoryInvalidation, useUnreadConvMap } from '../context/ConversationContext';
 import { useTtsPlayback, togglePlayback, isTtsPlaybackSupported } from '../audio/ttsPlayer';
 import {
   setActiveConversation as setRealtimeActiveConversation,
@@ -2941,6 +2941,9 @@ export function ChatScreen({
         }
       };
 
+      let streamClosed = false;
+      let historyRequested = 0;
+      let historyApplied = 0;
       const onEvent = (event: ChatStreamEvent, meta?: ChatStreamFrameMeta) => {
         if ((event as {type?:string}).type === 'input_accepted') {
           const receipt = (event as unknown as {receipt:{client_msg_id:string}}).receipt;
@@ -3206,8 +3209,15 @@ export function ChatScreen({
                 },
               ]);
             }
-            setMessages(prev => [...prev.filter(m => !ev.metadata?.client_msg_id || m.client_msg_id !== ev.metadata.client_msg_id),
-              ...rawMessagesToLocal([{role:'user',content:ev.content,metadata:ev.metadata} as ConversationMessage])]);
+            const delivered = rawMessagesToLocal([
+              { role: 'user', content: ev.content, metadata: ev.metadata } as ConversationMessage,
+            ]);
+            setMessages(prev => {
+              const id = ev.metadata?.client_msg_id;
+              return id && prev.some(message => message.client_msg_id === id)
+                ? prev
+                : [...prev, ...delivered];
+            });
             localBlocks.length = 0;
             /* immediate：这一帧把当前回合定格成一条 assistant 消息 + 清空流式气泡。两件事必须
                同一次提交里生效，否则合帧窗口内会出现「消息里一份、气泡里还留着一份」的重影。 */
@@ -3215,28 +3225,23 @@ export function ChatScreen({
             setSendQueue((q) => q.filter((it) => it.id !== ev.metadata?.client_msg_id));
           }
           if (event.type === 'history_revision') {
-            const ev = event as { conversation_id?: string };
-            const cid = String(ev.conversation_id || streamTargetRef.current || '').trim();
+            const cid = String(event.conversation_id || streamTargetRef.current || '').trim();
             if (cid && cid === conversationIdRef.current && session) {
-              void (async () => {
-                try {
-                  const { conversation, messagesWindow } = await getConversation(session, cid, CHAT_MESSAGES_INITIAL_LIMIT);
+              const revision = ++historyRequested;
+              const refresh = getConversation(session, cid, CHAT_MESSAGES_INITIAL_LIMIT, false, opts.signal)
+                .then(({ conversation, messagesWindow }) => {
+                  if (streamClosed || revision < historyApplied ||
+                      conversationIdRef.current !== cid || opts.signal.aborted) return;
+                  historyApplied = revision;
                   applyConversationUsageState(conversation, messagesWindow);
-                  const raw =
-                    conversation?.messages && Array.isArray(conversation.messages) ? conversation.messages : [];
-                  let synced = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
-                  const stillRunning =
-                    typeof conversation?.active_chat_v2_run_id === 'string' &&
-                    conversation.active_chat_v2_run_id.trim();
-                  if (stillRunning) synced = truncateMessagesAfterLastUser(synced);
-                  if (conversationIdRef.current === cid) {
-                    messageAreaRef.current?.armOnce();
-                    setMessages(synced);
-                  }
-                } catch {
-                  /* ignore */
-                }
-              })();
+                  const raw = Array.isArray(conversation.messages) ? conversation.messages : [];
+                  const runId = resumeCursorRef.current?.runId || conversation.active_chat_v2_run_id;
+                  const local = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
+                  if (messageAreaRef.current?.isAtBottom()) messageAreaRef.current.armOnce();
+                  setMessages(runId ? truncateMessagesAfterLastUser(local, runId) : local);
+                })
+                .catch(() => {});
+              if (event.before_output) return refresh;
             }
           }
           if (event.type === 'safety_confirmation_required') {
@@ -3381,6 +3386,7 @@ export function ChatScreen({
           },
         });
       } finally {
+        streamClosed = true;
         /* 兜底 flush：整轮全是回放（run 已跑完、末尾直接 done）时永远等不到「实时帧」那个
            交界，攒着的内容就画不出来。done / cancelled / reader 结束 / abort / 抛错 —— 所有
            出口都会走到这里，统一补一次。没攒东西时是空操作。 */
@@ -3960,7 +3966,7 @@ export function ChatScreen({
           const stillRunning =
             typeof conversation?.active_chat_v2_run_id === 'string' &&
             conversation.active_chat_v2_run_id.trim();
-          if (stillRunning) synced = truncateMessagesAfterLastUser(synced);
+          if (stillRunning) synced = truncateMessagesAfterLastUser(synced, stillRunning);
           // run 收尾：答案已经并进 messages，续流快照没用了（留着也会被 runId 不匹配挡下，这里主动清）
           if (!stillRunning && mountedRef.current) clearResumeSnapshot(syncId);
           if (streamDone || finalText.trim() || synced.length > 0) {
@@ -4225,7 +4231,7 @@ export function ChatScreen({
           const stillRunning =
             typeof conversation?.active_chat_v2_run_id === 'string' &&
             conversation.active_chat_v2_run_id.trim();
-          if (stillRunning) synced = truncateMessagesAfterLastUser(synced);
+          if (stillRunning) synced = truncateMessagesAfterLastUser(synced, stillRunning);
           // run 收尾：答案已经并进 messages，续流快照没用了（留着也会被 runId 不匹配挡下，这里主动清）
           if (!stillRunning && mountedRef.current) clearResumeSnapshot(syncId);
           if (streamDone || finalText.trim() || synced.length > 0) {
@@ -5016,7 +5022,7 @@ export function ChatScreen({
           let synced = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
           const stillRunning = typeof conversation?.active_chat_v2_run_id === 'string' && conversation.active_chat_v2_run_id.trim();
           if (stillRunning) {
-            synced = truncateMessagesAfterLastUser(synced);
+            synced = truncateMessagesAfterLastUser(synced, stillRunning);
           }
           // run 收尾：答案已并进 messages，续流快照可以清了
           if (!stillRunning && mountedRef.current) clearResumeSnapshot(lastConvId);
@@ -5060,7 +5066,7 @@ export function ChatScreen({
           let synced = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
           const stillRunning = typeof conversation?.active_chat_v2_run_id === 'string' && conversation.active_chat_v2_run_id.trim();
           if (stillRunning) {
-            synced = truncateMessagesAfterLastUser(synced);
+            synced = truncateMessagesAfterLastUser(synced, stillRunning);
           }
           setMessages(synced);
         } catch {
@@ -5169,7 +5175,7 @@ export function ChatScreen({
               if (!willResumeIncrementally) {
                 // 走全量回放：内容会整段重来，按需贴底
                 if (messageAreaRef.current?.isAtBottom()) messageAreaRef.current.armForOpen();
-                setMessages(truncateMessagesAfterLastUser(rawMessagesToLocal(raw, pendingSafetyProjectionRef.current)));
+                setMessages(truncateMessagesAfterLastUser(rawMessagesToLocal(raw, pendingSafetyProjectionRef.current), s2));
               }
               /* 同步跑到第一个 await 前：setLoading(true) 会在这个 then 结束前落下，
                  下面 finally 解除门控时不会露出空窗。 */
@@ -5340,7 +5346,7 @@ export function ChatScreen({
         applyConversationUsageState(conversation, messagesWindow);
         let localMsgs = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
         if (runId) {
-          localMsgs = truncateMessagesAfterLastUser(localMsgs);
+          localMsgs = truncateMessagesAfterLastUser(localMsgs, runId);
         }
         const tMap1 = perfNowMs();
         setMessages(localMsgs);
@@ -5393,6 +5399,51 @@ export function ChatScreen({
       setConversationHistoryLoading(false);
     };
   }, [params?.conversationId, session, resumeV2Stream, applyConversationUsageState]);
+
+  const subscribeHistoryInvalidation = useSubscribeHistoryInvalidation();
+  const isFocused = useIsFocused();
+  const [historyRevision, setHistoryRevision] = useState(0);
+  const appliedHistoryRevision = useRef(0);
+  useFocusEffect(useCallback(() => {
+    setHistoryRevision(revision => revision + 1);
+    return subscribeHistoryInvalidation(id => {
+      if (!id || id === conversationIdRef.current || id === params?.conversationId) {
+        setHistoryRevision(revision => revision + 1);
+      }
+    });
+  }, [params?.conversationId, subscribeHistoryInvalidation]));
+
+  useEffect(() => {
+    const cid = conversationId;
+    if (!session || !cid || !isFocused || loading || conversationHistoryLoading || loadingOlder ||
+        streamInFlightRef.current || AppState.currentState === 'background' ||
+        appliedHistoryRevision.current === historyRevision) return;
+    const controller = new AbortController();
+    void getConversation(session, cid, CHAT_MESSAGES_INITIAL_LIMIT, false, controller.signal)
+      .then(({ conversation, messagesWindow }) => {
+        if (controller.signal.aborted || conversationIdRef.current !== cid || streamInFlightRef.current ||
+            AppState.currentState === 'background') return;
+        appliedHistoryRevision.current = historyRevision;
+        const runId = conversation.active_chat_v2_run_id?.trim();
+        const parked = runId && runId === conversation.pending_user_interaction?.run_id;
+        const raw = Array.isArray(conversation.messages) ? conversation.messages : [];
+        applyConversationUsageState(conversation, messagesWindow);
+        if (messageAreaRef.current?.isAtBottom()) messageAreaRef.current.armForOpen();
+        const local = rawMessagesToLocal(raw, pendingSafetyProjectionRef.current);
+        setMessages(runId && !parked ? truncateMessagesAfterLastUser(local, runId) : local);
+        if (conversation.title?.trim()) setConversationTitle(conversation.title.trim());
+        if (runId && !parked) {
+          void resumeV2Stream(runId, cid);
+        } else {
+          setCurrentAssistantBlocks([]);
+          setStreamingText('');
+          setStreamStatus('');
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [session, conversationId, isFocused, loading, conversationHistoryLoading, loadingOlder,
+    historyRevision, applyConversationUsageState, resumeV2Stream]);
 
   /** 按 review_id 在 currentAssistantBlocks 与 messages 中同步打补丁，避免点完按钮要等命令跑完才有反馈 */
   const patchToolBlocksByReviewId = useCallback(
