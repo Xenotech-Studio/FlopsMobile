@@ -1,30 +1,43 @@
 import {
   DEFAULT_TTS_SPEAKER,
   TTS_SPEAKER_PREF_KEY,
+  VOICE_A_SPEAKER_ID,
+  VOICE_B_SPEAKER_ID,
   fetchTtsVoicesState,
   normalizeSelectedSpeaker,
   normalizeTtsVoicesState,
 } from '../src/audio/ttsVoice';
 
 describe('ttsVoice', () => {
-  it('normalizes voice payload and rejects unknown speakers', () => {
+  it('only exposes Voice A and Voice B and falls back empty or legacy speakers to Voice A', () => {
+    expect(VOICE_A_SPEAKER_ID).toBe('zh_female_cancan_uranus_bigtts');
+    expect(VOICE_B_SPEAKER_ID).toBe('zh_male_m191_uranus_bigtts');
+    expect(DEFAULT_TTS_SPEAKER).toBe(VOICE_A_SPEAKER_ID);
+
     const state = normalizeTtsVoicesState({
-      configured: false,
-      default_speaker: DEFAULT_TTS_SPEAKER,
-      selected_speaker: 'zh_male_wennuanahu_moon_bigtts',
+      configured: true,
+      default_speaker: VOICE_A_SPEAKER_ID,
+      selected_speaker: VOICE_B_SPEAKER_ID,
       voices: [
-        { id: DEFAULT_TTS_SPEAKER, name: '弯弯小何', gender: 'female', is_default: true },
-        { id: 'zh_male_wennuanahu_moon_bigtts', name: '温暖阿虎', gender: 'male' },
+        { id: VOICE_A_SPEAKER_ID, name: '音色 A', is_default: true },
+        { id: VOICE_B_SPEAKER_ID, name: '音色 B', is_default: false },
+        { id: 'zh_female_vv_uranus_bigtts', name: 'Vivi 2.0' },
       ],
     });
-    expect(state.configured).toBe(false);
-    expect(state.selectedSpeaker).toBe('zh_male_wennuanahu_moon_bigtts');
-    expect(state.effectiveSpeaker).toBe('zh_male_wennuanahu_moon_bigtts');
-    expect(normalizeSelectedSpeaker('bogus_voice', state.voices)).toBe('');
-    expect(normalizeSelectedSpeaker('default', state.voices)).toBe('');
+    expect(state.configured).toBe(true);
+    expect(state.selectedSpeaker).toBe(VOICE_B_SPEAKER_ID);
+    expect(state.effectiveSpeaker).toBe(VOICE_B_SPEAKER_ID);
+    expect(state.voices.map((v) => [v.id, v.name])).toEqual([
+      [VOICE_A_SPEAKER_ID, '音色 A'],
+      [VOICE_B_SPEAKER_ID, '音色 B'],
+    ]);
+    expect(normalizeSelectedSpeaker('bogus_voice')).toBe('');
+    expect(normalizeSelectedSpeaker('default')).toBe('');
+    expect(normalizeSelectedSpeaker('zh_female_vv_uranus_bigtts')).toBe('');
+    expect(normalizeSelectedSpeaker('zh_female_wanwanxiaohe_moon_bigtts')).toBe('');
   });
 
-  it('fetches /api/tts/voices with bearer token and falls back cleanly on 404', async () => {
+  it('fetches /api/tts/voices with bearer token and falls back cleanly on 404 or legacy prefs', async () => {
     const calls: Array<{ url: string; auth?: string }> = [];
     const okFetch = (async (url: string, init?: RequestInit) => {
       const headers = (init?.headers || {}) as Record<string, string>;
@@ -33,11 +46,11 @@ describe('ttsVoice', () => {
         ok: true,
         json: async () => ({
           configured: true,
-          default_speaker: DEFAULT_TTS_SPEAKER,
-          selected_speaker: 'zh_female_cancan_mars_bigtts',
+          default_speaker: VOICE_A_SPEAKER_ID,
+          selected_speaker: VOICE_B_SPEAKER_ID,
           voices: [
-            { id: DEFAULT_TTS_SPEAKER, name: '弯弯小何', gender: 'female' },
-            { id: 'zh_female_cancan_mars_bigtts', name: '灿灿', gender: 'female' },
+            { id: VOICE_A_SPEAKER_ID, name: '音色 A', is_default: true },
+            { id: VOICE_B_SPEAKER_ID, name: '音色 B', is_default: false },
           ],
         }),
       } as unknown as Response;
@@ -51,31 +64,37 @@ describe('ttsVoice', () => {
     expect(calls).toEqual([
       { url: 'https://flops.example.com/api/tts/voices', auth: 'Bearer mob-tok' },
     ]);
-    expect(loaded.effectiveSpeaker).toBe('zh_female_cancan_mars_bigtts');
+    expect(loaded.effectiveSpeaker).toBe(VOICE_B_SPEAKER_ID);
 
     const failFetch = (async () => ({ ok: false, status: 404 }) as unknown as Response) as unknown as typeof fetch;
-    const fallback = await fetchTtsVoicesState(
+    const fallbackB = await fetchTtsVoicesState(
       { server_base_url: 'https://flops.example.com/', access_token: 'mob-tok' },
-      { [TTS_SPEAKER_PREF_KEY]: 'zh_male_yangguangqingnian_moon_bigtts' },
+      { [TTS_SPEAKER_PREF_KEY]: VOICE_B_SPEAKER_ID },
       failFetch,
     );
-    expect(fallback.selectedSpeaker).toBe('zh_male_yangguangqingnian_moon_bigtts');
-    expect(fallback.effectiveSpeaker).toBe('zh_male_yangguangqingnian_moon_bigtts');
+    expect(fallbackB.selectedSpeaker).toBe(VOICE_B_SPEAKER_ID);
+    expect(fallbackB.effectiveSpeaker).toBe(VOICE_B_SPEAKER_ID);
+
+    const fallbackLegacy = await fetchTtsVoicesState(
+      { server_base_url: 'https://flops.example.com/', access_token: 'mob-tok' },
+      { [TTS_SPEAKER_PREF_KEY]: 'zh_female_vv_uranus_bigtts' },
+      failFetch,
+    );
+    expect(fallbackLegacy.selectedSpeaker).toBe('');
+    expect(fallbackLegacy.effectiveSpeaker).toBe(VOICE_A_SPEAKER_ID);
 
     const emptyPref = normalizeTtsVoicesState({
       configured: true,
       default_speaker: 'zh_female_vv_uranus_bigtts',
       selected_speaker: null,
-      voices: [
-        { id: 'zh_female_vv_uranus_bigtts', name: 'Vivi 2.0', gender: 'female', is_default: true },
-        { id: 'zh_male_m191_uranus_bigtts', name: '云舟 2.0', gender: 'male' },
-      ],
+      voices: [{ id: 'zh_female_vv_uranus_bigtts', name: 'Vivi 2.0' }],
     });
+    expect(emptyPref.defaultSpeaker).toBe(VOICE_A_SPEAKER_ID);
     expect(emptyPref.selectedSpeaker).toBe('');
-    expect(emptyPref.effectiveSpeaker).toBe('zh_female_vv_uranus_bigtts');
+    expect(emptyPref.effectiveSpeaker).toBe(VOICE_A_SPEAKER_ID);
   });
 
-  it('Mobile TtsSettingsScreen lists default voice as an ordinary option without server-default label', () => {
+  it('Mobile TtsSettingsScreen renders Voice A and Voice B cleanly without server-default label', () => {
     const fs = require('fs');
     const path = require('path');
     const screenSrc = fs.readFileSync(

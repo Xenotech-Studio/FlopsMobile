@@ -287,11 +287,11 @@ export function TtsSettingsScreen() {
         </View>
 
         <View style={styles.card}>
-          <Text style={styles.cardTitle}>朗读音色（豆包语音）</Text>
+          <Text style={styles.cardTitle}>朗读音色</Text>
           <Text style={styles.cardDesc}>
-            选择火山引擎豆包语音合成音色，按账号跨端保存（Web / Desktop / Mobile 同步），下一次朗读生效。
+            选择朗读音色，按账号跨端保存（Web / Desktop / Mobile 同步），下一次朗读生效。
             {voiceState.configured === false
-              ? ' 当前服务端尚未配置火山豆包 TTS 凭据，配置后将自动生效。'
+              ? ' 当前服务端尚未配置语音合成凭据，配置后将自动生效。'
               : ''}
           </Text>
           {voiceSaveError ? (
@@ -311,12 +311,7 @@ export function TtsSettingsScreen() {
                     {selected ? <View style={styles.radioInner} /> : null}
                   </View>
                   <View style={styles.radioTextWrap}>
-                    <Text style={styles.radioLabel}>
-                      {voice.name}{voice.style ? ` · ${voice.style}` : ''}
-                    </Text>
-                    <Text style={styles.radioSub}>
-                      {voice.description || voice.id}
-                    </Text>
+                    <Text style={styles.radioLabel}>{voice.name}</Text>
                   </View>
                 </TouchableOpacity>
               );
