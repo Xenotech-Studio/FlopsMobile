@@ -44,6 +44,7 @@ import React, {
   useState,
 } from 'react';
 import { AppState, type AppStateStatus } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   conversationPins,
   CONV_LIST_PAGE_SIZE,
@@ -54,7 +55,7 @@ import {
   autoMintPreMintChildren,
   type ConversationListItem,
 } from '../api';
-import { createPinSync } from '../utils/conversationPins';
+import { buildVisiblePinMoveOperation, createPinSync } from '../utils/conversationPins';
 import { useSession } from './SessionContext';
 import { getOrCreateClientInstanceId } from '../utils/clientInstanceId';
 import { notifyRemoteMicBye, notifyRemoteMicInvite } from '../utils/remoteMicInviteBus';
@@ -92,8 +93,17 @@ type LoadOpts = {
 type ConversationContextValue = {
   searchIndex: ReturnType<typeof useConversationSearchIndex>;
   pinnedConversations: ConversationListItem[];
+  allPinnedConversations: ConversationListItem[];
+  pinIds: string[];
+  collapsedPinIds: string[];
   pinConversation: (id: string) => void;
+  collapsePinnedConversation: (id: string) => void;
   unpinConversation: (id: string) => void;
+  reorderPinnedConversation: (
+    id: string,
+    toVisibleIndex: number,
+    options?: { includeCollapsed?: boolean },
+  ) => boolean;
   convList: ConversationListItem[];
   runningMap: BoolMap;
   unreadMap: BoolMap;
@@ -114,6 +124,13 @@ type ConversationContextValue = {
   loadMoreConversations: () => Promise<void>;
   addConversationOptimistic: (conv: ConversationListItem) => void;
   removeConversationOptimistic: (id: string) => void;
+  updateConversationTitleOptimistic: (id: string, title: string) => void;
+  updateConversationPlacementOptimistic: (
+    id: string,
+    projectId: string | null,
+    folderId?: string | null,
+    fallbackItem?: ConversationListItem | null,
+  ) => void;
   /** 某项目下的全部会话（服务端过滤，独立于分页主流）。 */
   projectConvs: Record<string, ConversationListItem[]>;
   projectConvsLoading: Record<string, boolean>;
@@ -129,8 +146,7 @@ const ConversationContext = createContext<ConversationContextValue | null>(null)
  *  回调，identity 永不变），这样 ConversationRow 消费它不会随 convList/SSE 每次更新而重渲染。
  *  为什么必须 ref + 实时函数（而非 render 快照 prop）：iOS 原生 UIMenu 在 RN 视图树之外，它 dismiss
  *  那一下 touch 会穿透回底层 Pressable；而 ref 变更不触发 re-render，UIMenu 开→关→穿透全程没有渲染，
- *  render 时求值的 suppress 永远是滞后快照。ConversationRow 必须在 Pressable 的 style callback 里
- *  **实时**调用 isRowTapSuppressed() 读当前 ref 值，才能在按下那一刻正确压住高亮、消除闪烁。 */
+ *  ConversationRow 在 onPressIn 和 onPress 中实时读取守卫，分别抑制高亮和点击。 */
 type RowTapGuardValue = {
   /** 菜单开合上报：true=打开，false=关闭（关闭时记录时间戳，起 300ms 抑制窗）。 */
   setMenuOpen: (open: boolean) => void;
@@ -179,6 +195,39 @@ function snapshotToTaskIds(obj: unknown): TaskIdMap {
     if (Object.keys(ids).length > 0) out[String(cid)] = ids;
   }
   return out;
+}
+
+const PIN_SNAPSHOT_STORAGE_KEY = '@FlopsMobile/pinSnapshot.v1';
+
+async function readCachedPinSnapshot(
+  userId: string,
+): Promise<{ conversation_ids: string[]; collapsed_ids: string[] } | null> {
+  try {
+    const raw = await AsyncStorage.getItem(PIN_SNAPSHOT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.userId !== userId || !Array.isArray(parsed.conversation_ids)) return null;
+    const conversation_ids = parsed.conversation_ids.filter(
+      (id: unknown): id is string => typeof id === 'string' && id.length > 0,
+    );
+    const collapsed_ids = Array.isArray(parsed.collapsed_ids)
+      ? parsed.collapsed_ids.filter((id: unknown): id is string => typeof id === 'string' && id.length > 0)
+      : [];
+    return { conversation_ids, collapsed_ids };
+  } catch {
+    return null;
+  }
+}
+
+function persistCachedPinSnapshot(
+  userId: string,
+  conversation_ids: string[],
+  collapsed_ids: string[],
+): void {
+  void AsyncStorage.setItem(
+    PIN_SNAPSHOT_STORAGE_KEY,
+    JSON.stringify({ v: 1, userId, savedAt: Date.now(), conversation_ids, collapsed_ids }),
+  ).catch(() => {});
 }
 
 export function ConversationProvider({ children }: { children: React.ReactNode }) {
@@ -486,23 +535,43 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     setPinIds([]);
     setCollapsedPinIds([]);
     setPinRows([]);
-    if (!session) return;
-    const sync = createPinSync({
-      request: operations => conversationPins(session, operations),
-      onChange: (ids, _seq, collapsedIds) => {
-        setPinIds(previous =>
-          previous.length === ids.length && previous.every((id, i) => id === ids[i]) ? previous : ids);
-        setCollapsedPinIds(collapsedIds);
-      },
-      onError: e => setError(e instanceof Error ? e.message : String(e)),
-    });
-    pinSyncRef.current = sync;
-    // A child ChatScreen can report focus before the provider's mount effect runs.
-    if (activeConversationIdRef.current) {
-      sync.mutate([{ op: 'add', id: activeConversationIdRef.current }]);
+    if (!session) {
+      void AsyncStorage.removeItem(PIN_SNAPSHOT_STORAGE_KEY).catch(() => {});
+      return;
     }
-    void sync.start();
-    return () => { sync.dispose(); if (pinSyncRef.current === sync) pinSyncRef.current = null; };
+    let disposed = false;
+    const userId = session.user_id;
+    let activeSync: ReturnType<typeof createPinSync> | null = null;
+    const bootSync = (cachedIds: string[], cachedCollapsedIds: string[]) => {
+      if (disposed) return;
+      const sync = createPinSync({
+        request: operations => conversationPins(session, operations),
+        cachedIds,
+        cachedCollapsedIds,
+        onChange: (ids, _seq, collapsedIds) => {
+          setPinIds(previous =>
+            previous.length === ids.length && previous.every((id, i) => id === ids[i]) ? previous : ids);
+          setCollapsedPinIds(collapsedIds);
+          persistCachedPinSnapshot(userId, ids, collapsedIds);
+        },
+        onError: e => setError(e instanceof Error ? e.message : String(e)),
+      });
+      activeSync = sync;
+      pinSyncRef.current = sync;
+      // A child ChatScreen can report focus before the provider's mount effect runs.
+      if (activeConversationIdRef.current) {
+        sync.mutate([{ op: 'add', id: activeConversationIdRef.current }]);
+      }
+      void sync.start();
+    };
+    void readCachedPinSnapshot(userId).then(cached => {
+      bootSync(cached?.conversation_ids ?? [], cached?.collapsed_ids ?? []);
+    });
+    return () => {
+      disposed = true;
+      activeSync?.dispose();
+      if (activeSync && pinSyncRef.current === activeSync) pinSyncRef.current = null;
+    };
   }, [session]);
 
   /** inbox SSE 单例：保活 + 断线退避重连 + AppState 前后台适配。 */
@@ -656,9 +725,11 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         /* WP3 eager-mint：服务端刚 spawn 一条加密子对话，趁本端此刻手里有父对话的 K_conv，
            立刻把它 mint 成 direct。纯后台、静默，失败不打扰用户（打开子对话时还会再自愈一次）。 */
         const childId = msg.child_conversation_id;
+        const parentId =
+          typeof msg.parent_conversation_id === 'string' ? msg.parent_conversation_id : undefined;
         if (!mintedChildrenRef.current.has(childId)) {
           mintedChildrenRef.current.add(childId);
-          void mintChildKConvDirect(session, childId).then((ok) => {
+          void mintChildKConvDirect(session, childId, { parentId, encrypted: true }).then((ok) => {
             if (!ok) mintedChildrenRef.current.delete(childId); // 允许下次事件重试
           });
         }
@@ -812,6 +883,99 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     setPinRows((prev) => (prev.some((c) => c.id === id) ? prev.filter((c) => c.id !== id) : prev));
   }, []);
 
+  const updateConversationTitleOptimistic = useCallback(
+    (id: string, title: string) => {
+      const trimmed = title.trim();
+      if (!id || !trimmed) return;
+      const patchList = (prev: ConversationListItem[]) => {
+        let changed = false;
+        const next = prev.map((c) => {
+          if (c.id !== id || c.title === trimmed) return c;
+          changed = true;
+          return { ...c, title: trimmed };
+        });
+        return changed ? next : prev;
+      };
+      setConvList(patchList);
+      setPinRows(patchList);
+      setProjectConvs((prev) => {
+        let touched = false;
+        const next: Record<string, ConversationListItem[]> = {};
+        for (const [pid, rows] of Object.entries(prev)) {
+          const updated = patchList(rows);
+          if (updated !== rows) touched = true;
+          next[pid] = updated;
+        }
+        return touched ? next : prev;
+      });
+      markSearchIndexDirty();
+    },
+    [markSearchIndexDirty],
+  );
+
+  const updateConversationPlacementOptimistic = useCallback(
+    (
+      id: string,
+      projectId: string | null,
+      folderId: string | null = null,
+      fallbackItem?: ConversationListItem | null,
+    ) => {
+      if (!id) return;
+      const normPid = projectId && projectId.trim() ? projectId.trim() : null;
+      const normFid = normPid && folderId && folderId.trim() ? folderId.trim() : null;
+      const patchRow = (c: ConversationListItem): ConversationListItem => ({
+        ...c,
+        flowtask_project_id: normPid,
+        flowtask_folder_id: normFid,
+      });
+      const patchList = (prev: ConversationListItem[]) => {
+        let changed = false;
+        const next = prev.map((c) => {
+          if (c.id !== id) return c;
+          if (
+            (c.flowtask_project_id ?? null) === normPid &&
+            (c.flowtask_folder_id ?? null) === normFid
+          ) {
+            return c;
+          }
+          changed = true;
+          return patchRow(c);
+        });
+        return changed ? next : prev;
+      };
+      setConvList(patchList);
+      setPinRows(patchList);
+      setProjectConvs((prev) => {
+        let touched = false;
+        let existingRow: ConversationListItem | null =
+          convListRef.current.find((c) => c.id === id) ?? fallbackItem ?? null;
+        const next: Record<string, ConversationListItem[]> = {};
+        for (const [pid, rows] of Object.entries(prev)) {
+          const found = rows.find((c) => c.id === id);
+          if (found && !existingRow) existingRow = found;
+          if (pid === normPid) {
+            if (found) {
+              const updated = patchList(rows);
+              if (updated !== rows) touched = true;
+              next[pid] = updated;
+            } else if (existingRow) {
+              touched = true;
+              next[pid] = [patchRow(existingRow), ...rows];
+            } else {
+              next[pid] = rows;
+            }
+          } else {
+            const kept = rows.filter((c) => c.id !== id);
+            if (kept.length !== rows.length) touched = true;
+            next[pid] = kept;
+          }
+        }
+        return touched ? next : prev;
+      });
+    },
+    [],
+  );
+
   // Pins can reference older conversations outside the paged Today feed. Fetch list metadata
   // (with the existing title decryption) without opening a chat or clearing its unread flag.
   useEffect(() => {
@@ -830,10 +994,15 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     return () => { cancelled = true; };
   }, [session, pinIds, convList]);
 
-  const pinnedConversations = useMemo(() => {
+  const allPinnedConversations = useMemo(() => {
     const rows = new Map([...pinRows, ...convList].map(c => [c.id, c]));
-    return pinIds.filter(id => !collapsedPinIds.includes(id)).map(id => rows.get(id) || { id, title: '新对话' } as ConversationListItem);
-  }, [pinIds, pinRows, convList, collapsedPinIds]);
+    return pinIds.map(id => rows.get(id) || { id, title: '新对话' } as ConversationListItem);
+  }, [pinIds, pinRows, convList]);
+  const pinnedConversations = useMemo(() => {
+    if (collapsedPinIds.length === 0) return allPinnedConversations;
+    const collapsedSet = new Set(collapsedPinIds);
+    return allPinnedConversations.filter(c => !collapsedSet.has(c.id));
+  }, [allPinnedConversations, collapsedPinIds]);
   const pinConversation = useCallback((id: string) => {
     if (!id) return;
     if (collapsedPinIdsRef.current.includes(id)) {
@@ -844,9 +1013,27 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       pinSyncRef.current?.mutate([{ op: 'add', id }]);
     }
   }, []);
+  const collapsePinnedConversation = useCallback((id: string) => {
+    if (!id) return;
+    if (!pinIdsRef.current.includes(id)) return;
+    if (collapsedPinIdsRef.current.includes(id)) return;
+    pinSyncRef.current?.mutate([{ op: 'set_collapsed', id, collapsed: true }]);
+  }, []);
   const unpinConversation = useCallback((id: string) => {
     pinSyncRef.current?.mutate([{ op: 'remove', id }]);
   }, []);
+  const reorderPinnedConversation = useCallback(
+    (id: string, toVisibleIndex: number, options?: { includeCollapsed?: boolean }): boolean => {
+      const visibleIds = options?.includeCollapsed
+        ? pinIdsRef.current
+        : pinIdsRef.current.filter(pid => !collapsedPinIdsRef.current.includes(pid));
+      const op = buildVisiblePinMoveOperation(visibleIds, id, toVisibleIndex);
+      if (!op) return false;
+      pinSyncRef.current?.mutate([op]);
+      return true;
+    },
+    [],
+  );
 
   /** `{cid: {taskId: true}}` → `{cid: true}`，给行渲染直接用（有 key 即有在跑的任务）。 */
   const bgTaskRunningMap = useMemo<BoolMap>(() => {
@@ -860,8 +1047,13 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   const value: ConversationContextValue = {
     searchIndex,
     pinnedConversations,
+    allPinnedConversations,
+    pinIds,
+    collapsedPinIds,
     pinConversation,
+    collapsePinnedConversation,
     unpinConversation,
+    reorderPinnedConversation,
     convList,
     runningMap,
     unreadMap,
@@ -876,6 +1068,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     loadMoreConversations,
     addConversationOptimistic,
     removeConversationOptimistic,
+    updateConversationTitleOptimistic,
+    updateConversationPlacementOptimistic,
     projectConvs,
     projectConvsLoading,
     loadProjectConversations,
@@ -989,6 +1183,8 @@ export function useConversationActions(): Pick<
   | 'loadProjectConversations'
   | 'addConversationOptimistic'
   | 'removeConversationOptimistic'
+  | 'updateConversationTitleOptimistic'
+  | 'updateConversationPlacementOptimistic'
 > {
   const {
     refreshConversations,
@@ -996,6 +1192,8 @@ export function useConversationActions(): Pick<
     loadProjectConversations,
     addConversationOptimistic,
     removeConversationOptimistic,
+    updateConversationTitleOptimistic,
+    updateConversationPlacementOptimistic,
   } = useConversationContext();
   return {
     refreshConversations,
@@ -1003,12 +1201,32 @@ export function useConversationActions(): Pick<
     loadProjectConversations,
     addConversationOptimistic,
     removeConversationOptimistic,
+    updateConversationTitleOptimistic,
+    updateConversationPlacementOptimistic,
   };
 }
 
 export function usePinnedConversations() {
-  const { pinnedConversations, pinConversation, unpinConversation } = useConversationContext();
-  return { pinnedConversations, pinConversation, unpinConversation };
+  const {
+    pinnedConversations,
+    allPinnedConversations,
+    pinIds,
+    collapsedPinIds,
+    pinConversation,
+    collapsePinnedConversation,
+    unpinConversation,
+    reorderPinnedConversation,
+  } = useConversationContext();
+  return {
+    pinnedConversations,
+    allPinnedConversations,
+    pinIds,
+    collapsedPinIds,
+    pinConversation,
+    collapsePinnedConversation,
+    unpinConversation,
+    reorderPinnedConversation,
+  };
 }
 
 export function useSearchIndex() {

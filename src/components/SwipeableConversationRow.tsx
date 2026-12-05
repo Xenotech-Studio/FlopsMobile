@@ -20,6 +20,7 @@ import React, {
   useState,
 } from 'react';
 import {
+  AppState,
   Platform,
   Pressable,
   StyleSheet,
@@ -28,8 +29,16 @@ import {
   type AccessibilityActionEvent,
   type AccessibilityActionInfo,
   type GestureResponderEvent,
+  type StyleProp,
+  type ViewStyle,
 } from 'react-native';
-import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import {
+  Gesture,
+  GestureDetector,
+  type ComposedGesture,
+  type GestureType,
+  type PanGesture,
+} from 'react-native-gesture-handler';
 import Animated, {
   Extrapolation,
   interpolate,
@@ -53,6 +62,9 @@ export type ConversationSwipeAction = {
   label: string;
   icon: string;
   tone?: ConversationSwipeActionTone;
+  /** 暂不可用项（如后端未落地的归档）：视觉明显弱化，绝不假装可用，点按仍可触发如实说明提示 */
+  unavailable?: boolean;
+  accessibilityHint?: string;
   onPress: () => void;
 };
 
@@ -67,6 +79,12 @@ export const SWIPE_CLOSE_VELOCITY = 380;
 export const SWIPE_OPEN_RATIO = 0.42;
 export const SWIPE_VELOCITY_PROJECTION = 0.06;
 export const SWIPE_TAP_SUPPRESS_MS = 350;
+/**
+ * 可左滑对话行的按压反馈短延迟（ms）：
+ * 起手即横滑或纵滚时，手势在延迟到期前取消 responder，避免首帧闪暗与 Android ripple 误起；
+ * 快速轻点抬手时 RN Pressability 会自动补发短高亮并正常触发 onPress。
+ */
+export const SWIPE_ROW_PRESS_DELAY_MS = 85;
 
 /**
  * 差速视差（参考微信左滑）：前景裁剪框 1:1 跟手左移，内部文字以约 20% 比例随手指左移
@@ -306,10 +324,10 @@ export function getSwipeActionPalette(isDark: boolean): SwipeActionPalette {
       neutralBgPressed: '#2f2f34',
       neutralBorder: 'rgba(255,255,255,0.06)',
       neutralFg: '#d4d4d8',
-      strongBg: '#3a3a40',
-      strongBgPressed: '#494951',
-      strongBorder: 'rgba(255,255,255,0.10)',
-      strongFg: '#fafafa',
+      strongBg: '#e4e4e7',
+      strongBgPressed: '#d4d4d8',
+      strongBorder: 'rgba(255,255,255,0.14)',
+      strongFg: '#141416',
     };
   }
   return {
@@ -354,7 +372,7 @@ export function useConversationSwipeController(): ConversationSwipeController {
   const insideTouchTsRef = useRef<number>(-1);
   const insideTouchAtRef = useRef<number>(0);
 
-  return useMemo<ConversationSwipeController>(() => {
+  const controller = useMemo<ConversationSwipeController>(() => {
     const closeOpenRow = (opts?: { suppressTap?: boolean }) => {
       const currentId = openRowIdRef.current;
       if (!currentId) return false;
@@ -421,6 +439,19 @@ export function useConversationSwipeController(): ConversationSwipeController {
       },
     };
   }, []);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener?.('change', (nextState) => {
+      if (nextState !== 'active') {
+        controller.closeOpenRow();
+      }
+    });
+    return () => {
+      sub?.remove?.();
+    };
+  }, [controller]);
+
+  return controller;
 }
 
 const ConversationSwipeContext = createContext<ConversationSwipeController | null>(null);
@@ -451,9 +482,23 @@ type SwipeableConversationRowProps = {
   actions: ReadonlyArray<ConversationSwipeAction>;
   controller?: ConversationSwipeController | null;
   testID?: string;
+  /** 可选前景手势组合器（供 Pinned 对话行以 Gesture.Race 与半长按拖拽/菜单互斥共存）。 */
+  composeForegroundGesture?: (swipePan: PanGesture) => ComposedGesture | GestureType;
+  foregroundBackgroundStyle?: StyleProp<ViewStyle>;
+  /** 外部临时禁用横滑（如 Pinned 行正处于浮起/拖拽重排/菜单展开态）。 */
+  swipeDisabled?: boolean;
+  /** 展开态变化通知（供 Pinned 行在横滑已展开时禁用半长按拖拽与菜单）。 */
+  onSwipeOpenChange?: (isOpen: boolean) => void;
+  /** 外部实时点击抑制（如 Pinned 拖拽刚结束或菜单刚关闭的防穿透窗口）。 */
+  suppressTapExternal?: () => boolean;
+  /** 额外无障碍自定义操作（如 Pin 行的「上移」「下移」重排操作）。 */
+  extraAccessibilityActions?: ReadonlyArray<AccessibilityActionInfo>;
+  onExtraAccessibilityAction?: (actionName: string) => void;
+  /** Pin 列表「包含折叠」筛选下用于轻度区分已折叠 Pin 项 */
+  collapsed?: boolean;
 };
 
-export function SwipeableConversationRow({
+export const SwipeableConversationRow = React.memo(function SwipeableConversationRow({
   rowId,
   title,
   timeLabel,
@@ -465,6 +510,14 @@ export function SwipeableConversationRow({
   actions,
   controller: controllerProp,
   testID,
+  composeForegroundGesture,
+  foregroundBackgroundStyle,
+  swipeDisabled = false,
+  onSwipeOpenChange,
+  suppressTapExternal,
+  extraAccessibilityActions,
+  onExtraAccessibilityAction,
+  collapsed = false,
 }: SwipeableConversationRowProps) {
   const ctxController = useContext(ConversationSwipeContext);
   const controller = controllerProp ?? ctxController;
@@ -482,14 +535,16 @@ export function SwipeableConversationRow({
   const markClosedJs = useCallback(() => {
     isOpenRef.current = false;
     setIsOpen(false);
+    onSwipeOpenChange?.(false);
     controller?.notifyRowClosed(rowId);
-  }, [controller, rowId]);
+  }, [controller, onSwipeOpenChange, rowId]);
 
   const markOpenedJs = useCallback(() => {
     isOpenRef.current = true;
     setIsOpen(true);
+    onSwipeOpenChange?.(true);
     controller?.notifyRowOpened(rowId);
-  }, [controller, rowId]);
+  }, [controller, onSwipeOpenChange, rowId]);
 
   const notifyOpeningJs = useCallback(() => {
     controller?.notifyRowOpening(rowId);
@@ -498,9 +553,10 @@ export function SwipeableConversationRow({
   const closeAnimated = useCallback(() => {
     isOpenRef.current = false;
     setIsOpen(false);
+    onSwipeOpenChange?.(false);
     controller?.notifyRowClosed(rowId);
     translateX.value = withSpring(0, SWIPE_SPRING_CONFIG);
-  }, [controller, rowId, translateX]);
+  }, [controller, onSwipeOpenChange, rowId, translateX]);
 
   // 注册到单列表互斥控制器；卸载或 rowId 变更时立即复位，防止列表复用串态。
   useEffect(() => {
@@ -514,10 +570,11 @@ export function SwipeableConversationRow({
       prevRowIdRef.current = rowId;
       isOpenRef.current = false;
       setIsOpen(false);
+      onSwipeOpenChange?.(false);
       translateX.value = 0;
       startX.value = 0;
     }
-  }, [rowId, translateX, startX]);
+  }, [rowId, translateX, startX, onSwipeOpenChange]);
 
   useEffect(() => {
     if (trayWidth === 0 && isOpenRef.current) {
@@ -526,8 +583,8 @@ export function SwipeableConversationRow({
   }, [trayWidth, closeAnimated]);
 
   const panGesture = useMemo(() => {
-    const enabled = trayWidth > 0;
-    return Gesture.Pan()
+    const enabled = trayWidth > 0 && !swipeDisabled;
+    const swipePan = Gesture.Pan()
       .enabled(enabled)
       /* 收起态仅在向左拖超过 10pt 时激活，彻底避免抢占左缘右滑开抽屉；
          展开态允许向右拖超过 10pt 跟手收起。failOffsetY(±10) 保障纵向滚动优先。 */
@@ -574,7 +631,19 @@ export function SwipeableConversationRow({
           runOnJS(markClosedJs)();
         }
       });
-  }, [trayWidth, isOpen, translateX, startX, wasOpenAtStart, notifyOpeningJs, markOpenedJs, markClosedJs]);
+    return composeForegroundGesture ? composeForegroundGesture(swipePan) : swipePan;
+  }, [
+    trayWidth,
+    swipeDisabled,
+    isOpen,
+    translateX,
+    startX,
+    wasOpenAtStart,
+    notifyOpeningJs,
+    markOpenedJs,
+    markClosedJs,
+    composeForegroundGesture,
+  ]);
 
   const revealFeatherWidth = useMemo(() => computeRevealFeatherWidth(trayWidth), [trayWidth]);
   const hasStatusIcon = Boolean(running || bgRunning || unread);
@@ -660,12 +729,16 @@ export function SwipeableConversationRow({
 
   const suppressRowTap = useCallback(() => {
     if (isOpenRef.current) return true;
+    if (suppressTapExternal?.()) return true;
     return controller?.isTapSuppressed(rowId) ?? false;
-  }, [controller, rowId]);
+  }, [controller, rowId, suppressTapExternal]);
 
   const handleRowPressOverride = useCallback(() => {
     if (isOpenRef.current) {
       closeAnimated();
+      return true;
+    }
+    if (suppressTapExternal?.()) {
       return true;
     }
     if (controller?.hasOpenRow()) {
@@ -676,28 +749,39 @@ export function SwipeableConversationRow({
       return true;
     }
     return false;
-  }, [closeAnimated, controller, rowId]);
+  }, [closeAnimated, controller, rowId, suppressTapExternal]);
 
   const handleSafeLongPress = useCallback(() => {
     if (!onLongPress) return;
     if (isOpenRef.current) return;
+    if (suppressTapExternal?.()) return;
     if (controller?.isTapSuppressed(rowId)) return;
     onLongPress();
-  }, [onLongPress, controller, rowId]);
+  }, [onLongPress, controller, rowId, suppressTapExternal]);
 
   const accessibilityActions = useMemo<AccessibilityActionInfo[]>(
-    () => actions.map((a) => ({ name: a.id, label: a.label })),
-    [actions],
+    () => [
+      ...actions.map((a) => ({ name: a.id, label: a.label })),
+      ...(extraAccessibilityActions ?? []),
+    ],
+    [actions, extraAccessibilityActions],
   );
 
   const handleAccessibilityAction = useCallback(
     (e: AccessibilityActionEvent) => {
-      const action = actions.find((a) => a.id === e.nativeEvent.actionName);
-      if (!action) return;
-      closeAnimated();
-      action.onPress();
+      const actionName = e.nativeEvent.actionName;
+      const action = actions.find((a) => a.id === actionName);
+      if (action) {
+        closeAnimated();
+        action.onPress();
+        return;
+      }
+      if (onExtraAccessibilityAction) {
+        closeAnimated();
+        onExtraAccessibilityAction(actionName);
+      }
     },
-    [actions, closeAnimated],
+    [actions, closeAnimated, onExtraAccessibilityAction],
   );
 
   return (
@@ -716,6 +800,7 @@ export function SwipeableConversationRow({
         >
           {actions.map((action) => {
             const isStrong = action.tone === 'strong';
+            const isUnavailable = Boolean(action.unavailable);
             const bg = isStrong ? palette.strongBg : palette.neutralBg;
             const bgPressed = isStrong ? palette.strongBgPressed : palette.neutralBgPressed;
             const border = isStrong ? palette.strongBorder : palette.neutralBorder;
@@ -725,12 +810,14 @@ export function SwipeableConversationRow({
                 key={action.id}
                 testID={testID ? `${testID}-action-${action.id}` : undefined}
                 accessibilityRole="button"
-                accessibilityLabel={action.label}
+                accessibilityLabel={isUnavailable ? `${action.label}（暂不可用）` : action.label}
+                accessibilityHint={action.accessibilityHint}
                 style={({ pressed }) => [
                   styles.actionBtn,
                   {
                     backgroundColor: pressed ? bgPressed : bg,
                     borderColor: border,
+                    opacity: isUnavailable ? 0.48 : 1,
                   },
                 ]}
                 onPress={() => {
@@ -786,6 +873,7 @@ export function SwipeableConversationRow({
           style={[
             styles.foreground,
             { backgroundColor: colors.chatScreenBackground },
+            foregroundBackgroundStyle,
             foregroundStyle,
           ]}
         >
@@ -802,7 +890,9 @@ export function SwipeableConversationRow({
               onRowPressOverride={handleRowPressOverride}
               accessibilityActions={accessibilityActions.length > 0 ? accessibilityActions : undefined}
               onAccessibilityAction={accessibilityActions.length > 0 ? handleAccessibilityAction : undefined}
+              pressDelayMs={actions.length > 0 ? SWIPE_ROW_PRESS_DELAY_MS : undefined}
               hideTrailingIcons={pinTrailingIconsToEdge}
+              collapsed={collapsed}
             />
           </Animated.View>
           {/* 前景内右缘淡出带：位于固定右缘图标下方，右侧实色平台衬住图标、左侧 28pt 柔化差速长标题，收起态 opacity=0 */}
@@ -871,7 +961,7 @@ export function SwipeableConversationRow({
       </GestureDetector>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   outer: {

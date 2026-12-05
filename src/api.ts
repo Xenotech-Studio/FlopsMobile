@@ -1,4 +1,5 @@
 import { clearComposerDraft } from './utils/composerDraft';
+import { getOrCreateClientInstanceId } from './utils/clientInstanceId';
 import {newInputId, retainInput, listInputs, acknowledgeInput, pendingInput, type InputResponse, type InputRecord} from './utils/inputOutbox';
 import { conversationRefNavigationKey, prepareConversationRefCredentials } from './chat/conversationReferences';
 /**
@@ -712,6 +713,8 @@ export async function getCurrentUserInfo(
 export type ConversationListItem = {
   id: string;
   title?: string;
+  encrypted?: boolean;
+  bound_agent_id?: string | null;
   created_at?: string;
   updated_at?: string;
   message_count?: number;
@@ -919,21 +922,39 @@ export async function autoMintPreMintChildren(
   list: ConversationListItem[]
 ): Promise<number> {
   const pending = list
-    .filter((c) => (c as { locked_reason?: string }).locked_reason === 'need_parent')
-    .map((c) => String(c.id || '').trim())
-    .filter((id) => id && !_autoMintAttempted.has(id));
+    .map((c) => {
+      const raw = c as ConversationListItem & {
+        locked_reason?: string;
+        encrypted?: boolean;
+        k_conv_blob?: string | null;
+        k_conv_parent?: string | null;
+      };
+      return {
+        id: String(raw.id || '').trim(),
+        lockedReason: raw.locked_reason,
+        encrypted: raw.encrypted,
+        kConvBlob: raw.k_conv_blob,
+        parentId: typeof raw.k_conv_parent === 'string' ? raw.k_conv_parent.trim() : '',
+      };
+    })
+    .filter((entry) => entry.lockedReason === 'need_parent' && entry.id && !_autoMintAttempted.has(entry.id));
   if (pending.length === 0) return 0;
   let minted = 0;
   let cursor = 0;
   // 并发封顶 3：一次列表里可能有十几条待 mint，串行太慢、全并发在移动网络上又太冲
   const worker = async (): Promise<void> => {
     while (cursor < pending.length) {
-      const id = pending[cursor];
+      const entry = pending[cursor];
       cursor += 1;
-      _autoMintAttempted.add(id);
-      const ok = await mintChildKConvDirect(session, id);
-      if (ok) minted += 1;
-      else _autoMintAttempted.delete(id); // 失败 → 下一轮列表允许重试
+      _autoMintAttempted.add(entry.id);
+      const outcome = await mintChildKConvDirectWithOutcome(session, entry.id, {
+        parentId: entry.parentId || undefined,
+        encrypted: entry.encrypted,
+        kConvBlob: entry.kConvBlob,
+      });
+      if (outcome === 'minted') minted += 1;
+      else if (outcome === 'retryable_error') _autoMintAttempted.delete(entry.id);
+      // permanent_skip（如 403/404 或已 direct）保留在 _autoMintAttempted，避免每次刷新列表死循环打错请求
     }
   };
   await Promise.all(Array.from({ length: Math.min(3, pending.length) }, worker));
@@ -995,20 +1016,113 @@ export async function placeConversation(
   session: Session,
   conversationId: string,
   opts: { flowtask_project_id?: string | null; flowtask_folder_id?: string | null }
-): Promise<void> {
+): Promise<{ flowtask_project_id: string | null; flowtask_folder_id: string | null }> {
   const base = session.server_base_url;
+  const clientInstanceId = await getOrCreateClientInstanceId().catch(() => null);
   const res = await fetchWithDebugLog(
     `${base}api/conversations/${encodeURIComponent(conversationId)}/placement`,
     {
       method: 'POST',
-      headers: authHeaders(session.access_token),
+      headers: {
+        ...authHeaders(session.access_token),
+        ...(clientInstanceId ? { 'X-Client-Instance-Id': clientInstanceId } : {}),
+      },
       body: JSON.stringify(opts),
     }
   );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error((err as { detail?: string }).detail || `归属设置失败: ${res.status}`);
+    throw new Error(extractApiErrorMessage(err, `归属设置失败: ${res.status}`));
   }
+  const data = (await res.json().catch(() => ({}))) as {
+    flowtask_project_id?: string | null;
+    flowtask_folder_id?: string | null;
+  };
+  return {
+    flowtask_project_id:
+      typeof data.flowtask_project_id === 'string' && data.flowtask_project_id.trim()
+        ? data.flowtask_project_id.trim()
+        : null,
+    flowtask_folder_id:
+      typeof data.flowtask_folder_id === 'string' && data.flowtask_folder_id.trim()
+        ? data.flowtask_folder_id.trim()
+        : null,
+  };
+}
+
+function extractApiErrorMessage(err: unknown, fallback: string): string {
+  if (!err || typeof err !== 'object') return fallback;
+  const detail = (err as { detail?: unknown }).detail;
+  if (typeof detail === 'string' && detail.trim()) return detail.trim();
+  if (detail && typeof detail === 'object') {
+    const msg = (detail as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+  }
+  const message = (err as { message?: unknown }).message;
+  if (typeof message === 'string' && message.trim()) return message.trim();
+  return fallback;
+}
+
+/**
+ * 重命名对话：POST /api/conversations/{cid}/title（服务端置 title_user_set=true，不改 updated_at）。
+ * 加密对话必须带 k_conv_wire（与 Desktop runtime_service / server.py 契约一致）；
+ * 若 K_conv 尚未解锁（如 S9 未 mint 子对话或本机缺 K_user），前置报错而不发空密钥请求。
+ */
+export async function setConversationTitle(
+  session: Session,
+  conversationId: string,
+  title: string,
+  opts: { encrypted?: boolean } = {}
+): Promise<{ ok: boolean; title: string; title_user_set: boolean }> {
+  const cid = String(conversationId || '').trim();
+  const trimmed = String(title || '').trim().slice(0, 200);
+  if (!cid) throw new Error('对话 ID 不能为空');
+  if (!trimmed) throw new Error('对话名称不能为空');
+
+  let isEncrypted = typeof opts.encrypted === 'boolean' ? opts.encrypted : Boolean(getCachedKConv(cid));
+  if (typeof opts.encrypted !== 'boolean' && !isEncrypted) {
+    const meta = await fetchConversationMeta(session, cid);
+    if (meta && typeof meta.encrypted === 'boolean') {
+      isEncrypted = meta.encrypted;
+    }
+  }
+
+  const body: Record<string, unknown> = { title: trimmed };
+  if (isEncrypted) {
+    const kConv = await resolveKConvForConversation(session, cid);
+    if (!kConv) {
+      throw new Error('加密对话尚未解锁，请先打开该对话（或发起它的父对话）后再重命名');
+    }
+    const pub = await getTransportPubkeyMobile(session.server_base_url);
+    body.k_conv_wire = wrapKConvForWire(kConv, pub);
+  }
+
+  const clientInstanceId = await getOrCreateClientInstanceId().catch(() => null);
+  const res = await fetchWithDebugLog(
+    `${session.server_base_url}api/conversations/${encodeURIComponent(cid)}/title`,
+    {
+      method: 'POST',
+      headers: {
+        ...authHeaders(session.access_token),
+        ...(clientInstanceId ? { 'X-Client-Instance-Id': clientInstanceId } : {}),
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractApiErrorMessage(err, `重命名失败: ${res.status}`));
+  }
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    title?: string;
+    title_user_set?: boolean;
+  };
+  return {
+    ok: data.ok !== false,
+    title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : trimmed,
+    title_user_set: data.title_user_set !== false,
+  };
 }
 
 /**
@@ -1277,20 +1391,28 @@ async function resolveKConvForConversation(
 }
 
 /** 顶层 meta（/meta 轻量端点，不带 messages）。授权与 mint 只要里面那几个加密字段。 */
-async function fetchConversationMeta(
+async function fetchConversationMetaWithStatus(
   session: Session,
   conversationId: string
-): Promise<ConversationCryptoMeta | null> {
+): Promise<{ meta: ConversationCryptoMeta | null; status: number }> {
   try {
     const res = await fetchWithDebugLog(
       `${session.server_base_url}api/conversations/${encodeURIComponent(conversationId)}/meta`,
       { method: 'GET', headers: authHeaders(session.access_token) }
     );
-    if (!res.ok) return null;
-    return (await res.json()) as ConversationCryptoMeta;
+    if (!res.ok) return { meta: null, status: res.status };
+    return { meta: (await res.json()) as ConversationCryptoMeta, status: res.status };
   } catch {
-    return null;
+    return { meta: null, status: 0 };
   }
+}
+
+async function fetchConversationMeta(
+  session: Session,
+  conversationId: string
+): Promise<ConversationCryptoMeta | null> {
+  const { meta } = await fetchConversationMetaWithStatus(session, conversationId);
+  return meta;
 }
 
 /** 解密相关只关心 meta 里这几个字段。 */
@@ -1594,22 +1716,51 @@ export async function submitConversationTitlesDecision(
  * 没做成也不影响正确性（打开时还会再做一次），只是少了那点提前量。
  * 返回是否真的 mint 了，仅供调试。
  */
-export async function mintChildKConvDirect(
+export type MintChildKConvHint = {
+  parentId?: string | null;
+  encrypted?: boolean;
+  kConvBlob?: string | null;
+};
+
+type MintChildOutcome = 'minted' | 'permanent_skip' | 'retryable_error';
+
+async function mintChildKConvDirectWithOutcome(
   session: Session,
-  childConversationId: string
-): Promise<boolean> {
+  childConversationId: string,
+  hint?: MintChildKConvHint
+): Promise<MintChildOutcome> {
   try {
     const cid = String(childConversationId || '').trim();
-    if (!cid) return false;
-    const meta = await fetchConversationMeta(session, cid);
-    if (!meta || !meta.encrypted) return false;
-    // 已有自己的 blob = 已经 direct（端点幂等，但没必要白跑一趟网络）
-    if (meta.k_conv_blob) return false;
-    if (!String(meta.k_conv_parent || '').trim()) return false;
+    if (!cid) return 'permanent_skip';
+    // 列表/SSE 已携带父路由信息时直接经父对话解子 key，避免多余的 GET /conversations/{child}/meta
+    // （既减少 2 次网络往返，也兼容尚未更新的旧服务端对研究子会话 /meta 误返 403）。
+    if (hint?.kConvBlob) return 'permanent_skip';
+    const hintParentId = String(hint?.parentId || '').trim();
     const kUserStr = await getStoredKUser();
-    if (!kUserStr) return false;
-    const childK = await resolveKConvForConversation(session, cid);
-    if (!childK) return false;
+    if (!kUserStr) return 'retryable_error';
+    let childK: Uint8Array | null = getCachedKConv(cid) || null;
+    if (!childK && hintParentId) {
+      childK = await resolveChildKConvViaParent(session, {
+        id: cid,
+        k_conv_source: 'parent_meta',
+        k_conv_parent: hintParentId,
+      });
+    }
+    if (!childK && !hintParentId) {
+      const { meta, status } = await fetchConversationMetaWithStatus(session, cid);
+      if (status === 403 || status === 404) return 'permanent_skip';
+      if (!meta) return 'retryable_error';
+      if (!meta.encrypted || meta.k_conv_blob) return 'permanent_skip';
+      const parentId = String(meta.k_conv_parent || '').trim();
+      if (!parentId) return 'permanent_skip';
+      childK = await resolveChildKConvViaParent(session, {
+        id: cid,
+        k_conv_source: 'parent_meta',
+        k_conv_parent: parentId,
+      });
+      if (!childK) childK = await resolveKConvForConversation(session, cid);
+    }
+    if (!childK) return 'retryable_error';
     const blobB64 = wrapKConvBlobForUser(childK, base64ToBytes(kUserStr));
     const res = await fetchWithDebugLog(
       `${session.server_base_url}api/conversations/${encodeURIComponent(cid)}/upgrade_encrypted_kconv`,
@@ -1619,11 +1770,20 @@ export async function mintChildKConvDirect(
         body: JSON.stringify({ k_conv_blob: blobB64 }),
       }
     );
-    return res.ok;
+    if (res.ok) return 'minted';
+    return res.status === 403 || res.status === 404 ? 'permanent_skip' : 'retryable_error';
   } catch (e) {
     console.warn('[eager-mint mobile] 升级 direct 失败（不影响功能）:', (e as Error)?.message || e);
-    return false;
+    return 'retryable_error';
   }
+}
+
+export async function mintChildKConvDirect(
+  session: Session,
+  childConversationId: string,
+  hint?: MintChildKConvHint
+): Promise<boolean> {
+  return (await mintChildKConvDirectWithOutcome(session, childConversationId, hint)) === 'minted';
 }
 
 export async function getConversation(
@@ -1852,7 +2012,7 @@ export async function deleteConversation(
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error((err as { detail?: string }).detail || `删除对话失败: ${res.status}`);
+    throw new Error(extractApiErrorMessage(err, `删除对话失败: ${res.status}`));
   }
   await clearComposerDraft(session, conversationId);
 }

@@ -23,3 +23,4 @@ export function prepareConversationRefCredentials(refs: unknown[] | undefined, o
   resolveKey: (id: string) => Promise<Uint8Array | null>;
   wrapKey: (key: Uint8Array) => Promise<string>;
 }): Promise<{ k_conv_wire?: string; flops_ref_credentials?: Array<{ conversation_id: string; target_k_conv_wire: string }> }>;
+export function conversationRefUrl(ref: FlopsRef | RefConversation): string;

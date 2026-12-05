@@ -39,6 +39,8 @@ interface NativeProps extends ViewProps {
   cornerRadius?: WithDefault<Double, 0>;
   /** 玻璃 tint 色，"#RRGGBB" / "#AARRGGBB" hex。空 = 系统默认（无 tint）。 */
   tintColorHex?: WithDefault<string, ''>;
+  /** iOS 26+ UIGlassEffect 材质风格："regular"（默认标准玻璃）| "clear"（更高通透清澈玻璃）。 */
+  glassStyle?: WithDefault<string, 'regular'>;
   /** tap 识别（仅 interactive=true 时触发）。tap 不会 cancel children 的 touch，所以 wrap
    *  TextInput 时键盘还能正常 focus。
    *  名字不能用 `onPress`——会跟 RN 内置 Pressable / TouchableHighlight 注册的 `topPress`

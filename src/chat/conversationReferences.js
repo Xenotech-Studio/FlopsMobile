@@ -98,3 +98,15 @@ export async function prepareConversationRefCredentials(refs, { currentId, fetch
   }
   return { k_conv_wire: await wrapKey(currentKey), flops_ref_credentials: credentials };
 }
+
+/** Use the existing conversation access URL, matching Desktop flops-chat-ui. */
+export function conversationRefUrl(ref) {
+  const cid = String(ref?.source?.conversation_id || ref?.conversation_id || ref?.id || '').trim();
+  if (!cid) throw new Error('对话缺少 ID');
+  const url = new URL(`/c/${encodeURIComponent(cid)}`, 'https://flops.xenotech.studio');
+  if (ref?.kind === 'conversation_message' && ref?.source) {
+    const field = ref.source.message_role === 'user' ? 'msg_id' : 'run_id';
+    if (ref.source[field]) url.searchParams.set(field, ref.source[field]);
+  }
+  return url.href;
+}

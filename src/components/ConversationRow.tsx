@@ -3,7 +3,7 @@
  * 左：标题（+ 运行中 spinner / 未读 check）+ 下方灰色时间；右：chevron。
  * 自带 paddingHorizontal:16，外层 list 容器不要再加横向 padding（各内容自 padding 架构）。
  */
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   View,
   Text,
@@ -37,10 +37,17 @@ type Props = {
   accessibilityActions?: AccessibilityActionInfo[];
   onAccessibilityAction?: (event: AccessibilityActionEvent) => void;
   /**
+   * 短暂按压视觉反馈延迟（ms，透传至 Pressable.unstable_pressDelay）：
+   * 用于可横滑对话行，避免起手左滑或纵滚在首帧立即闪暗/起波纹；快点抬手仍由 Pressability 自动补亮。
+   */
+  pressDelayMs?: number;
+  /**
    * 仅由 SwipeableConversationRow 使用：在内容差速层内保留右缘状态图标与箭头的精确排版占位，
    * 视觉本体由前景右缘固定层 1:1 跟手渲染（避免双重挂载 spinner，非左滑用法不传则走原路径）。
    */
   hideTrailingIcons?: boolean;
+  /** Pin 列表「包含折叠」筛选下用于轻度区分已折叠 Pin 项（不改变普通列表外观） */
+  collapsed?: boolean;
 };
 
 export function ConversationRow({
@@ -55,20 +62,24 @@ export function ConversationRow({
   onRowPressOverride,
   accessibilityActions,
   onAccessibilityAction,
+  pressDelayMs,
   hideTrailingIcons = false,
+  collapsed = false,
 }: Props) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
-  /* 菜单开/刚关时的行点击守卫。必须在 style callback / onPress 里**实时**调用（读 ref 现值），
-   *  不能用 render 快照——iOS 原生 UIMenu dismiss→穿透全程不触发 re-render，快照永远滞后而闪一下。 */
   const { isRowTapSuppressed } = useRowTapGuard();
+  const [showPressedHighlight, setShowPressedHighlight] = useState(false);
   const hasIndicator = Boolean(running || bgRunning || unread);
   return (
     <Pressable
-      style={({ pressed }) => [
-        styles.row,
-        pressed && !isRowTapSuppressed() && !suppressTap?.() && styles.rowPressed,
-      ]}
+      style={[styles.row, showPressedHighlight && styles.rowPressed]}
+      onPressIn={() => {
+        // Pin gesture state is read at press time, outside React render.
+        setShowPressedHighlight(!isRowTapSuppressed() && !suppressTap?.());
+      }}
+      onPressOut={() => setShowPressedHighlight(false)}
+      unstable_pressDelay={pressDelayMs}
       onPress={() => {
         if (isRowTapSuppressed()) return;
         if (onRowPressOverride?.()) return;
@@ -77,12 +88,18 @@ export function ConversationRow({
       onLongPress={onLongPress}
       android_ripple={{ color: colors.surfaceMuted }}
       accessibilityRole="button"
+      accessibilityLabel={collapsed ? `${title}，已折叠` : undefined}
       accessibilityActions={accessibilityActions}
       onAccessibilityAction={onAccessibilityAction}
     >
       <View style={styles.main}>
         <View style={styles.titleRow}>
-          <Text style={styles.title} numberOfLines={1}>
+          {collapsed ? (
+            <View testID="conversation-row-collapsed-icon">
+              <Ionicons name="eye-off-outline" size={14} color={colors.placeholder} />
+            </View>
+          ) : null}
+          <Text style={[styles.title, collapsed && styles.titleCollapsed]} numberOfLines={1}>
             {title}
           </Text>
           {/* 优先级 agent 在跑 > 后台任务在跑 > 未读，与 Desktop 的 tab 一致。
@@ -132,6 +149,7 @@ function createStyles(c: AppColors) {
     titleRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
     /** 字号/字重跟任务行标题统一（LIST_ROW_TITLE_SIZE / 400） */
     title: { flex: 1, minWidth: 0, fontSize: LIST_ROW_TITLE_SIZE, color: c.textPrimary, fontWeight: '400' },
+    titleCollapsed: { color: c.textMuted },
     /** 灰色跟任务副标题同一个灰（placeholder） */
     meta: { fontSize: 12, color: c.placeholder, marginTop: 2 },
     spinnerPlaceholder: { width: 14, height: 14 },

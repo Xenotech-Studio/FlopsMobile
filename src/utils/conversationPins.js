@@ -32,6 +32,25 @@ export function pinOperationsBetween(previous, next) {
   return operations;
 }
 
+/**
+ * 为可见 Pin 列表中的单次拖拽/排序生成单条原子 move 操作：
+ * 使用相邻可见项作 anchor_id（首位用 after:false、其余用 after:true），
+ * 不会覆盖或扰动 Desktop 侧隐藏的 collapsed_ids，也不覆盖并发设备新增的 pin。
+ */
+export function buildVisiblePinMoveOperation(visibleIds, id, toIndex) {
+  if (!Array.isArray(visibleIds) || visibleIds.length <= 1 || !id) return null;
+  const fromIndex = visibleIds.indexOf(id);
+  if (fromIndex < 0) return null;
+  const clampedTo = Math.max(0, Math.min(visibleIds.length - 1, Math.trunc(toIndex)));
+  if (fromIndex === clampedTo) return null;
+  const remaining = visibleIds.filter(item => item !== id);
+  if (remaining.length === 0) return null;
+  if (clampedTo === 0) {
+    return { op: 'move', id, anchor_id: remaining[0], after: false };
+  }
+  return { op: 'move', id, anchor_id: remaining[clampedTo - 1], after: true };
+}
+
 /** Project collapse intent in queue order, including remove/re-add resetting it. */
 export function projectPinState(state, operations) {
   let ids = state.conversation_ids;
@@ -52,8 +71,8 @@ export function projectPinState(state, operations) {
   return { conversation_ids: ids, collapsed_ids: ids.filter(id => collapsed.has(id)), collapse_initialized: initialized };
 }
 
-export function createPinSync({ request, onChange, onError }) {
-  let state = { conversation_ids: [], seq: -1 };
+export function createPinSync({ request, onChange, onError, cachedIds = [], cachedCollapsedIds = [] }) {
+  let state = { conversation_ids: [...cachedIds], collapsed_ids: [...cachedCollapsedIds], seq: -1 };
   let pending = [];
   let ready = false;
   let sending = false;
@@ -96,6 +115,7 @@ export function createPinSync({ request, onChange, onError }) {
   return {
     receive,
     async start(legacyIds = [], legacyCollapsedIds = []) {
+      if (cachedIds.length) emit();
       try {
         let frame = await request();
         if (disposed) return;

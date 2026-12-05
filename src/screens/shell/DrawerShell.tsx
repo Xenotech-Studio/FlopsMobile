@@ -36,7 +36,6 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
-import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
@@ -63,6 +62,7 @@ import { DocsScreen } from '../DocsScreen';
 import { ChatScreen } from '../ChatScreen';
 import { MiniAppListScreen } from '../MiniAppListScreen';
 import { subscribeClientOutdated } from '../../utils/clientCompatBus';
+import { triggerDrawerHaptic } from '../../utils/pinLiftHaptics';
 import { getScreenCornerRadius, inferScreenCornerRadius, isSquareScreen } from '../../utils/screenInfo';
 import { SHADOW_COLOR } from '../../theme/shadows';
 import { useResponsive } from '../../hooks/useResponsive';
@@ -127,9 +127,17 @@ const SPRING_CONFIG = {
 } as const;
 
 /* 模块层稳定函数 —— runOnJS 必须接 stable function ref（不能是 worklet 内 inline closure）。
- * 手势 commit 那刻立即触发轻 haptic，作为「松手就成」预反馈。 */
-function triggerDrawerHaptic() {
-  ReactNativeHapticFeedback.trigger('impactLight', { enableVibrateFallback: true });
+ * 手势 commit / 过线那刻立即触发单次清脆系统触感，作为「松手就成」预反馈。 */
+function triggerDrawerOpenHaptic() {
+  triggerDrawerHaptic('open');
+}
+
+function triggerDrawerCloseHaptic() {
+  triggerDrawerHaptic('close');
+}
+
+function triggerDrawerThresholdHaptic() {
+  triggerDrawerHaptic('threshold');
 }
 
 /** sidebarShell 侧栏收/展的布局过渡时长（ms）。Reanimated 在原生 UI 线程逐帧插值侧栏宽度（0↔SIDEBAR_WIDTH），
@@ -461,27 +469,35 @@ export function DrawerShell() {
 
   /** 显式开合更新当前页记忆，保留固定侧栏 timing / 抽屉 spring 动画。 */
   const open = useCallback(() => {
-    triggerDrawerHaptic();
+    triggerDrawerOpenHaptic();
     /** sidebarShell：命令原生立刻展开 push 侧栏（零延迟）；compact：拉开覆盖式抽屉（reanimated）。 */
     if (sidebarShell) applySidebarOpen(true);
     else progress.value = withSpring(1, SPRING_CONFIG);
   }, [sidebarShell, applySidebarOpen, progress]);
 
   const close = useCallback(() => {
-    triggerDrawerHaptic();
+    triggerDrawerCloseHaptic();
     if (sidebarShell) applySidebarOpen(false);
     else progress.value = withSpring(0, SPRING_CONFIG);
   }, [sidebarShell, applySidebarOpen, progress]);
 
   /** 切换开合。汉堡按钮用它。sidebarShell 走原生 command（零延迟）；compact 走 progress（读 UI 线程真实位置）。 */
   const toggle = useCallback(() => {
-    triggerDrawerHaptic();
+    const opening = sidebarShell ? !sidebarOpen : progress.value <= 0.5;
+    if (opening) triggerDrawerOpenHaptic();
+    else triggerDrawerCloseHaptic();
     if (sidebarShell) {
       applySidebarOpen(!sidebarOpen);
     } else {
-      progress.value = withSpring(progress.value <= 0.5 ? 1 : 0, SPRING_CONFIG);
+      progress.value = withSpring(opening ? 1 : 0, SPRING_CONFIG);
     }
   }, [progress, sidebarShell, applySidebarOpen, sidebarOpen]);
+
+  /** 仅纯点击 peek 卡片时关抽屉；左滑 / flick 手势已由 closeGesturePeek 处理，避免 onTouchEnd 重复触发震动。 */
+  const handlePeekTouchEnd = useCallback(() => {
+    if (closeGestureMoved.value) return;
+    close();
+  }, [close, closeGestureMoved]);
 
   const presentProfileSheet = useCallback(() => {
     profileSheetRef.current?.present();
@@ -570,7 +586,7 @@ export function DrawerShell() {
           }
         }
         if (sidebarShell) {
-          triggerDrawerHaptic();
+          triggerDrawerCloseHaptic();
         }
       }
     },
@@ -600,7 +616,7 @@ export function DrawerShell() {
           const wouldCommit = e.translationX > SWIPE_THRESHOLD;
           if (wouldCommit !== openCommitArmed.value) {
             openCommitArmed.value = wouldCommit;
-            runOnJS(triggerDrawerHaptic)();
+            runOnJS(triggerDrawerThresholdHaptic)();
           }
         })
         .onEnd((e) => {
@@ -613,7 +629,7 @@ export function DrawerShell() {
              （短快小动作没走过 ±SWIPE_THRESHOLD）onUpdate 没响过，在 release commit
              这刻补一次，否则用户感觉「抽屉自己开/关了但没反馈」。 */
           if (opening && !openCommitArmed.value) {
-            runOnJS(triggerDrawerHaptic)();
+            runOnJS(triggerDrawerOpenHaptic)();
           }
           /* 传 velocity 让 spring 继承手势离开瞬间的速度，避免 spring 从 0 开始加速的
              「先停一下再弹」感。velocityX(pt/s) ÷ maxTranslateX 换成 progress/s。 */
@@ -665,7 +681,7 @@ export function DrawerShell() {
           const wouldCommit = e.translationX < -SWIPE_THRESHOLD;
           if (wouldCommit !== closeCommitArmed.value) {
             closeCommitArmed.value = wouldCommit;
-            runOnJS(triggerDrawerHaptic)();
+            runOnJS(triggerDrawerThresholdHaptic)();
           }
         })
         .onEnd((e) => {
@@ -676,7 +692,7 @@ export function DrawerShell() {
           /* 同 openGesture：纯 flick 路径 onUpdate 没机会响 haptic（translation 没过 ±60pt），
              release commit 这刻补一次反馈。 */
           if (closing && !closeCommitArmed.value) {
-            runOnJS(triggerDrawerHaptic)();
+            runOnJS(triggerDrawerCloseHaptic)();
           }
           /* 同 openGesture：传 velocity 继承手势速度。 */
           progress.value = withSpring(closing ? 0 : 1, {
@@ -909,7 +925,7 @@ export function DrawerShell() {
             <Animated.View
               style={StyleSheet.absoluteFill}
               animatedProps={closeGestureWrapperProps}
-              onTouchEnd={close}
+              onTouchEnd={handlePeekTouchEnd}
             />
           </GestureDetector>
         </Animated.View>

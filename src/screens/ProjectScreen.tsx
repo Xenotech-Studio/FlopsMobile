@@ -45,28 +45,28 @@ import { useTask } from '../context/TaskContext';
 import { useSession } from '../context/SessionContext';
 import {
   createConversation,
-  deleteConversation,
   listFlowtaskFolders,
   placeConversation,
   type ConversationListItem,
   type FlowtaskFolder,
 } from '../api';
 import {
-  useConversationActions,
-  usePinnedConversations,
   useProjectConversations,
   useProjectConversationsStatus,
-  useRunningConvMap,
-  useBgTaskRunningConvMap,
-  useUnreadConvMap,
+  useRowTapGuard,
 } from '../context/ConversationContext';
+import { useConversationListMenu } from '../hooks/useConversationListMenu';
 import { ConversationDeleteModal } from '../components/ConversationDeleteModal';
+import { ConversationRenameModal } from '../components/ConversationRenameModal';
 import {
   ConversationSwipeProvider,
-  SwipeableConversationRow,
   useConversationSwipeController,
-  type ConversationSwipeAction,
 } from '../components/SwipeableConversationRow';
+import {
+  NormalConversationMenuRow,
+  PinnedConversationMenuHost,
+  usePinnedConversationsController,
+} from '../components/PinnedConversationsSection';
 import { ConversationListSkeleton } from '../components/Skeleton';
 import type { RootStackParamList } from '../navigation/types';
 import { fetchTasks, type TaskItem } from '../taskApi';
@@ -216,14 +216,6 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
    *  注：不能改成「过滤全局 convList」——全局列表自 2026-08 起是服务端分页的前几页，
    *  项目里更老的对话根本不在里面。 */
   const projectConvs = useProjectConversations(projectId);
-  /** running / unread 一律读 SSE 增量维护的 map（与今日页 useUnreadConvMap 及 Web ConversationList
-   *  的 chatV2UnreadByConv 同源）。绝不直接读 conv.chat_v2_unread——那份只由整表 loadConvs 刷新，
-   *  inbox SSE 的 conversation_unread / inbox_snapshot / 活动会话守卫都只动 map、不回写 convList，
-   *  直接读会漏掉「别端已读→SSE 广播 unread=False」这类增量，绿勾残留到下次整表重拉才灭。 */
-  const runningByConv = useRunningConvMap();
-  /** agent 没跑但后台任务在跑（与今日页同源，见 useBgTaskRunningConvMap） */
-  const bgTaskRunningByConv = useBgTaskRunningConvMap();
-  const unreadByConv = useUnreadConvMap();
   const { loading: convsLoading, refresh: refreshProjectConvs } =
     useProjectConversationsStatus(projectId);
   /** 下拉刷新 spinner：对话（本项目）或 folder（本地）任一在加载都转。 */
@@ -281,61 +273,8 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
     });
   }, [projectConvs, activeFolderId]);
 
-  const { pinnedConversations, pinConversation, unpinConversation } = usePinnedConversations();
-  const pinnedIdSet = useMemo(
-    () => new Set(pinnedConversations.map((c) => c.id)),
-    [pinnedConversations],
-  );
-  const { removeConversationOptimistic } = useConversationActions();
   const swipeController = useConversationSwipeController();
-  const [deleteConvTarget, setDeleteConvTarget] = useState<ConversationListItem | null>(null);
-  const closeDeleteConvModal = useCallback(() => setDeleteConvTarget(null), []);
-  const requestDeleteConversation = useCallback(
-    (conv: ConversationListItem) => {
-      swipeController.closeOpenRow();
-      setDeleteConvTarget(conv);
-    },
-    [swipeController],
-  );
-  const confirmDeleteConversation = useCallback(async () => {
-    if (!session || !deleteConvTarget) return;
-    const conv = deleteConvTarget;
-    setDeleteConvTarget(null);
-    try {
-      await deleteConversation(session, conv.id);
-      removeConversationOptimistic(conv.id);
-    } catch (e) {
-      Alert.alert('删除失败', e instanceof Error ? e.message : '请稍后重试');
-    }
-  }, [session, deleteConvTarget, removeConversationOptimistic]);
-  const buildConvSwipeActions = useCallback(
-    (conv: ConversationListItem): ConversationSwipeAction[] => {
-      const isPinned = pinnedIdSet.has(conv.id);
-      return [
-        {
-          id: isPinned ? 'unpin' : 'pin',
-          label: isPinned ? '取消 Pin' : 'Pin',
-          icon: isPinned ? 'pin-outline' : 'pin',
-          tone: 'neutral',
-          onPress: () => {
-            if (isPinned) unpinConversation(conv.id);
-            else pinConversation(conv.id);
-          },
-        },
-        {
-          id: 'delete',
-          label: '删除',
-          icon: 'trash-outline',
-          tone: 'strong',
-          onPress: () => requestDeleteConversation(conv),
-        },
-      ];
-    },
-    [pinnedIdSet, pinConversation, unpinConversation, requestDeleteConversation],
-  );
-  useEffect(() => {
-    swipeController.closeOpenRow();
-  }, [tab, activeFolderId, projectId, swipeController]);
+  const { setMenuOpen } = useRowTapGuard();
 
   const onConvPress = useCallback(
     (conv: ConversationListItem) => {
@@ -344,8 +283,44 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
         conversationTitle: (conv.title && conv.title.trim()) || '新对话',
       });
     },
-    [navigation]
+    [navigation],
   );
+  const formatConvTimeLabel = useCallback(
+    (updatedAt?: string) => (updatedAt ? formatConvTime(updatedAt, timeZone) : null),
+    [timeZone],
+  );
+  const noopReorder = useCallback(() => false, []);
+  const convMenu = useConversationListMenu({
+    swipeController,
+    onOpenConversation: onConvPress,
+    formatTimeLabel: formatConvTimeLabel,
+    extraConversations: projectConvs,
+  });
+  const {
+    onMenuItemOpen,
+    buildMenuItemData,
+    resolveMenuItem,
+    deleteConvTarget,
+    closeDeleteConvModal,
+    confirmDeleteConversation,
+    renameTarget,
+    renameSubmitting,
+    renameError,
+    closeRenameConvModal,
+    confirmRenameConversation,
+  } = convMenu;
+  const convMenuController = usePinnedConversationsController({
+    sessionKey: session?.user_id ?? null,
+    onReorder: noopReorder,
+    onMenuOpenChange: setMenuOpen,
+    onMenuItemOpen,
+    swipeController,
+  });
+  const { dismissMenu: dismissConvMenu } = convMenuController;
+  useEffect(() => {
+    swipeController.closeOpenRow();
+    dismissConvMenu();
+  }, [tab, activeFolderId, projectId, swipeController, dismissConvMenu]);
 
   /** chats tab 右上角「+」：建一条空对话，挂到当前项目（+ 当前 folder，如果有选中）。
    *  Place 失败也照常进 Chat，避免阻塞用户输入，后续用户进 Chat 后还可手动归位。 */
@@ -649,7 +624,10 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
                     style={styles.convScrollOuter}
                     contentContainerStyle={styles.convScrollContent}
                     onTouchStart={swipeController.handleOutsideTouchStart}
-                    onScrollBeginDrag={() => swipeController.closeOpenRow()}
+                    onScrollBeginDrag={() => {
+                      swipeController.closeOpenRow();
+                      dismissConvMenu();
+                    }}
                     /* 内容刚好够长触发滚动时 iOS 默认 contentInsetAdjustmentBehavior 会回调
                      * 一次 inset 调整 → 触发整个 tabRoot layout pass → folder tabs 高度抖
                      * 1-2pt（用户报告的「滚动触发上下抖动」）。设 never 关掉自动调整。
@@ -678,17 +656,13 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
                       </View>
                     ) : (
                       visibleConvs.map((c) => (
-                        <SwipeableConversationRow
+                        <NormalConversationMenuRow
                           key={c.id}
                           rowId={`proj:${c.id}`}
-                          title={(c.title && c.title.trim()) || '新对话'}
-                          timeLabel={c.updated_at ? formatConvTime(c.updated_at, timeZone) : null}
-                          running={runningByConv[c.id]}
-                          bgRunning={bgTaskRunningByConv[c.id]}
-                          unread={unreadByConv[c.id]}
-                          onPress={() => onConvPress(c)}
-                          onLongPress={() => requestDeleteConversation(c)}
-                          actions={buildConvSwipeActions(c)}
+                          testID={`proj-conv-row-${c.id}`}
+                          item={buildMenuItemData(c, 'normal')}
+                          controller={convMenuController}
+                          swipeController={swipeController}
                         />
                       ))
                     )}
@@ -899,6 +873,20 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
           />
         </View>
       </View>
+
+      <PinnedConversationMenuHost
+        controller={convMenuController}
+        resolveMenuItem={resolveMenuItem}
+      />
+
+      <ConversationRenameModal
+        visible={renameTarget != null}
+        initialTitle={renameTarget?.title}
+        submitting={renameSubmitting}
+        errorMessage={renameError}
+        onCancel={closeRenameConvModal}
+        onConfirm={confirmRenameConversation}
+      />
 
       <ConversationDeleteModal
         visible={deleteConvTarget != null}

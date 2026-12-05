@@ -15,6 +15,7 @@ import {
   SWIPE_CONTENT_OVERSCROLL_MAX_DRIFT,
   SWIPE_INNER_TEXT_FADE_WIDTH,
   SWIPE_OVERSCROLL_MAX,
+  SWIPE_ROW_PRESS_DELAY_MS,
   SwipeableConversationRow,
   useConversationSwipeController,
   type ConversationSwipeController,
@@ -160,6 +161,46 @@ test('single-open coordinator: opening second row closes first; outside tap clos
 
   unregA();
   unregB();
+});
+
+test('row highlight samples tap suppression on press-in and navigation checks it again on press', async () => {
+  const suppressTap = jest.fn(() => false);
+  const onPress = jest.fn();
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  await act(async () => {
+    tree = ReactTestRenderer.create(
+      <ThemeProvider>
+        <SwipeableConversationRow
+          rowId="conv:1"
+          title="测试对话"
+          onPress={onPress}
+          actions={[]}
+          suppressTapExternal={suppressTap}
+        />
+      </ThemeProvider>,
+    );
+  });
+
+  const row = tree.root.find(
+    (node) => node.props.accessibilityRole === 'button' && typeof node.props.onPressIn === 'function',
+  );
+  expect(suppressTap).not.toHaveBeenCalled();
+  expect(row.props.style[1]).toBe(false);
+
+  await act(async () => row.props.onPressIn());
+  expect(suppressTap).toHaveBeenCalledTimes(1);
+  expect(row.props.style[1]).toBeTruthy();
+
+  suppressTap.mockReturnValue(true);
+  await act(async () => {
+    row.props.onPressOut();
+    row.props.onPress();
+  });
+  expect(onPress).not.toHaveBeenCalled();
+  expect(row.props.style[1]).toBe(false);
+
+  await act(async () => row.props.onPressIn());
+  expect(row.props.style[1]).toBe(false);
 });
 
 test('SwipeableConversationRow exposes accessibility custom actions and keeps normal tap/delete confirm semantics', async () => {
@@ -379,5 +420,106 @@ test('horizontal edge fade stops preserve exact canvas RGB across light & dark t
     for (const c of inner.colors) {
       expect(c.startsWith(rgbPrefix)).toBe(true);
     }
+  }
+});
+
+test('swipeable rows apply subtle unstable_pressDelay while non-swipeable rows keep immediate press feedback', async () => {
+  const { ConversationRow } = require('../src/components/ConversationRow');
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  await act(async () => {
+    tree = ReactTestRenderer.create(
+      <ThemeProvider>
+        <SwipeableConversationRow
+          rowId="conv:delay-1"
+          title="带左滑的行"
+          onPress={jest.fn()}
+          actions={[{ id: 'pin', label: 'Pin', icon: 'pin', onPress: jest.fn() }]}
+        />
+      </ThemeProvider>,
+    );
+  });
+  const convRow = tree.root.findByType(ConversationRow);
+  expect(convRow.props.pressDelayMs).toBe(SWIPE_ROW_PRESS_DELAY_MS);
+  const delayedNode = tree.root.find((n) => n.props.unstable_pressDelay !== undefined);
+  expect(delayedNode.props.unstable_pressDelay).toBe(SWIPE_ROW_PRESS_DELAY_MS);
+  expect(SWIPE_ROW_PRESS_DELAY_MS).toBeGreaterThanOrEqual(70);
+  expect(SWIPE_ROW_PRESS_DELAY_MS).toBeLessThanOrEqual(110);
+
+  await act(async () => {
+    tree.update(
+      <ThemeProvider>
+        <SwipeableConversationRow
+          rowId="conv:delay-2"
+          title="无左滑的行"
+          onPress={jest.fn()}
+          actions={[]}
+        />
+      </ThemeProvider>,
+    );
+  });
+  expect(tree.root.findByType(ConversationRow).props.pressDelayMs).toBeUndefined();
+  expect(tree.root.findAll((n) => n.props.unstable_pressDelay !== undefined)).toHaveLength(0);
+});
+
+test('AppState background closes any open swipe row automatically and extraAccessibilityActions dispatch cleanly', async () => {
+  const { AppState } = require('react-native');
+  let appStateListener: ((state: string) => void) | null = null;
+  const spy = jest.spyOn(AppState, 'addEventListener').mockImplementation(((_type: string, cb: any) => {
+    appStateListener = cb;
+    return { remove: jest.fn() };
+  }) as any);
+
+  let ctrl!: ConversationSwipeController;
+  const onExtra = jest.fn();
+  const composeSpy = jest.fn((g) => g);
+  function Harness() {
+    ctrl = useConversationSwipeController();
+    return (
+      <ThemeProvider>
+        <SwipeableConversationRow
+          rowId="conv:bg-close"
+          title="可组合行"
+          onPress={jest.fn()}
+          controller={ctrl}
+          composeForegroundGesture={composeSpy}
+          extraAccessibilityActions={[{ name: 'move_up', label: '上移' }]}
+          onExtraAccessibilityAction={onExtra}
+          actions={[{ id: 'unpin', label: '取消 Pin', icon: 'pin-outline', onPress: jest.fn() }]}
+        />
+      </ThemeProvider>
+    );
+  }
+
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  try {
+    await act(async () => {
+      tree = ReactTestRenderer.create(<Harness />);
+    });
+    expect(composeSpy).toHaveBeenCalled();
+    const closeRow = jest.fn();
+    const unreg = ctrl.registerRow('conv:external', closeRow);
+    ctrl.notifyRowOpened('conv:external');
+    expect(ctrl.hasOpenRow()).toBe(true);
+
+    act(() => {
+      appStateListener?.('background');
+    });
+    expect(closeRow).toHaveBeenCalledTimes(1);
+    expect(ctrl.hasOpenRow()).toBe(false);
+    unreg();
+
+    const rowPressable = tree.root.find(
+      (n) => Array.isArray(n.props.accessibilityActions) && n.props.accessibilityActions.length === 2,
+    );
+    expect(rowPressable.props.accessibilityActions).toEqual([
+      { name: 'unpin', label: '取消 Pin' },
+      { name: 'move_up', label: '上移' },
+    ]);
+    await act(async () => {
+      rowPressable.props.onAccessibilityAction({ nativeEvent: { actionName: 'move_up' } });
+    });
+    expect(onExtra).toHaveBeenCalledWith('move_up');
+  } finally {
+    spy.mockRestore();
   }
 });

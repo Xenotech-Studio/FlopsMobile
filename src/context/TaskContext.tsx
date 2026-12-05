@@ -110,6 +110,10 @@ type TaskContextValue = {
    *  今日页要靠它区分「还没开始拉」与「拉完了确实没任务」。 */
   tasksEverLoaded: boolean;
   isLoadingProjects: boolean;
+  /** 本账号的首次项目列表加载是否已跑完（成功/失败都算），区分「加载中」与「确实无项目/未知项目」。 */
+  projectsEverLoaded: boolean;
+  /** 项目列表加载失败时的独立错误信息（不与任务加载错误互相覆盖）。 */
+  projectsError: string | null;
   errorMessage: string | null;
   loadTasks: (forceRefresh?: boolean) => Promise<void>;
   loadProjects: (forceRefresh?: boolean) => Promise<void>;
@@ -162,6 +166,10 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
    *  只看它的话首帧会先闪一下「今日无任务」空态。 */
   const [tasksEverLoaded, setTasksEverLoaded] = useState(false);
   const [isLoadingProjects, setIsLoadingProjects] = useState(false);
+  const [projectsEverLoaded, setProjectsEverLoaded] = useState(
+    () => Boolean(initialSnapshot?.projects && initialSnapshot.projects.length > 0),
+  );
+  const [projectsError, setProjectsError] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const auth = useMemo((): taskApi.TaskApiAuth | null => {
@@ -244,16 +252,21 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
       const now = Date.now();
       if (!forceRefresh && lastProjectsLoad && now - lastProjectsLoad < DEDUPE_MS) return;
       setIsLoadingProjects(true);
+      setProjectsError(null);
       setErrorMessage(null);
       try {
         const list = await taskApi.fetchProjects(auth);
         const safeList = Array.isArray(list) ? list.filter((p) => p && typeof p === 'object' && p.id != null) : [];
         setProjects(safeList);
         setLastProjectsLoad(now);
+        setProjectsError(null);
       } catch (e) {
-        setErrorMessage(e instanceof Error ? e.message : '加载项目失败');
+        const msg = e instanceof Error ? e.message : '加载项目失败';
+        setProjectsError(msg);
+        setErrorMessage(msg);
       } finally {
         setIsLoadingProjects(false);
+        setProjectsEverLoaded(true);
       }
     },
     [auth, lastProjectsLoad]
@@ -434,6 +447,8 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
    *  依赖挂 user_id 而非 auth 对象——access_token 刷新不该把首屏打回加载态。 */
   React.useEffect(() => {
     setTasksEverLoaded(false);
+    setProjectsEverLoaded(false);
+    setProjectsError(null);
   }, [session?.user_id]);
 
   /* ---- 快照落盘：tasks / projects 任一变化后防抖写一次最终态。 ----
@@ -464,6 +479,8 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
     isLoadingTasks,
     tasksEverLoaded,
     isLoadingProjects,
+    projectsEverLoaded,
+    projectsError,
     errorMessage,
     loadTasks,
     loadProjects,

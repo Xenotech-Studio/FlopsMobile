@@ -73,6 +73,7 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
   UIColor *_resizeBlurCanvas;
   CGFloat _cornerRadius;
   NSString *_tintColorHex;
+  BOOL _useClearStyle;
   /* press 检测 */
   UITapGestureRecognizer *_tapRecognizer;
 }
@@ -90,6 +91,7 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
     _resizeBlurOverlayOpacity = defaultProps->resizeBlurOverlayOpacity;
     _resizeBlurRecoveryDuration = defaultProps->resizeBlurRecoveryDurationMs / 1000.0;
     _cornerRadius = 0;
+    _useClearStyle = NO;
 
     _effectView = [[UIVisualEffectView alloc] initWithEffect:nil];
     _effectView.frame = self.bounds;
@@ -140,6 +142,7 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
   [self resetResizeBlur];
   _cornerRadius = 0;
   _tintColorHex = nil;
+  _useClearStyle = NO;
   [self applyCornerShape];
   [self refreshEffect];
   [self refreshTap];
@@ -190,6 +193,10 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
   }
   if (oldP.tintColorHex != newP.tintColorHex) {
     _tintColorHex = RCTNSStringFromString(newP.tintColorHex);
+    effectDirty = YES;
+  }
+  if (oldP.glassStyle != newP.glassStyle) {
+    _useClearStyle = (newP.glassStyle == "clear");
     effectDirty = YES;
   }
   if (oldP.cornerRadius != newP.cornerRadius) {
@@ -307,7 +314,10 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
   _effectView.contentView.backgroundColor = UIColor.clearColor;
   if (@available(iOS 26.0, *)) {
     [self.traitCollection performAsCurrentTraitCollection:^{
-      UIGlassEffect *glass = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+      UIGlassEffectStyle style = self->_useClearStyle
+          ? UIGlassEffectStyleClear
+          : UIGlassEffectStyleRegular;
+      UIGlassEffect *glass = [UIGlassEffect effectWithStyle:style];
       glass.interactive = self->_interactive;
       UIColor *tint = _bgc_uiColorFromHex(self->_tintColorHex);
       if (tint != nil) glass.tintColor = tint;

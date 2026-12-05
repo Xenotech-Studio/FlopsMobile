@@ -35,6 +35,8 @@ type Props = {
   interactive?: boolean;
   /** 玻璃 tint 色（hex），缺省 = 系统无 tint */
   tintColor?: string;
+  /** iOS 26+ UIGlassEffect 材质风格：'regular'（默认）| 'clear'（更高通透清澈玻璃） */
+  glassStyle?: 'regular' | 'clear';
   /** tap 触发；仅 interactive=true 生效 */
   onPress?: () => void;
   /** raw touch 回调（RN 层，所有 host view 通用）；配合 interactive=false 自驱动按压动画 */
@@ -49,6 +51,7 @@ export function BouncyGlassCard({
   cornerRadius = 0,
   interactive = true,
   tintColor,
+  glassStyle = 'regular',
   onPress,
   onTouchStart,
   onTouchEnd,
@@ -66,6 +69,7 @@ export function BouncyGlassCard({
       interactive={interactive}
       cornerRadius={cornerRadius}
       tintColorHex={tintColor ?? ''}
+      glassStyle={glassStyle}
       onGlassPress={handleNativePress}
       onTouchStart={onTouchStart}
       onTouchEnd={onTouchEnd}

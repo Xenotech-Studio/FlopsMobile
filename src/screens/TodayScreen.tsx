@@ -64,20 +64,17 @@ import { useConversationSearch } from '../hooks/useConversationSearch';
 import { useSession } from '../context/SessionContext';
 import {
   createConversation,
-  deleteConversation,
   type ConversationListItem,
 } from '../api';
 import {
-  usePinnedConversations,
   useConversations,
   useConversationPaging,
-  useRunningConvMap,
-  useBgTaskRunningConvMap,
   useUnreadConvMap,
   useConversationsStatus,
   useConversationActions,
   useRowTapGuard,
 } from '../context/ConversationContext';
+import { useConversationListMenu } from '../hooks/useConversationListMenu';
 import type { RootStackParamList } from '../navigation/types';
 import type { TaskItem, Project } from '../taskApi';
 import { TaskRow } from '../components/TaskRow';
@@ -96,12 +93,22 @@ import { BlurHeaderBackground, BlurFooterBackground } from '../components/BlurHe
 import { PullToRefreshRing } from '../components/PullToRefreshRing';
 import { InboxRunSpinner, InboxUnreadCheck } from '../components/InboxListIndicators';
 import { ConversationDeleteModal } from '../components/ConversationDeleteModal';
+import { ConversationRenameModal } from '../components/ConversationRenameModal';
 import {
   ConversationSwipeProvider,
-  SwipeableConversationRow,
   useConversationSwipeController,
-  type ConversationSwipeAction,
 } from '../components/SwipeableConversationRow';
+import {
+  PIN_LIST_FILTER_LABELS,
+  selectPinnedConversations,
+} from '../components/conversationMenuHelpers';
+import {
+  NormalConversationMenuRow,
+  PinnedConversationMenuHost,
+  PinnedConversationsSection,
+  usePinnedConversationsController,
+  type PinnedConversationItemData,
+} from '../components/PinnedConversationsSection';
 import { ConversationListSkeleton, TodayContentSkeleton } from '../components/Skeleton';
 import { HamburgerButton } from './shell/HamburgerButton';
 import {
@@ -242,22 +249,20 @@ export function TodayScreen() {
   const searchActive = searchFocused || searchQuery.trim().length > 0;
   const { rows: searchIndexRows, ensureFresh, syncing, error: searchIndexError } = useSearchIndex();
   const search = useConversationSearch(searchIndexRows, searchQuery);
-  const { pinnedConversations, pinConversation, unpinConversation } = usePinnedConversations();
-  const pinnedIdSet = useMemo(
-    () => new Set(pinnedConversations.map((c) => c.id)),
-    [pinnedConversations],
-  );
   const swipeController = useConversationSwipeController();
-  const chatV2RunningByConv = useRunningConvMap();
-  /** agent 没跑但后台任务在跑的会话（只有 inbox SSE 有这份，列表接口没这个字段） */
-  const bgTaskRunningByConv = useBgTaskRunningConvMap();
+  const draggableListRef = useRef<{ setNativeProps?: (props: { scrollEnabled: boolean }) => void } | null>(null);
+  const handlePinDragActiveChange = useCallback((active: boolean) => {
+    draggableListRef.current?.setNativeProps?.({ scrollEnabled: !active });
+  }, []);
   const chatV2UnreadByConv = useUnreadConvMap();
   const [showUnreadOnly, setShowUnreadOnly] = useState(false);
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const [showCollapsedPins, setShowCollapsedPins] = useState(false);
+  const [pinFilterMenuOpen, setPinFilterMenuOpen] = useState(false);
   /** pending = 首次列表请求还没跑完（含还没起步）。不能只看 loading——它初始是 false，
    *  首帧会先闪一下「暂无历史对话」空态再进骨架。 */
   const { pending: convPending } = useConversationsStatus();
-  const { refreshConversations, removeConversationOptimistic } = useConversationActions();
+  const { refreshConversations } = useConversationActions();
   /** 服务端分页：convList 只有已加载的那几页，滚到底再从服务端补（增量追加，见 ConversationContext）。 */
   const { hasMore: serverHasMoreConvs, loadMore: loadMoreConvsFromServer } = useConversationPaging();
   /** 客户端分页：footer 只渲染前 convVisibleCount 条对话，滚到底每次 +CONV_PAGE_SIZE。
@@ -269,7 +274,72 @@ export function TodayScreen() {
   const [convVisibleCount, setConvVisibleCount] = useState(CONV_PAGE_SIZE);
   /** 首次触底加载后才显示滚动进度条（首屏条目少时滚动条突兀） */
   const [hasEverPagedMore, setHasEverPagedMore] = useState(false);
-  const [deleteConvTarget, setDeleteConvTarget] = useState<ConversationListItem | null>(null);
+
+  /** 对话行点击：作为二级页 push 出来，返回箭头回到今日页（与抽屉 Recents 的「顶层切换」区分开）。
+   *  抑制守卫由 ConversationRow 内部实时自守，这里不再重复判断。 */
+  const onConvPress = useCallback(
+    (conv: ConversationListItem) => {
+      navigation.navigate('Chat', {
+        conversationId: conv.id,
+        conversationTitle: (conv.title && conv.title.trim()) || '新对话',
+      });
+    },
+    [navigation],
+  );
+  const formatConvTimeLabel = useCallback(
+    (updatedAt?: string) => (updatedAt ? formatTime(updatedAt, timeZone) : null),
+    [timeZone],
+  );
+  const convMenu = useConversationListMenu({
+    swipeController,
+    onOpenConversation: onConvPress,
+    formatTimeLabel: formatConvTimeLabel,
+    extraConversations: search.searching ? search.rows : undefined,
+  });
+  const {
+    allPinnedConversations,
+    pinIds,
+    collapsedPinIds,
+    reorderPinnedConversation,
+    onMenuItemOpen,
+    buildMenuItemData,
+    resolveMenuItem,
+    deleteConvTarget,
+    closeDeleteConvModal,
+    confirmDeleteConversation,
+    renameTarget,
+    renameSubmitting,
+    renameError,
+    closeRenameConvModal,
+    confirmRenameConversation,
+  } = convMenu;
+
+  // 切号/登出或无任何 Pin 时恢复默认「正常显示」，不跨账号残留筛选态
+  useEffect(() => {
+    setShowCollapsedPins(false);
+    setPinFilterMenuOpen(false);
+  }, [session?.user_id]);
+  useEffect(() => {
+    if (pinIds.length === 0) {
+      setShowCollapsedPins(false);
+      setPinFilterMenuOpen(false);
+    }
+  }, [pinIds.length]);
+
+  const visiblePinnedConversations = useMemo(
+    () =>
+      selectPinnedConversations(
+        allPinnedConversations,
+        collapsedPinIds,
+        showCollapsedPins ? 'include_collapsed' : 'normal',
+      ),
+    [allPinnedConversations, collapsedPinIds, showCollapsedPins],
+  );
+  const handleReorderPinnedConversation = useCallback(
+    (id: string, toVisibleIndex: number) =>
+      reorderPinnedConversation(id, toVisibleIndex, { includeCollapsed: showCollapsedPins }),
+    [reorderPinnedConversation, showCollapsedPins],
+  );
 
   /* ---------- 键盘避让（react-native-keyboard-controller frame-perfect 路径）----------
    *  上方 import 的 KAV 是 lib 版（drop-in for RN KAV，API 一致，但 native frame timing：
@@ -385,29 +455,26 @@ export function TodayScreen() {
    *  为什么要它、为什么必须实时读 ref：iOS 原生 UIMenu 在 RN 视图树之外，dismiss 那一下 touch 会
    *  穿透回底层行；JS backdrop 拦不住原生 UIMenu，且 ref 变更不触发 re-render，UIMenu 开→关→穿透
    *  全程无渲染，render 时求值的 suppress 是滞后快照 → 高亮闪一下。ConversationRow 现在在 Pressable
-   *  的 style callback / onPress 里**实时**调 isRowTapSuppressed() 自守，行点击的抑制不再走这里；
+   *  的 onPressIn / onPress 里**实时**调 isRowTapSuppressed() 自守，行点击的抑制不再走这里；
    *  这里只负责：菜单开合上报（setMenuOpen）+ 任务行（TaskRow 无自守）的导航抑制。 */
   const { setMenuOpen, isRowTapSuppressed } = useRowTapGuard();
+
+  const pinController = usePinnedConversationsController({
+    sessionKey: session?.user_id ?? null,
+    onReorder: handleReorderPinnedConversation,
+    onDragActiveChange: handlePinDragActiveChange,
+    onMenuOpenChange: setMenuOpen,
+    onMenuItemOpen,
+    swipeController,
+  });
 
   /* ---------- 跳转 ---------- */
   const onTaskPress = useCallback(
     (task: TaskItem) => {
-      if (isRowTapSuppressed() || swipeController.isTapSuppressed()) return;
+      if (isRowTapSuppressed() || swipeController.isTapSuppressed() || pinController.isTapSuppressed()) return;
       navigation.navigate('TaskDetail', { taskId: task.id });
     },
-    [navigation, isRowTapSuppressed, swipeController]
-  );
-
-  /** 对话行点击：作为二级页 push 出来，返回箭头回到今日页（与抽屉 Recents 的「顶层切换」区分开）。
-   *  抑制守卫由 ConversationRow 内部实时自守，这里不再重复判断。 */
-  const onConvPress = useCallback(
-    (conv: ConversationListItem) => {
-      navigation.navigate('Chat', {
-        conversationId: conv.id,
-        conversationTitle: (conv.title && conv.title.trim()) || '新对话',
-      });
-    },
-    [navigation]
+    [navigation, isRowTapSuppressed, swipeController, pinController]
   );
 
   const onCalendarPress = useCallback(
@@ -704,54 +771,80 @@ export function TodayScreen() {
     [navigation, pendingCreateProject, onCloseCreateRegionSheet]
   );
 
-  /* ---------- 对话删除 ---------- */
-  const closeDeleteConvModal = useCallback(() => setDeleteConvTarget(null), []);
-  const requestDeleteConversation = useCallback(
-    (conv: ConversationListItem) => {
-      swipeController.closeOpenRow();
-      setDeleteConvTarget(conv);
-    },
-    [swipeController],
+  /* ---------- 对话长按菜单与横滑（Pinned + 普通列表共用） ---------- */
+  const pinnedItems = useMemo<PinnedConversationItemData[]>(
+    () => visiblePinnedConversations.map((c) => buildMenuItemData(c, 'pinned')),
+    [visiblePinnedConversations, buildMenuItemData],
   );
-  const buildConvSwipeActions = useCallback(
-    (conv: ConversationListItem, forcePinned?: boolean): ConversationSwipeAction[] => {
-      const isPinned = forcePinned ?? pinnedIdSet.has(conv.id);
-      return [
-        {
-          id: isPinned ? 'unpin' : 'pin',
-          label: isPinned ? '取消 Pin' : 'Pin',
-          icon: isPinned ? 'pin-outline' : 'pin',
-          tone: 'neutral',
-          onPress: () => {
-            if (isPinned) unpinConversation(conv.id);
-            else pinConversation(conv.id);
-          },
-        },
-        {
-          id: 'delete',
-          label: '删除',
-          icon: 'trash-outline',
-          tone: 'strong',
-          onPress: () => requestDeleteConversation(conv),
-        },
-      ];
-    },
-    [pinnedIdSet, pinConversation, unpinConversation, requestDeleteConversation],
-  );
+  const { dismissMenu: dismissPinMenu } = pinController;
   useEffect(() => {
     swipeController.closeOpenRow();
-  }, [searchActive, searchQuery, showUnreadOnly, refreshing, swipeController]);
-  const confirmDeleteConversation = useCallback(async () => {
-    if (!session || !deleteConvTarget) return;
-    const conv = deleteConvTarget;
-    setDeleteConvTarget(null);
-    try {
-      await deleteConversation(session, conv.id);
-      removeConversationOptimistic(conv.id);
-    } catch (e) {
-      Alert.alert('删除失败', e instanceof Error ? e.message : '请稍后重试');
+    dismissPinMenu();
+    setPinFilterMenuOpen(false);
+  }, [searchActive, searchQuery, showUnreadOnly, showCollapsedPins, refreshing, swipeController, dismissPinMenu]);
+
+  /** Pin 列表筛选菜单：两项互斥（正常显示 / 包含折叠），与下方普通对话筛选同款交互与无障碍 */
+  const pinFilterMenuActions = useMemo<ReadonlyArray<AnimatedCircleButtonMenuAction>>(
+    () => [
+      {
+        id: 'normal',
+        title: PIN_LIST_FILTER_LABELS.normal,
+        image: 'pin',
+        state: (showCollapsedPins ? 'off' : 'on') as 'on' | 'off',
+      },
+      {
+        id: 'include_collapsed',
+        title: PIN_LIST_FILTER_LABELS.include_collapsed,
+        image: 'eye',
+        state: (showCollapsedPins ? 'on' : 'off') as 'on' | 'off',
+      },
+    ],
+    [showCollapsedPins],
+  );
+  const pinFilterMenuOpenSV = useSharedValue(0);
+  const onPinFilterSelect = useCallback(
+    (id: string) => {
+      setMenuOpen(false);
+      pinFilterMenuOpenSV.value = 0;
+      setShowCollapsedPins(id === 'include_collapsed');
+    },
+    [pinFilterMenuOpenSV, setMenuOpen],
+  );
+  const onPinFilterMenuView = useCallback(
+    (e: { nativeEvent: { event: string } }) => onPinFilterSelect(e.nativeEvent.event),
+    [onPinFilterSelect],
+  );
+  const onPinFilterMenuOpen = useCallback(() => {
+    swipeController.closeOpenRow();
+    dismissPinMenu();
+    setFilterMenuOpen(false);
+    setMenuOpen(true);
+    pinFilterMenuOpenSV.value = withTiming(1, { duration: 150 });
+  }, [dismissPinMenu, pinFilterMenuOpenSV, setMenuOpen, swipeController]);
+  const onPinFilterMenuClose = useCallback(() => {
+    setMenuOpen(false);
+    pinFilterMenuOpenSV.value = withTiming(0, { duration: 150 });
+  }, [pinFilterMenuOpenSV, setMenuOpen]);
+  const pinFilterIconAnimStyle = useAnimatedStyle(() => ({
+    opacity: 1 - pinFilterMenuOpenSV.value,
+  }));
+  const pinFilterBtnRef = useRef<View>(null);
+  const [pinFilterMenuPos, setPinFilterMenuPos] = useState({ top: 0, right: 20 });
+  const openAndroidPinFilterMenu = useCallback(() => {
+    const show = () => {
+      setPinFilterMenuOpen(true);
+      onPinFilterMenuOpen();
+    };
+    const node = pinFilterBtnRef.current;
+    if (node?.measureInWindow) {
+      node.measureInWindow((x, y, w, h) => {
+        setPinFilterMenuPos({ top: y + h + 6, right: Math.max(12, layoutWidth - (x + w)) });
+        show();
+      });
+    } else {
+      show();
     }
-  }, [session, deleteConvTarget, removeConversationOptimistic]);
+  }, [onPinFilterMenuOpen, layoutWidth]);
 
   /* ---------- 渲染 ---------- */
   if (!session) {
@@ -770,32 +863,86 @@ export function TodayScreen() {
   const taskLoading = todayTasks.length === 0 && (isLoadingTasks || !tasksEverLoaded);
   const showEndToday = shouldShowEndTodayButton();
 
-  /** 列表头：filter 段头 */
+  /** Pin 列表段头右侧筛选入口：默认「正常显示」走 filter 菜单键，选中「包含折叠」切为清除键一键复位 */
+  const pinFilterControl = showCollapsedPins ? (
+    <Animated.View key="pin-filter-clear" entering={FadeIn.duration(300)} exiting={FadeOut.duration(300)}>
+      <TouchableOpacity
+        testID="pin-filter-clear-button"
+        accessibilityRole="button"
+        accessibilityLabel="恢复 Pin 对话正常显示"
+        accessibilityHint="当前包含折叠，点按恢复正常显示"
+        onPress={() => {
+          setShowCollapsedPins(false);
+          pinFilterMenuOpenSV.value = 0;
+        }}
+        activeOpacity={0.7}
+        hitSlop={8}
+      >
+        <View style={styles.filterBtn}>
+          <Ionicons name="close-circle" size={20} color={colors.primary} />
+        </View>
+      </TouchableOpacity>
+    </Animated.View>
+  ) : (
+    <Animated.View key="pin-filter-menu" entering={FadeIn.duration(300)}>
+      <Animated.View style={pinFilterIconAnimStyle}>
+        {Platform.OS === 'ios' ? (
+          <MenuView
+            testID="pin-filter-menu-button"
+            title=""
+            actions={pinFilterMenuActions as unknown as any[]}
+            onPressAction={onPinFilterMenuView}
+            onOpenMenu={onPinFilterMenuOpen}
+            onCloseMenu={onPinFilterMenuClose}
+            shouldOpenOnLongPress={false}
+          >
+            <View
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel="筛选 Pin 对话"
+              accessibilityHint="选择正常显示或包含折叠"
+              style={styles.filterBtn}
+            >
+              <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+            </View>
+          </MenuView>
+        ) : (
+          <TouchableOpacity
+            testID="pin-filter-menu-button"
+            accessibilityRole="button"
+            accessibilityLabel="筛选 Pin 对话"
+            accessibilityHint="选择正常显示或包含折叠"
+            onPress={openAndroidPinFilterMenu}
+            activeOpacity={0.7}
+            hitSlop={8}
+          >
+            <View ref={pinFilterBtnRef} style={styles.filterBtn}>
+              <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+            </View>
+          </TouchableOpacity>
+        )}
+      </Animated.View>
+    </Animated.View>
+  );
+
+  /** 列表头：Pin 的对话 + filter 段头 */
   const ListHeader = (
     <View style={styles.taskHeaderWrap}>
-      {!search.searching && pinnedConversations.length > 0 ? (
-        <View>
-          <View style={styles.sectionRow}>
-            <Text style={styles.sectionTitle}>Pin 的对话</Text>
-          </View>
-          {pinnedConversations.map(c => (
-            <SwipeableConversationRow
-              key={c.id}
-              rowId={`pin:${c.id}`}
-              title={c.title?.trim() || '新对话'}
-              timeLabel={c.updated_at ? formatTime(c.updated_at, timeZone) : null}
-              running={chatV2RunningByConv[c.id]}
-              bgRunning={bgTaskRunningByConv[c.id]}
-              unread={chatV2UnreadByConv[c.id]}
-              onPress={() => onConvPress(c)}
-              onLongPress={() => Alert.alert(c.title?.trim() || '新对话', undefined, [
-                { text: '取消', style: 'cancel' },
-                { text: '取消 Pin', onPress: () => unpinConversation(c.id) },
-              ])}
-              actions={buildConvSwipeActions(c, true)}
-            />
-          ))}
-        </View>
+      {!search.searching && pinIds.length > 0 ? (
+        <PinnedConversationsSection
+          items={pinnedItems}
+          controller={pinController}
+          swipeController={swipeController}
+          headerStyle={styles.sectionRow}
+          titleStyle={styles.sectionTitle}
+          headerRight={pinFilterControl}
+          showWhenEmpty
+          emptyHint={
+            pinnedItems.length === 0
+              ? `已折叠 ${collapsedPinIds.length} 个 Pin 对话`
+              : null
+          }
+        />
       ) : null}
       {!search.searching ? (
         <>
@@ -845,6 +992,7 @@ export function TodayScreen() {
    *  弹出时图标让位）。它跟 unread 无关；返回 filter 视图时在 × 的 onPress 里顺手归 0 复位。 */
   const filterMenuOpenSV = useSharedValue(0);
   const onFilterMenuOpen = useCallback(() => {
+    setPinFilterMenuOpen(false);
     setMenuOpen(true);
     filterMenuOpenSV.value = withTiming(1, { duration: 150 });
   }, [filterMenuOpenSV, setMenuOpen]);
@@ -974,17 +1122,13 @@ export function TodayScreen() {
       ) : (
         <>
           {visibleConvs.map((c) => (
-            <SwipeableConversationRow
+            <NormalConversationMenuRow
               key={c.id}
               rowId={`conv:${c.id}`}
-              title={(c.title && c.title.trim()) || '新对话'}
-              timeLabel={c.updated_at ? formatTime(c.updated_at, timeZone) : null}
-              running={chatV2RunningByConv[c.id]}
-              bgRunning={bgTaskRunningByConv[c.id]}
-              unread={chatV2UnreadByConv[c.id]}
-              onPress={() => onConvPress(c)}
-              onLongPress={() => requestDeleteConversation(c)}
-              actions={buildConvSwipeActions(c)}
+              testID={`conv-row-${c.id}`}
+              item={buildMenuItemData(c, 'normal')}
+              controller={pinController}
+              swipeController={swipeController}
             />
           ))}
           {/* 还有更多：占位加载行（滚到底由 onEndReached 触发 loadMoreConvs 放出下一页）。
@@ -1070,14 +1214,18 @@ export function TodayScreen() {
           ListFooterComponent 里的对话段）都换掉了，对话骨架根本没机会挂载——冷启动看到的
           就是「header + 全屏菊花 → 直接真内容」。骨架 paddingTop 跟下面 list 的
           contentContainerStyle 对齐，替换时第一行不跳。 */}
-      {taskLoading && pinnedConversations.length === 0 ? (
+      {taskLoading && visiblePinnedConversations.length === 0 ? (
         <TodayContentSkeleton paddingTop={listTopInset + 8} />
       ) : (
         <DraggableFlatList<ListRow>
+          ref={draggableListRef as never}
           containerStyle={{ flex: 1 }}
           data={search.searching ? [] : localTaskOrder}
           keyExtractor={(item) => item.id}
-          onDragBegin={() => swipeController.closeOpenRow()}
+          onDragBegin={() => {
+            swipeController.closeOpenRow();
+            pinController.dismissMenu();
+          }}
           onDragEnd={({ data }) => setLocalTaskOrder(data)}
           /* 任何 list 区域的 touchStart 都让输入框失焦并收起展开的对话左滑项 —— tap 跟滚动都从 touchStart 起步,
            * 覆盖两种交互。keyboardDismissMode 是 RN 内置的滚动 dismiss 双保险（特别是 iOS
@@ -1086,7 +1234,10 @@ export function TodayScreen() {
             Keyboard.dismiss();
             swipeController.handleOutsideTouchStart(e);
           }}
-          onScrollBeginDrag={() => swipeController.closeOpenRow()}
+          onScrollBeginDrag={() => {
+            swipeController.closeOpenRow();
+            pinController.dismissMenu();
+          }}
           keyboardDismissMode="on-drag"
           ListHeaderComponent={ListHeader}
           ListFooterComponent={ListFooter}
@@ -1284,6 +1435,19 @@ export function TodayScreen() {
       </View>
     </KeyboardAvoidingView>
 
+      {/* 统一长按预览 + 菜单浮层（Pinned 与普通列表共用；同 GestureHandlerRootView，支持菜单后抓卡拖拽不断触） */}
+      <PinnedConversationMenuHost controller={pinController} resolveMenuItem={resolveMenuItem} />
+
+      {/* 重命名对话 */}
+      <ConversationRenameModal
+        visible={renameTarget != null}
+        initialTitle={renameTarget?.title}
+        submitting={renameSubmitting}
+        errorMessage={renameError}
+        onCancel={closeRenameConvModal}
+        onConfirm={confirmRenameConversation}
+      />
+
       {/* 删除对话确认 */}
       <ConversationDeleteModal
         visible={deleteConvTarget != null}
@@ -1321,6 +1485,85 @@ export function TodayScreen() {
         isAheadOfToday={isAheadOfToday}
         onCancelAheadOfToday={cancelAheadOfToday}
       />
+
+      {/* Android Pin 筛选 popover（iOS 走原生 UIMenu 不进这里） */}
+      {!IS_IOS_LIQUID_GLASS && Platform.OS !== 'ios' && pinFilterMenuOpen ? (
+        <>
+          <View
+            testID="pin-filter-menu-backdrop"
+            style={[StyleSheet.absoluteFill, styles.menuBackdrop]}
+            pointerEvents="auto"
+            onStartShouldSetResponder={() => true}
+            onMoveShouldSetResponder={() => true}
+            onResponderTerminationRequest={() => false}
+            onResponderRelease={() => {
+              setPinFilterMenuOpen(false);
+              onPinFilterMenuClose();
+            }}
+          />
+          <View
+            testID="pin-filter-menu-popover"
+            accessibilityRole="menu"
+            style={[
+              styles.filterMenuCard,
+              {
+                top: pinFilterMenuPos.top,
+                right: pinFilterMenuPos.right,
+              },
+            ]}
+          >
+            <TouchableOpacity
+              testID="pin-filter-option-normal"
+              accessibilityRole="menuitem"
+              accessibilityLabel={PIN_LIST_FILTER_LABELS.normal}
+              accessibilityState={{ selected: !showCollapsedPins }}
+              style={styles.fabMenuItem}
+              activeOpacity={0.6}
+              onPress={() => {
+                setPinFilterMenuOpen(false);
+                onPinFilterMenuClose();
+                setShowCollapsedPins(false);
+              }}
+            >
+              <Ionicons name="pin-outline" size={20} color={colors.textPrimary} />
+              <Text style={styles.fabMenuItemText}>{PIN_LIST_FILTER_LABELS.normal}</Text>
+              {!showCollapsedPins ? (
+                <Ionicons
+                  name="checkmark"
+                  size={16}
+                  color={colors.primary}
+                  style={{ marginLeft: 'auto' }}
+                />
+              ) : null}
+            </TouchableOpacity>
+            <View style={styles.fabMenuDivider} />
+            <TouchableOpacity
+              testID="pin-filter-option-include-collapsed"
+              accessibilityRole="menuitem"
+              accessibilityLabel={PIN_LIST_FILTER_LABELS.include_collapsed}
+              accessibilityState={{ selected: showCollapsedPins }}
+              style={styles.fabMenuItem}
+              activeOpacity={0.6}
+              onPress={() => {
+                setPinFilterMenuOpen(false);
+                onPinFilterMenuClose();
+                setShowCollapsedPins(true);
+              }}
+            >
+              <Ionicons name="eye-outline" size={20} color={colors.textPrimary} />
+              <Text style={styles.fabMenuItemText}>{PIN_LIST_FILTER_LABELS.include_collapsed}</Text>
+              {showCollapsedPins ? (
+                <Ionicons
+                  name="checkmark"
+                  size={16}
+                  color={colors.primary}
+                  style={{ marginLeft: 'auto' }}
+                />
+              ) : null}
+            </TouchableOpacity>
+          </View>
+        </>
+      ) : null}
 
       {/* Android 对话筛选 popover（iOS 走原生 UIMenu 不进这里） */}
       {!IS_IOS_LIQUID_GLASS && Platform.OS !== 'ios' && filterMenuOpen ? (
