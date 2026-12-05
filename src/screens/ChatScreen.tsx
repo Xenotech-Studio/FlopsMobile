@@ -90,7 +90,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { convProfileLog } from '../debug/conversationLoadProfile';
 import { PRESS_SPRING_CONFIG } from '../constants/animation';
 import { useSession } from '../context/SessionContext';
-import { useSetActiveConversation, useSubscribeHistoryInvalidation, useUnreadConvMap } from '../context/ConversationContext';
+import { useConversationsStatus, useSetActiveConversation, useSubscribeHistoryInvalidation, useUnreadConvMap } from '../context/ConversationContext';
 import { useTtsPlayback, togglePlayback, isTtsPlaybackSupported } from '../audio/ttsPlayer';
 import {
   setActiveConversation as setRealtimeActiveConversation,
@@ -2105,8 +2105,14 @@ export function ChatScreen({
     messageAreaRef.current?.armForOpen();
   }, [collabActive]);
 
+  const appliedHistory = useRef<Pick<Conversation, 'id' | 'updated_at' | 'active_chat_v2_run_id'> | null>(null);
   const applyConversationUsageState = useCallback(
     (conversation: Conversation, messagesWindow?: MessageWindow | null) => {
+    appliedHistory.current = {
+      id: conversation.id,
+      updated_at: conversation.updated_at,
+      active_chat_v2_run_id: conversation.active_chat_v2_run_id,
+    };
     const raw =
       conversation?.messages && Array.isArray(conversation.messages) ? conversation.messages : [];
     setServerRawMessages(raw);
@@ -5413,12 +5419,43 @@ export function ChatScreen({
     });
   }, [params?.conversationId, subscribeHistoryInvalidation]));
 
+  const { streamConnected: inboxConnected } = useConversationsStatus();
+  const historyFetchInFlight = useRef(false);
+  useEffect(() => {
+    if (inboxConnected || !isFocused || !session || !conversationId) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      if (AppState.currentState === 'active' && !streamInFlightRef.current && !historyFetchInFlight.current) {
+        try {
+          const { conversation: meta } = await getConversationMeta(session, conversationId, controller.signal);
+          const previous = appliedHistory.current;
+          if (!controller.signal.aborted && conversationIdRef.current === conversationId &&
+              (meta.id !== previous?.id || meta.updated_at !== previous?.updated_at ||
+                meta.active_chat_v2_run_id !== previous?.active_chat_v2_run_id ||
+                (typeof meta.message_count === 'number' && meta.message_count !== messageWindowMetaRef.current?.total))) {
+            setHistoryRevision(revision => revision + 1);
+          }
+        } catch {
+          // Recover on the next check or when inbox reconnects.
+        }
+      }
+      if (!controller.signal.aborted) timer = setTimeout(poll, 5000);
+    };
+    timer = setTimeout(poll, 5000);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [inboxConnected, isFocused, session, conversationId]);
+
   useEffect(() => {
     const cid = conversationId;
     if (!session || !cid || !isFocused || loading || conversationHistoryLoading || loadingOlder ||
         streamInFlightRef.current || AppState.currentState === 'background' ||
         appliedHistoryRevision.current === historyRevision) return;
     const controller = new AbortController();
+    historyFetchInFlight.current = true;
     void getConversation(session, cid, CHAT_MESSAGES_INITIAL_LIMIT, false, controller.signal)
       .then(({ conversation, messagesWindow }) => {
         if (controller.signal.aborted || conversationIdRef.current !== cid || streamInFlightRef.current ||
@@ -5440,8 +5477,14 @@ export function ChatScreen({
           setStreamStatus('');
         }
       })
-      .catch(() => {});
-    return () => controller.abort();
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) historyFetchInFlight.current = false;
+      });
+    return () => {
+      historyFetchInFlight.current = false;
+      controller.abort();
+    };
   }, [session, conversationId, isFocused, loading, conversationHistoryLoading, loadingOlder,
     historyRevision, applyConversationUsageState, resumeV2Stream]);
 

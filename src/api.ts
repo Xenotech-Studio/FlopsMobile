@@ -797,6 +797,7 @@ export type Conversation = {
   title?: string;
   created_at?: string;
   updated_at?: string;
+  message_count?: number;
   messages?: ConversationMessage[];
   /** 会话级附件列表（助手/任务产出文件）；见 ConversationAttachment。 */
   attachments?: ConversationAttachment[];
@@ -1218,7 +1219,8 @@ type ResponseBodyReader = { read(): Promise<{ value?: Uint8Array; done: boolean 
 export async function runInboxStream(
   session: Session,
   signal: AbortSignal,
-  onData: (msg: Record<string, unknown>) => void
+  onData: (msg: Record<string, unknown>) => void,
+  onActivity?: () => void
 ): Promise<void> {
   const base = session.server_base_url;
   const res = await fetchWithDebugLog(`${base}api/conversations/inbox/stream`, {
@@ -1231,6 +1233,7 @@ export async function runInboxStream(
   const resAny = res as { body?: { getReader(): ResponseBodyReader } };
   const reader = resAny.body?.getReader();
   if (!reader) return;
+  onActivity?.();
 
   const g = (typeof globalThis !== 'undefined' ? globalThis : {}) as Record<string, unknown>;
   const TD = g.TextDecoder as (new (label?: string) => { decode(d: Uint8Array, options?: { stream: boolean }): string }) | undefined;
@@ -1242,10 +1245,10 @@ export async function runInboxStream(
   };
   let buffer = '';
 
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
+  while (!signal.aborted) {
     const { value, done } = await reader.read();
-    if (done) break;
+    if (done || signal.aborted) break;
+    onActivity?.();
     buffer += decodeChunk(value);
     let sep: number;
     while ((sep = buffer.indexOf('\n\n')) !== -1) {
@@ -1804,7 +1807,7 @@ export async function getConversation(
     method: 'GET',
     signal,
     headers: authHeaders(session.access_token),
-  });
+  }, { omitResponseBody: true });
   const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -1944,13 +1947,15 @@ export async function getConversation(
  */
 export async function getConversationMeta(
   session: Session,
-  conversationId: string
+  conversationId: string,
+  signal?: AbortSignal,
 ): Promise<{ conversation: Partial<Conversation> & { active_chat_v2_run_id?: string } }> {
   const base = session.server_base_url;
   const res = await fetchWithDebugLog(`${base}api/conversations/${conversationId}/meta`, {
     method: 'GET',
+    signal,
     headers: authHeaders(session.access_token),
-  });
+  }, { omitResponseBody: true });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error((err as { detail?: string }).detail || `获取对话元信息失败: ${res.status}`);

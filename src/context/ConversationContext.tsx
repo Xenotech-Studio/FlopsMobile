@@ -74,6 +74,8 @@ import {
 const DEDUPE_MS = 2000;
 const BACKOFF_START = 1000;
 const BACKOFF_MAX = 30_000;
+// The server sends an inbox heartbeat every 25 seconds.
+const INBOX_STALL_MS = 65_000;
 /** 刷新时重拉「当前已加载窗口」的条数上限（= 服务端单次 limit 上限）。滚过这个量的用户，
  *  刷新只重拉前 200 条，再往下的靠继续上滑重新分页取回（列表会自愈，不会缺行）。 */
 const REFRESH_WINDOW_MAX = 200;
@@ -588,6 +590,12 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     let ac: AbortController | null = null;
     let backoff = BACKOFF_START;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearStall = () => {
+      if (stallTimer !== null) clearTimeout(stallTimer);
+      stallTimer = null;
+    };
 
     const clearReconnect = () => {
       if (reconnectTimer) {
@@ -777,24 +785,23 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       if (AppState.currentState !== 'active') return;
       const localAc = new AbortController();
       ac = localAc;
-      runInboxStream(session, localAc.signal, msg => {
+      const disconnected = () => {
+        if (ac !== localAc || stopped) return;
+        clearStall();
+        ac = null;
+        localAc.abort();
+        setStreamConnected(false);
+        scheduleReconnect();
+      };
+      const resetStall = () => {
+        if (ac !== localAc) return;
+        clearStall();
+        stallTimer = setTimeout(disconnected, INBOX_STALL_MS);
+      };
+      resetStall();
+      void runInboxStream(session, localAc.signal, msg => {
         if (ac === localAc && !localAc.signal.aborted) handleMsg(msg);
-      })
-        .then(() => {
-          // server 关流 → 视为断线，退避重连
-          if (ac !== localAc || stopped) return;
-          ac = null;
-          setStreamConnected(false);
-          scheduleReconnect();
-        })
-        .catch((e: unknown) => {
-          if (ac !== localAc || stopped) return;
-          ac = null;
-          setStreamConnected(false);
-          const name = e && typeof e === 'object' && 'name' in e ? (e as { name?: string }).name : '';
-          if (name === 'AbortError') return; // 主动 abort（后台 / 卸载），不重连
-          scheduleReconnect();
-        });
+      }, resetStall).then(disconnected, disconnected);
     };
 
     const onAppState = (status: AppStateStatus) => {
@@ -807,9 +814,11 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       } else if (status === 'background') {
         // 切后台：abort 当前流 + 清退避定时器（省电，且避免后台 socket 被系统杀无声重试）
         clearReconnect();
+        clearStall();
         if (ac) {
-          ac.abort();
+          const previous = ac;
           ac = null;
+          previous.abort();
         }
         setStreamConnected(false);
       }
@@ -824,6 +833,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     return () => {
       stopped = true;
       clearReconnect();
+      clearStall();
       if (ac) ac.abort();
       ac = null;
       sub.remove();

@@ -88,7 +88,7 @@ function logResponse(
 }
 
 /** 可选：将预期内的 4xx（如登录失败、密码错误）按普通 log 输出，不在 debugger 里当报错 */
-export type FetchDebugOptions = { log4xxAsInfo?: boolean };
+export type FetchDebugOptions = { log4xxAsInfo?: boolean; omitResponseBody?: boolean };
 
 /**
  * 带完整调试日志的 fetch：打印请求 URL/方法/头/体，以及响应状态/头/体（流式响应仅标 [streaming]）。
@@ -161,8 +161,8 @@ export async function fetchWithDebugLog(
     const responseLevel: 'log' | 'warn' = res.ok || isExpected4xx ? 'log' : 'warn';
 
     if (ENABLE_HTTP_DEBUG) {
-      if (/\/refs\/resolve(?:\?|$)/.test(url)) {
-        logResponse(res.status, res.statusText, resHeaders, '[引用解析，不打印正文]', responseLevel);
+      if (options?.omitResponseBody || /\/refs\/resolve(?:\?|$)/.test(url)) {
+        logResponse(res.status, res.statusText, resHeaders, '[不打印正文]', responseLevel);
       } else if (contentType.includes('event-stream') || contentType.includes('stream')) {
         logResponse(res.status, res.statusText, resHeaders, '[streaming，不打印 body]', responseLevel);
       } else {

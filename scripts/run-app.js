@@ -527,18 +527,29 @@ function maybeRepairReactXcframework() {
   }
 }
 
-function waitForMetro() {
-  const url = `http://127.0.0.1:${METRO_PORT}/`;
-  const deadline = Date.now() + METRO_WAIT_TIMEOUT_MS;
-  return new Promise((resolve) => {
-    const tryOnce = () => {
-      fetch(url).then(() => resolve(true)).catch(() => {
-        if (Date.now() >= deadline) return resolve(false);
-        setTimeout(tryOnce, POLL_INTERVAL_MS);
-      });
-    };
-    tryOnce();
-  });
+async function waitForMetro(port = METRO_PORT, timeoutMs = METRO_WAIT_TIMEOUT_MS) {
+  const url = `http://127.0.0.1:${port}/status`;
+  const root = fs.realpathSync(path.resolve(__dirname, '..'));
+  const deadline = Date.now() + timeoutMs;
+  do {
+    let reportedRoot = null;
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(Math.min(1000, timeoutMs)) });
+      if (response.ok && (await response.text()).trim() === 'packager-status:running') {
+        const header = response.headers.get('x-react-native-project-root');
+        if (header) reportedRoot = fs.realpathSync(decodeURIComponent(header));
+      }
+    } catch {
+      // Metro is still starting or the listener has not reported a valid project.
+    }
+    if (reportedRoot === root) return true;
+    if (reportedRoot !== null) {
+      throw new Error(`端口 ${port} 的 Metro 来自另一个工作目录，请核对当前 dev 会话。`);
+    }
+    const remaining = deadline - Date.now();
+    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(POLL_INTERVAL_MS, remaining)));
+  } while (Date.now() < deadline);
+  return false;
 }
 
 function run() {
@@ -705,7 +716,7 @@ function run() {
 }
 
 let preparedIosTarget;
-module.exports = { prepareIosRealTarget };
+module.exports = { prepareIosRealTarget, waitForMetro };
 
 if (require.main === module) (async () => {
   if (target === 'ios:real') {
@@ -719,7 +730,13 @@ if (require.main === module) (async () => {
     if (!preparedIosTarget) process.exit(1);
   }
   process.stdout.write(`[${target}] 等待 Metro 就绪 (${METRO_PORT})...`);
-  const ready = await waitForMetro();
+  let ready;
+  try {
+    ready = await waitForMetro();
+  } catch (error) {
+    console.error(`\n[${target}] ${error.message}`);
+    process.exit(1);
+  }
   if (!ready) {
     console.error(`\n[${target}] 超时：Metro 未在 ${METRO_WAIT_TIMEOUT_MS / 1000} 秒内响应，请确认 dev server 已启动。`);
     process.exit(1);
