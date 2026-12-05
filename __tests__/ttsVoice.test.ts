@@ -3,9 +3,11 @@ import {
   TTS_SPEAKER_PREF_KEY,
   VOICE_A_SPEAKER_ID,
   VOICE_B_SPEAKER_ID,
+  buildTtsPreviewUrl,
   fetchTtsVoicesState,
   normalizeSelectedSpeaker,
   normalizeTtsVoicesState,
+  ttsPreviewKeyFor,
 } from '../src/audio/ttsVoice';
 
 describe('ttsVoice', () => {
@@ -94,7 +96,7 @@ describe('ttsVoice', () => {
     expect(emptyPref.effectiveSpeaker).toBe(VOICE_A_SPEAKER_ID);
   });
 
-  it('Mobile TtsSettingsScreen renders Voice A and Voice B cleanly without server-default label', () => {
+  it('Mobile TtsSettingsScreen renders Voice A and Voice B with direct streaming preview', () => {
     const fs = require('fs');
     const path = require('path');
     const screenSrc = fs.readFileSync(
@@ -102,6 +104,26 @@ describe('ttsVoice', () => {
       'utf8',
     );
     expect(screenSrc).toContain('voiceState.effectiveSpeaker === voice.id');
+    expect(screenSrc).toContain('buildTtsPreviewUrl');
+    expect(screenSrc).toContain('playSegments');
+    expect(screenSrc).toContain('stopPlayback');
+    expect(screenSrc).toContain('试听');
     expect(screenSrc).not.toMatch(/跟随服务端默认|服务端默认/);
+
+    const url = buildTtsPreviewUrl(
+      { server_base_url: 'https://flops.xenotech.studio/', access_token: 'mob-tok' },
+      VOICE_B_SPEAKER_ID,
+      12345,
+    );
+    expect(url).toBe(
+      `https://flops.xenotech.studio/api/tts/preview.mp3?speaker=${VOICE_B_SPEAKER_ID}&access_token=mob-tok&_t=12345`,
+    );
+    expect(ttsPreviewKeyFor(VOICE_A_SPEAKER_ID)).toBe(`tts-voice-preview:${VOICE_A_SPEAKER_ID}`);
+    expect(() =>
+      buildTtsPreviewUrl(
+        { server_base_url: 'https://flops.xenotech.studio/', access_token: 'mob-tok' },
+        'zh_female_vv_uranus_bigtts',
+      ),
+    ).toThrow();
   });
 });

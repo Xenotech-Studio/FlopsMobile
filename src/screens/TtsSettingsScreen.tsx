@@ -40,10 +40,19 @@ import {
   TTS_SPEAKER_PREF_KEY,
   DEFAULT_TTS_SPEAKER,
   FALLBACK_TTS_VOICES,
+  TTS_PREVIEW_KEY_PREFIX,
+  buildTtsPreviewUrl,
   fetchTtsVoicesState,
   normalizeTtsVoicesState,
+  ttsPreviewKeyFor,
   type TtsVoicesState,
 } from '../audio/ttsVoice';
+import {
+  isTtsPlaybackSupported,
+  playSegments,
+  stopPlayback,
+  useTtsPlayback,
+} from '../audio/ttsPlayer';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
 
@@ -119,6 +128,40 @@ function createTtsSettingsStyles(c: AppColors) {
     radioTextWrap: { flex: 1 },
     radioLabel: { fontSize: 15, color: c.textPrimary },
     radioSub: { fontSize: 13, color: c.textMuted, lineHeight: 18, marginTop: 3 },
+    voiceOptionRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 10,
+    },
+    voiceSelectArea: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
+      paddingVertical: 4,
+    },
+    previewBtn: {
+      paddingHorizontal: 12,
+      paddingVertical: 6,
+      borderRadius: 8,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.borderD4,
+      backgroundColor: c.backgroundSecondary,
+      minWidth: 64,
+      alignItems: 'center',
+    },
+    previewBtnActive: {
+      borderColor: c.primary,
+    },
+    previewBtnText: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: c.textPrimary,
+    },
+    previewBtnTextActive: {
+      color: c.primary,
+    },
   });
 }
 
@@ -172,6 +215,57 @@ export function TtsSettingsScreen() {
     }),
   );
   const [voiceSaveError, setVoiceSaveError] = useState('');
+  const [voicePreviewError, setVoicePreviewError] = useState('');
+  const playbackSnap = useTtsPlayback();
+  const playbackKeyRef = React.useRef('');
+  playbackKeyRef.current = playbackSnap.key;
+
+  useEffect(() => {
+    if (
+      playbackSnap.key.startsWith(TTS_PREVIEW_KEY_PREFIX) &&
+      playbackSnap.state === 'error'
+    ) {
+      setVoicePreviewError('试听失败，请检查网络连接或服务端语音配置后重试');
+    }
+  }, [playbackSnap.key, playbackSnap.state]);
+
+  useEffect(() => {
+    return () => {
+      if (playbackKeyRef.current.startsWith(TTS_PREVIEW_KEY_PREFIX)) {
+        void stopPlayback();
+      }
+    };
+  }, []);
+
+  const toggleVoicePreview = async (speakerId: string, voiceName: string) => {
+    if (!session) return;
+    setVoicePreviewError('');
+    const previewKey = ttsPreviewKeyFor(speakerId);
+    const isThisActive =
+      playbackSnap.key === previewKey &&
+      (playbackSnap.state === 'loading' || playbackSnap.state === 'playing');
+    if (isThisActive) {
+      await stopPlayback();
+      return;
+    }
+    if (!isTtsPlaybackSupported()) {
+      setVoicePreviewError('当前客户端暂不支持试听播放');
+      return;
+    }
+    try {
+      const previewUrl = buildTtsPreviewUrl(session, speakerId);
+      // 直接流式试听对应音色，绝不修改账号偏好
+      await playSegments([previewUrl], {
+        key: previewKey,
+        title: voiceName,
+        subtitle: '朗读音色试听',
+      });
+    } catch (err) {
+      setVoicePreviewError(
+        err instanceof Error && err.message ? err.message : '试听启动失败，请重试',
+      );
+    }
+  };
 
   useEffect(() => {
     if (!session) return;
@@ -289,7 +383,7 @@ export function TtsSettingsScreen() {
         <View style={styles.card}>
           <Text style={styles.cardTitle}>朗读音色</Text>
           <Text style={styles.cardDesc}>
-            选择朗读音色，按账号跨端保存（Web / Desktop / Mobile 同步），下一次朗读生效。
+            选择朗读音色，按账号跨端保存（Web / Desktop / Mobile 同步），下一次朗读生效；点右侧「试听」即时流式播放，不改变当前账号音色。
             {voiceState.configured === false
               ? ' 当前服务端尚未配置语音合成凭据，配置后将自动生效。'
               : ''}
@@ -297,23 +391,48 @@ export function TtsSettingsScreen() {
           {voiceSaveError ? (
             <Text style={[styles.cardDesc, { color: colors.danger }]}>{voiceSaveError}</Text>
           ) : null}
+          {voicePreviewError ? (
+            <Text style={[styles.cardDesc, { color: colors.danger }]}>{voicePreviewError}</Text>
+          ) : null}
           <View style={styles.radioGroup}>
             {voiceState.voices.map((voice) => {
               const selected = voiceState.effectiveSpeaker === voice.id;
+              const previewKey = ttsPreviewKeyFor(voice.id);
+              const isPreviewLoading =
+                playbackSnap.key === previewKey && playbackSnap.state === 'loading';
+              const isPreviewPlaying =
+                playbackSnap.key === previewKey && playbackSnap.state === 'playing';
+              const isPreviewActive = isPreviewLoading || isPreviewPlaying;
               return (
-                <TouchableOpacity
-                  key={voice.id}
-                  style={styles.radioRow}
-                  onPress={() => persistSpeaker(voice.id)}
-                  activeOpacity={0.7}
-                >
-                  <View style={[styles.radioOuter, selected && styles.radioOuterOn]}>
-                    {selected ? <View style={styles.radioInner} /> : null}
-                  </View>
-                  <View style={styles.radioTextWrap}>
-                    <Text style={styles.radioLabel}>{voice.name}</Text>
-                  </View>
-                </TouchableOpacity>
+                <View key={voice.id} style={styles.voiceOptionRow}>
+                  <TouchableOpacity
+                    style={styles.voiceSelectArea}
+                    onPress={() => persistSpeaker(voice.id)}
+                    activeOpacity={0.7}
+                  >
+                    <View style={[styles.radioOuter, selected && styles.radioOuterOn]}>
+                      {selected ? <View style={styles.radioInner} /> : null}
+                    </View>
+                    <View style={styles.radioTextWrap}>
+                      <Text style={styles.radioLabel}>{voice.name}</Text>
+                    </View>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.previewBtn, isPreviewActive && styles.previewBtnActive]}
+                    onPress={() => toggleVoicePreview(voice.id, voice.name)}
+                    disabled={voiceState.configured === false}
+                    activeOpacity={0.7}
+                  >
+                    <Text
+                      style={[
+                        styles.previewBtnText,
+                        isPreviewActive && styles.previewBtnTextActive,
+                      ]}
+                    >
+                      {isPreviewLoading ? '加载中…' : isPreviewPlaying ? '停止' : '试听'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
               );
             })}
           </View>

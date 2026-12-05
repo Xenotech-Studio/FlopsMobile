@@ -13,6 +13,33 @@ export const TTS_SPEAKER_PREF_KEY = 'tts_speaker';
 export const VOICE_A_SPEAKER_ID = 'zh_female_cancan_uranus_bigtts';
 export const VOICE_B_SPEAKER_ID = 'zh_male_m191_uranus_bigtts';
 export const DEFAULT_TTS_SPEAKER = VOICE_A_SPEAKER_ID;
+export const TTS_PREVIEW_KEY_PREFIX = 'tts-voice-preview:';
+
+export function ttsPreviewKeyFor(speakerId: string): string {
+  return `${TTS_PREVIEW_KEY_PREFIX}${speakerId}`;
+}
+
+export function buildTtsPreviewUrl(
+  session: Pick<Session, 'server_base_url' | 'access_token'>,
+  speakerId: string,
+  cacheBust: number = Date.now(),
+): string {
+  const validSpeaker = normalizeSelectedSpeaker(speakerId);
+  if (!validSpeaker) {
+    throw new Error('仅支持试听音色 A 或音色 B');
+  }
+  const base = String(session.server_base_url || '').trim().replace(/\/+$/, '');
+  const token = String(session.access_token || '').trim();
+  if (!base || !token) {
+    throw new Error('未登录或缺少服务地址');
+  }
+  return (
+    `${base}/api/tts/preview.mp3` +
+    `?speaker=${encodeURIComponent(validSpeaker)}` +
+    `&access_token=${encodeURIComponent(token)}` +
+    `&_t=${encodeURIComponent(String(cacheBust))}`
+  );
+}
 
 export type TtsVoiceOption = {
   id: string;
