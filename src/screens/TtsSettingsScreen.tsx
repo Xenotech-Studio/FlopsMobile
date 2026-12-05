@@ -36,6 +36,14 @@ import {
   applyTtsMixingMode,
   type TtsMixingMode,
 } from '../audio/ttsMixingMode';
+import {
+  TTS_SPEAKER_PREF_KEY,
+  DEFAULT_TTS_SPEAKER,
+  FALLBACK_TTS_VOICES,
+  fetchTtsVoicesState,
+  normalizeTtsVoicesState,
+  type TtsVoicesState,
+} from '../audio/ttsVoice';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
 
@@ -156,6 +164,53 @@ export function TtsSettingsScreen() {
     }
   };
 
+  const [voiceState, setVoiceState] = useState<TtsVoicesState>(() =>
+    normalizeTtsVoicesState({
+      default_speaker: DEFAULT_TTS_SPEAKER,
+      selected_speaker: '',
+      voices: FALLBACK_TTS_VOICES,
+    }),
+  );
+  const [voiceSaveError, setVoiceSaveError] = useState('');
+
+  useEffect(() => {
+    if (!session) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const nextVoices = await fetchTtsVoicesState(session);
+        if (!cancelled) setVoiceState(nextVoices);
+      } catch {
+        /* 保持默认目录 */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [session]);
+
+  const persistSpeaker = async (nextSpeaker: string) => {
+    const previous = voiceState;
+    setVoiceSaveError('');
+    setVoiceState({
+      ...previous,
+      selectedSpeaker: nextSpeaker,
+      effectiveSpeaker: nextSpeaker || previous.defaultSpeaker,
+    });
+    if (!session) return;
+    try {
+      await setLayoutPreferences(session, { [TTS_SPEAKER_PREF_KEY]: nextSpeaker });
+    } catch {
+      setVoiceState(previous);
+      setVoiceSaveError('音色保存失败，请检查网络后重试');
+    }
+  };
+
+  const defaultVoiceName = useMemo(() => {
+    const found = voiceState.voices.find((v) => v.id === voiceState.defaultSpeaker);
+    return found ? found.name : voiceState.defaultSpeaker;
+  }, [voiceState.voices, voiceState.defaultSpeaker]);
+
   const rightEdgeClose = React.useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
@@ -233,6 +288,61 @@ export function TtsSettingsScreen() {
                 </View>
               </TouchableOpacity>
             ))}
+          </View>
+        </View>
+
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>朗读音色（豆包语音）</Text>
+          <Text style={styles.cardDesc}>
+            选择火山引擎豆包语音合成音色，按账号跨端保存（Web / Desktop / Mobile 同步），下一次朗读生效。
+            {voiceState.configured === false
+              ? ' 当前服务端尚未配置火山豆包 TTS 凭据，配置后将自动生效。'
+              : ''}
+          </Text>
+          {voiceSaveError ? (
+            <Text style={[styles.cardDesc, { color: colors.danger }]}>{voiceSaveError}</Text>
+          ) : null}
+          <View style={styles.radioGroup}>
+            <TouchableOpacity
+              key="default"
+              style={styles.radioRow}
+              onPress={() => persistSpeaker('')}
+              activeOpacity={0.7}
+            >
+              <View
+                style={[styles.radioOuter, voiceState.selectedSpeaker === '' && styles.radioOuterOn]}
+              >
+                {voiceState.selectedSpeaker === '' ? <View style={styles.radioInner} /> : null}
+              </View>
+              <View style={styles.radioTextWrap}>
+                <Text style={styles.radioLabel}>跟随服务端默认（{defaultVoiceName}）</Text>
+                <Text style={styles.radioSub}>使用服务端默认配置的豆包音色（{voiceState.defaultSpeaker}）</Text>
+              </View>
+            </TouchableOpacity>
+
+            {voiceState.voices.map((voice) => {
+              const selected = voiceState.selectedSpeaker === voice.id;
+              return (
+                <TouchableOpacity
+                  key={voice.id}
+                  style={styles.radioRow}
+                  onPress={() => persistSpeaker(voice.id)}
+                  activeOpacity={0.7}
+                >
+                  <View style={[styles.radioOuter, selected && styles.radioOuterOn]}>
+                    {selected ? <View style={styles.radioInner} /> : null}
+                  </View>
+                  <View style={styles.radioTextWrap}>
+                    <Text style={styles.radioLabel}>
+                      {voice.name}{voice.style ? ` · ${voice.style}` : ''}
+                    </Text>
+                    <Text style={styles.radioSub}>
+                      {voice.description || voice.id}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+              );
+            })}
           </View>
         </View>
       </ScrollView>
