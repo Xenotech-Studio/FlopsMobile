@@ -58,6 +58,7 @@ class FlopsAudioModule: RCTEventEmitter {
   private var reconnectAttempt = 0
   private var connectionGeneration = 0
   private var receivedSpeakStart = false
+  private var freshOnlyConfirmed = false
   private var broadcastPlaybackEnabled = false
 
   private var canPlayReplay: Bool {
@@ -674,6 +675,7 @@ class FlopsAudioModule: RCTEventEmitter {
   private func closeWebSocket() {
     connectionGeneration += 1
     receivedSpeakStart = false
+    freshOnlyConfirmed = false
     stopKeepAlivePing()
     wsTask?.cancel(with: .goingAway, reason: nil)
     wsTask = nil
@@ -762,10 +764,19 @@ class FlopsAudioModule: RCTEventEmitter {
           let type = obj["type"] as? String else { return }
     switch type {
     case "ready":
+      if realtimeMode != "broadcast" {
+        guard (obj["fresh_only"] as? Bool) == true else {
+          disconnectRealtime()
+          emitRealtime("error", error: "fresh_only_unsupported")
+          return
+        }
+        freshOnlyConfirmed = true
+      }
       configureSession(active: true, audible: false) // 保活态（mix），不压他人
       startEngineIfNeeded()
       emitRealtime("ready")
     case "speak_start":
+      guard realtimeMode == "broadcast" || freshOnlyConfirmed else { return }
       receivedSpeakStart = true
       let rid = obj["run_id"] as? String ?? ""
       let cid = obj["conversation_id"] as? String ?? ""
@@ -810,7 +821,7 @@ class FlopsAudioModule: RCTEventEmitter {
     // 听写期间或已抑制的旧段 PCM 直接丢弃：关麦后绝不积压补播/半截续播。
     guard !externalRecording, !suppressedStreamBurst else { return }
     // 单对话重订阅可能碰到服务端已经开始的一段，裸 PCM 没有可校验的 run_id。
-    guard realtimeMode == "broadcast" || receivedSpeakStart else { return }
+    guard realtimeMode == "broadcast" || (freshOnlyConfirmed && receivedSpeakStart) else { return }
     tailGeneration += 1 // 还有 PCM 进来 = 还在朗读，作废挂起的「尾音播完→降回保活态」
     enterSpeakingSessionIfNeeded()
     var bytes = incoming

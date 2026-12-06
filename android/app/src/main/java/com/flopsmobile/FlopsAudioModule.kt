@@ -103,6 +103,7 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
   private var broadcastPlaybackEnabled = false // main thread
   private var connectionGeneration = 0
   private var receivedSpeakStart = false
+  private var freshOnlyConfirmed = false
   @Volatile private var shouldConnect = false
   private var reconnectAttempt = 0
   private var currentRunId = ""
@@ -627,6 +628,7 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
   private fun closeWebSocket() {
     connectionGeneration += 1
     receivedSpeakStart = false
+    freshOnlyConfirmed = false
     val previous = webSocket
     webSocket = null
     previous?.cancel()
@@ -652,7 +654,7 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
       // 跟控制帧同序；回前台新 socket 在 speak_start 前收到的裸 PCM 不属于新段。
       ctrl.post {
         if (!acceptsFrames(ws) || externalRecording || suppressedStreamBurst) return@post
-        if (mode != "broadcast" && !receivedSpeakStart) return@post
+        if (mode != "broadcast" && (!freshOnlyConfirmed || !receivedSpeakStart)) return@post
         val arr = bytes.toByteArray()
         audioExecutor.execute { writePcm(ws, arr) }
       }
@@ -703,10 +705,20 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
     val obj = try { JSONObject(text) } catch (e: Exception) { return }
     when (obj.optString("type")) {
       "ready" -> {
+        if (mode != "broadcast") {
+          if (obj.opt("fresh_only") != true) {
+            teardownRealtime(emitClosed = false)
+            FlopsAudioService.stop(reactApplicationContext)
+            emitRealtime("error", error = "fresh_only_unsupported")
+            return
+          }
+          freshOnlyConfirmed = true
+        }
         audioExecutor.execute { ensureAudioTrack() }
         emitRealtime("ready")
       }
       "speak_start" -> {
+        if (mode != "broadcast" && !freshOnlyConfirmed) return
         receivedSpeakStart = true
         if (externalRecording) {
           suppressedStreamBurst = true

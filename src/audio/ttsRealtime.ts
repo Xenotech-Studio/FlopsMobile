@@ -143,7 +143,7 @@ if (emitter) {
       } else if (state === 'error' || state === 'closed') {
         // 原生已断开或放弃重连：清掉 connectedUrl，让回前台 / JS 定时重连可重新拉起。
         connectedUrl = '';
-        if (state === 'error') {
+        if (state === 'error' && e.error !== 'fresh_only_unsupported') {
           scheduleJsRetry();
         }
       }
@@ -275,7 +275,7 @@ function buildSingleWsUrl(
     `${wsBase(serverBaseUrl)}/api/ws/audio` +
     `?conversation_id=${encodeURIComponent(conversationId)}` +
     `&access_token=${encodeURIComponent(token)}` +
-    `&client=mobile${devPart}`
+    `&client=mobile&fresh_only=1${devPart}`
   );
 }
 

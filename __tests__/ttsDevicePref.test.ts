@@ -233,4 +233,35 @@ describe('Mobile per-device TTS preference, offline reconnect, and mic conflict'
     reconnectRealtimeIfNeeded();
     expect(mockFlopsAudio.startRealtime).toHaveBeenCalledTimes(2);
   });
+
+  test('ordinary reconnect opts in to fresh-only audio; global never requests it', async () => {
+    mockGetLayoutPreferences.mockResolvedValue({});
+    setActiveConversation('conv-1', SESSION);
+    setTtsDeviceEnabled(true);
+    expect(mockFlopsAudio.startRealtime).toHaveBeenLastCalledWith(
+      expect.stringContaining('&client=mobile&fresh_only=1'), 'single',
+    );
+    changeAppState('background');
+    changeAppState('active');
+    expect(mockFlopsAudio.startRealtime).toHaveBeenLastCalledWith(
+      expect.stringContaining('&client=mobile&fresh_only=1'), 'single',
+    );
+    setBroadcastMode(true);
+    expect(mockFlopsAudio.startRealtime).toHaveBeenLastCalledWith(
+      expect.not.stringContaining('fresh_only'), 'broadcast',
+    );
+  });
+
+  test('an older server cannot cause an automatic retry loop for ordinary playback', () => {
+    jest.useFakeTimers();
+    try {
+      setActiveConversation('conv-1', SESSION);
+      setTtsDeviceEnabled(true);
+      emitRealtime({ state: 'error', error: 'fresh_only_unsupported' });
+      jest.advanceTimersByTime(30000);
+      expect(mockFlopsAudio.startRealtime).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
