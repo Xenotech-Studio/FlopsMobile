@@ -13,7 +13,7 @@
  */
 
 import { useSyncExternalStore } from 'react';
-import { NativeModules, NativeEventEmitter, Platform } from 'react-native';
+import { AppState, NativeModules, NativeEventEmitter, Platform, type AppStateStatus } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { Session } from '../api';
 import { getLayoutPreferences } from '../api';
@@ -25,6 +25,7 @@ type FlopsAudioRealtimeNative = {
   /** mode: 'broadcast'（全局端点，连上发 register）| 'single'（per-conv 端点，纯下行）。 */
   startRealtime(wsUrl: string, mode: 'broadcast' | 'single'): Promise<null>;
   stopRealtime(): Promise<null>;
+  setBroadcastPlaybackEnabled?(enabled: boolean): void;
   beginExternalRecording?(): Promise<unknown>;
   endExternalRecording?(): Promise<unknown>;
   /**
@@ -97,6 +98,9 @@ let session: Session | null = null;
 let cachedDeviceId = '';
 /** 当前原生已连的 wsUrl（避免重复 startRealtime）。 */
 let connectedUrl = '';
+let backgrounded = AppState.currentState === 'background';
+let connectionRequest = 0;
+let broadcastPreferenceRevision = 0;
 /** 原生重连耗尽后的 JS 侧保底重试定时器（解决离线超过 ~18s 后永不重连的问题）。 */
 let jsRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -121,7 +125,7 @@ function shouldSuspendWsForMic(): boolean {
 function scheduleJsRetry(): void {
   if (jsRetryTimer) return;
   if (!session || (!broadcastMode && !(convId && enabled))) return;
-  if (shouldSuspendWsForMic()) return;
+  if (shouldSuspendWsForMic() || (backgrounded && !broadcastMode)) return;
   jsRetryTimer = setTimeout(() => {
     jsRetryTimer = null;
     reconcile();
@@ -132,6 +136,7 @@ if (emitter) {
   emitter.addListener(
     'onRealtimeState',
     (e: { state: RealtimeState; runId?: string; conversationId?: string; error?: string }) => {
+      if (backgrounded && !broadcastMode) return;
       const state = e.state;
       if (state === 'ready' || state === 'speaking') {
         clearJsRetryTimer();
@@ -180,6 +185,7 @@ function assignBroadcastMode(next: boolean): void {
   if (broadcastMode === next) return;
   broadcastMode = next;
   if (!next) lastBroadcastStats = null; // 关播报：清会话统计去重缓存，下次开重新推
+  Native?.setBroadcastPlaybackEnabled?.(next);
   notifyBroadcast();
   syncBroadcastLiveActivity(next);
 }
@@ -290,7 +296,7 @@ function reconcile(): void {
         url: buildGlobalWsUrl(session.server_base_url, session.access_token, cachedDeviceId),
         mode: 'broadcast',
       };
-    } else if (convId && enabled) {
+    } else if (!backgrounded && AppState.currentState !== 'background' && convId && enabled) {
       target = {
         url: buildSingleWsUrl(session.server_base_url, session.access_token, convId, cachedDeviceId),
         mode: 'single',
@@ -301,6 +307,7 @@ function reconcile(): void {
     clearJsRetryTimer();
     if (connectedUrl) {
       connectedUrl = '';
+      connectionRequest += 1;
       void Native.stopRealtime().catch(() => {});
     }
     return;
@@ -308,8 +315,9 @@ function reconcile(): void {
   if (target.url === connectedUrl) return; // 已连同一目标
   clearJsRetryTimer();
   connectedUrl = target.url;
+  const request = ++connectionRequest;
   void Native.startRealtime(target.url, target.mode).catch(() => {
-    connectedUrl = ''; // 失败清标记，下次可重试
+    if (request === connectionRequest) connectedUrl = '';
   });
 }
 
@@ -374,6 +382,7 @@ export function getTtsDeviceEnabled(): boolean {
 /** 播报模式开关变化。开了即全局监听，独立于本机对话内朗读开关；开关本身 per-device 存本机。 */
 export function setBroadcastMode(next: boolean): void {
   if (broadcastMode === next) return;
+  broadcastPreferenceRevision += 1;
   assignBroadcastMode(next);
   reconcile();
   void persistBroadcastModeLocal(next); // per-device 本地持久化（dev / release 各自独立）
@@ -450,8 +459,11 @@ export async function refreshRealtimeFromPrefs(sess: Session | null): Promise<vo
     reconcile();
     return;
   }
+  const revision = broadcastPreferenceRevision;
   await hydrateLocalTtsPrefs();
-  assignBroadcastMode(await loadBroadcastModeLocal());
+  const savedBroadcastMode = await loadBroadcastModeLocal();
+  if (session !== sess) return;
+  if (revision === broadcastPreferenceRevision) assignBroadcastMode(savedBroadcastMode);
   // 即使离线或拉取 layout-preferences 失败，也要立即按本机开关 reconcile 连接。
   reconcile();
   try {
@@ -460,6 +472,20 @@ export async function refreshRealtimeFromPrefs(sess: Session | null): Promise<vo
     void refreshTtsMixingModeFromPrefs(sess, prefs);
   } catch {
     /* 离线 / 拉取失败：本机朗读开关不受影响 */
+  }
+}
+
+/** iOS 的 inactive 是过渡态，锁屏/退后台以 background 为准。 */
+export function updateRealtimeAppState(state: AppStateStatus | null): void {
+  if (state === 'background') {
+    backgrounded = true;
+    if (!broadcastMode) {
+      reconcile();
+      setSnapshot(IDLE);
+    }
+  } else if (state === 'active') {
+    backgrounded = false;
+    reconnectRealtimeIfNeeded();
   }
 }
 
@@ -525,6 +551,8 @@ export function __resetTtsRealtimeForTest(): void {
   session = null;
   cachedDeviceId = '';
   connectedUrl = '';
+  backgrounded = false;
+  connectionRequest += 1;
   micHolders.clear();
   snapshot = IDLE;
 }

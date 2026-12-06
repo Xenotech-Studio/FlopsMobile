@@ -23,6 +23,8 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.LifecycleEventListener
+import com.facebook.react.common.LifecycleState
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
@@ -64,7 +66,7 @@ import java.util.concurrent.TimeUnit
  * @Volatile 字段读一致性，无需锁。
  */
 class FlopsAudioModule(reactContext: ReactApplicationContext) :
-  ReactContextBaseJavaModule(reactContext) {
+  ReactContextBaseJavaModule(reactContext), LifecycleEventListener {
 
   override fun getName(): String = "FlopsAudio"
 
@@ -94,7 +96,13 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
   // ---- 控制线程私有状态 ----
   @Volatile private var webSocket: WebSocket? = null
   private var wsUrl: String = ""
-  private var mode: String = "single"
+  @Volatile private var mode: String = "single"
+  @Volatile private var foreground = reactContext.lifecycleState == LifecycleState.RESUMED
+  @Volatile private var foregroundGeneration = 0
+  @Volatile private var socketForegroundGeneration = 0
+  private var broadcastPlaybackEnabled = false // main thread
+  private var connectionGeneration = 0
+  private var receivedSpeakStart = false
   @Volatile private var shouldConnect = false
   private var reconnectAttempt = 0
   private var currentRunId = ""
@@ -142,9 +150,39 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
 
   init {
     instance = this
+    reactContext.addLifecycleEventListener(this)
   }
 
+  override fun onHostResume() {
+    foreground = true
+  }
+
+  override fun onHostPause() {
+    foreground = false
+    foregroundGeneration += 1
+    ctrl.post {
+      if (mode != "broadcast") {
+        teardownRealtime(emitClosed = false)
+        FlopsAudioService.stop(reactApplicationContext)
+      }
+    }
+    if (!broadcastPlaybackEnabled) stopReplay()
+  }
+
+  override fun onHostDestroy() = onHostPause()
+
+  @ReactMethod
+  fun setBroadcastPlaybackEnabled(enabled: Boolean) {
+    main.post {
+      broadcastPlaybackEnabled = enabled
+      if (!canPlayReplay()) stopReplay()
+    }
+  }
+
+  private fun canPlayReplay(): Boolean = foreground || broadcastPlaybackEnabled
+
   override fun invalidate() {
+    reactApplicationContext.removeLifecycleEventListener(this)
     super.invalidate()
     if (instance === this) instance = null
     ctrl.post {
@@ -155,8 +193,8 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
       stopSco(reactApplicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager)
     }
     main.post { releaseReplayPlayer() }
+    ctrl.post { audioExecutor.shutdown() }
     ctrlThread.quitSafely()
-    audioExecutor.shutdown()
   }
 
   // ================= 导出方法：消息回放（对齐 iOS loadAndPlay/play/pause/stop/playIndex/getState） =================
@@ -174,9 +212,13 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
       return
     }
     val key = meta.getString("key") ?: ""
-    // 与实时朗读互斥：开始回放前冲掉实时流已排队的 PCM，避免叠音（对齐 iOS）
-    audioExecutor.execute { flushAudio() }
     main.post {
+      if (!canPlayReplay()) {
+        promise.reject("background", "Playback unavailable in background")
+        return@post
+      }
+      // 与实时朗读互斥：开始回放前冲掉已排队的 PCM。
+      audioExecutor.execute { flushAudio() }
       replayUrls = urls
       replayKey = key
       emitReplayState("loading")
@@ -184,13 +226,13 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
       player.setMediaItems(urls.map { MediaItem.fromUri(it) })
       player.prepare()
       player.play()
+      promise.resolve(null)
     }
-    promise.resolve(null)
   }
 
   @ReactMethod
   fun play(promise: Promise) {
-    main.post { replayPlayer?.play() }
+    main.post { if (canPlayReplay()) replayPlayer?.play() }
     promise.resolve(null)
   }
 
@@ -203,10 +245,14 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
   @ReactMethod
   fun stop(promise: Promise) {
     main.post {
-      releaseReplayPlayer()
-      emitReplayState("idle")
+      stopReplay()
+      promise.resolve(null)
     }
-    promise.resolve(null)
+  }
+
+  private fun stopReplay() {
+    releaseReplayPlayer()
+    emitReplayState("idle")
   }
 
   /** 跳到本消息的第 index 段。越界则忽略。 */
@@ -214,7 +260,7 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
   fun playIndex(index: Int, promise: Promise) {
     main.post {
       val p = replayPlayer ?: return@post
-      if (index < 0 || index >= replayUrls.size) return@post
+      if (!canPlayReplay() || index < 0 || index >= replayUrls.size) return@post
       p.seekTo(index, 0L)
       p.play()
     }
@@ -243,11 +289,18 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
       promise.reject("bad_ws_url", "empty ws url")
       return
     }
+    val generation = foregroundGeneration
     ctrl.post {
-      // 已连同一 URL + 模式：幂等忽略
-      if (shouldConnect && wsUrl == this.wsUrl && mode == this.mode && webSocket != null) {
+      if (mode != "broadcast" && (!foreground || generation != foregroundGeneration)) {
+        promise.reject("background", "Single-conversation audio unavailable in background")
         return@post
       }
+      // 已连同一 URL + 模式：幂等忽略
+      if (shouldConnect && wsUrl == this.wsUrl && mode == this.mode && webSocket != null) {
+        promise.resolve(null)
+        return@post
+      }
+      if (shouldConnect && mode != this.mode) teardownRealtime(emitClosed = false)
       this.wsUrl = wsUrl
       this.mode = mode
       shouldConnect = true
@@ -255,8 +308,8 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
       audioExecutor.execute { ensureAudioTrack() }
       FlopsAudioService.start(reactApplicationContext)
       openWebSocket()
+      promise.resolve(null)
     }
-    promise.resolve(null)
   }
 
   @ReactMethod
@@ -567,12 +620,16 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
     closeWebSocket()
     val request = Request.Builder().url(wsUrl).build()
     emitRealtime("connecting")
+    socketForegroundGeneration = foregroundGeneration
     webSocket = http.newWebSocket(request, listener)
   }
 
   private fun closeWebSocket() {
-    webSocket?.cancel()
+    connectionGeneration += 1
+    receivedSpeakStart = false
+    val previous = webSocket
     webSocket = null
+    previous?.cancel()
   }
 
   private val listener = object : WebSocketListener() {
@@ -588,15 +645,16 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
     }
 
     override fun onMessage(ws: WebSocket, text: String) {
-      ctrl.post { if (ws === webSocket) handleJson(text) }
+      ctrl.post { if (acceptsFrames(ws)) handleJson(text) }
     }
 
     override fun onMessage(ws: WebSocket, bytes: ByteString) {
-      // PCM：直接送音频线程，不占 ctrl。开麦或已抑制旧段直接丢弃，不积压也不补播。
-      if (ws !== webSocket || externalRecording || suppressedStreamBurst) return
-      val arr = bytes.toByteArray()
-      audioExecutor.execute {
-        if (!externalRecording && !suppressedStreamBurst) writePcm(arr)
+      // 跟控制帧同序；回前台新 socket 在 speak_start 前收到的裸 PCM 不属于新段。
+      ctrl.post {
+        if (!acceptsFrames(ws) || externalRecording || suppressedStreamBurst) return@post
+        if (mode != "broadcast" && !receivedSpeakStart) return@post
+        val arr = bytes.toByteArray()
+        audioExecutor.execute { writePcm(ws, arr) }
       }
     }
 
@@ -605,12 +663,16 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
     }
 
     override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-      ctrl.post { if (ws === webSocket || webSocket == null) handleWsClosed() }
+      ctrl.post { if (ws === webSocket) handleWsClosed() }
     }
   }
 
+  private fun acceptsFrames(socket: WebSocket): Boolean =
+    socket === webSocket && (mode == "broadcast" ||
+      (foreground && socketForegroundGeneration == foregroundGeneration))
+
   private fun handleWsClosed() {
-    webSocket = null
+    closeWebSocket()
     // 断在朗读中途：不会再有 speak_end 了，尾音播完即释放焦点（重连后新 speak_start 会重新申请）
     if (inSpeakWindow) {
       inSpeakWindow = false
@@ -627,7 +689,12 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
     }
     val delay = RECONNECT_DELAYS_MS[reconnectAttempt - 1]
     emitRealtime("connecting")
-    ctrl.postDelayed({ if (shouldConnect) openWebSocket() }, delay)
+    val generation = connectionGeneration
+    ctrl.postDelayed({
+      if (shouldConnect && connectionGeneration == generation && (foreground || mode == "broadcast")) {
+        openWebSocket()
+      }
+    }, delay)
   }
 
   // ================= 帧处理（ctrl 线程） =================
@@ -640,6 +707,7 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
         emitRealtime("ready")
       }
       "speak_start" -> {
+        receivedSpeakStart = true
         if (externalRecording) {
           suppressedStreamBurst = true
           return
@@ -660,6 +728,7 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
         emitRealtime("speaking", runId = rid, convId = cid)
       }
       "speak_end" -> {
+        receivedSpeakStart = false
         if (externalRecording || suppressedStreamBurst) {
           suppressedStreamBurst = false
           return
@@ -709,7 +778,8 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
 
   /** 收 PCM：接上上次奇数字节尾巴，凑偶数写入；剩 1 字节留到下次。
    *  track 为 null（已 teardown）时直接丢，绝不在这里重建——否则拆除后的迟到 PCM 会把 track 复活。 */
-  private fun writePcm(incoming: ByteArray) {
+  private fun writePcm(socket: WebSocket, incoming: ByteArray) {
+    if (!acceptsFrames(socket) || externalRecording || suppressedStreamBurst) return
     val track = audioTrack ?: return
     val carry = byteCarry
     val merged: ByteArray
@@ -724,8 +794,16 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
     byteCarry = if (usable < merged.size) merged.copyOfRange(usable, merged.size) else null
     if (usable <= 0) return
     try {
-      track.write(merged, 0, usable, AudioTrack.WRITE_BLOCKING)
-      framesWritten += (usable / 2).toLong()
+      var offset = 0
+      while (offset < usable && acceptsFrames(socket) && !externalRecording && !suppressedStreamBurst) {
+        // 普通模式限制单次阻塞写的长度，后台时不会被大 PCM 帧拖住清队列。
+        val remaining = usable - offset
+        val count = if (mode == "broadcast") remaining else minOf(remaining, SAMPLE_RATE / 10)
+        val written = track.write(merged, offset, count, AudioTrack.WRITE_BLOCKING)
+        if (written <= 0) break
+        framesWritten += (written / 2).toLong()
+        offset += written
+      }
     } catch (e: IllegalStateException) {
       // track 已被 stop/release（stopRealtime 与本次 write 竞态）：忽略
     }
@@ -760,7 +838,6 @@ class FlopsAudioModule(reactContext: ReactApplicationContext) :
   /** 在 ctrl 线程调：停 WS + 停音频 + 回 idle。emitClosed=true 时发一次 closed。 */
   private fun teardownRealtime(emitClosed: Boolean) {
     shouldConnect = false
-    ctrl.removeCallbacksAndMessages(null) // 取消挂起的重连 + 挂起的焦点释放
     closeWebSocket()
     currentRunId = ""
     reconnectAttempt = 0

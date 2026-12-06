@@ -7,7 +7,7 @@
 //  设计要点（见 docs/tts-audio-playback-design.md）：
 //   - 用 AVQueuePlayer 顺序连播一条 assistant 消息的多个 mp3 segment（服务端已合成好的 COS URL）。
 //   - 自持 AVAudioSession（.playback + spokenAudio），配合 Info.plist 的 UIBackgroundModes=audio，
-//     实现切页 / 切 App / 锁屏后继续播放。与 react-native-audio-api（ASR 录音用 playAndRecord）
+//     允许全局播报模式切 App / 锁屏后继续播放。与 react-native-audio-api（ASR 录音用 playAndRecord）
 //     共用同一个 sharedInstance，靠"录音/播放互斥 + 谁最后 setCategory 谁生效"协调。
 //   - MPNowPlayingInfoCenter + MPRemoteCommandCenter 提供锁屏 / 控制中心的标题·进度·播放控件。
 //   - 监听中断（来电等）与路由变化（拔耳机）自动暂停 / 恢复。
@@ -56,6 +56,13 @@ class FlopsAudioModule: RCTEventEmitter {
   private var realtimeMode: String = "single"  // "broadcast" | "single"
   private var shouldStreamConnect = false
   private var reconnectAttempt = 0
+  private var connectionGeneration = 0
+  private var receivedSpeakStart = false
+  private var broadcastPlaybackEnabled = false
+
+  private var canPlayReplay: Bool {
+    broadcastPlaybackEnabled || UIApplication.shared.applicationState != .background
+  }
   private let engine = AVAudioEngine()
   private let playerNode = AVAudioPlayerNode()
   private var engineWired = false
@@ -87,6 +94,24 @@ class FlopsAudioModule: RCTEventEmitter {
   override func startObserving() { hasListeners = true }
   override func stopObserving() { hasListeners = false }
 
+  override init() {
+    super.init()
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(didEnterBackground),
+      name: UIApplication.didEnterBackgroundNotification, object: nil)
+  }
+
+  @objc private func didEnterBackground() {
+    if realtimeMode != "broadcast" { disconnectRealtime() }
+    if !broadcastPlaybackEnabled { stopReplay() }
+  }
+
+  @objc(setBroadcastPlaybackEnabled:)
+  func setBroadcastPlaybackEnabled(_ enabled: Bool) {
+    broadcastPlaybackEnabled = enabled
+    if !canPlayReplay { stopReplay() }
+  }
+
   deinit {
     NotificationCenter.default.removeObserver(self)
   }
@@ -99,6 +124,7 @@ class FlopsAudioModule: RCTEventEmitter {
                    meta: [String: Any],
                    resolver resolve: @escaping RCTPromiseResolveBlock,
                    rejecter reject: @escaping RCTPromiseRejectBlock) {
+    guard canPlayReplay else { reject("background", "Playback unavailable in background", nil); return }
     let cleaned = segments.compactMap { $0.isEmpty ? nil : $0 }
     guard !cleaned.isEmpty else {
       reject("no_segments", "empty segments", nil)
@@ -120,7 +146,7 @@ class FlopsAudioModule: RCTEventEmitter {
 
   @objc(play:rejecter:)
   func play(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-    guard player != nil else { resolve(nil); return }
+    guard canPlayReplay, player != nil else { resolve(nil); return }
     configureSession(active: true)
     player?.play()
     resolve(nil)
@@ -134,11 +160,15 @@ class FlopsAudioModule: RCTEventEmitter {
 
   @objc(stop:rejecter:)
   func stop(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+    stopReplay()
+    resolve(nil)
+  }
+
+  private func stopReplay() {
     teardown()
     emitState("idle")
     releaseAfterReplay()
     clearNowPlaying()
-    resolve(nil)
   }
 
   /// 跳到本消息的第 index 段（供 UI / 锁屏切段）。越界则忽略。
@@ -290,6 +320,7 @@ class FlopsAudioModule: RCTEventEmitter {
   // MARK: - 队列构建 / 拆除
 
   private func buildQueue(from startIndex: Int) {
+    guard canPlayReplay, urls.indices.contains(startIndex) else { return }
     teardown(keepSessionAndCommands: true)
     baseIndex = startIndex
     currentIndex = startIndex
@@ -330,6 +361,7 @@ class FlopsAudioModule: RCTEventEmitter {
     if let p = player {
       p.removeObserver(self, forKeyPath: "timeControlStatus")
       p.pause()
+      p.removeAllItems()
     }
     NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
     player = nil
@@ -470,7 +502,8 @@ class FlopsAudioModule: RCTEventEmitter {
     case .ended:
       if let optRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt {
         let opts = AVAudioSession.InterruptionOptions(rawValue: optRaw)
-        if opts.contains(.shouldResume) {
+        if opts.contains(.shouldResume), canPlayReplay || engineStarted,
+           player != nil || engineStarted {
           configureSession(active: true, audible: realtimeSpeaking || player != nil)
           player?.play()
           if engineStarted { try? engine.start(); playerNode.play() }
@@ -500,13 +533,14 @@ class FlopsAudioModule: RCTEventEmitter {
     commandsWired = true
     let cc = MPRemoteCommandCenter.shared()
     cc.playCommand.addTarget { [weak self] _ in
-      self?.configureSession(active: true); self?.player?.play(); return .success
+      guard let self = self, self.canPlayReplay, let p = self.player else { return .commandFailed }
+      self.configureSession(active: true); p.play(); return .success
     }
     cc.pauseCommand.addTarget { [weak self] _ in
       self?.player?.pause(); return .success
     }
     cc.togglePlayPauseCommand.addTarget { [weak self] _ in
-      guard let self = self, let p = self.player else { return .commandFailed }
+      guard let self = self, self.canPlayReplay, let p = self.player else { return .commandFailed }
       if p.timeControlStatus == .playing { p.pause() } else { self.configureSession(active: true); p.play() }
       return .success
     }
@@ -575,10 +609,14 @@ class FlopsAudioModule: RCTEventEmitter {
     guard !wsUrl.isEmpty, let url = URL(string: wsUrl) else {
       reject("bad_ws_url", "invalid ws url", nil); return
     }
+    guard mode == "broadcast" || UIApplication.shared.applicationState != .background else {
+      reject("background", "Single-conversation audio unavailable in background", nil); return
+    }
     // 已连同一 URL+模式：幂等忽略
     if shouldStreamConnect, wsUrl == wsUrlString, mode == realtimeMode, wsTask != nil {
       resolve(nil); return
     }
+    if shouldStreamConnect, realtimeMode != mode { stopEngine() }
     wsUrlString = wsUrl
     realtimeMode = mode
     shouldStreamConnect = true
@@ -595,12 +633,17 @@ class FlopsAudioModule: RCTEventEmitter {
   @objc(stopRealtime:rejecter:)
   func stopRealtime(_ resolve: @escaping RCTPromiseResolveBlock,
                     rejecter reject: @escaping RCTPromiseRejectBlock) {
+    disconnectRealtime()
+    emitRealtime("closed")
+    resolve(nil)
+  }
+
+  private func disconnectRealtime() {
+    guard shouldStreamConnect else { return }
     shouldStreamConnect = false
     closeWebSocket()
     stopEngine()
-    emitRealtime("closed")
-    releaseSessionIfIdle() // 回放也没在才释放 session
-    resolve(nil)
+    releaseSessionIfIdle()
   }
 
   // MARK: WebSocket
@@ -629,6 +672,8 @@ class FlopsAudioModule: RCTEventEmitter {
   }
 
   private func closeWebSocket() {
+    connectionGeneration += 1
+    receivedSpeakStart = false
     stopKeepAlivePing()
     wsTask?.cancel(with: .goingAway, reason: nil)
     wsTask = nil
@@ -687,7 +732,7 @@ class FlopsAudioModule: RCTEventEmitter {
   }
 
   private func handleWsClosed(_ task: URLSessionWebSocketTask) {
-    guard task === wsTask || wsTask == nil else { return }
+    guard task === wsTask else { return }
     wsTask = nil
     guard shouldStreamConnect else { emitRealtime("closed"); return }
     reconnectAttempt += 1
@@ -701,8 +746,9 @@ class FlopsAudioModule: RCTEventEmitter {
     let delays = [1.0, 2.0, 5.0, 5.0, 5.0]
     let delay = delays[min(reconnectAttempt - 1, delays.count - 1)]
     emitRealtime("connecting")
+    let generation = connectionGeneration
     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-      guard let self = self, self.shouldStreamConnect,
+      guard let self = self, self.shouldStreamConnect, self.connectionGeneration == generation,
             let url = URL(string: self.wsUrlString) else { return }
       self.openWebSocket(url)
     }
@@ -720,6 +766,7 @@ class FlopsAudioModule: RCTEventEmitter {
       startEngineIfNeeded()
       emitRealtime("ready")
     case "speak_start":
+      receivedSpeakStart = true
       let rid = obj["run_id"] as? String ?? ""
       let cid = obj["conversation_id"] as? String ?? ""
       if externalRecording {
@@ -738,6 +785,7 @@ class FlopsAudioModule: RCTEventEmitter {
       updateBroadcastActivity(active: true) // 灵动岛/锁屏反映"正在朗读"（无活动时 no-op）
       emitRealtime("speaking", runId: rid, convId: cid)
     case "speak_end":
+      receivedSpeakStart = false
       if externalRecording || suppressedStreamBurst {
         suppressedStreamBurst = false
         return
@@ -761,6 +809,8 @@ class FlopsAudioModule: RCTEventEmitter {
   private func handlePcm(_ incoming: Data) {
     // 听写期间或已抑制的旧段 PCM 直接丢弃：关麦后绝不积压补播/半截续播。
     guard !externalRecording, !suppressedStreamBurst else { return }
+    // 单对话重订阅可能碰到服务端已经开始的一段，裸 PCM 没有可校验的 run_id。
+    guard realtimeMode == "broadcast" || receivedSpeakStart else { return }
     tailGeneration += 1 // 还有 PCM 进来 = 还在朗读，作废挂起的「尾音播完→降回保活态」
     enterSpeakingSessionIfNeeded()
     var bytes = incoming
@@ -814,7 +864,7 @@ class FlopsAudioModule: RCTEventEmitter {
   /// 只停引擎、不清 run 状态：session 升降级循环（mix↔duck 切换要跨一次 setActive 假期）中途用。
   private func stopEngineForCycle() {
     tailGeneration += 1 // 作废挂起的尾音哨兵（node.stop 会触发其 completionHandler）
-    if playerNode.isPlaying { playerNode.stop() }
+    if engineWired { playerNode.stop() }
     if engineStarted { engine.stop(); engineStarted = false }
     byteCarry = nil
   }
@@ -904,7 +954,7 @@ class FlopsAudioModule: RCTEventEmitter {
   /// 实时引擎与回放都没在出声时才真正 setActive(false)；有一方在用则保持激活。
   /// player 存在但已暂停/播完（timeControlStatus == .paused）不算占用——play() 会重新激活。
   private func releaseSessionIfIdle() {
-    guard !engineStarted else { return }
+    guard !externalRecording, !engineStarted else { return }
     if let p = player, p.timeControlStatus != .paused { return }
     configureSession(active: false)
   }

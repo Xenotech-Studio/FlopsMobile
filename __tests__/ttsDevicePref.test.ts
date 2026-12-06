@@ -14,6 +14,7 @@ jest.mock('react-native', () => {
   };
   return {
     Platform: { OS: 'ios' },
+    AppState: { currentState: 'active' },
     NativeModules: {
       FlopsAudio: flopsAudio,
     },
@@ -54,7 +55,7 @@ jest.mock('../src/utils/clientInstanceId', () => ({
   getBeaconDeviceId: jest.fn(() => Promise.resolve('ios_test_device_1')),
 }));
 
-import { NativeModules } from 'react-native';
+import { AppState, NativeModules, type AppStateStatus } from 'react-native';
 import {
   TTS_DEVICE_ENABLED_LOCAL_KEY,
   refreshRealtimeFromPrefs,
@@ -62,6 +63,9 @@ import {
   setTtsDeviceEnabled,
   getTtsDeviceEnabled,
   reconnectRealtimeIfNeeded,
+  updateRealtimeAppState,
+  setBroadcastMode,
+  getBroadcastMode,
   acquireVoiceMicGuard,
   releaseVoiceMicGuard,
   __resetTtsRealtimeForTest,
@@ -80,8 +84,14 @@ function emitRealtime(event: any) {
   }
 }
 
+function changeAppState(state: AppStateStatus) {
+  AppState.currentState = state;
+  updateRealtimeAppState(state);
+}
+
 describe('Mobile per-device TTS preference, offline reconnect, and mic conflict', () => {
   beforeEach(() => {
+    AppState.currentState = 'active';
     mockStorage.clear();
     jest.clearAllMocks();
     mockFlopsAudio.beginExternalRecording = jest.fn(() => Promise.resolve(null));
@@ -152,6 +162,75 @@ describe('Mobile per-device TTS preference, offline reconnect, and mic conflict'
     acquireVoiceMicGuard('m2');
     expect(mockFlopsAudio.stopRealtime).toHaveBeenCalledTimes(1);
     releaseVoiceMicGuard('m2');
+    expect(mockFlopsAudio.startRealtime).toHaveBeenCalledTimes(2);
+  });
+
+  test('background stops the ordinary socket and prevents retries, conversation changes and old events from reconnecting', async () => {
+    mockStorage.set(TTS_DEVICE_ENABLED_LOCAL_KEY, '1');
+    mockGetLayoutPreferences.mockResolvedValue({});
+    setActiveConversation('conv-1', SESSION);
+    await refreshRealtimeFromPrefs(SESSION);
+    emitRealtime({ state: 'speaking', runId: 'old' });
+
+    changeAppState('inactive');
+    expect(mockFlopsAudio.stopRealtime).not.toHaveBeenCalled();
+    changeAppState('background');
+    expect(mockFlopsAudio.stopRealtime).toHaveBeenCalledTimes(1);
+
+    emitRealtime({ state: 'speaking', runId: 'late' });
+    emitRealtime({ state: 'error' });
+    setActiveConversation('conv-2', SESSION);
+    reconnectRealtimeIfNeeded();
+    await refreshRealtimeFromPrefs(SESSION);
+    expect(mockFlopsAudio.startRealtime).toHaveBeenCalledTimes(1);
+    expect(getTtsDeviceEnabled()).toBe(true);
+
+    changeAppState('inactive'); // iOS can deliver this on the way back to active.
+    reconnectRealtimeIfNeeded();
+    expect(mockFlopsAudio.startRealtime).toHaveBeenCalledTimes(1);
+    changeAppState('active');
+    expect(mockFlopsAudio.startRealtime).toHaveBeenCalledTimes(2);
+    expect(mockFlopsAudio.startRealtime).toHaveBeenLastCalledWith(
+      expect.stringContaining('conversation_id=conv-2'), 'single',
+    );
+  });
+
+  test('global mode stays subscribed in background independently of the ordinary toggle', async () => {
+    mockStorage.set('tts_broadcast_mode_local', '1');
+    mockGetLayoutPreferences.mockResolvedValue({});
+    await refreshRealtimeFromPrefs(SESSION);
+    expect(getTtsDeviceEnabled()).toBe(false);
+    expect(getBroadcastMode()).toBe(true);
+    expect(mockFlopsAudio.startRealtime).toHaveBeenCalledWith(
+      expect.stringContaining('/api/ws/audio/global?'), 'broadcast',
+    );
+
+    changeAppState('background');
+    setActiveConversation('conv-2', SESSION);
+    expect(mockFlopsAudio.stopRealtime).not.toHaveBeenCalled();
+    expect(mockFlopsAudio.startRealtime).toHaveBeenCalledTimes(1);
+
+    setTtsDeviceEnabled(true);
+    setBroadcastMode(false);
+    expect(mockFlopsAudio.stopRealtime).toHaveBeenCalledTimes(1);
+    expect(mockFlopsAudio.startRealtime).toHaveBeenCalledTimes(1);
+    changeAppState('active');
+    expect(mockFlopsAudio.startRealtime).toHaveBeenLastCalledWith(
+      expect.stringContaining('conversation_id=conv-2'), 'single',
+    );
+  });
+
+  test('a rejected pre-background start cannot invalidate the new foreground subscription', async () => {
+    let rejectOld!: (error: Error) => void;
+    mockFlopsAudio.startRealtime.mockReturnValueOnce(new Promise((_, reject) => { rejectOld = reject; }));
+    setActiveConversation('conv-1', SESSION);
+    setTtsDeviceEnabled(true);
+    changeAppState('background');
+    changeAppState('active');
+
+    rejectOld(new Error('background'));
+    await Promise.resolve();
+    reconnectRealtimeIfNeeded();
     expect(mockFlopsAudio.startRealtime).toHaveBeenCalledTimes(2);
   });
 });

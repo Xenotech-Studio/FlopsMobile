@@ -40,6 +40,8 @@ RCT_EXTERN_METHOD(startRealtime:(NSString *)wsUrl
 RCT_EXTERN_METHOD(stopRealtime:(RCTPromiseResolveBlock)resolve
                       rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(setBroadcastPlaybackEnabled:(BOOL)enabled)
+
 RCT_EXTERN_METHOD(setAudioMixingMode:(NSString *)mode)
 
 RCT_EXTERN_METHOD(setKeepScreenOn:(BOOL)on

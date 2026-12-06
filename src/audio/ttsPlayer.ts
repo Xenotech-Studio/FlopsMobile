@@ -12,10 +12,11 @@
  */
 
 import { useSyncExternalStore } from 'react';
-import { NativeModules, NativeEventEmitter, Platform } from 'react-native';
+import { AppState, NativeModules, NativeEventEmitter, Platform } from 'react-native';
 import ReactNativeBlobUtil from 'react-native-blob-util';
 import { getCachedKConv, aesGcmDecrypt, base64ToBytes, bytesToBase64 } from '../lib/srp';
 import { ensureTtsMixingModeApplied } from './ttsMixingMode';
+import { getBroadcastMode } from './ttsRealtime';
 
 export type AudioPlaybackState =
   | 'idle'
@@ -146,6 +147,11 @@ function isCiphertextUrl(url: string): boolean {
 
 /** 本次已加载消息写下的临时明文 mp3（切走 / stop 时回收，避免明文长期留盘）。 */
 let liveTempFiles: string[] = [];
+let playbackRequest = 0;
+
+function canPlay(): boolean {
+  return getBroadcastMode() || AppState.currentState !== 'background';
+}
 
 async function deleteFiles(paths: string[]): Promise<void> {
   for (const p of paths) {
@@ -163,61 +169,70 @@ async function deleteFiles(paths: string[]): Promise<void> {
  */
 async function resolveSegments(
   segments: string[],
-  convId?: string,
-): Promise<{ urls: string[]; tempFiles: string[] }> {
+  convId: string | undefined,
+  tempFiles: string[],
+  request: number,
+): Promise<string[]> {
   const needsKey = segments.some(isCiphertextUrl);
   const kConv = needsKey ? (convId ? getCachedKConv(convId) : null) : null;
   if (needsKey && !kConv) throw new Error('no_kconv'); // 加密对话未解锁 / 密钥未缓存
   const cacheDir = ReactNativeBlobUtil.fs.dirs.CacheDir;
   const urls: string[] = [];
-  const tempFiles: string[] = [];
   for (const url of segments) {
+    if (request !== playbackRequest || !canPlay()) break;
     if (!isCiphertextUrl(url)) {
       urls.push(url); // 明文：直接播
       continue;
     }
-    const path = `${cacheDir}/flops-tts-${shortHash(url)}.mp3`;
+    const path = `${cacheDir}/flops-tts-${request}-${shortHash(url)}.mp3`;
     const res = await ReactNativeBlobUtil.fetch('GET', url); // 内存下载密文
     const encB64 = res.base64();
     res.flush?.();
+    if (request !== playbackRequest || !canPlay()) break;
+    tempFiles.push(path);
     const mp3Bytes = aesGcmDecrypt(base64ToBytes(encB64), kConv as Uint8Array); // Uint8Array 明文 mp3
     await ReactNativeBlobUtil.fs.writeFile(path, bytesToBase64(mp3Bytes), 'base64');
-    tempFiles.push(path);
     urls.push(`file://${path}`);
   }
-  return { urls, tempFiles };
+  return urls;
 }
 
 // MARK: - 命令（对外 API）
 
 /** 从头播放一条消息的 segments。加密/非加密共用同一路径（resolveSegments 按段判定）。 */
 export async function playSegments(segments: string[], meta: PlaybackMeta): Promise<void> {
-  if (!Native || !segments?.length) return;
+  if (!Native || !segments?.length || !canPlay()) return;
+  const request = ++playbackRequest;
   // 播放前把当前混音方式（duck/mix）兜底重发原生，确保回放走的是用户选择的 category 选项。
   ensureTtsMixingModeApplied();
   // 乐观置 loading，避免点击到首个原生事件之间按钮无反馈（加密段下载解密期间也是 loading）
   setSnapshot({ ...IDLE, key: meta.key, state: 'loading' });
-  const prevTemp = liveTempFiles;
-  let newTemp: string[] = [];
+  const newTemp: string[] = [];
   try {
-    const resolved = await resolveSegments(segments, meta.convId);
-    newTemp = resolved.tempFiles;
-    // 下载/解密期间用户可能已点了别的消息；若已不是本 key 则放弃 + 回收本次刚写的临时文件
-    if (snapshot.key !== meta.key) {
+    const urls = await resolveSegments(segments, meta.convId, newTemp, request);
+    // 停止、退后台或新播放请求都会作废尚未提交给原生的音频。
+    if (request !== playbackRequest || !canPlay()) {
       await deleteFiles(newTemp);
       return;
     }
-    await Native.loadAndPlay(resolved.urls, {
-      key: meta.key,
-      title: meta.title,
-      subtitle: meta.subtitle,
-    });
-    // 新消息已接管播放 → 回收上一条消息的临时明文（当前这条仍在播，其文件保留）
+    // 在提交原生命令前转交临时文件的所有权，stopPlayback 才能等原生停完再删除。
+    const previousFiles = liveTempFiles;
     liveTempFiles = newTemp;
-    await deleteFiles(prevTemp.filter((p) => !newTemp.includes(p)));
+    try {
+      await Native.loadAndPlay(urls, {
+        key: meta.key,
+        title: meta.title,
+        subtitle: meta.subtitle,
+      });
+    } catch (error) {
+      if (liveTempFiles === newTemp) liveTempFiles = previousFiles;
+      else await deleteFiles(previousFiles);
+      throw error;
+    }
+    await deleteFiles(previousFiles);
   } catch {
     await deleteFiles(newTemp); // 失败：回收本次半成品，不留明文
-    if (snapshot.key === meta.key) setSnapshot({ ...IDLE, key: meta.key, state: 'error' });
+    if (request === playbackRequest && canPlay()) setSnapshot({ ...IDLE, key: meta.key, state: 'error' });
   }
 }
 
@@ -228,15 +243,18 @@ export async function pausePlayback(): Promise<void> {
 
 export async function resumePlayback(): Promise<void> {
   if (!Native) return;
+  if (!canPlay()) return;
   try { await Native.play(); } catch { /* noop */ }
 }
 
 export async function stopPlayback(): Promise<void> {
   if (!Native) return;
-  try { await Native.stop(); } catch { /* noop */ }
-  // 停止即回收当前消息的临时明文 mp3（播放已结束，文件不再被原生读取）
+  playbackRequest += 1;
   const toDelete = liveTempFiles;
   liveTempFiles = [];
+  setSnapshot(IDLE);
+  try { await Native.stop(); } catch { /* noop */ }
+  // 原生停止后回收已经交给播放器的临时文件。
   await deleteFiles(toDelete);
 }
 
