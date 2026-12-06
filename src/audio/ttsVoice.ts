@@ -9,20 +9,30 @@
  */
 import type { Session } from '../api';
 
+export const TTS_SPEECH_RATE_PREF_KEY = 'tts_speech_rate';
+export const TTS_SPEECH_RATE_MIN = -50;
+export const TTS_SPEECH_RATE_MAX = 100;
+
+export function normalizeTtsSpeechRate(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) &&
+    value >= TTS_SPEECH_RATE_MIN && value <= TTS_SPEECH_RATE_MAX ? value : null;
+}
+
 export const TTS_SPEAKER_PREF_KEY = 'tts_speaker';
 export const VOICE_A_SPEAKER_ID = 'zh_female_cancan_uranus_bigtts';
 export const VOICE_B_SPEAKER_ID = 'zh_male_m191_uranus_bigtts';
 export const DEFAULT_TTS_SPEAKER = VOICE_A_SPEAKER_ID;
 export const TTS_PREVIEW_KEY_PREFIX = 'tts-voice-preview:';
 
-export function ttsPreviewKeyFor(speakerId: string): string {
-  return `${TTS_PREVIEW_KEY_PREFIX}${speakerId}`;
+export function ttsPreviewKeyFor(speakerId: string, speechRate: number | null = null): string {
+  return `${TTS_PREVIEW_KEY_PREFIX}${speakerId}${speechRate == null ? '' : `:${speechRate}`}`;
 }
 
 export function buildTtsPreviewUrl(
   session: Pick<Session, 'server_base_url' | 'access_token'>,
   speakerId: string,
   cacheBust: number = Date.now(),
+  speechRate: number | null = null,
 ): string {
   const validSpeaker = normalizeSelectedSpeaker(speakerId);
   if (!validSpeaker) {
@@ -37,7 +47,8 @@ export function buildTtsPreviewUrl(
     `${base}/api/tts/preview.mp3` +
     `?speaker=${encodeURIComponent(validSpeaker)}` +
     `&access_token=${encodeURIComponent(token)}` +
-    `&_t=${encodeURIComponent(String(cacheBust))}`
+    `&_t=${encodeURIComponent(String(cacheBust))}` +
+    (speechRate == null ? '' : `&speech_rate=${encodeURIComponent(String(speechRate))}`)
   );
 }
 
@@ -57,6 +68,7 @@ export type TtsVoicesState = {
   defaultSpeaker: string;
   selectedSpeaker: string;
   effectiveSpeaker: string;
+  speechRate: number | null;
   voices: TtsVoiceOption[];
 };
 
@@ -126,6 +138,7 @@ export function normalizeTtsVoicesState(payload: unknown): TtsVoicesState {
     defaultSpeaker,
     selectedSpeaker,
     effectiveSpeaker: selectedSpeaker || defaultSpeaker,
+    speechRate: normalizeTtsSpeechRate(data.effective_speech_rate),
     voices,
   };
 }

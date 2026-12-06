@@ -38,6 +38,9 @@ import {
 } from '../audio/ttsMixingMode';
 import {
   TTS_SPEAKER_PREF_KEY,
+  TTS_SPEECH_RATE_PREF_KEY,
+  TTS_SPEECH_RATE_MIN,
+  TTS_SPEECH_RATE_MAX,
   DEFAULT_TTS_SPEAKER,
   FALLBACK_TTS_VOICES,
   TTS_PREVIEW_KEY_PREFIX,
@@ -128,6 +131,14 @@ function createTtsSettingsStyles(c: AppColors) {
     radioTextWrap: { flex: 1 },
     radioLabel: { fontSize: 15, color: c.textPrimary },
     radioSub: { fontSize: 13, color: c.textMuted, lineHeight: 18, marginTop: 3 },
+    speechRateRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
+    speechRateControl: { flex: 1 },
+    speechRateHitArea: { height: 44, justifyContent: 'center', paddingHorizontal: 8 },
+    speechRateTrack: { height: 4, borderRadius: 2, backgroundColor: c.borderD4 },
+    speechRateThumb: {
+      position: 'absolute', top: -6, marginLeft: -8, width: 16, height: 16,
+      borderRadius: 8, backgroundColor: c.primary,
+    },
     voiceOptionRow: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -214,6 +225,19 @@ export function TtsSettingsScreen() {
       voices: FALLBACK_TTS_VOICES,
     }),
   );
+  const [draftRate, setDraftRate] = useState<number | null>(null);
+  const [savingRate, setSavingRate] = useState(false);
+  const [rateStatus, setRateStatus] = useState('');
+  const speechRate = draftRate ?? voiceState.speechRate;
+  const rateTrackWidth = React.useRef(0);
+  const rateTrackLeft = React.useRef(0);
+  const updateRateFromPosition = (x: number) => {
+    const width = rateTrackWidth.current - 16;
+    if (width <= 0) return;
+    const progress = Math.max(0, Math.min(1, (x - 8) / width));
+    setDraftRate(Math.round(TTS_SPEECH_RATE_MIN + progress * (TTS_SPEECH_RATE_MAX - TTS_SPEECH_RATE_MIN)));
+    setRateStatus('');
+  };
   const [voiceSaveError, setVoiceSaveError] = useState('');
   const [voicePreviewError, setVoicePreviewError] = useState('');
   const playbackSnap = useTtsPlayback();
@@ -240,7 +264,7 @@ export function TtsSettingsScreen() {
   const toggleVoicePreview = async (speakerId: string, voiceName: string) => {
     if (!session) return;
     setVoicePreviewError('');
-    const previewKey = ttsPreviewKeyFor(speakerId);
+    const previewKey = ttsPreviewKeyFor(speakerId, speechRate);
     const isThisActive =
       playbackSnap.key === previewKey &&
       (playbackSnap.state === 'loading' || playbackSnap.state === 'playing');
@@ -253,7 +277,7 @@ export function TtsSettingsScreen() {
       return;
     }
     try {
-      const previewUrl = buildTtsPreviewUrl(session, speakerId);
+      const previewUrl = buildTtsPreviewUrl(session, speakerId, Date.now(), speechRate);
       // 直接流式试听对应音色，绝不修改账号偏好
       await playSegments([previewUrl], {
         key: previewKey,
@@ -268,6 +292,8 @@ export function TtsSettingsScreen() {
   };
 
   useEffect(() => {
+    setDraftRate(null);
+    setRateStatus('');
     if (!session) return;
     let cancelled = false;
     (async () => {
@@ -283,6 +309,22 @@ export function TtsSettingsScreen() {
     };
   }, [session]);
 
+  const persistSpeechRate = async () => {
+    if (!session || savingRate || speechRate == null) return;
+    setSavingRate(true);
+    setRateStatus('');
+    try {
+      await setLayoutPreferences(session, { [TTS_SPEECH_RATE_PREF_KEY]: speechRate });
+      setVoiceState(previous => ({ ...previous, speechRate }));
+      setDraftRate(null);
+      setRateStatus('语速已保存，下轮朗读生效');
+    } catch {
+      setRateStatus('语速保存失败，请检查网络后重试');
+    } finally {
+      setSavingRate(false);
+    }
+  };
+
   const persistSpeaker = async (nextSpeaker: string) => {
     const previous = voiceState;
     setVoiceSaveError('');
@@ -295,7 +337,11 @@ export function TtsSettingsScreen() {
     try {
       await setLayoutPreferences(session, { [TTS_SPEAKER_PREF_KEY]: nextSpeaker });
     } catch {
-      setVoiceState(previous);
+      setVoiceState(current => ({
+        ...current,
+        selectedSpeaker: previous.selectedSpeaker,
+        effectiveSpeaker: previous.effectiveSpeaker,
+      }));
       setVoiceSaveError('音色保存失败，请检查网络后重试');
     }
   };
@@ -388,6 +434,48 @@ export function TtsSettingsScreen() {
               ? ' 当前服务端尚未配置语音合成凭据，配置后将自动生效。'
               : ''}
           </Text>
+          {speechRate != null && (
+            <View style={styles.speechRateRow}>
+              <View style={styles.speechRateControl}>
+                <Text style={styles.radioLabel}>朗读语速 {speechRate}</Text>
+                <View
+                  style={styles.speechRateHitArea}
+                  accessible
+                  accessibilityLabel="朗读语速"
+                  accessibilityRole="adjustable"
+                  accessibilityState={{ disabled: savingRate }}
+                  accessibilityValue={{ min: TTS_SPEECH_RATE_MIN, max: TTS_SPEECH_RATE_MAX, now: speechRate }}
+                  accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
+                  onAccessibilityAction={event => {
+                    if (savingRate) return;
+                    const change = event.nativeEvent.actionName === 'increment' ? 1 : -1;
+                    setDraftRate(Math.max(TTS_SPEECH_RATE_MIN, Math.min(TTS_SPEECH_RATE_MAX, speechRate + change)));
+                    setRateStatus('');
+                  }}
+                  onLayout={event => { rateTrackWidth.current = event.nativeEvent.layout.width; }}
+                  onStartShouldSetResponder={() => !savingRate}
+                  onResponderGrant={event => {
+                    const { pageX, locationX } = event.nativeEvent;
+                    rateTrackLeft.current = pageX - locationX;
+                    updateRateFromPosition(locationX);
+                  }}
+                  onResponderMove={event => updateRateFromPosition(event.nativeEvent.pageX - rateTrackLeft.current)}
+                  onResponderTerminationRequest={() => false}>
+                  <View pointerEvents="none" style={styles.speechRateTrack}>
+                    <View style={[styles.speechRateThumb, { left: `${(speechRate - TTS_SPEECH_RATE_MIN) * 100 / (TTS_SPEECH_RATE_MAX - TTS_SPEECH_RATE_MIN)}%` }]} />
+                  </View>
+                </View>
+              </View>
+              <TouchableOpacity
+                accessibilityRole="button"
+                disabled={savingRate || !session || speechRate === voiceState.speechRate}
+                onPress={persistSpeechRate}
+                style={styles.previewBtn}>
+                <Text style={styles.previewBtnText}>保存语速</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+          {rateStatus ? <Text accessibilityLiveRegion="polite" style={styles.cardDesc}>{rateStatus}</Text> : null}
           {voiceSaveError ? (
             <Text style={[styles.cardDesc, { color: colors.danger }]}>{voiceSaveError}</Text>
           ) : null}
@@ -397,7 +485,7 @@ export function TtsSettingsScreen() {
           <View style={styles.radioGroup}>
             {voiceState.voices.map((voice) => {
               const selected = voiceState.effectiveSpeaker === voice.id;
-              const previewKey = ttsPreviewKeyFor(voice.id);
+              const previewKey = ttsPreviewKeyFor(voice.id, speechRate);
               const isPreviewLoading =
                 playbackSnap.key === previewKey && playbackSnap.state === 'loading';
               const isPreviewPlaying =
