@@ -108,7 +108,8 @@ test('offline failure keeps cached titles and permits retry', async () => {
   expect(state.rows[0].title).toBe('Decrypted');
   expect(state.dirty).toBe(true);
   expect(state.error).toBe('offline');
-  expect(warn).toHaveBeenCalledWith('[ConversationSearchIndex] Sync failed:', 'offline', expect.any(Error));
+  expect(state.progress).toBeNull();
+  expect(warn).toHaveBeenCalledWith('[ConversationSearchIndex] Sync failed');
   await act(async () => { await state.ensureFresh(); });
   expect(state.dirty).toBe(false);
   expect(state.error).toBeNull();
@@ -174,9 +175,9 @@ test('syncing covers index and card requests, then clears on success and failure
   index.mockReturnValueOnce(new Promise(resolve => { resolveIndex = resolve; }));
   cards.mockReturnValueOnce(new Promise(resolve => { resolveCards = resolve; }));
   await mount();
-  expect(state.syncing).toBe(true);
+  expect(state.progress).toEqual({ phase: 'preparing' });
   await act(async () => { resolveIndex([{ id: 'a', updated_at: 1 }]); });
-  expect(state.syncing).toBe(true);
+  expect(state.progress).toEqual({ phase: 'updating', done: 0, total: 1 });
   await act(async () => { resolveCards([{ id: 'a', title: 'Ready' }]); });
   expect(state.syncing).toBe(false);
   const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
@@ -224,6 +225,7 @@ test('two concurrent batches publish out of order, preserve snapshots, and bound
   const partial = readSnapshotSync('u');
   await act(async () => { releases.get('1000')!(); });
   expect(state.rows).toHaveLength(701);
+  expect(state.progress).toEqual({ phase: 'updating', done: 701, total: 1201 });
   expect(partial?.rows.size).toBe(500);
   expect(state.syncing).toBe(true);
   await act(async () => { releases.get('0')!(); });
@@ -270,6 +272,7 @@ test('logout discards concurrent card responses and never schedules remaining ba
   expect(cards).toHaveBeenCalledTimes(2);
   await act(async () => { renderer.update(<Probe account={null} />); });
   expect(state.syncing).toBe(false);
+  expect(cards.mock.calls[0][2]?.aborted).toBe(true);
   await act(async () => { releases.forEach(resolve => resolve()); });
   expect(cards).toHaveBeenCalledTimes(2);
   expect(state.rows).toEqual([]);

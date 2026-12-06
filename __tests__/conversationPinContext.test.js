@@ -3,6 +3,7 @@ import { AppState } from 'react-native';
 import { act, create } from 'react-test-renderer';
 import {
   ConversationProvider, usePinnedConversations, useSetActiveConversation, useConversations,
+  useConversationArchiveState,
 } from '../src/context/ConversationContext';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
@@ -11,7 +12,7 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 const mockSession = { user_id: 'pin-test', server_base_url: 'https://x/', access_token: 't' };
 jest.mock('../src/context/SessionContext', () => ({ useSession: () => ({ session: mockSession }) }));
 jest.mock('../src/utils/clientInstanceId', () => ({ getOrCreateClientInstanceId: async () => 'pin-instance' }));
-let mockInbox, mockPins, mockTitle;
+let mockInbox, mockCloseInbox, mockPins, mockTitle;
 const mockWrites = [];
 jest.mock('../src/api', () => ({
   CONV_LIST_PAGE_SIZE: 20,
@@ -29,15 +30,16 @@ jest.mock('../src/api', () => ({
     }
     return mockPins;
   },
+  conversationArchives: async () => ({ conversation_ids: [], epoch: '0', seq: 0 }),
   runInboxStream: (_session, _signal, callback) => {
     mockInbox = callback;
-    return new Promise(() => {});
+    return new Promise(resolve => { mockCloseInbox = resolve; });
   },
 }));
 
 let probe, tree;
 function Capture() {
-  probe = { ...usePinnedConversations(), conversations: useConversations(), activate: useSetActiveConversation() };
+  probe = { ...usePinnedConversations(), conversations: useConversations(), activate: useSetActiveConversation(), archives: useConversationArchiveState() };
   return null;
 }
 beforeEach(async () => {
@@ -103,4 +105,32 @@ test('remote collapse hides only the Pin section and leaves the ordinary feed un
   expect(probe.pinnedConversations.map(c => c.id)).toEqual(['recent']);
   expect(probe.conversations).toBe(feed);
   expect(mockWrites).toHaveLength(0);
+});
+
+test('reconnecting inbox accepts archive rollback and drops callbacks from the closed stream', async () => {
+  jest.useFakeTimers();
+  try {
+    const old = mockInbox;
+    await act(async () => {
+      old({ type: 'inbox_snapshot' });
+      old({ type: 'conversation_archives', epoch: 'archive', seq: 9, conversation_ids: ['recent', 'old'] });
+    });
+    expect(probe.conversations).toEqual([]);
+    expect(probe.archives.archivedIds.has('old')).toBe(true);
+    expect(probe.pinIds).toContain('old');
+
+    await act(async () => { mockCloseInbox(); });
+    await act(async () => { jest.advanceTimersByTime(1000); });
+    expect(mockInbox).not.toBe(old);
+    await act(async () => {
+      mockInbox({ type: 'inbox_snapshot' });
+      mockInbox({ type: 'conversation_archives', epoch: 'archive', seq: 2, conversation_ids: [] });
+      old({ type: 'conversation_archives', epoch: 'archive', seq: 10, conversation_ids: ['recent'] });
+    });
+    expect(probe.conversations.map(c => c.id)).toContain('recent');
+    expect(probe.archives.archiveIds).toEqual([]);
+    expect(probe.pinIds).toContain('old');
+  } finally {
+    jest.useRealTimers();
+  }
 });

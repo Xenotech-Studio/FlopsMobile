@@ -733,6 +733,8 @@ export type ConversationListItem = {
    * 置位时 title 已被换成可读占位，不再是服务端落库的 [encrypted title] 哨兵。
    */
   locked_reason?: 'need_parent' | null;
+  /** Search cannot use this encrypted title until local decryption succeeds. */
+  search_title_unavailable?: boolean;
 };
 
 export type ConversationMessage = {
@@ -844,13 +846,20 @@ export type ConversationListPage = {
 /** 列表里每条 encrypted conv 都带 (title_ciphertext, k_conv_blob)，用 K_user 派 K_conv
  *  后本地解出 title **原地写回**。对齐 FlopsWeb `utils/convTitleDecrypt.js` 的语义。
  *  K_user 缺失或单条解失败都保留原 title sentinel，不抛错。 */
-async function decryptConvListTitles(list: ConversationListItem[]): Promise<void> {
+async function decryptConvListTitles(list: ConversationListItem[], search?: { signal?: AbortSignal }): Promise<void> {
   try {
     const kUserStr = await getStoredKUser();
-    if (!kUserStr) return;
+    if (!kUserStr || search?.signal?.aborted) return;
     const kUserBytes = base64ToBytes(kUserStr);
     const { aesGcmDecrypt } = await import('./lib/srp');
+    let deadline = performance.now() + 5;
+    let checked = 0;
     for (const c of list) {
+      if (search && (++checked % 64 === 0 || performance.now() >= deadline)) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        deadline = performance.now() + 5;
+      }
+      if (search?.signal?.aborted) return;
       const raw = c as ConversationListItem & {
         encrypted?: boolean;
         title_ciphertext?: string;
@@ -878,7 +887,10 @@ async function decryptConvListTitles(list: ConversationListItem[]): Promise<void
         const pt = aesGcmDecrypt(blob, kConv);
         const decoded = new TextDecoder().decode(pt);
         // server 把 title 当 JSON 字符串存进密文：`"foo"`，所以这里要 parse 一层
-        raw.title = JSON.parse(decoded);
+        const title = JSON.parse(decoded);
+        if (search && typeof title !== 'string') continue;
+        raw.title = title;
+        if (search) raw.search_title_unavailable = false;
         raw.locked_reason = null;  // 父对话刚被打开、本轮重解走的就是这条
       } catch {
         // 单条解失败保留原 sentinel
@@ -886,7 +898,7 @@ async function decryptConvListTitles(list: ConversationListItem[]): Promise<void
     }
   } catch (e) {
     // eslint-disable-next-line no-console
-    console.warn('[conv list mobile] title decrypt batch failed:', (e as Error)?.message || e);
+    if (!search) console.warn('[conv list mobile] title decrypt batch failed:', (e as Error)?.message || e);
   }
 }
 
@@ -1155,6 +1167,23 @@ export async function conversationPins(
     ...(operations ? { body: JSON.stringify({ operations }) } : {}),
   });
   if (!res.ok) throw new Error(`Pin 同步失败: ${res.status}`);
+  return res.json();
+}
+
+export type ConversationArchiveFrame = { conversation_ids: string[]; seq: number; epoch?: string };
+
+export async function conversationArchives(
+  session: Session,
+  change?: { id: string; archived: boolean },
+): Promise<ConversationArchiveFrame> {
+  const base = session.server_base_url.replace(/\/$/, '');
+  const suffix = change ? `/${encodeURIComponent(change.id)}` : '';
+  const res = await fetchWithDebugLog(`${base}/api/user/conversation-archives${suffix}`, {
+    method: change ? 'PUT' : 'GET',
+    headers: authHeaders(session.access_token),
+    ...(change ? { body: JSON.stringify({ archived: change.archived }) } : {}),
+  });
+  if (!res.ok) throw new Error(`归档同步失败（${res.status}）`);
   return res.json();
 }
 
@@ -3517,10 +3546,10 @@ export async function searchConversations(
 
 /** Minimal freshness index; timestamps are SQLite epoch seconds. */
 export async function fetchConversationIndex(
-  session: Session,
+  session: Session, signal?: AbortSignal,
 ): Promise<Array<{ id: string; updated_at: number; title_rev?: number }>> {
   const res = await fetchWithDebugLog(`${session.server_base_url}api/conversations/index`, {
-    method: 'GET', headers: authHeaders(session.access_token),
+    method: 'GET', headers: authHeaders(session.access_token), ...(signal ? { signal } : {}),
   });
   if (!res.ok) throw new Error(`获取搜索索引失败: ${res.status}`);
   return res.json();
@@ -3528,14 +3557,22 @@ export async function fetchConversationIndex(
 
 /** Fetch only changed cards. Title decryption shares the existing K_conv cache. */
 export async function fetchConversationsByIds(
-  session: Session, ids: string[],
+  session: Session, ids: string[], signal?: AbortSignal,
 ): Promise<Array<ConversationListItem & { encrypted?: boolean }>> {
   const res = await fetchWithDebugLog(
     `${session.server_base_url}api/conversations/by_ids`,
-    { method: 'POST', headers: authHeaders(session.access_token), body: JSON.stringify({ ids }) },
+    { method: 'POST', headers: authHeaders(session.access_token), body: JSON.stringify({ ids }), ...(signal ? { signal } : {}) },
+    { omitResponseBody: true },
   );
   if (!res.ok) throw new Error(`获取搜索卡片失败: ${res.status}`);
-  const rows = await res.json();
-  await decryptConvListTitles(rows);
+  const rows: ConversationListItem[] = await res.json();
+  const encryptedTitles: ConversationListItem[] = [];
+  for (const row of rows) {
+    if (!row.encrypted) continue;
+    const ciphertext = (row as ConversationListItem & { title_ciphertext?: string }).title_ciphertext;
+    if (ciphertext) encryptedTitles.push(row);
+    if (ciphertext || !row.title || row.title === '[encrypted title]') row.search_title_unavailable = true;
+  }
+  if (encryptedTitles.length) await decryptConvListTitles(encryptedTitles, { signal });
   return rows;
 }

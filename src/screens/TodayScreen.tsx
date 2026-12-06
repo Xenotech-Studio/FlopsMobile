@@ -14,7 +14,7 @@
  *  - DraggableFlatList 作为外层滚动容器；conv 段渲染在 ListFooterComponent 里。
  *  - 项目名仍然显示（沿用 showProjectName 偏好）。
  */
-import { useSearchIndex } from '../context/ConversationContext';
+import { useConversationArchiveState, useSearchIndex } from '../context/ConversationContext';
 import React, {
   useCallback,
   useEffect,
@@ -91,8 +91,8 @@ import {
 import { filterTasksByStatusLevel } from '../utils/taskFilters';
 import { BlurHeaderBackground, BlurFooterBackground } from '../components/BlurHeaderBackground';
 import { PullToRefreshRing } from '../components/PullToRefreshRing';
-import { InboxRunSpinner, InboxUnreadCheck } from '../components/InboxListIndicators';
 import { ConversationDeleteModal } from '../components/ConversationDeleteModal';
+import { ArchivedConversationsModal } from '../components/ArchivedConversationsModal';
 import { ConversationRenameModal } from '../components/ConversationRenameModal';
 import {
   ConversationSwipeProvider,
@@ -243,12 +243,24 @@ export function TodayScreen() {
 
   /* ---------- 对话段（数据源为全局 ConversationContext）---------- */
   const convList = useConversations();
-  const [searchQuery, setSearchQuery] = useState('');
+  const { archivedIds, archiveSupported } = useConversationArchiveState();
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  useEffect(() => setArchiveOpen(false), [session]);
+  const searchAccount = session?.user_id;
+  const [searchInput, setSearchInput] = useState({ account: searchAccount, text: '' });
+  if (searchInput.account !== searchAccount) {
+    setSearchInput({ account: searchAccount, text: '' });
+  }
+  const searchQuery = searchInput.account === searchAccount ? searchInput.text : '';
+  const setSearchQuery = useCallback((text: string) => setSearchInput({ account: searchAccount, text }), [searchAccount]);
   const [searchFocused, setSearchFocused] = useState(false);
   const searchFocusedRef = useRef(false);
   const searchActive = searchFocused || searchQuery.trim().length > 0;
-  const { rows: searchIndexRows, ensureFresh, syncing, error: searchIndexError } = useSearchIndex();
-  const search = useConversationSearch(searchIndexRows, searchQuery);
+  const { rows: searchIndexRows, ensureFresh, progress: indexProgress, dirty: indexDirty, error: searchIndexError } = useSearchIndex();
+  const search = useConversationSearch(searchIndexRows, searchQuery, archivedIds, session);
+  useEffect(() => {
+    if (searchActive && indexDirty && !indexProgress && !searchIndexError) void ensureFresh();
+  }, [searchActive, indexDirty, indexProgress, searchIndexError, ensureFresh]);
   const swipeController = useConversationSwipeController();
   const draggableListRef = useRef<{ setNativeProps?: (props: { scrollEnabled: boolean }) => void } | null>(null);
   const handlePinDragActiveChange = useCallback((active: boolean) => {
@@ -294,7 +306,7 @@ export function TodayScreen() {
     swipeController,
     onOpenConversation: onConvPress,
     formatTimeLabel: formatConvTimeLabel,
-    extraConversations: search.searching ? search.rows : undefined,
+    extraConversations: search.searching ? search.visibleRows : undefined,
   });
   const {
     allPinnedConversations,
@@ -329,11 +341,11 @@ export function TodayScreen() {
   const visiblePinnedConversations = useMemo(
     () =>
       selectPinnedConversations(
-        allPinnedConversations,
+        allPinnedConversations.filter(c => !archivedIds.has(c.id)),
         collapsedPinIds,
         showCollapsedPins ? 'include_collapsed' : 'normal',
       ),
-    [allPinnedConversations, collapsedPinIds, showCollapsedPins],
+    [allPinnedConversations, archivedIds, collapsedPinIds, showCollapsedPins],
   );
   const handleReorderPinnedConversation = useCallback(
     (id: string, toVisibleIndex: number) =>
@@ -694,7 +706,7 @@ export function TodayScreen() {
     onSearchBlur();
     searchInputRef.current?.blur();
     Keyboard.dismiss();
-  }, [onSearchBlur]);
+  }, [onSearchBlur, setSearchQuery]);
 
   const searchBoxAnimatedStyle = useAnimatedStyle(() => {
     const c = searchCollapsed.value;
@@ -846,15 +858,6 @@ export function TodayScreen() {
     }
   }, [onPinFilterMenuOpen, layoutWidth]);
 
-  /* ---------- 渲染 ---------- */
-  if (!session) {
-    return (
-      <View style={styles.centered}>
-        <Text style={styles.placeholderText}>请先登录</Text>
-      </View>
-    );
-  }
-
   const headerHeight = insets.top + 8 + 12 + HEADER_CIRCLE_BTN_SIZE;
   const listTopInset = searchActive ? insets.top : headerHeight;
   /** 内容区该画骨架：手上没任务，且首次加载还没跑完（含还没起步）。
@@ -974,11 +977,13 @@ export function TodayScreen() {
     () => [
       { id: 'all',    title: '全部对话', image: 'tray.full',          state: (showUnreadOnly ? 'off' : 'on') as 'on' | 'off' },
       { id: 'unread', title: '仅未读',   image: 'circle.badge.fill',  state: (showUnreadOnly ? 'on'  : 'off') as 'on' | 'off' },
+      ...(archiveSupported ? [{ id: 'archived', title: '已归档的对话', image: 'archivebox' }] : []),
     ],
-    [showUnreadOnly],
+    [archiveSupported, showUnreadOnly],
   );
   const onConvFilterSelect = useCallback((id: string) => {
-    setShowUnreadOnly(id === 'unread');
+    if (id === 'archived') setArchiveOpen(true);
+    else setShowUnreadOnly(id === 'unread');
   }, []);
   const onConvFilterMenuView = useCallback(
     (e: { nativeEvent: { event: string } }) => onConvFilterSelect(e.nativeEvent.event),
@@ -1024,7 +1029,7 @@ export function TodayScreen() {
 
   /** 当前可见对话切片 + 是否还有更多（本地未渲染的 或 服务端还没拉的） */
   const filteredConvList = showUnreadOnly ? convList.filter((c) => chatV2UnreadByConv[c.id]) : convList;
-  const visibleConvs = search.searching ? search.rows : filteredConvList.slice(0, convVisibleCount);
+  const visibleConvs = search.searching ? search.visibleRows : filteredConvList.slice(0, convVisibleCount);
   const hasMoreConvs = !search.searching && (convVisibleCount < filteredConvList.length || serverHasMoreConvs);
   const loadMoreConvs = useCallback(() => {
     if (search.searching) return;
@@ -1038,6 +1043,35 @@ export function TodayScreen() {
     }
   }, [search.searching, filteredConvList.length, convVisibleCount, loadMoreConvsFromServer]);
 
+  /* ---------- 渲染 ---------- */
+  if (!session) {
+    return (
+      <View style={styles.centered}>
+        <Text style={styles.placeholderText}>请先登录</Text>
+      </View>
+    );
+  }
+
+  const searchTitle = `搜索“${searchQuery.trim()}”的结果：`;
+  const searchBusy = indexProgress !== null || search.pending;
+  const searchStatus = searchIndexError
+    ? '索引更新失败，结果可能不完整。'
+    : search.incomplete ? '部分对话标题无法解密，结果可能不完整。' : null;
+  const renderSearchProgress = (label: string, done: number, total: number) => (
+    <View
+      style={styles.searchProgress}
+      accessible
+      accessibilityRole="progressbar"
+      accessibilityLabel={label}
+      accessibilityValue={{ min: 0, now: done, max: total, text: `${done} / ${total} 条` }}
+    >
+      <Text style={styles.searchStatus}>{label} · {done} / {total} 条</Text>
+      <View style={styles.searchProgressTrack}>
+        <View style={[styles.searchProgressFill, { width: `${100 * done / total}%` }]} />
+      </View>
+    </View>
+  );
+
   /** 列表尾：[结束今天]（新建任务已去掉，走右下角 FAB）+ 对话段 */
   const ListFooter = (
     <View style={styles.footerWrap}>
@@ -1050,13 +1084,24 @@ export function TodayScreen() {
       ) : null}
 
       <View style={styles.sectionRow}>
-        <Text style={styles.sectionTitle}>对话</Text>
-        <View style={{ flex: 1 }} />
+        {search.searching ? (
+          <Text
+            style={[styles.sectionTitle, styles.searchTitle]}
+            numberOfLines={1}
+            accessibilityRole="header"
+            accessibilityLabel={searchTitle}
+          >{searchTitle}</Text>
+        ) : (
+          <Text style={styles.sectionTitle}>对话</Text>
+        )}
+        {!search.searching ? <View style={{ flex: 1 }} /> : null}
         {/* filter 菜单键 ↔ "×"清除键 条件渲染：任一时刻只有一个挂载，无叠层、无裁剪父节点，
          *  命中区就是按钮自身（内层 filterBtn padding 撑出 ≈40x40，不再被小框裁掉）。
          *  切换用 FadeIn/FadeOut 做交叉出现/消失动画。iOS 仍走原生 MenuView。 */}
-        {searchActive && (search.searching || syncing || searchIndexError) ? (
-          <Text style={styles.convEmptyText}>{syncing ? '搜索中…' : searchIndexError ? '搜索失败' : `${search.rows.length} 个结果`}</Text>
+        {searchActive && (search.searching || indexProgress || searchIndexError) ? (
+          search.searching && !search.pending && (search.rows.length > 0 || (!searchBusy && !searchStatus)) ? (
+            <Text style={styles.searchStatus} accessibilityLiveRegion="polite">{search.rows.length} 个结果</Text>
+          ) : null
         ) : showUnreadOnly ? (
           <Animated.View key="filter-clear" entering={FadeIn.duration(300)} exiting={FadeOut.duration(300)}>
             <TouchableOpacity
@@ -1103,21 +1148,44 @@ export function TodayScreen() {
         )}
       </View>
 
-      {searchActive && searchIndexError ? (
-        <View style={styles.errorBar}><Text style={styles.errorText}>索引同步失败：{searchIndexError}。重新聚焦搜索时重试。</Text></View>
+      {searchActive && indexProgress?.phase === 'preparing' ? (
+        <View style={styles.searchProgress} accessible accessibilityRole="progressbar" accessibilityLabel="正在准备搜索索引">
+          <ActivityIndicator size="small" color={colors.primary} />
+          <Text style={styles.searchStatus}>正在准备搜索索引…</Text>
+        </View>
       ) : null}
-      {(search.searching ? syncing && search.rows.length === 0 : convPending && convList.length === 0) ? (
+      {searchActive && indexProgress?.phase === 'updating'
+        ? renderSearchProgress('正在更新搜索索引', indexProgress.done, indexProgress.total) : null}
+      {search.progress ? renderSearchProgress('正在扫描本机', search.progress.checked, search.progress.total) : null}
+      {searchActive && searchStatus ? (
+        <View style={styles.errorBar}>
+          <Text style={styles.errorText} accessibilityLiveRegion="polite">{searchStatus}</Text>
+          {searchIndexError && !indexProgress ? (
+            <TouchableOpacity accessibilityRole="button" onPress={() => void ensureFresh()}>
+              <Text style={styles.errorText}>重试</Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
+      ) : null}
+      {search.searching && !visibleConvs.length && (searchBusy || searchStatus) ? null
+      : (!search.searching && convPending && convList.length === 0) ? (
         /* 冷启动没快照可秒开时的加载态：骨架行而非居中菊花——预告内容形状，且行几何与
            ConversationRow 一致，真列表到位时页面不跳。有快照的路径走不到这里。 */
         <ConversationListSkeleton count={CONV_PAGE_SIZE} />
-      ) : (search.searching ? search.rows.length === 0 : convList.length === 0) ? (
+      ) : (search.searching ? visibleConvs.length === 0 : convList.length === 0) ? (
         <View style={styles.convEmpty}>
           <Ionicons
             name="chatbubbles-outline"
             size={48}
             color={colors.border}
           />
-          <Text style={styles.convEmptyText}>{search.searching ? '没有匹配的对话' : '暂无历史对话'}</Text>
+          {!search.searching && hasMoreConvs ? (
+            <TouchableOpacity accessibilityRole="button" onPress={loadMoreConvs}>
+              <Text style={styles.convEmptyText}>加载更多对话</Text>
+            </TouchableOpacity>
+          ) : (
+            <Text style={styles.convEmptyText}>{search.searching ? '没有匹配的对话' : '暂无历史对话'}</Text>
+          )}
         </View>
       ) : (
         <>
@@ -1133,6 +1201,11 @@ export function TodayScreen() {
           ))}
           {/* 还有更多：占位加载行（滚到底由 onEndReached 触发 loadMoreConvs 放出下一页）。
            *  本地还有未渲染的切片时几乎瞬时；切到底了则是在等服务端下一页，同一个占位复用。 */}
+          {search.searching && search.hasMore ? (
+            <TouchableOpacity style={styles.convLoading} accessibilityRole="button" onPress={search.loadMore}>
+              <Text style={styles.searchStatus}>显示更多结果</Text>
+            </TouchableOpacity>
+          ) : null}
           {hasMoreConvs ? (
             <View style={styles.convLoading}>
               <ActivityIndicator size="small" color={colors.primary} />
@@ -1439,6 +1512,15 @@ export function TodayScreen() {
       <PinnedConversationMenuHost controller={pinController} resolveMenuItem={resolveMenuItem} />
 
       {/* 重命名对话 */}
+      {archiveOpen && archiveSupported ? (
+        <ArchivedConversationsModal
+          onClose={() => setArchiveOpen(false)}
+          onOpen={row => {
+            setArchiveOpen(false);
+            onConvPress(row);
+          }}
+        />
+      ) : null}
       <ConversationRenameModal
         visible={renameTarget != null}
         initialTitle={renameTarget?.title}
@@ -1604,6 +1686,19 @@ export function TodayScreen() {
               <Text style={styles.fabMenuItemText}>仅未读</Text>
               {showUnreadOnly ? <Ionicons name="checkmark" size={16} color={colors.primary} style={{ marginLeft: 'auto' }} /> : null}
             </TouchableOpacity>
+            {archiveSupported ? (
+              <>
+                <View style={styles.fabMenuDivider} />
+                <TouchableOpacity
+                  style={styles.fabMenuItem}
+                  activeOpacity={0.6}
+                  onPress={() => { setFilterMenuOpen(false); onFilterMenuClose(); setArchiveOpen(true); }}
+                >
+                  <Ionicons name="archive-outline" size={20} color={colors.textPrimary} />
+                  <Text style={styles.fabMenuItemText}>已归档的对话</Text>
+                </TouchableOpacity>
+              </>
+            ) : null}
           </View>
         </>
       ) : null}
@@ -1727,6 +1822,11 @@ function createStyles(c: AppColors) {
       paddingHorizontal: 18,
     },
     sectionTitle: { fontSize: 14, fontWeight: '600', color: c.textSecondary },
+    searchTitle: { flex: 1, minWidth: 0, marginRight: 8 },
+    searchStatus: { fontSize: 13, color: c.textSecondary },
+    searchProgress: { marginHorizontal: 18, marginBottom: 8, gap: 4, alignItems: 'flex-start' },
+    searchProgressTrack: { alignSelf: 'stretch', height: 3, borderRadius: 2, backgroundColor: c.borderMuted, overflow: 'hidden' },
+    searchProgressFill: { height: '100%', backgroundColor: c.primary },
     /* 筛选按钮命中区：正常 padding 把 20px 图标撑到 ≈40x40，父节点自然尺寸不裁剪，命中区真实生效 */
     filterBtn: { padding: 10 },
     errorBar: { backgroundColor: c.errorBg, padding: 12, borderRadius: 8, marginBottom: 8, marginHorizontal: 18 },

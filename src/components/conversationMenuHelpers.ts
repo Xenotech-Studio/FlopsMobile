@@ -5,7 +5,7 @@
  *  1. Pin 三态严格区分：'pinned'（Pin 区可见）/ 'collapsed'（已 Pin 但折叠，从 Pin 区隐藏仍在普通列表）/ 'unpinned'。
  *  2. 项目归属状态严格区分「未分配项目」「已分配项目」「加载中…」「加载失败」「未知项目」，
  *     绝不把元数据缺失、项目列表加载中/失败或孤立项目 ID 冒充成「未分配项目」。
- *  3. 归档在后端/桌面/移动端目前均无跨端权威数据契约与接口，统一标注暂不可用，绝不伪造本地假归档。
+ *  3. 归档使用账号级服务端状态。旧服务端保持明确的不可用提示。
  */
 import type { ConversationSwipeAction } from './SwipeableConversationRow';
 
@@ -171,12 +171,13 @@ export function buildPinnedSwipeActions(handlers: {
 /**
  * 普通对话列表横滑操作（今日页普通对话 / 搜索结果 / 项目页 Chats 共用）：
  *  - 左：Pin（未 Pin 时 Pin；已折叠 Pin 时展开回 Pin 区；已在 Pin 区可见时支持取消 Pin）
- *  - 右：归档（跨端归档接口尚未落地，当前以 unavailable 弱化呈现并给出如实提示，绝不伪造假归档）
+ *  - 右：归档（旧服务端以 unavailable 呈现）
  */
 export function buildNormalSwipeActions(params: {
   pinState: ConversationPinState;
   onPin: () => void;
   onUnpin: () => void;
+  onArchive?: () => void;
   onArchiveUnavailable: () => void;
 }): ConversationSwipeAction[] {
   const isVisiblePinned = params.pinState === 'pinned';
@@ -193,9 +194,9 @@ export function buildNormalSwipeActions(params: {
       label: '归档',
       icon: 'archive-outline',
       tone: 'neutral',
-      unavailable: true,
-      accessibilityHint: '跨端归档接口尚未落地，暂不可用',
-      onPress: params.onArchiveUnavailable,
+      unavailable: !params.onArchive,
+      accessibilityHint: params.onArchive ? undefined : '跨端归档接口尚未落地，暂不可用',
+      onPress: params.onArchive ?? params.onArchiveUnavailable,
     },
   ];
 }

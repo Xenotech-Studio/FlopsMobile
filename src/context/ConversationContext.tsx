@@ -33,6 +33,7 @@
  * loadMoreConversations / refreshProjectConversations /
  * addConversationOptimistic / removeConversationOptimistic。
  */
+import { useConversationArchives } from '../hooks/useConversationArchives';
 import { useConversationSearchIndex } from '../hooks/useConversationSearchIndex';
 import React, {
   createContext,
@@ -93,6 +94,7 @@ type LoadOpts = {
 };
 
 type ConversationContextValue = {
+  archives: ReturnType<typeof useConversationArchives>;
   searchIndex: ReturnType<typeof useConversationSearchIndex>;
   pinnedConversations: ConversationListItem[];
   allPinnedConversations: ConversationListItem[];
@@ -236,6 +238,10 @@ function persistCachedPinSnapshot(
 export function ConversationProvider({ children }: { children: React.ReactNode }) {
   const { session } = useSession();
   const searchIndex = useConversationSearchIndex(session);
+  const archives = useConversationArchives(session);
+  const { applyArchiveFrame, refreshArchives, archivedIds } = archives;
+  const archivedIdsRef = useRef(archivedIds);
+  archivedIdsRef.current = archivedIds;
   const markSearchIndexDirty = searchIndex.markDirty;
   const [collapsedPinIds, setCollapsedPinIds] = useState<string[]>([]);
   const [pinIds, setPinIds] = useState<string[]>([]);
@@ -615,14 +621,23 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       }, delay);
     };
 
-    const handleMsg = (msg: Record<string, unknown>) => {
+    const handleMsg = (msg: Record<string, unknown>, firstArchiveSnapshot: boolean) => {
       if (stopped) return;
       // 收到任意帧即视为连上：复位退避、标连接（SSE 无 hello，用首帧对齐 TableSocket 的握手复位）
       backoff = BACKOFF_START;
       setStreamConnected(true);
       const type = msg.type;
 
+      if (type === 'conversation_archives' && Array.isArray(msg.conversation_ids) && typeof msg.seq === 'number') {
+        applyArchiveFrame(
+          { conversation_ids: msg.conversation_ids, seq: msg.seq,
+            ...(typeof msg.epoch === 'string' ? { epoch: msg.epoch } : {}) },
+          firstArchiveSnapshot,
+        );
+        return;
+      }
       if (type === 'inbox_snapshot') {
+        void refreshArchives().catch(() => {});
         for (const listener of historyListeners.current) listener();
 
         if (msg.running && typeof msg.running === 'object') {
@@ -799,8 +814,15 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         stallTimer = setTimeout(disconnected, INBOX_STALL_MS);
       };
       resetStall();
+      let hasArchiveSnapshot = false;
       void runInboxStream(session, localAc.signal, msg => {
-        if (ac === localAc && !localAc.signal.aborted) handleMsg(msg);
+        if (ac !== localAc || localAc.signal.aborted) return;
+        const firstArchiveSnapshot = !hasArchiveSnapshot &&
+          msg.type === 'conversation_archives' && typeof msg.epoch === 'string' && msg.epoch.length > 0 &&
+          Array.isArray(msg.conversation_ids) && msg.conversation_ids.every(id => typeof id === 'string') &&
+          typeof msg.seq === 'number' && Number.isSafeInteger(msg.seq) && msg.seq >= 0;
+        if (firstArchiveSnapshot) hasArchiveSnapshot = true;
+        handleMsg(msg, firstArchiveSnapshot);
       }, resetStall).then(disconnected, disconnected);
     };
 
@@ -838,7 +860,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       ac = null;
       sub.remove();
     };
-  }, [session, markSearchIndexDirty]);
+  }, [session, markSearchIndexDirty, applyArchiveFrame, refreshArchives]);
 
   /** 活动会话未读兜底清点：只要「正打开着的对话」出现在 unreadMap 里就地灭点。
    *  覆盖 SSE 守卫吞不掉的入口——inbox_snapshot 整表 / loadConvs 的 mergeFlag（列表 chat_v2_unread）
@@ -856,9 +878,9 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
 
   const refreshConversations = useCallback(
     async (opts: { reset?: boolean } = {}) => {
-      await loadConvs({ force: true, reset: opts.reset });
+      await Promise.all([loadConvs({ force: true, reset: opts.reset }), refreshArchives().catch(() => {})]);
     },
-    [loadConvs]
+    [loadConvs, refreshArchives]
   );
 
   const addConversationOptimistic = useCallback((conv: ConversationListItem) => {
@@ -1054,7 +1076,9 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       const visibleIds = options?.includeCollapsed
         ? pinIdsRef.current
         : pinIdsRef.current.filter(pid => !collapsedPinIdsRef.current.includes(pid));
-      const op = buildVisiblePinMoveOperation(visibleIds, id, toVisibleIndex);
+      const op = buildVisiblePinMoveOperation(
+        visibleIds.filter(pid => !archivedIdsRef.current.has(pid)), id, toVisibleIndex,
+      );
       if (!op) return false;
       pinSyncRef.current?.mutate([op]);
       return true;
@@ -1072,6 +1096,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   }, [bgTaskIdsByConv]);
 
   const value: ConversationContextValue = {
+    archives,
     searchIndex,
     pinnedConversations,
     allPinnedConversations,
@@ -1126,7 +1151,13 @@ function useConversationContext(): ConversationContextValue {
 /** 全局对话列表：updated_at DESC 的**已加载页**（不是全量，见文件头分页说明）。
  *  想要更多用 useConversationPaging().loadMore。消费方自行 slice / filter。 */
 export function useConversations(): ConversationListItem[] {
-  return useConversationContext().convList;
+  const { convList, archives: { archivedIds } } = useConversationContext();
+  return useMemo(() => archivedIds.size ? convList.filter(c => !archivedIds.has(c.id)) : convList,
+    [archivedIds, convList]);
+}
+
+export function useConversationArchiveState() {
+  return useConversationContext().archives;
 }
 
 /** 服务端分页状态 + 拉下一页（今日页 onEndReached 用）。 */

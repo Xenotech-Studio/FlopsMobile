@@ -2,8 +2,8 @@
  * 今日页与项目页共用的对话列表长按菜单 + 横滑动作控制器。
  *
  * 统一封装：
- *  - Pinned 横滑（折叠 neutral / 取消 Pin strong）与普通列表横滑（Pin / 归档暂不可用）
- *  - Pinned 与普通对话共用同一长按菜单功能集合（重命名 / 移动到项目二级菜单 / 复制引用 / 查看对话信息 / Pin·折叠·取消Pin / 归档暂不可用 / 删除确认）
+ *  - Pinned 横滑（折叠 neutral / 取消 Pin strong）与普通列表横滑（Pin / 归档）
+ *  - Pinned 与普通对话共用同一长按菜单功能集合（重命名 / 移动到项目二级菜单 / 复制引用 / 查看对话信息 / Pin·折叠·取消Pin / 归档 / 删除确认）
  *  - 项目归属真实状态解析（绝不把加载中/失败/未知项目冒充成「未分配项目」）
  *  - 加密重命名（自动附 k_conv_wire，未解锁子对话前置提示）与删除确认（保留 409 等服务端错误提示）
  */
@@ -32,6 +32,7 @@ import type { ConversationSwipeController } from '../components/SwipeableConvers
 import {
   useBgTaskRunningConvMap,
   useConversationActions,
+  useConversationArchiveState,
   useConversations,
   usePinnedConversations,
   useRunningConvMap,
@@ -70,6 +71,7 @@ export function useConversationListMenu({
 }: UseConversationListMenuOptions) {
   const { session } = useSession();
   const convList = useConversations();
+  const { archiveSupported, setArchived } = useConversationArchiveState();
   const runningMap = useRunningConvMap();
   const bgRunningMap = useBgTaskRunningConvMap();
   const unreadMap = useUnreadConvMap();
@@ -238,6 +240,13 @@ export function useConversationListMenu({
   const handleArchiveUnavailable = useCallback(() => {
     Alert.alert(ARCHIVE_UNAVAILABLE_TITLE, ARCHIVE_UNAVAILABLE_MESSAGE);
   }, []);
+
+  const archiveConversation = useCallback((id: string) => {
+    swipeController.closeOpenRow();
+    void setArchived(id, true).catch((error: unknown) => {
+      Alert.alert('归档失败', error instanceof Error ? error.message : '请稍后重试');
+    });
+  }, [setArchived, swipeController]);
 
   /* ---------- 删除确认 ---------- */
   const closeDeleteConvModal = useCallback(() => setDeleteConvTarget(null), []);
@@ -473,6 +482,7 @@ export function useConversationListMenu({
         projectsError,
       });
 
+      const onArchive = archiveSupported ? () => archiveConversation(merged.id) : undefined;
       const actions =
         source === 'pinned'
           ? buildPinnedSwipeActions({
@@ -485,6 +495,7 @@ export function useConversationListMenu({
               pinState,
               onPin: () => pinConversation(merged.id),
               onUnpin: () => unpinConversation(merged.id),
+              onArchive,
               onArchiveUnavailable: handleArchiveUnavailable,
             });
 
@@ -507,8 +518,8 @@ export function useConversationListMenu({
         onShowInfo: () => {
           showConversationInfo(merged).catch(() => {});
         },
-        onArchive: handleArchiveUnavailable,
-        archiveUnavailable: true,
+        onArchive: onArchive ?? handleArchiveUnavailable,
+        archiveUnavailable: !archiveSupported,
         onRequestDelete: () => requestDeleteConversation(merged),
         projectStatus,
         projectSubmenu: {
@@ -529,6 +540,8 @@ export function useConversationListMenu({
       };
     },
     [
+      archiveConversation,
+      archiveSupported,
       bgRunningMap,
       collapsePinnedConversation,
       collapsedPinIds,

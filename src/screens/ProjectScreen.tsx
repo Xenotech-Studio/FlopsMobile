@@ -51,6 +51,7 @@ import {
   type FlowtaskFolder,
 } from '../api';
 import {
+  useConversationArchiveState,
   useProjectConversations,
   useProjectConversationsStatus,
   useRowTapGuard,
@@ -215,7 +216,10 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
    *  ConversationList 的 flowtask_project_id 语义一致。
    *  注：不能改成「过滤全局 convList」——全局列表自 2026-08 起是服务端分页的前几页，
    *  项目里更老的对话根本不在里面。 */
-  const projectConvs = useProjectConversations(projectId);
+  const allProjectConvs = useProjectConversations(projectId);
+  const { archivedIds, refreshArchives } = useConversationArchiveState();
+  const projectConvs = useMemo(() => allProjectConvs.filter(c => !archivedIds.has(c.id)),
+    [allProjectConvs, archivedIds]);
   const { loading: convsLoading, refresh: refreshProjectConvs } =
     useProjectConversationsStatus(projectId);
   /** 下拉刷新 spinner：对话（本项目）或 folder（本地）任一在加载都转。 */
@@ -240,8 +244,8 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
 
   /** 下拉刷新：本项目对话 + 本项目 folder 一起刷。 */
   const onRefreshConvs = useCallback(async () => {
-    await Promise.all([refreshProjectConvs(), loadFolders()]);
-  }, [refreshProjectConvs, loadFolders]);
+    await Promise.all([refreshProjectConvs(), loadFolders(), refreshArchives().catch(() => {})]);
+  }, [refreshProjectConvs, loadFolders, refreshArchives]);
 
   /** 按 folder 分组：null key = "默认"；string key = folder.id。计数给 capsule tab 用 */
   const convCountByFolder = useMemo(() => {
