@@ -1,12 +1,3 @@
-/**
- * 语音合成（TTS）设置 —— 二级设置页。
- *
- * 目前仅一项「混音方式」：控制 App 朗读时与其它 App 声音如何共存。
- * 值写到 layout-preferences 的 `tts_mixing_mode`（跨端同步，与 tts_autoplay 同机制），
- * 改动后立即调原生 setAudioMixingMode 让下一次/正在放的 session 生效。
- *
- * 设计上预留后续项（音色选择等）：每项一张 card，照抄本页 radioGroup 结构即可。
- */
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View,
@@ -99,6 +90,7 @@ function createTtsSettingsStyles(c: AppColors) {
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: c.borderMuted,
     },
+    sectionTitle: { fontSize: 13, fontWeight: '600', color: c.textMuted, marginBottom: 8 },
     cardTitle: { fontSize: 16, fontWeight: '700', color: c.textHeader, marginBottom: 8 },
     cardDesc: { fontSize: 14, color: c.textMuted, lineHeight: 20, marginBottom: 12 },
     switchRow: {
@@ -131,8 +123,8 @@ function createTtsSettingsStyles(c: AppColors) {
     radioTextWrap: { flex: 1 },
     radioLabel: { fontSize: 15, color: c.textPrimary },
     radioSub: { fontSize: 13, color: c.textMuted, lineHeight: 18, marginTop: 3 },
-    speechRateRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
-    speechRateControl: { flex: 1 },
+    speechRateControl: { marginBottom: 16 },
+    rateSave: { alignSelf: 'flex-start' },
     speechRateHitArea: { height: 44, justifyContent: 'center', paddingHorizontal: 8 },
     speechRateTrack: { height: 4, borderRadius: 2, backgroundColor: c.borderD4 },
     speechRateThumb: {
@@ -154,7 +146,9 @@ function createTtsSettingsStyles(c: AppColors) {
     },
     previewBtn: {
       paddingHorizontal: 12,
+      minHeight: 44,
       paddingVertical: 6,
+      justifyContent: 'center',
       borderRadius: 8,
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: c.borderD4,
@@ -261,14 +255,17 @@ export function TtsSettingsScreen() {
     };
   }, []);
 
+  const isVoicePreviewActive = (speakerId: string) => {
+    const key = ttsPreviewKeyFor(speakerId);
+    return (playbackSnap.key === key || playbackSnap.key.startsWith(`${key}:`)) &&
+      (playbackSnap.state === 'loading' || playbackSnap.state === 'playing');
+  };
+
   const toggleVoicePreview = async (speakerId: string, voiceName: string) => {
     if (!session) return;
     setVoicePreviewError('');
     const previewKey = ttsPreviewKeyFor(speakerId, speechRate);
-    const isThisActive =
-      playbackSnap.key === previewKey &&
-      (playbackSnap.state === 'loading' || playbackSnap.state === 'playing');
-    if (isThisActive) {
+    if (isVoicePreviewActive(speakerId)) {
       await stopPlayback();
       return;
     }
@@ -385,10 +382,11 @@ export function TtsSettingsScreen() {
       </View>
 
       <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+        <Text accessibilityRole="header" style={styles.sectionTitle}>本机朗读</Text>
         <View style={styles.card}>
           <Text style={styles.cardTitle}>本机语音朗读</Text>
           <Text style={styles.cardDesc}>
-            仅控制当前设备在对话页内是否自动朗读新回复，不会同步或影响其他设备（默认关闭，离线也可切换）。多台已启用设备同时在线时，系统仍会按智能选声规则只选一台设备播放。
+            仅在本机当前对话自动朗读新回复。退到后台会停止，回前台不补播。全局播报模式可在后台继续朗读。
           </Text>
           <View style={styles.switchRow}>
             <Text style={styles.switchLabel}>本机启用自动朗读</Text>
@@ -401,6 +399,7 @@ export function TtsSettingsScreen() {
           ) : null}
         </View>
 
+        <Text accessibilityRole="header" style={styles.sectionTitle}>账号同步</Text>
         <View style={styles.card}>
           <Text style={styles.cardTitle}>混音方式</Text>
           <Text style={styles.cardDesc}>
@@ -429,48 +428,46 @@ export function TtsSettingsScreen() {
         <View style={styles.card}>
           <Text style={styles.cardTitle}>朗读音色</Text>
           <Text style={styles.cardDesc}>
-            选择朗读音色，按账号跨端保存（Web / Desktop / Mobile 同步），下一次朗读生效；点右侧「试听」即时流式播放，不改变当前账号音色。
+            音色和已保存的语速随账号跨端同步，下轮朗读生效。试听使用滑条当前值，保存前只用于试听。
             {voiceState.configured === false
               ? ' 当前服务端尚未配置语音合成凭据，配置后将自动生效。'
               : ''}
           </Text>
           {speechRate != null && (
-            <View style={styles.speechRateRow}>
-              <View style={styles.speechRateControl}>
-                <Text style={styles.radioLabel}>朗读语速 {speechRate}</Text>
-                <View
-                  style={styles.speechRateHitArea}
-                  accessible
-                  accessibilityLabel="朗读语速"
-                  accessibilityRole="adjustable"
-                  accessibilityState={{ disabled: savingRate }}
-                  accessibilityValue={{ min: TTS_SPEECH_RATE_MIN, max: TTS_SPEECH_RATE_MAX, now: speechRate }}
-                  accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
-                  onAccessibilityAction={event => {
-                    if (savingRate) return;
-                    const change = event.nativeEvent.actionName === 'increment' ? 1 : -1;
-                    setDraftRate(Math.max(TTS_SPEECH_RATE_MIN, Math.min(TTS_SPEECH_RATE_MAX, speechRate + change)));
-                    setRateStatus('');
-                  }}
-                  onLayout={event => { rateTrackWidth.current = event.nativeEvent.layout.width; }}
-                  onStartShouldSetResponder={() => !savingRate}
-                  onResponderGrant={event => {
-                    const { pageX, locationX } = event.nativeEvent;
-                    rateTrackLeft.current = pageX - locationX;
-                    updateRateFromPosition(locationX);
-                  }}
-                  onResponderMove={event => updateRateFromPosition(event.nativeEvent.pageX - rateTrackLeft.current)}
-                  onResponderTerminationRequest={() => false}>
-                  <View pointerEvents="none" style={styles.speechRateTrack}>
-                    <View style={[styles.speechRateThumb, { left: `${(speechRate - TTS_SPEECH_RATE_MIN) * 100 / (TTS_SPEECH_RATE_MAX - TTS_SPEECH_RATE_MIN)}%` }]} />
-                  </View>
+            <View style={styles.speechRateControl}>
+              <Text style={styles.radioLabel}>朗读语速 {speechRate}</Text>
+              <View
+                style={styles.speechRateHitArea}
+                accessible
+                accessibilityLabel="朗读语速"
+                accessibilityRole="adjustable"
+                accessibilityState={{ disabled: savingRate }}
+                accessibilityValue={{ min: TTS_SPEECH_RATE_MIN, max: TTS_SPEECH_RATE_MAX, now: speechRate }}
+                accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
+                onAccessibilityAction={event => {
+                  if (savingRate) return;
+                  const change = event.nativeEvent.actionName === 'increment' ? 1 : -1;
+                  setDraftRate(Math.max(TTS_SPEECH_RATE_MIN, Math.min(TTS_SPEECH_RATE_MAX, speechRate + change)));
+                  setRateStatus('');
+                }}
+                onLayout={event => { rateTrackWidth.current = event.nativeEvent.layout.width; }}
+                onStartShouldSetResponder={() => !savingRate}
+                onResponderGrant={event => {
+                  const { pageX, locationX } = event.nativeEvent;
+                  rateTrackLeft.current = pageX - locationX;
+                  updateRateFromPosition(locationX);
+                }}
+                onResponderMove={event => updateRateFromPosition(event.nativeEvent.pageX - rateTrackLeft.current)}
+                onResponderTerminationRequest={() => true}>
+                <View pointerEvents="none" style={styles.speechRateTrack}>
+                  <View style={[styles.speechRateThumb, { left: `${(speechRate - TTS_SPEECH_RATE_MIN) * 100 / (TTS_SPEECH_RATE_MAX - TTS_SPEECH_RATE_MIN)}%` }]} />
                 </View>
               </View>
               <TouchableOpacity
                 accessibilityRole="button"
                 disabled={savingRate || !session || speechRate === voiceState.speechRate}
                 onPress={persistSpeechRate}
-                style={styles.previewBtn}>
+                style={[styles.previewBtn, styles.rateSave, (savingRate || speechRate === voiceState.speechRate) && { opacity: 0.5 }]}>
                 <Text style={styles.previewBtnText}>保存语速</Text>
               </TouchableOpacity>
             </View>
@@ -485,16 +482,14 @@ export function TtsSettingsScreen() {
           <View style={styles.radioGroup}>
             {voiceState.voices.map((voice) => {
               const selected = voiceState.effectiveSpeaker === voice.id;
-              const previewKey = ttsPreviewKeyFor(voice.id, speechRate);
-              const isPreviewLoading =
-                playbackSnap.key === previewKey && playbackSnap.state === 'loading';
-              const isPreviewPlaying =
-                playbackSnap.key === previewKey && playbackSnap.state === 'playing';
-              const isPreviewActive = isPreviewLoading || isPreviewPlaying;
+              const isPreviewActive = isVoicePreviewActive(voice.id);
+              const isPreviewLoading = isPreviewActive && playbackSnap.state === 'loading';
               return (
                 <View key={voice.id} style={styles.voiceOptionRow}>
                   <TouchableOpacity
                     style={styles.voiceSelectArea}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: selected }}
                     onPress={() => persistSpeaker(voice.id)}
                     activeOpacity={0.7}
                   >
@@ -507,6 +502,8 @@ export function TtsSettingsScreen() {
                   </TouchableOpacity>
                   <TouchableOpacity
                     style={[styles.previewBtn, isPreviewActive && styles.previewBtnActive]}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${isPreviewActive ? '停止试听' : '试听'} ${voice.name}`}
                     onPress={() => toggleVoicePreview(voice.id, voice.name)}
                     disabled={voiceState.configured === false}
                     activeOpacity={0.7}
@@ -517,7 +514,7 @@ export function TtsSettingsScreen() {
                         isPreviewActive && styles.previewBtnTextActive,
                       ]}
                     >
-                      {isPreviewLoading ? '加载中…' : isPreviewPlaying ? '停止' : '试听'}
+                      {isPreviewLoading ? '加载中…' : isPreviewActive ? '停止' : '试听'}
                     </Text>
                   </TouchableOpacity>
                 </View>

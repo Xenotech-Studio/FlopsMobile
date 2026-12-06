@@ -296,6 +296,7 @@ export function ProfileSheet({
             <Text style={styles.userMeta}>已连接 · Flops</Text>
           </View>
 
+          <Text accessibilityRole="header" style={styles.sectionTitle}>通用设置</Text>
           <View style={styles.section}>
             <Row
               icon="settings-outline"
@@ -325,17 +326,19 @@ export function ProfileSheet({
               colors={colors}
             />
             <Row
-              icon="moon-outline"
-              label="外观"
-              border
-              onPress={() => dismissAndNavigate('AppearanceSettings')}
-              colors={colors}
-            />
-            <Row
               icon="mic-outline"
               label="语音合成"
               border
               onPress={() => dismissAndNavigate('TtsSettings')}
+              colors={colors}
+            />
+          </View>
+          <Text accessibilityRole="header" style={styles.sectionTitle}>移动端专属</Text>
+          <View style={styles.section}>
+            <Row
+              icon="moon-outline"
+              label="外观"
+              onPress={() => dismissAndNavigate('AppearanceSettings')}
               colors={colors}
             />
             <Row
@@ -665,7 +668,9 @@ function createStyles(c: AppColors) {
     avatarInitial: { fontSize: 28, fontWeight: '700', color: c.onPrimary },
     userId: { fontSize: 18, fontWeight: '600', color: c.textPrimary },
     userMeta: { fontSize: 13, color: c.textMuted, marginTop: 4 },
+    sectionTitle: { fontSize: 13, fontWeight: '600', color: c.textMuted, marginBottom: 8 },
     section: {
+      marginBottom: 16,
       backgroundColor: c.surface,
       borderRadius: 12,
       overflow: 'hidden',
