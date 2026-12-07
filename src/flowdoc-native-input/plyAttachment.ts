@@ -1,4 +1,5 @@
-export const KIRI_VIEWER_URL = 'https://kiri4d.xenotech.studio/flops-viewer.html';
+const KIRI_ROOT_URL = 'https://kiri4d.xenotech.studio/';
+export const KIRI_VIEWER_URL = `${KIRI_ROOT_URL}?attachment=1`;
 
 export function isPlyAttachment(filename?: string) {
   return typeof filename === 'string' && /\.ply$/i.test(filename.trim());
@@ -9,7 +10,7 @@ export function isPlyAttachment(filename?: string) {
 export function kiriPreviewUrl(url: string, ply: boolean): string {
   const publicObject = /^https:\/\/(?:flowtask-1302933783\.cos\.ap-guangzhou\.myqcloud\.com\/CHAT_FILES|holo-1302933783\.cos\.ap-guangzhou\.myqcloud\.com\/WEBSITE)\/[^?#\s]+$/i.test(url);
   const extension = ply ? /\.ply$/i : /\.splatv$/i;
-  return publicObject && extension.test(url) ? `${KIRI_VIEWER_URL}?model=${encodeURIComponent(url)}` : KIRI_VIEWER_URL;
+  return publicObject && extension.test(url) ? `${KIRI_ROOT_URL}?model=${encodeURIComponent(url)}` : KIRI_VIEWER_URL;
 }
 
 export function kiriViewerInjection(url: string, ply: boolean): string {

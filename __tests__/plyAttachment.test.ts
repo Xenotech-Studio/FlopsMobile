@@ -30,5 +30,5 @@ it('passes signed PLY addresses to the KIRI viewer only after navigating to its 
   expect(postMessage).not.toHaveBeenCalled();
   inject(new URL(KIRI_VIEWER_URL), {postMessage});
   expect(postMessage).toHaveBeenCalledWith({type: 'flops-viewer-model', url, ply: true}, 'https://kiri4d.xenotech.studio');
-  expect(new URL(KIRI_VIEWER_URL).search).toBe('');
+  expect(KIRI_VIEWER_URL).toBe('https://kiri4d.xenotech.studio/?attachment=1');
 });
