@@ -289,6 +289,7 @@ import {
   formatFileSize,
   fileTypeMeta,
   type PendingAttachment,
+  isChatImageAttachment,
 } from '../chat/composerAttachments';
 import { FlowDocEditCard } from './chat-cards/FlowDocEditCard';
 import { FlowDocPatchCard } from './chat-cards/FlowDocPatchCard';
@@ -296,6 +297,7 @@ import { FlowDocWriteCard } from './chat-cards/FlowDocWriteCard';
 import { FlowDocReadCard } from './chat-cards/FlowDocReadCard';
 import { FlowDocGetTreeCard } from './chat-cards/FlowDocGetTreeCard';
 import { useResponsive } from '../hooks/useResponsive';
+import { isPlyAttachment } from '../flowdoc-native-input/plyAttachment';
 import ResizeBlurNative from '../flowdoc-native-input/spec/BouncyGlassCardNativeComponent';
 import {COLLAB_RESIZE_BLUR_CONFIG} from './chat/collabResizeBlurConfig';
 import { DeferredWidthView } from './docs/DeferredWidthView';
@@ -4812,7 +4814,7 @@ export function ChatScreen({
   const repickPendingAttachment = useCallback(
     async (target: PendingAttachment) => {
       if (!session) return;
-      if (target.mime.startsWith('image/')) {
+      if (isChatImageAttachment(target.name, target.mime)) {
         try {
           const result = await launchImageLibrary({ mediaType: 'photo', selectionLimit: 1 });
           if (result?.didCancel) return;
@@ -6314,14 +6316,21 @@ export function ChatScreen({
         ? Math.min(ccPl.insertBeforeBlockIndex, assistantBlocks.length)
         : -1;
 
+    const plyAttachmentUrls = new Set(msg.role === 'user' ? msg.attachments
+      ?.filter((attachment) => isPlyAttachment(attachment.filename))
+      .map((attachment) => attachment.url.trim()) : undefined);
+    const messageImages = msg.role === 'user'
+      ? msg.images?.filter((image) => !plyAttachmentUrls.has(image.url.trim()))
+      : undefined;
+
     const bubble = (
       <View
         key={stableKey}
         style={[styles.bubbleWrap, isUser ? styles.userBubbleWrap : styles.assistantBubbleWrap]}
       >
-        {msg.role === 'user' && <UserMessageImages images={msg.images} />}
-        {!(msg.role === 'user' && !flopsRefsUnavailable(msg) && msg.images?.length && !msg.content.trim() &&
-          !msg.attachments?.some((a) => !msg.images?.some((image) => image.url === a.url.trim()))) && (
+        {msg.role === 'user' && <UserMessageImages images={messageImages} />}
+        {!(msg.role === 'user' && !flopsRefsUnavailable(msg) && messageImages?.length && !msg.content.trim() &&
+          !msg.attachments?.some((a) => !messageImages.some((image) => image.url === a.url.trim()))) && (
         <View style={[styles.bubble, isUser ? styles.userBubble : styles.assistantBubble]}>
           {!isUser && <Text style={styles.bubbleRole}>{composerAgentLabel}</Text>}
           {!isUser && msg.role === 'assistant' && assistantBlocks && assistantBlocks.length > 0 ? (
@@ -6471,7 +6480,7 @@ export function ChatScreen({
                 delayLongPress={320}
               >
                 <UserMessageContent
-                  images={msg.role === 'user' ? msg.images : undefined}
+                  images={msg.role === 'user' ? messageImages : undefined}
                   content={msg.content}
                   flopsRefs={msg.role === 'user' ? msg.flops_refs : undefined}
                   refsUnavailable={flopsRefsUnavailable(msg)}
@@ -7329,7 +7338,7 @@ export function ChatScreen({
                 <View style={styles.composerAttachRow}>
                   {pendingAttachments.map((a) => {
                     const fb = attachThumbFallback[a.id];
-                    const isImgMime = a.mime.startsWith('image/');
+                    const isImgMime = isChatImageAttachment(a.name, a.mime);
                     const thumbUri = resolvePendingImagePreviewUri(a, fb);
                     const isImage = isImgMime && !!thumbUri;
                     const ft = fileTypeMeta(a.mime, a.name);

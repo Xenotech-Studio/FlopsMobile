@@ -10,6 +10,7 @@
  * 不经过 composer 的 ref-pill / insertPill。
  */
 
+import { isPlyAttachment } from '../flowdoc-native-input/plyAttachment';
 import type { Session } from '../api';
 import type { FlopsAttachment } from '../utils/chatLocalMessages';
 
@@ -209,7 +210,9 @@ export async function uploadComposerFile(
   return { url: data.url };
 }
 
-const isImageMime = (m?: string): boolean => !!m && m.startsWith('image/');
+export function isChatImageAttachment(filename?: string, mimeType?: string): boolean {
+  return !isPlyAttachment(filename) && (mimeType?.startsWith('image/') ?? false);
+}
 
 /**
  * 把正文文本 + 已就绪附件拼成出站 message：
@@ -224,8 +227,8 @@ export function buildOutboundChatMessage(
   const items = attachments || [];
   if (items.length === 0) return textTrim;
 
-  const hasImages = items.some((a) => isImageMime(a.mime_type));
-  const hasFiles = items.some((a) => !isImageMime(a.mime_type));
+  const hasImages = items.some((a) => isChatImageAttachment(a.filename, a.mime_type));
+  const hasFiles = items.some((a) => !isChatImageAttachment(a.filename, a.mime_type));
   let text = textTrim;
   if (!text) {
     if (hasImages && !hasFiles) {
@@ -239,7 +242,7 @@ export function buildOutboundChatMessage(
 
   const parts: ChatContentPart[] = [{ type: 'text', text }];
   for (const it of items) {
-    const isImage = isImageMime(it.mime_type);
+    const isImage = isChatImageAttachment(it.filename, it.mime_type);
     if (isImage) {
       // 视觉通道：让 LLM 真的"看见"图
       parts.push({ type: 'image_url', image_url: { url: it.url } });

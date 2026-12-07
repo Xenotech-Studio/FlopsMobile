@@ -13,6 +13,7 @@
  * v1 支持：paragraph / heading-1..6 / code / quote / divider
  * v2 待补：bulletlistblock / numberedlistblock / image / file_attachment
  */
+import { isPlyAttachment, KIRI_VIEWER_URL } from './plyAttachment';
 import React, {
   forwardRef,
   useCallback,
@@ -1704,6 +1705,7 @@ function previewKind(
   filename?: string,
   mimeType?: string,
 ): 'image' | 'video' | 'pdf' | 'splatv' | 'other' {
+  if (isPlyAttachment(filename)) return 'splatv';
   const mt = (mimeType ?? '').toLowerCase();
   const fn = (filename ?? '').trim();
   if (mt.startsWith('image/') || PREVIEW_IMAGE_EXT.test(fn)) return 'image';
@@ -1715,7 +1717,7 @@ function previewKind(
 
 /** splatv（4D Gaussian Splatting）在线 viewer 地址，对齐 web AttachmentPreviewContent 的 iframe */
 function splatvViewerUrl(url: string): string {
-  return `https://4d.kiriengine.com/viewer?model=${encodeURIComponent(url)}`;
+  return `${KIRI_VIEWER_URL}?model=${encodeURIComponent(url)}`;
 }
 
 /**
@@ -1736,6 +1738,41 @@ const SPLATV_HALF_ZOOM_JS = `
   true;
 })();
 `;
+
+function KiriAttachmentViewer({
+  url,
+  filename,
+  inline,
+  onOpenPreview,
+}: {
+  url: string;
+  filename?: string;
+  inline?: boolean;
+  onOpenPreview?: () => void;
+}) {
+  const isPly = isPlyAttachment(filename);
+
+  return (
+    <>
+      {isPly ? (
+        <Text style={modalUI.kiriImport} onPress={onOpenPreview}>
+          {inline
+            ? '打开预览弹窗下载附件，再在 KIRI 中选择「导入自有模型」。'
+            : '下载附件后，在 KIRI 中选择「导入自有模型」。KIRI 支持 Gaussian Splatting PLY。'}
+        </Text>
+      ) : null}
+      <WebView
+        source={{ uri: isPly ? KIRI_VIEWER_URL : splatvViewerUrl(url) }}
+        style={{ flex: 1, backgroundColor: '#000' }}
+        allowsFullscreenVideo
+        javaScriptEnabled
+        domStorageEnabled
+        injectedJavaScriptBeforeContentLoaded={inline ? SPLATV_HALF_ZOOM_JS : undefined}
+        injectedJavaScript={inline ? SPLATV_HALF_ZOOM_JS : undefined}
+      />
+    </>
+  );
+}
 
 function formatClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -2071,6 +2108,12 @@ function VideoPreviewPlayer({
 
 /** 全屏预览弹窗的暗色 UI（固定配色，不依赖主题） */
 const modalUI = StyleSheet.create({
+  kiriImport: {
+    padding: 8,
+    backgroundColor: '#181818',
+    color: '#fff',
+    textAlign: 'center',
+  },
   root: { flex: 1, backgroundColor: '#000' } as ViewStyle,
   topBar: {
     flexDirection: 'row',
@@ -2264,14 +2307,7 @@ function AttachmentPreviewBody({
     ) : null;
   } else if (kind === 'splatv') {
     body = (
-      <WebView
-        key={url}
-        source={{ uri: splatvViewerUrl(url) }}
-        style={{ flex: 1, backgroundColor: '#000' }}
-        allowsFullscreenVideo
-        javaScriptEnabled
-        domStorageEnabled
-      />
+      <KiriAttachmentViewer key={url} url={url} filename={current?.filename} />
     );
   } else {
     body = (
@@ -2506,14 +2542,12 @@ function AttachmentPreviewRenderer({
       <View onLayout={onLayout}>
         {availW > 0 ? (
           <View style={[ctx.styles.previewPdf, { width: availW, height: Math.min(Math.round(availW * 0.75), 480) }]}>
-            <WebView
-              source={{ uri: splatvViewerUrl(url) }}
-              style={{ flex: 1, backgroundColor: '#000' }}
-              allowsFullscreenVideo
-              javaScriptEnabled
-              domStorageEnabled
-              injectedJavaScriptBeforeContentLoaded={SPLATV_HALF_ZOOM_JS}
-              injectedJavaScript={SPLATV_HALF_ZOOM_JS}
+            <KiriAttachmentViewer
+              key={url}
+              url={url}
+              filename={block.filename}
+              inline
+              onOpenPreview={onPressBody}
             />
           </View>
         ) : (
