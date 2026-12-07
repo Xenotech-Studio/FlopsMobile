@@ -90,7 +90,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { convProfileLog } from '../debug/conversationLoadProfile';
 import { PRESS_SPRING_CONFIG } from '../constants/animation';
 import { useSession } from '../context/SessionContext';
-import { useConversationsStatus, useSetActiveConversation, useSubscribeHistoryInvalidation, useUnreadConvMap } from '../context/ConversationContext';
+import { useConversationsStatus, useManualUnreadHold, useSetActiveConversation, useSubscribeHistoryInvalidation, useUnreadConvMap } from '../context/ConversationContext';
 import { useTtsPlayback, togglePlayback, isTtsPlaybackSupported } from '../audio/ttsPlayer';
 import {
   setActiveConversation as setRealtimeActiveConversation,
@@ -2474,6 +2474,7 @@ export function ChatScreen({
      用 ref 读 unreadMap 只为聚焦时的判空，不进依赖——否则聚焦期间未读态每变一次就会重跑、
      误触发失焦分支的 GET。GET 结果丢弃（messagesLimit=1，纯为服务端副作用，不动本页 state）。 */
   const unreadMap = useUnreadConvMap();
+  const { isManualUnreadHeld, clearConversationOnBlur } = useManualUnreadHold();
   const unreadMapRef = useRef(unreadMap);
   unreadMapRef.current = unreadMap;
   /** 微信式左上角未读数：排除当前正打开的对话，统计其余仍未读的对话条数（>99 显 99+）。 */
@@ -2489,13 +2490,17 @@ export function ChatScreen({
     useCallback(() => {
       const id = String(conversationId || '').trim();
       if (!id || !session) return;
-      if (unreadMapRef.current[id]) {
+      if (unreadMapRef.current[id] && !isManualUnreadHeld(id)) {
         void getConversation(session, id, 1).catch(() => {});
       }
       return () => {
-        void getConversation(session, id, 1).catch(() => {});
+        // 统一经 ConversationContext 派发失焦清未读：
+        // 1) 打开期间若被手动标未读，消费 hold 并跳过本次清未读；
+        // 2) 正常失焦请求受 AbortController + in-flight 追踪管理，若用户返回列表立刻长按「标为未读」，
+        //    markConversationUnread 会先中止/等待它落定再发 POST /unread，避免失焦 GET 晚到覆盖手动未读。
+        clearConversationOnBlur(id);
       };
-    }, [conversationId, session])
+    }, [conversationId, session, isManualUnreadHeld, clearConversationOnBlur])
   );
 
   /* 切页回来（如看完文档返回对话）重对齐 composer。

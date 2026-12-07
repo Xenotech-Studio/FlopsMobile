@@ -220,6 +220,7 @@ export type PinnedConversationItemData = {
   onCollapse?: () => void;
   onRename?: () => void;
   renameDisabledReason?: string | null;
+  onMarkUnread?: () => void;
   onCopyRef?: () => void;
   onShowInfo?: () => void;
   onArchive?: () => void;
@@ -1953,6 +1954,13 @@ export function PinnedConversationMenuHost({
     fn();
   }, [activeMenu, dismissMenu, liveItem]);
 
+  const handleMarkUnread = useCallback(() => {
+    if (!activeMenu || !liveItem?.onMarkUnread) return;
+    const fn = liveItem.onMarkUnread;
+    dismissMenu({ suppressTap: true });
+    fn();
+  }, [activeMenu, dismissMenu, liveItem]);
+
   const handleCopyRef = useCallback(() => {
     if (!activeMenu || !liveItem?.onCopyRef) return;
     const fn = liveItem.onCopyRef;
@@ -2020,6 +2028,15 @@ export function PinnedConversationMenuHost({
         icon: 'pencil-outline',
         unavailable: Boolean(liveItem.renameDisabledReason),
         onPress: handleRename,
+      });
+    }
+    if (liveItem.onMarkUnread) {
+      pushItem({
+        id: 'mark-unread',
+        testID: 'pin-menu-action-mark-unread',
+        label: '标为未读',
+        icon: 'mail-unread-outline',
+        onPress: handleMarkUnread,
       });
     }
     if (liveItem.projectStatus && liveItem.projectSubmenu) {
@@ -2144,6 +2161,7 @@ export function PinnedConversationMenuHost({
     handleArchive,
     handleCollapse,
     handleCopyRef,
+    handleMarkUnread,
     handleMoveToTop,
     handleOpenProjectSubmenu,
     handlePin,

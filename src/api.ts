@@ -723,6 +723,8 @@ export type ConversationListItem = {
   chat_v2_running?: boolean;
   /** 与 Web 列表一致：本轮结束后未在会话内读过 */
   chat_v2_unread?: boolean;
+  /** 本条未读是否由用户显式手动标为未读（用于断线重连/列表回灌时保护当前活跃会话） */
+  chat_v2_unread_manual?: boolean;
   /** 关联的 Flowtask 项目 ID；null / 缺省 = 未挂到任何项目（"近期对话"段） */
   flowtask_project_id?: string | null;
   /** 关联的 Flowtask 项目内 folder ID；null / 缺省 = 项目直属，不在子文件夹里 */
@@ -1136,6 +1138,40 @@ export async function setConversationTitle(
     ok: data.ok !== false,
     title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : trimmed,
     title_user_set: data.title_user_set !== false,
+  };
+}
+
+/**
+ * 显式设置对话未读状态：POST /api/conversations/{cid}/unread（如看过之后手动重新标为未读）。
+ */
+export async function setConversationUnread(
+  session: Session,
+  conversationId: string,
+  unread: boolean,
+): Promise<{ ok: boolean; conversation_id: string; unread: boolean }> {
+  const cid = String(conversationId || '').trim();
+  if (!cid) throw new Error('对话 ID 为空');
+  const res = await fetchWithDebugLog(
+    `${session.server_base_url}api/conversations/${encodeURIComponent(cid)}/unread`,
+    {
+      method: 'POST',
+      headers: authHeaders(session.access_token),
+      body: JSON.stringify({ unread: Boolean(unread) }),
+    },
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractApiErrorMessage(err, `设置未读状态失败: ${res.status}`));
+  }
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    conversation_id?: string;
+    unread?: boolean;
+  };
+  return {
+    ok: data.ok !== false,
+    conversation_id: typeof data.conversation_id === 'string' && data.conversation_id ? data.conversation_id : cid,
+    unread: typeof data.unread === 'boolean' ? data.unread : Boolean(unread),
   };
 }
 

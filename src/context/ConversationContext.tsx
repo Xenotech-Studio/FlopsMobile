@@ -49,13 +49,23 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   conversationPins,
   CONV_LIST_PAGE_SIZE,
+  getConversation,
   listConversations,
   fetchConversationsByIds,
   runInboxStream,
+  setConversationUnread,
   mintChildKConvDirect,
   autoMintPreMintChildren,
   type ConversationListItem,
 } from '../api';
+import {
+  applyInboxUnreadToMobileState,
+  clearManualUnreadHold,
+  reconcileMobileHoldWithConversationRows,
+  reconcileMobileHoldWithSnapshot,
+  setManualUnreadHold,
+  type ManualUnreadHoldMap,
+} from '../utils/manualUnreadHold';
 import { buildVisiblePinMoveOperation, createPinSync } from '../utils/conversationPins';
 import { useSession } from './SessionContext';
 import { getOrCreateClientInstanceId } from '../utils/clientInstanceId';
@@ -136,6 +146,10 @@ type ConversationContextValue = {
     folderId?: string | null,
     fallbackItem?: ConversationListItem | null,
   ) => void;
+  markConversationUnread: (id: string) => Promise<void>;
+  isManualUnreadHeld: (id: string) => boolean;
+  consumeManualUnreadHold: (id: string) => boolean;
+  clearConversationOnBlur: (id: string) => void;
   /** 某项目下的全部会话（服务端过滤，独立于分页主流）。 */
   projectConvs: Record<string, ConversationListItem[]>;
   projectConvsLoading: Record<string, boolean>;
@@ -314,12 +328,77 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   /** WP3 eager-mint 去重：同一条子对话别因 SSE 重连补帧而重复 mint。 */
   const mintedChildrenRef = useRef<Set<string>>(new Set());
   const activeConversationIdRef = useRef<string | null>(null);
+  const manualUnreadHoldRef = useRef<ManualUnreadHoldMap>({});
+  /** 记录 ChatScreen 失焦触发的轻量清未读 GET（per convId），供 markConversationUnread 避开竞态。 */
+  const blurClearInFlightRef = useRef<
+    Record<string, { controller: AbortController; promise: Promise<unknown> }>
+  >({});
+
+  const abortAllBlurClears = useCallback(() => {
+    const map = blurClearInFlightRef.current;
+    blurClearInFlightRef.current = {};
+    for (const id of Object.keys(map)) {
+      try {
+        map[id].controller.abort();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
   const setActiveConversation = useCallback((id: string | null) => {
     const norm = id ? String(id) : null;
+    const prev = activeConversationIdRef.current;
+    if (norm && prev && prev !== norm) {
+      manualUnreadHoldRef.current = clearManualUnreadHold(manualUnreadHoldRef.current, prev);
+    }
     if (norm && norm !== activeConversationIdRef.current) pinSyncRef.current?.mutate([{ op: 'add', id: norm }]);
     activeConversationIdRef.current = norm;
     setActiveConversationIdState(norm);
   }, []);
+
+  const isManualUnreadHeld = useCallback((id: string) => {
+    const key = String(id || '').trim();
+    return Boolean(key && manualUnreadHoldRef.current[key]);
+  }, []);
+
+  const consumeManualUnreadHold = useCallback((id: string) => {
+    const key = String(id || '').trim();
+    if (!key || !manualUnreadHoldRef.current[key]) return false;
+    manualUnreadHoldRef.current = clearManualUnreadHold(manualUnreadHoldRef.current, key);
+    return true;
+  }, []);
+
+  const clearConversationOnBlur = useCallback(
+    (id: string) => {
+      const key = String(id || '').trim();
+      if (!key || !session) return;
+      if (consumeManualUnreadHold(key)) return;
+      const prev = blurClearInFlightRef.current[key];
+      if (prev) {
+        try {
+          prev.controller.abort();
+        } catch {
+          // ignore
+        }
+      }
+      const controller = new AbortController();
+      const entry = {
+        controller,
+        promise: Promise.resolve() as Promise<unknown>,
+      };
+      const req = getConversation(session, key, 1, true, controller.signal)
+        .catch(() => {})
+        .finally(() => {
+          if (blurClearInFlightRef.current[key] === entry) {
+            delete blurClearInFlightRef.current[key];
+          }
+        });
+      entry.promise = req;
+      blurClearInFlightRef.current[key] = entry;
+    },
+    [session, consumeManualUnreadHold],
+  );
 
   useEffect(() => {
     getOrCreateClientInstanceId()
@@ -353,6 +432,11 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         hasMoreRef.current = hasMore;
         setHasMoreConversations(hasMore);
         setConvList(rows);
+        manualUnreadHoldRef.current = reconcileMobileHoldWithConversationRows(
+          manualUnreadHoldRef.current,
+          rows,
+          activeConversationIdRef.current,
+        );
         setRunningMap((prev) => mergeFlag(prev, rows, 'chat_v2_running'));
         setUnreadMap((prev) => mergeFlag(prev, rows, 'chat_v2_unread'));
         setError(null);
@@ -401,6 +485,11 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
           if (fresh.length === 0) return prev;
           return [...prev, ...fresh];
         });
+        manualUnreadHoldRef.current = reconcileMobileHoldWithConversationRows(
+          manualUnreadHoldRef.current,
+          rows,
+          activeConversationIdRef.current,
+        );
         setRunningMap((prev) => mergeFlag(prev, rows, 'chat_v2_running'));
         setUnreadMap((prev) => mergeFlag(prev, rows, 'chat_v2_unread'));
       }
@@ -482,6 +571,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         setConvList([]);
         setRunningMap({});
         setUnreadMap({});
+        manualUnreadHoldRef.current = {};
+        abortAllBlurClears();
       }
     }
   }
@@ -493,6 +584,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       setConvList([]);
       setRunningMap({});
       setUnreadMap({});
+      manualUnreadHoldRef.current = {};
+      abortAllBlurClears();
       setBgTaskIdsByConv({});
       setProjectConvs({});
       setProjectConvsLoading({});
@@ -644,7 +737,18 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
           setRunningMap(snapshotToMap(msg.running));
         }
         if (Object.prototype.hasOwnProperty.call(msg, 'unread') && msg.unread && typeof msg.unread === 'object') {
-          setUnreadMap(snapshotToMap(msg.unread));
+          const nextUnread = snapshotToMap(msg.unread);
+          const nextManualUnread =
+            msg.manual_unread && typeof msg.manual_unread === 'object'
+              ? snapshotToMap(msg.manual_unread)
+              : null;
+          manualUnreadHoldRef.current = reconcileMobileHoldWithSnapshot(
+            manualUnreadHoldRef.current,
+            nextUnread,
+            nextManualUnread,
+            activeConversationIdRef.current,
+          );
+          setUnreadMap(nextUnread);
         }
         // 后台任务运行集种子：msg.tasks = { cid: [taskId, ...] }。快照即权威 —— 服务端是对
         // 该用户**全部**对话做的全量扫描（server.py _inbox_snapshot_conv_pairs 传 only_conv_ids=None），
@@ -677,6 +781,9 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       }
       if (type === 'conversation_run' && msg.conversation_id != null) {
         const id = String(msg.conversation_id);
+        if (msg.running) {
+          manualUnreadHoldRef.current = clearManualUnreadHold(manualUnreadHoldRef.current, id);
+        }
         for (const listener of historyListeners.current) listener(id);
         setRunningMap((prev) => {
           const next = { ...prev };
@@ -709,14 +816,18 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       }
       if (type === 'conversation_unread' && msg.conversation_id != null) {
         const id = String(msg.conversation_id);
+        const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
         setUnreadMap((prev) => {
-          const next = { ...prev };
-          // 「正打开着的对话即已读」：本端刚跑完、或别端跑完而我正开着它，收到的 unread=true 直接吞掉。
-          // 否则会先亮蓝点、再被 ChatScreen 打开对话触发的 mark-read 广播（unread=false）灭掉 → 闪一下。
-          // 服务端仍会因打开对话 GET 而清 chat_v2_unread，收敛一致；这里只把视觉/本地态提前收口。
-          if (msg.unread && id !== activeConversationIdRef.current) next[id] = true;
-          else delete next[id];
-          return next;
+          const applied = applyInboxUnreadToMobileState({
+            unreadMap: prev,
+            holdMap: manualUnreadHoldRef.current,
+            conversationId: id,
+            unread: Boolean(msg.unread),
+            reason,
+            activeConversationId: activeConversationIdRef.current,
+          });
+          manualUnreadHoldRef.current = applied.holdMap;
+          return applied.unreadMap;
         });
         return;
       }
@@ -868,6 +979,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
    *  chat_v2_unread + 广播 unread=False，这里先于往返把本地态收口）。 */
   useEffect(() => {
     if (!activeConversationId) return;
+    if (manualUnreadHoldRef.current[activeConversationId]) return;
     setUnreadMap((prev) => {
       if (!prev[activeConversationId]) return prev;
       const next = { ...prev };
@@ -875,6 +987,54 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       return next;
     });
   }, [activeConversationId, unreadMap]);
+
+  const markConversationUnread = useCallback(
+    async (id: string) => {
+      const key = String(id || '').trim();
+      if (!key || !session) return;
+      const isActive = Boolean(activeConversationIdRef.current && key === activeConversationIdRef.current);
+      if (isActive) {
+        manualUnreadHoldRef.current = setManualUnreadHold(manualUnreadHoldRef.current, key);
+      }
+      setUnreadMap((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+      // 若刚从该对话退出、失焦清未读 GET 仍在飞：先中止并短暂等待其落定，再发 POST /unread，
+      // 防止失焦 GET 晚到服务端或晚回广播把本次手动标未读洗回已读。
+      const inFlightBlur = blurClearInFlightRef.current[key];
+      if (inFlightBlur) {
+        try {
+          inFlightBlur.controller.abort();
+        } catch {
+          // ignore
+        }
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            inFlightBlur.promise.catch(() => {}),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 1500);
+            }),
+          ]);
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      }
+      try {
+        await setConversationUnread(session, key, true);
+      } catch (err) {
+        if (isActive) {
+          manualUnreadHoldRef.current = clearManualUnreadHold(manualUnreadHoldRef.current, key);
+        }
+        setUnreadMap((prev) => {
+          if (!prev[key]) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        throw err;
+      }
+    },
+    [session],
+  );
 
   const refreshConversations = useCallback(
     async (opts: { reset?: boolean } = {}) => {
@@ -1123,6 +1283,10 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     removeConversationOptimistic,
     updateConversationTitleOptimistic,
     updateConversationPlacementOptimistic,
+    markConversationUnread,
+    isManualUnreadHeld,
+    consumeManualUnreadHold,
+    clearConversationOnBlur,
     projectConvs,
     projectConvsLoading,
     loadProjectConversations,
@@ -1222,6 +1386,15 @@ export function useSetActiveConversation(): (id: string | null) => void {
   return useConversationContext().setActiveConversation;
 }
 
+export function useManualUnreadHold(): Pick<
+  ConversationContextValue,
+  'isManualUnreadHeld' | 'consumeManualUnreadHold' | 'clearConversationOnBlur'
+> {
+  const { isManualUnreadHeld, consumeManualUnreadHold, clearConversationOnBlur } =
+    useConversationContext();
+  return { isManualUnreadHeld, consumeManualUnreadHold, clearConversationOnBlur };
+}
+
 /** 列表加载态 / 错误态 / SSE 连接态。 */
 export function useConversationsStatus(): {
   loading: boolean;
@@ -1244,6 +1417,7 @@ export function useConversationActions(): Pick<
   | 'removeConversationOptimistic'
   | 'updateConversationTitleOptimistic'
   | 'updateConversationPlacementOptimistic'
+  | 'markConversationUnread'
 > {
   const {
     refreshConversations,
@@ -1253,6 +1427,7 @@ export function useConversationActions(): Pick<
     removeConversationOptimistic,
     updateConversationTitleOptimistic,
     updateConversationPlacementOptimistic,
+    markConversationUnread,
   } = useConversationContext();
   return {
     refreshConversations,
@@ -1262,6 +1437,7 @@ export function useConversationActions(): Pick<
     removeConversationOptimistic,
     updateConversationTitleOptimistic,
     updateConversationPlacementOptimistic,
+    markConversationUnread,
   };
 }
 

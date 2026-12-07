@@ -90,6 +90,7 @@ export function useConversationListMenu({
     removeConversationOptimistic,
     updateConversationTitleOptimistic,
     updateConversationPlacementOptimistic,
+    markConversationUnread,
   } = useConversationActions();
   const {
     projects,
@@ -514,6 +515,15 @@ export function useConversationListMenu({
         onUnpin: () => unpinConversation(merged.id),
         onRename: () => requestRenameConversation(merged),
         renameDisabledReason: merged.locked_reason === 'need_parent' ? '需先解锁' : null,
+        onMarkUnread:
+          !unreadMap[merged.id] && !runningMap[merged.id]
+            ? () => {
+                markConversationUnread(merged.id).catch((err) => {
+                  const message = err instanceof Error ? err.message : '标为未读失败，请重试';
+                  Alert.alert('标为未读失败', message);
+                });
+              }
+            : undefined,
         onCopyRef: () => copyConversationReference(merged),
         onShowInfo: () => {
           showConversationInfo(merged).catch(() => {});
@@ -553,6 +563,7 @@ export function useConversationListMenu({
       isLoadingProjects,
       knownConvById,
       loadProjects,
+      markConversationUnread,
       metaErrorById,
       metaLoadingById,
       moveConversationToProject,
