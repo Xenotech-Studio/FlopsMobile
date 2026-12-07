@@ -29,7 +29,7 @@ function rgbaFromBase(hex: string, a: number): string {
 /**
  * 顶栏背景：顶部纯色；下方为自上而下到透明的渐变（上慢下快）。
  */
-export function BlurHeaderBackground({
+export const BlurHeaderBackground = React.memo(function BlurHeaderBackground({
   style,
   topSolidHeight = 0,
   gradientBaseHex,
@@ -65,7 +65,7 @@ export function BlurHeaderBackground({
       />
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   fill: {
@@ -99,7 +99,7 @@ type BlurFooterBackgroundProps = {
  * 的渐变。用在 floating 搜索 / FAB 之类的底栏，让滚动内容滚到下面时被柔化遮挡，
  * 而不是被实色硬切。
  */
-export function BlurFooterBackground({
+export const BlurFooterBackground = React.memo(function BlurFooterBackground({
   style,
   bottomSolidHeight = 0,
   gradientBaseHex,
@@ -140,7 +140,7 @@ export function BlurFooterBackground({
       ) : null}
     </View>
   );
-}
+});
 
 const footerStyles = StyleSheet.create({
   fill: {

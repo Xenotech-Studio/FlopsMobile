@@ -35,11 +35,13 @@ jest.mock('../src/utils/clientCompatBus', () => ({ subscribeClientOutdated: () =
 jest.mock('../src/screens/shell/DividerHandle', () => ({ DividerHandle: () => null, dividerHandleStyles: {} }));
 jest.mock('../src/screens/shell/ProfileSheet', () => ({ ProfileSheet: () => null }));
 jest.mock('../src/screens/shell/DrawerContent', () => ({ DrawerContent: () => { mockHandle = require('../src/screens/shell/DrawerContext').useDrawer(); return null; } }));
+jest.mock('../src/screens/shell/DrawerTargetStageView', () => ({ DrawerTargetStageView: () => null }));
 jest.mock('../src/screens/TodayScreen', () => ({ TodayScreen: () => null }));
 jest.mock('../src/screens/ProjectScreen', () => ({ ProjectScreen: () => null }));
 jest.mock('../src/screens/DocsScreen', () => ({ DocsScreen: () => null }));
 jest.mock('../src/screens/ChatScreen', () => ({ ChatScreen: () => null }));
 jest.mock('../src/screens/MiniAppListScreen', () => ({ MiniAppListScreen: () => null }));
+jest.mock('../src/screens/AllConversationsScreen', () => ({ AllConversationsScreen: () => null }));
 jest.mock('../src/navigation/MainPaneNavigator', () => ({ MainPaneNavigator: () => null }));
 jest.mock('../src/screens/shell/MainPaneContext', () => ({
   MainPaneProvider: ({ children, ...props }: any) => { mockPane = props; mockWidth = props.globalSidebarAnimWidth; return children; },

@@ -18,6 +18,7 @@ import { useConversationArchiveState, useSearchIndex } from '../context/Conversa
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -25,53 +26,55 @@ import React, {
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
+  findNodeHandle,
   Keyboard,
   Platform,
+  Pressable,
   RefreshControl,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
-  useWindowDimensions,
   Vibration,
   View,
 } from 'react-native';
-import {
-  KeyboardAvoidingView,
-  useKeyboardHandler,
-  useReanimatedKeyboardAnimation,
-} from 'react-native-keyboard-controller';
+import { KeyboardAvoidingView, useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller';
 import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { useNavigation } from '@react-navigation/native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import DraggableFlatList from 'react-native-draggable-flatlist';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import Animated, {
+  cancelAnimation,
   interpolate,
   useAnimatedStyle,
+  useAnimatedScrollHandler,
+  useReducedMotion,
   useSharedValue,
   withSpring,
   withTiming,
   runOnUI,
+  ReduceMotion,
   FadeIn,
   FadeOut,
 } from 'react-native-reanimated';
 import { useTask } from '../context/TaskContext';
 import { PRESS_SPRING_CONFIG } from '../constants/animation';
 import { useConversationSearch } from '../hooks/useConversationSearch';
+import { useResponsive } from '../hooks/useResponsive';
+import { useSearchKeyboardTransition } from '../hooks/useSearchKeyboardTransition';
 import { useSession } from '../context/SessionContext';
 import {
   createConversation,
   type ConversationListItem,
 } from '../api';
 import {
-  useConversations,
-  useConversationPaging,
-  useUnreadConvMap,
-  useConversationsStatus,
   useConversationActions,
+  useConversationsStatus,
   useRowTapGuard,
 } from '../context/ConversationContext';
 import { useConversationListMenu } from '../hooks/useConversationListMenu';
@@ -92,7 +95,6 @@ import { filterTasksByStatusLevel } from '../utils/taskFilters';
 import { BlurHeaderBackground, BlurFooterBackground } from '../components/BlurHeaderBackground';
 import { PullToRefreshRing } from '../components/PullToRefreshRing';
 import { ConversationDeleteModal } from '../components/ConversationDeleteModal';
-import { ArchivedConversationsModal } from '../components/ArchivedConversationsModal';
 import { ConversationRenameModal } from '../components/ConversationRenameModal';
 import {
   ConversationSwipeProvider,
@@ -109,7 +111,6 @@ import {
   usePinnedConversationsController,
   type PinnedConversationItemData,
 } from '../components/PinnedConversationsSection';
-import { ConversationListSkeleton, TodayContentSkeleton } from '../components/Skeleton';
 import { HamburgerButton } from './shell/HamburgerButton';
 import {
   AnimatedCircleButton,
@@ -117,15 +118,22 @@ import {
   type AnimatedCircleButtonMenuAction,
 } from '../components/AnimatedCircleButton';
 import { MenuView } from '@react-native-menu/menu';
-import { Fab, FAB_SIZE } from '../components/Fab';
+import { Fab } from '../components/Fab';
+import { MenuDismissBackdrop, useNativeMenuBackdrop } from '../components/NativeMenuBackdrop';
+import { ListEmptyState } from '../components/ListEmptyState';
+import { ConversationListSkeleton, TaskListSkeleton } from '../components/Skeleton';
+import { IOSStyleSwitch } from '../components/IOSStyleSwitch';
+import { NativeTabBar } from '../components/NativeTabBar';
+import { ProjectStyleTabButton } from '../components/ProjectStyleTabButton';
+import { getProjectTabBarColors } from '../theme/projectTabBarColors';
+import { setTtsDeviceEnabled, useTtsDeviceEnabled } from '../audio/ttsRealtime';
+import { confirmEnableBroadcastMode } from '../audio/confirmEnableBroadcastMode';
 import { BouncyGlassCard } from '../components/BouncyGlassCard';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
 import { shadowCircleButtonThemed, shadowMenu, shadowSoft } from '../theme/shadows';
 import {
   HEADER_CIRCLE_BTN_SIZE,
-  HEADER_CIRCLE_IONICON_SIZE,
-  HEADER_CIRCLE_SF_ICON_SIZE,
   COMPOSER_PILL_SIZE,
   COMPOSER_CARD_RADIUS,
   LIST_PADDING_BOTTOM_WITH_FOOTER,
@@ -143,9 +151,40 @@ import { civilDateParts, formatUserInstant, userInstantParts } from '../utils/us
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 const PULL_RING_THRESHOLD = 120;
 const MIN_REFRESH_DURATION_MS = 1000;
+/** 今日页列表在 headerHeight 之下的默认顶部留白（任务/骨架/空态保持不变）。 */
+const TODAY_LIST_TOP_GAP = 8;
+/** 今日页「Pin 的对话」段头在 headerHeight 之下的收紧顶部留白：
+ *  原总空隙（顶栏圆钮底 → 段头文字/筛选图标视觉顶）= 12(topBar paddingBottom) + 8(list) + 8(headerWrap) + 8(sectionRow marginTop) + 10(filterBtn padding) = 46pt；
+ *  此处收紧为 12 + 6 + 0 + 0 + 10 = 28pt（约原空隙的 60%），不缩顶部安全区、不与顶栏渐变重叠。 */
+const TODAY_PIN_HEADER_TOP_GAP = 6;
+const EMPTY_TASK_ROWS: TaskItem[] = [];
+const EMPTY_CONVERSATION_ROWS: ConversationListItem[] = [];
 const STATUS_KEY = 'statusLevel_todayTasks';
 const SHOW_TIME_KEY = 'showTimeLabels_todayTasks';
 const SHOW_PROJECT_KEY = 'showProjectName_todayTasks';
+
+const TODAY_TABS = [
+  { key: 'conversations', title: '对话', sfSymbol: 'bubble.left.and.bubble.right', icon: 'chatbubbles-outline' },
+  { key: 'tasks', title: '任务', sfSymbol: 'list.bullet', icon: 'list' },
+] as const;
+type TodayTab = typeof TODAY_TABS[number]['key'];
+const TODAY_BOTTOM_TABS = [
+  ...TODAY_TABS,
+  { key: 'search', title: '搜索', sfSymbol: 'magnifyingglass', icon: 'search-outline' },
+] as const;
+type TodayBottomTab = typeof TODAY_BOTTOM_TABS[number]['key'];
+const CREATE_MENU_ACTIONS = [
+  { id: 'newChat', title: '新建对话', icon: 'chatbubble-outline' },
+  { id: 'newTask', title: '新建任务', icon: 'checkbox-outline' },
+] as const;
+const TAB_COLLAPSE_SPRING = { damping: 24, stiffness: 320, mass: 0.9 } as const;
+const TAB_EXPAND_SPRING = { damping: 22, stiffness: 300, mass: 0.9 } as const;
+const NATIVE_TABS_EXPANDED_MAX_WIDTH = 280;
+const NATIVE_TABS_COLLAPSED_WIDTH = 128;
+const FALLBACK_TABS_EXPANDED_MAX_WIDTH = 250;
+const FALLBACK_TABS_PADDING_H = 4;
+const FALLBACK_TAB_COLLAPSE_DURATION_MS = 220;
+const ANDROID_TAB_SWITCH_DURATION_MS = 160;
 
 function formatTodayDate(dayToken: Date, timeZone: string): string {
   const day = civilDateParts(dayToken);
@@ -174,13 +213,13 @@ export function TodayScreen() {
     const sync = getBottomInsetSync();
     return Math.max(sync ?? 0, insets.bottom);
   }, [insets.bottom]);
-  const { colors } = useAppTheme();
+  const { colors, isDark } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const { session } = useSession();
   const { timeZone } = useTimeZone();
   const {
-    todayTasks,
     todayDate,
+    todayTasks,
     tasks,
     projects,
     isLoadingTasks,
@@ -197,13 +236,32 @@ export function TodayScreen() {
   } = useTask();
 
   /* ---------- task 段：filter / 拖拽顺序 ---------- */
+  const [todayTab, setTodayTab] = useState<TodayTab>('conversations');
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const [createMenuOpen, setCreateMenuOpen] = useState(false);
+  const [createMenuCollapsed, setCreateMenuCollapsed] = useState(false);
+  const ttsAutoplay = useTtsDeviceEnabled();
+  const tabBarColors = useMemo(() => getProjectTabBarColors(isDark, colors), [isDark, colors]);
+  const projectNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) {
+      if (p.name) map.set(p.id, p.name);
+    }
+    return map;
+  }, [projects]);
+
   const [filterVisible, setFilterVisible] = useState(false);
   const [statusLevel, setStatusLevel] = useState<StatusLevel>(3);
   const [showTimeLabels, setShowTimeLabels] = useState(false);
   const [showProjectName, setShowProjectName] = useState(true);
 
+  const allDoingTodayCount = useMemo(
+    () => todayTasks.filter(task => task.doing === true && !task.done).length,
+    [todayTasks]
+  );
+
   const filteredTodayTasks = useMemo(
-    () => filterTasksByStatusLevel(todayTasks, statusLevel),
+    () => filterTasksByStatusLevel(todayTasks, statusLevel).filter(task => task.doing === true && !task.done),
     [todayTasks, statusLevel]
   );
 
@@ -242,10 +300,7 @@ export function TodayScreen() {
   }, [showProjectName]);
 
   /* ---------- 对话段（数据源为全局 ConversationContext）---------- */
-  const convList = useConversations();
-  const { archivedIds, archiveSupported } = useConversationArchiveState();
-  const [archiveOpen, setArchiveOpen] = useState(false);
-  useEffect(() => setArchiveOpen(false), [session]);
+  const { archivedIds } = useConversationArchiveState();
   const searchAccount = session?.user_id;
   const [searchInput, setSearchInput] = useState({ account: searchAccount, text: '' });
   if (searchInput.account !== searchAccount) {
@@ -253,39 +308,141 @@ export function TodayScreen() {
   }
   const searchQuery = searchInput.account === searchAccount ? searchInput.text : '';
   const setSearchQuery = useCallback((text: string) => setSearchInput({ account: searchAccount, text }), [searchAccount]);
-  const [searchFocused, setSearchFocused] = useState(false);
-  const searchFocusedRef = useRef(false);
-  const searchActive = searchFocused || searchQuery.trim().length > 0;
+  const [searchPhase, setSearchPhase] = useState<'closed' | 'open' | 'closing'>('closed');
+  const [searchReady, setSearchReady] = useState(false);
+  const [nativeSearchSelected, setNativeSearchSelected] = useState(false);
+  const searchActive = searchPhase !== 'closed';
+  const searchClosing = searchPhase === 'closing';
+  const searchActiveRef = useRef(false);
+  const searchCommittedRef = useRef(false);
+  const searchReadyRef = useRef(false);
+  const cancelRequested = useRef(false);
+  const searchInputRef = useRef<TextInput>(null);
+  const searchInputTarget = useSharedValue(0);
+  const openSearchFromNativeRef = useRef<() => void>(() => {});
+  const commitSearchOpenRef = useRef<() => void>(() => {});
+  const handleNativeAutoOpen = useCallback(() => {
+    openSearchFromNativeRef.current();
+  }, []);
+  const handleSearchOpenStart = useCallback(() => {
+    commitSearchOpenRef.current();
+  }, []);
+  const reduceMotion = useReducedMotion();
+  const bottomSearchPress = useSharedValue(0);
+  const bottomSearchLaunch = useSharedValue(0);
+  const finishSearchOpen = useCallback(() => {
+    bottomSearchPress.value = 0;
+    if (!cancelRequested.current) {
+      commitSearchOpenRef.current();
+      searchReadyRef.current = true;
+      setSearchReady(true);
+    }
+  }, [bottomSearchPress]);
+  const finishSearchClose = useCallback(() => {
+    searchActiveRef.current = false;
+    searchCommittedRef.current = false;
+    searchReadyRef.current = false;
+    bottomSearchPress.value = 0;
+    bottomSearchLaunch.value = 0;
+    setNativeSearchSelected(false);
+    setSearchQuery('');
+    setSearchPhase('closed');
+  }, [bottomSearchLaunch, bottomSearchPress, setSearchQuery]);
+  const { progress: searchTransitionProgress, keyboardProgress, request: requestSearchTransition } =
+    useSearchKeyboardTransition(finishSearchOpen, finishSearchClose, {
+      inputTarget: searchInputTarget,
+      onAutoOpen: handleNativeAutoOpen,
+      onOpenStart: handleSearchOpenStart,
+    });
+  const bottomSearchPressStyle = useAnimatedStyle(() => ({
+    opacity: bottomSearchPress.value,
+    transform: [{ scale: reduceMotion ? 1 : 0.92 + 0.08 * bottomSearchPress.value }],
+  }));
+  const onBottomSearchPressIn = useCallback(() => {
+    bottomSearchPress.value = reduceMotion ? 1 : withTiming(1, { duration: 60 });
+  }, [bottomSearchPress, reduceMotion]);
+  const onBottomSearchPressOut = useCallback(() => {
+    bottomSearchPress.value = reduceMotion ? 0 : withTiming(0, { duration: 140 });
+  }, [bottomSearchPress, reduceMotion]);
+  const searchContentTransition = useAnimatedStyle(() => ({
+    opacity: searchTransitionProgress.value,
+  }));
+  const businessContentTransition = useAnimatedStyle(() => ({
+    opacity: 1 - searchTransitionProgress.value,
+  }));
+  const bottomTabsTransition = useAnimatedStyle(() => {
+    const p = searchTransitionProgress.value;
+    const launch = bottomSearchLaunch.value;
+    const exitScale = interpolate(p, [0, 0.55], [1, 0], 'clamp');
+    return {
+      transform: [
+        { translateY: Math.max(2.5 * launch, 8 * p) },
+        { scale: exitScale * (1 - 0.08 * launch) },
+      ],
+    };
+  });
+  const showTaskPanel = todayTab === 'tasks';
+  const showPinPanel = todayTab === 'conversations';
+  const activeNativeTabItems = useMemo(
+    () => TODAY_TABS.filter((item) => item.key === todayTab),
+    [todayTab],
+  );
+  const tabCollapse = useSharedValue(0);
+  const androidTabProgress = useSharedValue(0);
+  const createMenuShow = useSharedValue(0);
+  const headerMenuShow = useSharedValue(0);
+  const setTabCollapsedAnimated = useCallback(
+    (collapsed: boolean) => {
+      cancelAnimation(tabCollapse);
+      if (reduceMotion) {
+        tabCollapse.value = collapsed ? 1 : 0;
+      } else if (IS_IOS_LIQUID_GLASS) {
+        tabCollapse.value = withSpring(
+          collapsed ? 1 : 0,
+          collapsed ? TAB_COLLAPSE_SPRING : TAB_EXPAND_SPRING,
+        );
+      } else {
+        /* Android / 回退路径沿用旧版 HEAD (6627d78) searchCollapsed 的 220ms timing，
+         * 避免长尾 spring 连续几十帧触发外层宽度重排。 */
+        tabCollapse.value = withTiming(collapsed ? 1 : 0, {
+          duration: FALLBACK_TAB_COLLAPSE_DURATION_MS,
+        });
+      }
+    },
+    [reduceMotion, tabCollapse],
+  );
+  const selectTodayTab = useCallback((tab: TodayTab) => {
+    const targetProgress = tab === 'tasks' ? 1 : 0;
+    cancelAnimation(androidTabProgress);
+    androidTabProgress.value = reduceMotion
+      ? targetProgress
+      : withTiming(targetProgress, { duration: ANDROID_TAB_SWITCH_DURATION_MS });
+    setTodayTab((prev) => (prev === tab ? prev : tab));
+  }, [androidTabProgress, reduceMotion]);
   const { rows: searchIndexRows, ensureFresh, progress: indexProgress, dirty: indexDirty, error: searchIndexError } = useSearchIndex();
   const search = useConversationSearch(searchIndexRows, searchQuery, archivedIds, session);
+  const searchIndexChecked = useRef(false);
   useEffect(() => {
-    if (searchActive && indexDirty && !indexProgress && !searchIndexError) void ensureFresh();
-  }, [searchActive, indexDirty, indexProgress, searchIndexError, ensureFresh]);
+    if (!searchActive || searchClosing) {
+      searchIndexChecked.current = false;
+      return;
+    }
+    // Cached search works immediately. Revalidate after the keyboard and pane settle.
+    if (!searchReady || indexProgress || (searchIndexChecked.current && (!indexDirty || searchIndexError))) return;
+    searchIndexChecked.current = true;
+    ensureFresh();
+  }, [searchActive, searchClosing, searchReady, indexDirty, indexProgress, searchIndexError, ensureFresh]);
   const swipeController = useConversationSwipeController();
   const draggableListRef = useRef<{ setNativeProps?: (props: { scrollEnabled: boolean }) => void } | null>(null);
+  const androidPinScrollRef = useRef<ScrollView | null>(null);
   const handlePinDragActiveChange = useCallback((active: boolean) => {
     draggableListRef.current?.setNativeProps?.({ scrollEnabled: !active });
+    androidPinScrollRef.current?.setNativeProps?.({ scrollEnabled: !active });
   }, []);
-  const chatV2UnreadByConv = useUnreadConvMap();
-  const [showUnreadOnly, setShowUnreadOnly] = useState(false);
-  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
   const [showCollapsedPins, setShowCollapsedPins] = useState(false);
   const [pinFilterMenuOpen, setPinFilterMenuOpen] = useState(false);
-  /** pending = 首次列表请求还没跑完（含还没起步）。不能只看 loading——它初始是 false，
-   *  首帧会先闪一下「暂无历史对话」空态再进骨架。 */
-  const { pending: convPending } = useConversationsStatus();
   const { refreshConversations } = useConversationActions();
-  /** 服务端分页：convList 只有已加载的那几页，滚到底再从服务端补（增量追加，见 ConversationContext）。 */
-  const { hasMore: serverHasMoreConvs, loadMore: loadMoreConvsFromServer } = useConversationPaging();
-  /** 客户端分页：footer 只渲染前 convVisibleCount 条对话，滚到底每次 +CONV_PAGE_SIZE。
-   *  根因——之前 convList 全量 .map() 渲染在 footer（零虚拟化），几百条对话一次性 mount → 卡。
-   *  纯客户端切片：滚动位置不跳变（footer 尾部追加内容，已有项偏移不变，自然向下延伸）。iOS/Android 同生效。
-   *  两层分页并存：客户端切片管「渲染多少」（瞬时），服务端分页管「手上有多少」（走网络）。
-   *  客户端页(10) < 服务端页(20)，所以多数上滑只是切片，两次才摸一次网络。 */
-  const CONV_PAGE_SIZE = 10;
-  const [convVisibleCount, setConvVisibleCount] = useState(CONV_PAGE_SIZE);
-  /** 首次触底加载后才显示滚动进度条（首屏条目少时滚动条突兀） */
-  const [hasEverPagedMore, setHasEverPagedMore] = useState(false);
+  const { pending: convPending, error: convError } = useConversationsStatus();
 
   /** 对话行点击：作为二级页 push 出来，返回箭头回到今日页（与抽屉 Recents 的「顶层切换」区分开）。
    *  抑制守卫由 ConversationRow 内部实时自守，这里不再重复判断。 */
@@ -353,45 +510,14 @@ export function TodayScreen() {
     [reorderPinnedConversation, showCollapsedPins],
   );
 
-  /* ---------- 键盘避让（react-native-keyboard-controller frame-perfect 路径）----------
-   *  上方 import 的 KAV 是 lib 版（drop-in for RN KAV，API 一致，但 native frame timing：
-   *  iOS UIKeyboardLayoutGuide / Android WindowInsetsCompat.Type.ime）。kavInner 缩小、kb 上
-   *  下抬升 list 视图区，全程跟键盘逐帧 sync，不再走 React render cycle，搜索框跟键盘同步无卡顿。
-   *
-   *  useReanimatedKeyboardAnimation: 返回 keyboard frame 的 SharedValue。height **负数**
-   *  offset 语义，-300 表示键盘 300pt 高。我们只用来在 searchWrap 两套 tuning（no-kb vs
-   *  kb-up）之间 interpolate 平滑过渡；主体几何位移由 KAV 缩 kavInner 处理（双重 driven 会
-   *  overshoot）。 */
+  // The avoider resizes the search area. Keep the retained business list outside
+  // it so changing keyboard insets cannot relayout that list on every frame.
   const { height: kbAnimHeight } = useReanimatedKeyboardAnimation();
-  /* searchWrap 两态 tuning（动画 0→30pt h 区间内 interpolate）：
-   *  - no-kb: bottom:-8 paddingBottom:2，搜索框略侵入 home indicator 区。
-   *  - kb-up: bottom:0 paddingBottom:12，row 距键盘顶 12pt。
-   *  几何上 kbHeight 量级的整体上抬由 KAV 缩 kavInner 自动出。 */
-  /* searchWrap resting 态距屏底间距：SafeAreaView 的下 padding 已是 bottomInset（见下），这里只补
-   *  「目标总间距 - 已 pad 的部分」。bottomInsetTotal = max(inset, 下限)：有导航条/安全区的设备
-   *  extra=0（直接紧贴 inset，nav bar/单键条/home indicator 内部自带留白）；只有完全没有导航条
-   *  （inset≈0：安卓全面屏手势、iOS home 键/方形屏）才兜出下限，extra>0 避免搜索栏贴死屏底。 */
   const searchWrapExtraBottom = bottomInsetTotal(bottomInset) - bottomInset;
-  const kbSearchWrapStyle = useAnimatedStyle(() => {
-    const h = -kbAnimHeight.value;
-    /* 无键盘 resting bottom = searchWrapExtraBottom：让 searchWrap 停在 kavInner.bottom（=
-     *  SafeAreaView content 底部）上方（无底部栏机型靠 extra 兜出间距）。原 -8 让它沉进 safe
-     *  area 区域，视觉上过于贴底。键盘弹起时 bottom→0、paddingBottom 12 让 row 离 kb 12pt
-     *  （kavInner 由 lib KAV 缩到 kb 顶，searchWrap 跟 kavInner 底走；此时导航栏被键盘盖住，
-     *  extra 也插值归零避免偏高）。 */
-    return {
-      bottom: interpolate(h, [0, 30], [searchWrapExtraBottom, 0], 'clamp'),
-      paddingBottom: interpolate(h, [0, 30], [2, 12], 'clamp'),
-    };
-  });
-  /* paddingHorizontal 单独一个 animated style，下面声明（要等 focusedProgress 出现）。 */
-  /* bottomFade 几何由 KAV 缩同步带动，静态 bottom -38 即可。 */
+  const searchRestingGap = searchWrapExtraBottom + 2;
   const FADE_BOTTOM_BELOW_KAV = 38;
   const FADE_TOP_ABOVE_KAV = 68;
   const FADE_SOLID_HEIGHT = Math.max(bottomInset, 8);
-  const kbBottomFadeStyle = useAnimatedStyle(() => {
-    return { bottom: -FADE_BOTTOM_BELOW_KAV };
-  });
 
   /* ---------- 刷新 ---------- */
   const [refreshing, setRefreshing] = useState(false);
@@ -420,10 +546,6 @@ export function TodayScreen() {
     clearError();
     const startedAt = Date.now();
     try {
-      // 下拉刷新：可见数回到首页大小，服务端窗口也重置回第一页（reset）。
-      // 只有这里 reset —— 静默刷新（SSE / 回前台 catchup）要保持已加载窗口，否则滚了几页会缩回去。
-      setConvVisibleCount(CONV_PAGE_SIZE);
-      setHasEverPagedMore(false);
       await Promise.all([loadTasks(true), loadProjects(true), refreshConversations({ reset: true })]);
     } finally {
       const elapsed = Date.now() - startedAt;
@@ -463,6 +585,10 @@ export function TodayScreen() {
     [updatePullDistance]
   );
 
+  const handleSearchScroll = useAnimatedScrollHandler(event => {
+    pullDistanceShared.value = Math.max(0, Math.min(-event.contentOffset.y, 120));
+  });
+
   /* 行点击守卫（全局 context，恒定引用）：菜单开合上报 + 实时抑制判定。
    *  为什么要它、为什么必须实时读 ref：iOS 原生 UIMenu 在 RN 视图树之外，dismiss 那一下 touch 会
    *  穿透回底层行；JS backdrop 拦不住原生 UIMenu，且 ref 变更不触发 re-render，UIMenu 开→关→穿透
@@ -479,6 +605,81 @@ export function TodayScreen() {
     onMenuItemOpen,
     swipeController,
   });
+
+  const nativeMenuBackdrop = useNativeMenuBackdrop({ onOpenChange: setMenuOpen });
+  const {
+    onNativeMenuOpen,
+    onNativeMenuClose,
+    consumeNativeMenuAction,
+    onBackdropTouchEnd: onNativeMenuBackdropTouchEnd,
+  } = nativeMenuBackdrop;
+
+  const openNativeAnchoredMenu = useCallback(() => {
+    swipeController.closeOpenRow();
+    pinController.dismissMenu();
+    onNativeMenuOpen();
+  }, [onNativeMenuOpen, pinController, swipeController]);
+
+  const openNativeCreateMenu = useCallback(() => {
+    setTabCollapsedAnimated(true);
+    setCreateMenuCollapsed(true);
+    openNativeAnchoredMenu();
+  }, [openNativeAnchoredMenu, setTabCollapsedAnimated]);
+
+  const closeNativeCreateMenu = useCallback(() => {
+    setTabCollapsedAnimated(false);
+    setCreateMenuCollapsed(false);
+    onNativeMenuClose();
+  }, [onNativeMenuClose, setTabCollapsedAnimated]);
+
+  const openHeaderPopover = useCallback(() => {
+    /* 先在 UI 线程起动画，再同步 React state（同 ChatScreen Android ⋯ 菜单 / HEAD 6627d78），
+     * 避免等待 TodayScreen 重渲染导致点击后滞后。 */
+    cancelAnimation(headerMenuShow);
+    headerMenuShow.value = reduceMotion ? 1 : withTiming(1, { duration: 80 });
+    cancelAnimation(createMenuShow);
+    createMenuShow.value = 0;
+    setTabCollapsedAnimated(false);
+    swipeController.closeOpenRow();
+    pinController.dismissMenu();
+    setCreateMenuOpen(false);
+    setCreateMenuCollapsed(false);
+    setPinFilterMenuOpen(false);
+    setMenuOpen(true);
+    setHeaderMenuOpen(true);
+  }, [createMenuShow, headerMenuShow, pinController, reduceMotion, setMenuOpen, setTabCollapsedAnimated, swipeController]);
+
+  const closeHeaderPopover = useCallback(() => {
+    cancelAnimation(headerMenuShow);
+    headerMenuShow.value = reduceMotion ? 0 : withTiming(0, { duration: 100 });
+    setHeaderMenuOpen(false);
+    setMenuOpen(false);
+  }, [headerMenuShow, reduceMotion, setMenuOpen]);
+
+  const openCreatePopover = useCallback(() => {
+    /* UI 线程立即齐播：菜单原地展开 + 左侧 Tab 栏收成当前选中业务项小胶囊。 */
+    cancelAnimation(createMenuShow);
+    createMenuShow.value = reduceMotion ? 1 : withTiming(1, { duration: 80 });
+    cancelAnimation(headerMenuShow);
+    headerMenuShow.value = 0;
+    setTabCollapsedAnimated(true);
+    swipeController.closeOpenRow();
+    pinController.dismissMenu();
+    setHeaderMenuOpen(false);
+    setPinFilterMenuOpen(false);
+    setMenuOpen(true);
+    setCreateMenuCollapsed(true);
+    setCreateMenuOpen(true);
+  }, [createMenuShow, headerMenuShow, pinController, reduceMotion, setMenuOpen, setTabCollapsedAnimated, swipeController]);
+
+  const closeCreatePopover = useCallback(() => {
+    cancelAnimation(createMenuShow);
+    createMenuShow.value = reduceMotion ? 0 : withTiming(0, { duration: 100 });
+    setTabCollapsedAnimated(false);
+    setCreateMenuCollapsed(false);
+    setCreateMenuOpen(false);
+    setMenuOpen(false);
+  }, [createMenuShow, reduceMotion, setMenuOpen, setTabCollapsedAnimated]);
 
   /* ---------- 跳转 ---------- */
   const onTaskPress = useCallback(
@@ -521,66 +722,105 @@ export function TodayScreen() {
     }
   }, [session, navigation, refreshConversations]);
 
-  /* ---------- 右下 FAB 菜单 ---------- */
-  /* "新建对话 / 新建任务" 两选项菜单。iOS 26 走 UIButton 原生 UIMenu（AnimatedCircleButton
-   *  menuActions 透传给底层 BouncyButton），native 那侧的 onMenuWillShow / onMenuDidDismiss
-   *  把 fabMenuOpen 跟原生菜单状态同步。其它平台（iOS<26 / Android）按 FAB 后 setFabMenuOpen
-   *  → 自绘 Modal popover，与 ChatScreen Android ⋯ 菜单同款实现。
-   *
-   *  动画同步：搜索框收缩动画**不**走 fabMenuOpen state → useEffect → withTiming 那条链
-   *  （那串走 React render cycle，会比 menu 系统动画明显慢几帧）。直接在 open/close 同款
-   *  callback 里**同步**推 shared value，touchDown emit 进 JS 后 worklet 立即接管，跟
-   *  iOS UIMenu 弹出动画基本零延迟齐播。 */
-  const [fabMenuOpen, setFabMenuOpen] = useState(false);
-  const searchCollapsed = useSharedValue(0);
-  /* fabMenuJustClosedAtRef：记录 menu 最近一次 close 的时间戳。给搜索胶囊 onPress focus
-   * 用——用户点搜索关 menu 那一下，swizzle 在 touchBegan 同帧 close，但 BouncyGlassCard
-   * 自己的 tap recognizer 在 touchEnd 才 fire（onPress 回调）；那时 fabMenuOpen 已 false，
-   * 单看当前状态判断会误把这次 dismiss tap 当 focus 意图。500ms 窗口内 skip focus 即可。 */
-  const fabMenuJustClosedAtRef = useRef<number>(0);
-  /* fabMenuShow：UI 线程 SharedValue 驱动 menu 可见性（opacity + scale + pointerEvents)。
-   * 跟 React state fabMenuOpen 并行 —— state 用于 React 侧逻辑联动（searchInput editable
-   * 等），SharedValue 用于动画 / 可见性切换。这样 menu 常驻 mount、不依赖 React re-render
-   * → 开菜单立即响应（worklet 一帧切 opacity），不再有 conditional mount 的 ~100ms 延迟。
-   *
-   * 关键时序：fabMenuShow.value 必须**先**设，再 setFabMenuOpen —— 前者立即触发 UI 线程
-   * worklet 动画（独立 thread），后者 schedule React re-render（主线程，会阻塞几十 ms)。
-   * 顺序反过来 worklet 会跟 setState 引发的 re-render 抢主线程时间片，感觉"等待 state"。
-   * duration 80ms 是 menu 进入感觉"瞬间"的上限，用户感受不到延迟。 */
-  const fabMenuShow = useSharedValue(0);
-  const openFabMenu = useCallback(() => {
-    setMenuOpen(true);
-    fabMenuShow.value = withTiming(1, { duration: 80 });
-    searchCollapsed.value = withTiming(1, { duration: 220 });
-    setFabMenuOpen(true);
-  }, [searchCollapsed, fabMenuShow, setMenuOpen]);
-  const closeFabMenu = useCallback(() => {
+  const headerMenuActions = useMemo<AnimatedCircleButtonMenuAction[]>(() => [
+    { id: 'search', title: '搜索对话', image: 'magnifyingglass' },
+    { id: 'tts', title: '本机朗读', image: 'speaker.wave.2', state: ttsAutoplay ? 'on' : 'off', sectionBreakBefore: true },
+    { id: 'broadcast', title: '开启播报模式', image: 'dot.radiowaves.left.and.right' },
+  ], [ttsAutoplay]);
+  const onCreateMenuAction = (id: string) => {
+    cancelAnimation(createMenuShow);
+    createMenuShow.value = 0;
+    setTabCollapsedAnimated(false);
+    setCreateMenuCollapsed(false);
+    setCreateMenuOpen(false);
+    consumeNativeMenuAction();
     setMenuOpen(false);
-    fabMenuJustClosedAtRef.current = Date.now();
-    fabMenuShow.value = withTiming(0, { duration: 100 });
-    searchCollapsed.value = withTiming(0, { duration: 220 });
-    setFabMenuOpen(false);
-  }, [searchCollapsed, fabMenuShow, setMenuOpen]);
+    if (id === 'newChat') onCreateChat();
+    else if (id === 'newTask') onCreateTask();
+  };
+  const commitSearchOpen = useCallback(() => {
+    if (!searchActiveRef.current || cancelRequested.current || searchCommittedRef.current) return;
+    searchCommittedRef.current = true;
+    setSearchReady(false);
+    setSearchPhase('open');
+  }, []);
+  commitSearchOpenRef.current = commitSearchOpen;
+  const openSearch = useCallback((options?: { focusInput?: boolean; deferPaneMount?: boolean }) => {
+    setTabCollapsedAnimated(false);
+    setCreateMenuCollapsed(false);
+    createMenuShow.value = 0;
+    setCreateMenuOpen(false);
+    headerMenuShow.value = 0;
+    setHeaderMenuOpen(false);
+    const reopeningFromClosing = searchActiveRef.current && cancelRequested.current;
+    if (!searchActiveRef.current || reopeningFromClosing) {
+      cancelRequested.current = false;
+      searchActiveRef.current = true;
+      searchCommittedRef.current = false;
+      searchReadyRef.current = false;
+      if (reopeningFromClosing) setSearchQuery('');
+      // Start bottom-bar departure on the UI thread immediately alongside
+      // press feedback and native focus instead of waiting for React commit.
+      cancelAnimation(bottomSearchLaunch);
+      bottomSearchLaunch.value = reduceMotion ? 0 : withTiming(1, { duration: 110 });
+      // Arm UI-thread transition and native focus BEFORE scheduling React's
+      // commit so keyboard startup and search pane mount run in parallel.
+      const canFocusNow = Boolean(options?.focusInput && !reopeningFromClosing);
+      const deferMount = Boolean(options?.deferPaneMount && canFocusNow && !reduceMotion);
+      requestSearchTransition(1, deferMount ? { notifyOnStart: true } : undefined);
+      if (canFocusNow) {
+        const input = searchInputRef.current;
+        if (input && !input.isFocused()) input.focus();
+      }
+      if (!deferMount) {
+        commitSearchOpen();
+      }
+    } else if (options?.focusInput && !searchClosing) {
+      const input = searchInputRef.current;
+      if (input && !input.isFocused()) input.focus();
+    }
+  }, [bottomSearchLaunch, commitSearchOpen, createMenuShow, headerMenuShow, reduceMotion, requestSearchTransition, searchClosing, setSearchQuery, setTabCollapsedAnimated]);
+  openSearchFromNativeRef.current = openSearch;
+  const onBottomSearchPress = useCallback(() => {
+    if (searchActiveRef.current && !cancelRequested.current) return;
+    // Keep the press highlight engaged as the bottom bar departs instead of
+    // fading it out before the transition begins.
+    cancelAnimation(bottomSearchPress);
+    bottomSearchPress.value = 1;
+    openSearch({ focusInput: true, deferPaneMount: true });
+  }, [bottomSearchPress, openSearch]);
+  const selectBottomTab = (tab: TodayBottomTab) => {
+    if (searchActiveRef.current && !cancelRequested.current) return;
+    if (tab === 'search') {
+      // Fallback if UIKit selected the search slot via scrub-drag from another tab:
+      // mirror that transient native selection so closing restores the original tab.
+      if (IS_IOS_LIQUID_GLASS) setNativeSearchSelected(true);
+      openSearch({ focusInput: true });
+    } else {
+      selectTodayTab(tab);
+    }
+  };
+  const onHeaderMenuAction = (id: string) => {
+    cancelAnimation(headerMenuShow);
+    headerMenuShow.value = 0;
+    setHeaderMenuOpen(false);
+    consumeNativeMenuAction();
+    setMenuOpen(false);
+    switch (id) {
+      case 'search':
+        openSearch({ focusInput: true });
+        break;
+      case 'tts':
+        setTtsDeviceEnabled(!ttsAutoplay);
+        break;
+      case 'broadcast':
+        confirmEnableBroadcastMode();
+        break;
+    }
+  };
 
-  const fabMenuActions = useMemo<ReadonlyArray<AnimatedCircleButtonMenuAction>>(
-    () => [
-      { id: 'newChat', title: '新建对话' },
-      { id: 'newTask', title: '新建任务' },
-    ],
-    []
-  );
-
-  const onFabMenuPick = useCallback(
-    (id: string) => {
-      if (id === 'newChat') onCreateChat();
-      else if (id === 'newTask') onCreateTask();
-    },
-    [onCreateChat, onCreateTask]
-  );
-
-  /* 计算 search 长条态目标宽度。focused 态把 searchWrap 两侧 padding 从 26 收到 12（左右各
-   *  挤掉 14pt），搜索框宽度跟着补回 28pt。 */
-  const { width: windowWidth } = useWindowDimensions();
+  // Filters use the measured pane width in the iPad sidebar shell.
+  const { width: windowWidth, sidebarShell } = useResponsive();
   /** 本屏容器实际宽度（onLayout 实测）。手机/iPhone = 全屏宽；iPad 侧栏模式下 TodayScreen 处在
    *  主区 pane 里 = 全屏宽−侧栏。底部搜索框宽度按它算（而非 windowWidth），否则在主区里会按全屏宽
    *  算、右侧戳出 pane。未量到时（首帧）回退 windowWidth。 */
@@ -590,67 +830,147 @@ export function TodayScreen() {
   /** 方角屏 resting padding：对齐顶部圆钮（topBar paddingHorizontal = 16），不再做全宽 12。 */
   const SEARCH_WRAP_PADDING_H_SQUARE = 16;
   const SEARCH_WRAP_PADDING_H_FOCUSED = 12;
-  const SEARCH_ROW_GAP = 10;
-  /* 直角屏（屏幕物理圆角≈0：iPhone SE / 8 等矩形屏）：resting padding 用 16，跟顶部圆钮两边距对齐
-   * （圆角屏 resting 是 26、比顶部更内缩）。两种屏聚焦/键盘弹出都收到 12 widen，动画保留。
-   * 判据走屏幕圆角（跟 DrawerShell 同一套 inferScreenCornerRadius），而非长宽比 / 底部安全区。
-   * 注：Android 这里走 inference 的保守默认（非 0）→ 当作圆角屏；真有直角 Android 需另接 native 实测值。 */
-  /* Android 屏幕物理圆角（API 31+ native 同步实测；iOS / 旧 build 未重编为 null → isSquareScreen
-   * 走 topInset 推断）。同步取 → 首帧 render 就拿到正确值，不再"先窄后宽"闪。值设备固定、wrapper 内已缓存。 */
   const squareScreen = isSquareScreen(insets.top, getScreenCornerRadiusSync());
   const searchRestingPaddingH = squareScreen
     ? SEARCH_WRAP_PADDING_H_SQUARE
     : SEARCH_WRAP_PADDING_H;
-  const searchExpandedWidth = Math.max(
-    FAB_SIZE,
-    layoutWidth - searchRestingPaddingH * 2 - SEARCH_ROW_GAP - FAB_SIZE
+  // Match ProjectScreen's left edge and row baseline. The native tab bar
+  // supplies its own visual inset, and this pane already applies bottomInset.
+  const bottomTabsLeft = sidebarShell ? 8 : IS_IOS_LIQUID_GLASS ? 0 : 12;
+  const bottomTabsOffset = Math.max(bottomInset, 12) + 4 - bottomInset;
+  const availableBottomTabsWidth = Math.max(
+    140,
+    layoutWidth - bottomTabsLeft - searchRestingPaddingH - 60 - 12,
   );
-  const searchExpandedWidthFocused = Math.max(
-    FAB_SIZE,
-    layoutWidth - SEARCH_WRAP_PADDING_H_FOCUSED * 2 - SEARCH_ROW_GAP - FAB_SIZE
-  );
-
-  /* 整个搜索胶囊（不止 TextInput 那一块）点哪都能进输入态。BouncyGlassCard / 非 glass 路径
-   *  外层 wrapper 都接 onSearchPress。menu close 后 500ms 内的 tap 跳过 focus——那很可能
-   *  就是关 menu 那一下（swizzle touchBegan dismiss + recognizer touchEnd onPress 是同一次
-   *  tap 的两端）。 */
-  const searchInputRef = useRef<TextInput>(null);
-  /* focusedProgress 只负责键盘联动的胶囊宽度和边距；搜索态独立于键盘是否可见。 */
-  const focusedProgress = useSharedValue(0);
-  useKeyboardHandler({
-    onMove: (e) => {
-      'worklet';
-      focusedProgress.value = e.progress;
-    },
-  }, [focusedProgress]);
-  /* 用 scale 而不是 opacity 切换两个 Fab —— iOS UIGlassEffect 在子树 opacity:0 mount 时
-   * 实测背景没正常初始化 (close 圆不出来)。两个 Fab 永远 opacity:1，glass 材质从 mount
-   * 第一帧就完整渲染；通过 scale 0↔1 控制可见性（CALayer compose 顺序：contents → bounds
-   * → transform，glass 在 scale 之前已完整光栅化，transform 只是把整层缩放到 0 也无副作用）。 */
-  /* 保留双层常驻的 glass 按钮；搜索态同时控制 scale 和 hit-test，收键盘后有词仍显示 X。 */
-  const fabPlusAnimStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: searchActive ? 0 : 1 - fabMenuShow.value * 0.2 }],
-    opacity: 1 - fabMenuShow.value,
-    pointerEvents: searchActive || fabMenuShow.value > 0.1 ? 'none' : 'auto',
-  }));
-  const fabCloseAnimStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: searchActive ? 1 : 0 }],
-    pointerEvents: searchActive ? 'auto' : 'none',
-  }));
-  /* searchWrap 左右 padding：focused 时由 26 收到 12（每边各让出 14pt 给搜索框扩宽）。
-   * 单独一个 animated style 而不是合进 kbSearchWrapStyle —— 因为 focusedProgress 必须在
-   * useKeyboardHandler 之后才声明，跟早期声明的 kbSearchWrapStyle 时序对不上。 */
-  const searchWrapPaddingStyle = useAnimatedStyle(() => ({
-    paddingHorizontal: interpolate(
-      focusedProgress.value,
+  const expandedNativeTabsWidth = Math.min(NATIVE_TABS_EXPANDED_MAX_WIDTH, availableBottomTabsWidth);
+  const expandedFallbackTabsWidth = Math.min(FALLBACK_TABS_EXPANDED_MAX_WIDTH, availableBottomTabsWidth);
+  const fallbackSlotWidth = (expandedFallbackTabsWidth - FALLBACK_TABS_PADDING_H * 2) / TODAY_BOTTOM_TABS.length;
+  const collapsedFallbackTabsWidth = fallbackSlotWidth + FALLBACK_TABS_PADDING_H * 2;
+  const nativeTabsCollapseStyle = useAnimatedStyle(() => ({
+    width: interpolate(
+      tabCollapse.value,
       [0, 1],
-      [searchRestingPaddingH, SEARCH_WRAP_PADDING_H_FOCUSED]
+      [expandedNativeTabsWidth, NATIVE_TABS_COLLAPSED_WIDTH],
+      'clamp',
     ),
+  }), [expandedNativeTabsWidth]);
+  const fallbackTabsCollapseStyle = useAnimatedStyle(() => ({
+    width: interpolate(
+      tabCollapse.value,
+      [0, 1],
+      [expandedFallbackTabsWidth, collapsedFallbackTabsWidth],
+      'clamp',
+    ),
+  }), [collapsedFallbackTabsWidth, expandedFallbackTabsWidth]);
+  /* Android / 回退胶囊内层 100% GPU transform + opacity：三槽定宽不跑 flex 重排，
+   * 选中浅灰胶囊随 androidTabProgress 横向滑行，开 + 菜单收拢时与当前选中业务项齐步归左居中。 */
+  const fallbackActivePillStyle = useAnimatedStyle(() => ({
+    transform: [
+      {
+        translateX:
+          androidTabProgress.value * fallbackSlotWidth * (1 - tabCollapse.value),
+      },
+    ],
+  }), [fallbackSlotWidth]);
+  const fallbackConvSlotStyle = useAnimatedStyle(() => {
+    const active = androidTabProgress.value < 0.5;
+    return {
+      opacity: active ? 1 : interpolate(tabCollapse.value, [0, 0.45], [1, 0], 'clamp'),
+    };
+  });
+  const fallbackTasksSlotStyle = useAnimatedStyle(() => {
+    const active = androidTabProgress.value >= 0.5;
+    return {
+      opacity: active ? 1 : interpolate(tabCollapse.value, [0, 0.45], [1, 0], 'clamp'),
+      transform: [
+        { translateX: active ? -fallbackSlotWidth * tabCollapse.value : 0 },
+      ],
+    };
+  }, [fallbackSlotWidth]);
+  const fallbackSearchSlotStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(tabCollapse.value, [0, 0.45], [1, 0], 'clamp'),
   }));
+  /* Android 业务面板（Pin 对话 / 任务）保活 GPU 切换，零卸载重挂与 display:none 布局抖动。 */
+  const androidPinPaneStyle = useAnimatedStyle(() => ({
+    opacity: 1 - androidTabProgress.value,
+  }));
+  const androidTaskPaneStyle = useAnimatedStyle(() => ({
+    opacity: androidTabProgress.value,
+  }));
+  /* 恢复旧版 HEAD (6627d78)：+ 菜单从 FAB 原位向左上长出，同时 FAB 自身微缩淡出退场。 */
+  const androidFabPlusAnimStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: 1 - createMenuShow.value * 0.2 }],
+    opacity: 1 - createMenuShow.value,
+  }));
+  const androidHeaderMenuTriggerAnimStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: 1 - headerMenuShow.value * 0.2 }],
+    opacity: 1 - headerMenuShow.value,
+  }));
+  const createMenuCardAnimStyle = useAnimatedStyle(() => ({
+    opacity: createMenuShow.value,
+    transform: [{ scale: 0.1 + createMenuShow.value * 0.9 }],
+    transformOrigin: 'right bottom',
+  }));
+  const headerMenuCardAnimStyle = useAnimatedStyle(() => ({
+    opacity: headerMenuShow.value,
+    transform: [{ scale: 0.1 + headerMenuShow.value * 0.9 }],
+    transformOrigin: 'right top',
+  }));
+  const onSelectConversationsTab = useCallback(() => {
+    if (searchActiveRef.current && !cancelRequested.current) return;
+    selectTodayTab('conversations');
+  }, [selectTodayTab]);
+  const onSelectTasksTab = useCallback(() => {
+    if (searchActiveRef.current && !cancelRequested.current) return;
+    selectTodayTab('tasks');
+  }, [selectTodayTab]);
+  const syncSearchInputTarget = useCallback(() => {
+    const tag = searchInputRef.current ? findNodeHandle(searchInputRef.current) : null;
+    searchInputTarget.value = typeof tag === 'number' ? tag : 0;
+  }, [searchInputTarget]);
+  useLayoutEffect(() => {
+    syncSearchInputTarget();
+  }, [syncSearchInputTarget]);
+  useEffect(() => {
+    if (!searchActive || searchClosing) return;
+    const frame = requestAnimationFrame(() => {
+      const input = searchInputRef.current;
+      if (input && !input.isFocused()) input.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [searchActive, searchClosing]);
+  const searchWrapStyle = useAnimatedStyle(() => {
+    const keyboardHeight = -kbAnimHeight.value;
+    const gap = interpolate(keyboardHeight, [0, 30], [searchRestingGap, 12], 'clamp');
+    const transitionProgress = searchTransitionProgress.value;
+    // Preserve the old bottom + padding gap using positional translation.
+    // Vertical keyboard frames no longer change layout props on this control.
+    return {
+      paddingHorizontal: interpolate(
+        keyboardProgress.value, [0, 1],
+        [searchRestingPaddingH, SEARCH_WRAP_PADDING_H_FOCUSED], 'clamp',
+      ),
+      transform: [
+        { translateY: searchRestingGap - gap + 8 * (1 - transitionProgress) },
+        // Keep scale strictly non-zero (0.001) when hidden:
+        // a singular 0x0 transform matrix prevents UIKit from starting the
+        // keyboard on UITextField.focus() before transitionProgress advances,
+        // while keeping UIGlassEffect mounted at opacity:1.
+        { scale: interpolate(transitionProgress, [0.35, 1], [0.001, 1], 'clamp') },
+      ],
+    };
+  });
+  const onSearchFocus = useCallback(() => {
+    openSearch();
+  }, [openSearch]);
   const onSearchPress = useCallback(() => {
-    if (Date.now() - fabMenuJustClosedAtRef.current < 500) return;
-    searchInputRef.current?.focus();
-  }, []);
+    if (!searchActiveRef.current || cancelRequested.current) {
+      openSearch({ focusInput: true });
+    } else if (!searchClosing) {
+      const input = searchInputRef.current;
+      if (input && !input.isFocused()) input.focus();
+    }
+  }, [openSearch, searchClosing]);
   /* Android 搜索框胶囊按下放大 —— RNGH 路径，跟 AnimatedCircleButton AndroidWorkletBouncy
    * 同款。worklet 在 UI 线程直接驱动 scale，不走 JS bridge / React render scheduling，
    * 快速 tap 时 spring 不会被立刻取消。胶囊宽 ~280pt，倍率 1.15 比圆钮 1.5 保守（再大
@@ -658,18 +978,6 @@ export function TodayScreen() {
   const searchBoxPressScale = useSharedValue(1);
   const searchBoxPressAnimStyle = useAnimatedStyle(() => ({
     transform: [{ scale: searchBoxPressScale.value }],
-  }));
-  /* fabMenu 可见性：opacity 0→1 + scale 0.1→1.0；transformOrigin 锚在 bottom-right
-   * (= FAB 位置)，所以菜单从 FAB 角"向左向上长出来"，不是 uniform 从中心放大。
-   * pointerEvents 在 show > 0.5 时切到 'auto'，避免 fade-in 早段被误触。 */
-  const fabMenuCardAnimStyle = useAnimatedStyle(() => ({
-    opacity: fabMenuShow.value,
-    transform: [{ scale: 0.1 + fabMenuShow.value * 0.9 }],
-    transformOrigin: 'right bottom',
-    pointerEvents: fabMenuShow.value > 0.5 ? 'auto' : 'none',
-  }));
-  const fabMenuBackdropAnimStyle = useAnimatedStyle(() => ({
-    pointerEvents: fabMenuShow.value > 0.5 ? 'auto' : 'none',
   }));
   /* 搜索框胶囊按下放大用 RN raw onTouchStart/End/Cancel 而不是 RNGH gesture：
    * Gesture.Manual + 不 activate 在 EditText activate 它自己的 native gesture 后会被
@@ -689,47 +997,18 @@ export function TodayScreen() {
   const onSearchBoxTouchCancel = useCallback(() => {
     searchBoxPressScale.value = withSpring(1, { mass: 1, stiffness: 220, damping: 14 });
   }, [searchBoxPressScale]);
-  const onSearchFocus = useCallback(() => {
-    searchFocusedRef.current = true;
-    setSearchFocused(true);
-    ensureFresh();
-  }, [ensureFresh]);
-  const onSearchBlur = useCallback(() => {
-    if (!searchFocusedRef.current) return;
-    searchFocusedRef.current = false;
-    setSearchFocused(false);
-    // 有词时 searchActive 仍成立；无词时恢复 header。
-  }, []);
-  /* 稳定回调避免重建 Android Tap gesture。先主动退出，再 blur，ref 防止重复处理。 */
   const onCloseFabPress = useCallback(() => {
-    setSearchQuery('');
-    onSearchBlur();
-    searchInputRef.current?.blur();
+    if (cancelRequested.current) return;
+    cancelRequested.current = true;
+    searchReadyRef.current = false;
+    cancelAnimation(bottomSearchPress);
+    cancelAnimation(bottomSearchLaunch);
+    bottomSearchPress.value = 0;
+    bottomSearchLaunch.value = 0;
+    setSearchPhase('closing');
+    requestSearchTransition(-1);
     Keyboard.dismiss();
-  }, [onSearchBlur, setSearchQuery]);
-
-  const searchBoxAnimatedStyle = useAnimatedStyle(() => {
-    const c = searchCollapsed.value;
-    const fp = focusedProgress.value;
-    /* 长条态宽度跟 focusedProgress 联动：focused 时 searchWrap padding 缩了 28pt，搜索框
-     * 补回这 28pt。collapsed (menu open) 态还是 52pt 圆。 */
-    const expandedNow = interpolate(fp, [0, 1], [searchExpandedWidth, searchExpandedWidthFocused]);
-    return {
-      width: interpolate(c, [0, 1], [expandedNow, FAB_SIZE]),
-    };
-  });
-  const searchContentAnimatedStyle = useAnimatedStyle(() => {
-    /* 圆形态只保留 icon —— TextInput + placeholder 用 opacity 0..1 衰减；圆收完时直接 0
-     *  避免文字渗出。0.5 前快速 fade out，避免文字跟着压缩看着奇怪。
-     *  marginLeft 同步 8→0：圆态下抹掉 icon 与 wrapper 之间的间距（之前用 row gap:8，但
-     *  flex gap 即使 wrapper 0 宽也会算占位，导致 paddingH 14×2 + icon 18 + gap 8 = 54 >
-     *  52pt，icon 右边会被裁 2pt）。把 gap 挪进 wrapper 自己的 marginLeft 让它动到 0 解决。 */
-    const c = searchCollapsed.value;
-    return {
-      opacity: interpolate(c, [0, 0.5], [1, 0], 'clamp'),
-      marginLeft: interpolate(c, [0, 1], [8, 0]),
-    };
-  });
+  }, [bottomSearchLaunch, bottomSearchPress, requestSearchTransition]);
 
   const onSelectProjectForCreate = useCallback(
     (project: Project) => {
@@ -792,8 +1071,8 @@ export function TodayScreen() {
   useEffect(() => {
     swipeController.closeOpenRow();
     dismissPinMenu();
-    setPinFilterMenuOpen(false);
-  }, [searchActive, searchQuery, showUnreadOnly, showCollapsedPins, refreshing, swipeController, dismissPinMenu]);
+    setPinFilterMenuOpen((prev) => (prev ? false : prev));
+  }, [todayTab, searchActive, searchQuery, showCollapsedPins, refreshing, swipeController, dismissPinMenu]);
 
   /** Pin 列表筛选菜单：两项互斥（正常显示 / 包含折叠），与下方普通对话筛选同款交互与无障碍 */
   const pinFilterMenuActions = useMemo<ReadonlyArray<AnimatedCircleButtonMenuAction>>(
@@ -816,11 +1095,12 @@ export function TodayScreen() {
   const pinFilterMenuOpenSV = useSharedValue(0);
   const onPinFilterSelect = useCallback(
     (id: string) => {
+      consumeNativeMenuAction();
       setMenuOpen(false);
       pinFilterMenuOpenSV.value = 0;
       setShowCollapsedPins(id === 'include_collapsed');
     },
-    [pinFilterMenuOpenSV, setMenuOpen],
+    [consumeNativeMenuAction, pinFilterMenuOpenSV, setMenuOpen],
   );
   const onPinFilterMenuView = useCallback(
     (e: { nativeEvent: { event: string } }) => onPinFilterSelect(e.nativeEvent.event),
@@ -829,14 +1109,37 @@ export function TodayScreen() {
   const onPinFilterMenuOpen = useCallback(() => {
     swipeController.closeOpenRow();
     dismissPinMenu();
-    setFilterMenuOpen(false);
-    setMenuOpen(true);
+    if (Platform.OS === 'ios') {
+      onNativeMenuOpen();
+    } else {
+      setMenuOpen(true);
+    }
     pinFilterMenuOpenSV.value = withTiming(1, { duration: 150 });
-  }, [dismissPinMenu, pinFilterMenuOpenSV, setMenuOpen, swipeController]);
+  }, [dismissPinMenu, onNativeMenuOpen, pinFilterMenuOpenSV, setMenuOpen, swipeController]);
   const onPinFilterMenuClose = useCallback(() => {
-    setMenuOpen(false);
+    if (Platform.OS === 'ios') {
+      onNativeMenuClose();
+    } else {
+      setMenuOpen(false);
+    }
     pinFilterMenuOpenSV.value = withTiming(0, { duration: 150 });
-  }, [pinFilterMenuOpenSV, setMenuOpen]);
+  }, [onNativeMenuClose, pinFilterMenuOpenSV, setMenuOpen]);
+
+  useFocusEffect(useCallback(() => {
+    if (Platform.OS !== 'android' || (!createMenuOpen && !headerMenuOpen && !pinFilterMenuOpen && !searchActive)) return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (createMenuOpen) closeCreatePopover();
+      else if (headerMenuOpen) closeHeaderPopover();
+      else if (pinFilterMenuOpen) {
+        setPinFilterMenuOpen(false);
+        onPinFilterMenuClose();
+      } else if (searchActive) {
+        onCloseFabPress();
+      }
+      return true;
+    });
+    return () => subscription.remove();
+  }, [createMenuOpen, headerMenuOpen, pinFilterMenuOpen, searchActive, closeCreatePopover, closeHeaderPopover, onPinFilterMenuClose, onCloseFabPress]));
   const pinFilterIconAnimStyle = useAnimatedStyle(() => ({
     opacity: 1 - pinFilterMenuOpenSV.value,
   }));
@@ -859,110 +1162,175 @@ export function TodayScreen() {
   }, [onPinFilterMenuOpen, layoutWidth]);
 
   const headerHeight = insets.top + 8 + 12 + HEADER_CIRCLE_BTN_SIZE;
-  const listTopInset = searchActive ? insets.top : headerHeight;
+  const showSearchBar = searchActive;
+  const searchBarInteractive = searchActive && !searchClosing;
+  // Keep TextInput editable while closed so a tap on the bottom search button
+  // can call input.focus() synchronously without waiting for a React commit +
+  // rAF; hidden behind bottomTabsWrap at scale 0.001 and excluded from
+  // accessibility until active.
+  const searchEditable = !searchClosing;
+  const showHeader = !searchActive;
+  const listTopInset = showHeader ? headerHeight : insets.top;
   /** 内容区该画骨架：手上没任务，且首次加载还没跑完（含还没起步）。
    *  只看 isLoadingTasks 不行——它初始 false，要等本屏 effect 调 loadTasks 才变 true，
    *  中间那一帧会露出「今日无任务」空态。 */
-  const taskLoading = todayTasks.length === 0 && (isLoadingTasks || !tasksEverLoaded);
+  const taskLoading = filteredTodayTasks.length === 0 && (isLoadingTasks || !tasksEverLoaded);
   const showEndToday = shouldShowEndTodayButton();
 
   /** Pin 列表段头右侧筛选入口：默认「正常显示」走 filter 菜单键，选中「包含折叠」切为清除键一键复位 */
-  const pinFilterControl = showCollapsedPins ? (
-    <Animated.View key="pin-filter-clear" entering={FadeIn.duration(300)} exiting={FadeOut.duration(300)}>
-      <TouchableOpacity
-        testID="pin-filter-clear-button"
-        accessibilityRole="button"
-        accessibilityLabel="恢复 Pin 对话正常显示"
-        accessibilityHint="当前包含折叠，点按恢复正常显示"
-        onPress={() => {
-          setShowCollapsedPins(false);
-          pinFilterMenuOpenSV.value = 0;
-        }}
-        activeOpacity={0.7}
-        hitSlop={8}
-      >
-        <View style={styles.filterBtn}>
-          <Ionicons name="close-circle" size={20} color={colors.primary} />
-        </View>
-      </TouchableOpacity>
-    </Animated.View>
-  ) : (
-    <Animated.View key="pin-filter-menu" entering={FadeIn.duration(300)}>
-      <Animated.View style={pinFilterIconAnimStyle}>
-        {Platform.OS === 'ios' ? (
-          <MenuView
-            testID="pin-filter-menu-button"
-            title=""
-            actions={pinFilterMenuActions as unknown as any[]}
-            onPressAction={onPinFilterMenuView}
-            onOpenMenu={onPinFilterMenuOpen}
-            onCloseMenu={onPinFilterMenuClose}
-            shouldOpenOnLongPress={false}
-          >
-            <View
-              accessible
-              accessibilityRole="button"
-              accessibilityLabel="筛选 Pin 对话"
-              accessibilityHint="选择正常显示或包含折叠"
-              style={styles.filterBtn}
-            >
-              <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
-            </View>
-          </MenuView>
-        ) : (
+  const pinFilterControl = useMemo(
+    () =>
+      showCollapsedPins ? (
+        <Animated.View key="pin-filter-clear" entering={FadeIn.duration(300)} exiting={FadeOut.duration(300)}>
           <TouchableOpacity
-            testID="pin-filter-menu-button"
+            testID="pin-filter-clear-button"
             accessibilityRole="button"
-            accessibilityLabel="筛选 Pin 对话"
-            accessibilityHint="选择正常显示或包含折叠"
-            onPress={openAndroidPinFilterMenu}
+            accessibilityLabel="恢复 Pin 对话正常显示"
+            accessibilityHint="当前包含折叠，点按恢复正常显示"
+            onPress={() => {
+              setShowCollapsedPins(false);
+              pinFilterMenuOpenSV.value = 0;
+            }}
             activeOpacity={0.7}
             hitSlop={8}
           >
-            <View ref={pinFilterBtnRef} style={styles.filterBtn}>
-              <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+            <View style={styles.filterBtn}>
+              <Ionicons name="close-circle" size={20} color={colors.primary} />
             </View>
           </TouchableOpacity>
-        )}
-      </Animated.View>
-    </Animated.View>
+        </Animated.View>
+      ) : (
+        <Animated.View key="pin-filter-menu" entering={FadeIn.duration(300)}>
+          <Animated.View style={pinFilterIconAnimStyle}>
+            {Platform.OS === 'ios' ? (
+              <MenuView
+                testID="pin-filter-menu-button"
+                title=""
+                actions={pinFilterMenuActions as unknown as any[]}
+                onPressAction={onPinFilterMenuView}
+                onOpenMenu={onPinFilterMenuOpen}
+                onCloseMenu={onPinFilterMenuClose}
+                shouldOpenOnLongPress={false}
+              >
+                <View
+                  accessible
+                  accessibilityRole="button"
+                  accessibilityLabel="筛选 Pin 对话"
+                  accessibilityHint="选择正常显示或包含折叠"
+                  style={styles.filterBtn}
+                >
+                  <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+                </View>
+              </MenuView>
+            ) : (
+              <TouchableOpacity
+                testID="pin-filter-menu-button"
+                accessibilityRole="button"
+                accessibilityLabel="筛选 Pin 对话"
+                accessibilityHint="选择正常显示或包含折叠"
+                onPress={openAndroidPinFilterMenu}
+                activeOpacity={0.7}
+                hitSlop={8}
+              >
+                <View ref={pinFilterBtnRef} style={styles.filterBtn}>
+                  <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+                </View>
+              </TouchableOpacity>
+            )}
+          </Animated.View>
+        </Animated.View>
+      ),
+    [
+      colors.primary,
+      colors.textSecondary,
+      onPinFilterMenuClose,
+      onPinFilterMenuOpen,
+      onPinFilterMenuView,
+      openAndroidPinFilterMenu,
+      pinFilterIconAnimStyle,
+      pinFilterMenuActions,
+      pinFilterMenuOpenSV,
+      showCollapsedPins,
+      styles.filterBtn,
+    ],
   );
 
-  /** 列表头：Pin 的对话 + filter 段头 */
-  const ListHeader = (
+  const showPinHeader = showPinPanel && pinIds.length > 0;
+  const hasPins = pinIds.length > 0;
+  const hasBusinessHeader = hasPins || showTaskPanel;
+  const businessListPaddingTop = headerHeight + (showPinHeader ? TODAY_PIN_HEADER_TOP_GAP : TODAY_LIST_TOP_GAP);
+  const pinSectionHeaderStyle = useMemo(
+    () => [styles.sectionRow, styles.pinSectionRow],
+    [styles.pinSectionRow, styles.sectionRow],
+  );
+
+  const taskSectionHeader = (
     <View style={styles.taskHeaderWrap}>
-      {!search.searching && pinIds.length > 0 ? (
-        <PinnedConversationsSection
-          items={pinnedItems}
-          controller={pinController}
-          swipeController={swipeController}
-          headerStyle={styles.sectionRow}
-          titleStyle={styles.sectionTitle}
-          headerRight={pinFilterControl}
-          showWhenEmpty
-          emptyHint={
-            pinnedItems.length === 0
-              ? `已折叠 ${collapsedPinIds.length} 个 Pin 对话`
-              : null
-          }
-        />
+      {isAheadOfToday ? (
+        <TouchableOpacity accessibilityRole="button" style={styles.panelLink} onPress={cancelAheadOfToday}>
+          <Text style={styles.aheadHint}>预览明日 · 点取消</Text>
+        </TouchableOpacity>
       ) : null}
-      {!search.searching ? (
+      <View style={styles.sectionRow}>
+        <Text style={styles.sectionTitle}>进行中 · {filteredTodayTasks.length} 个任务</Text>
+        <View style={styles.taskSectionActions}>
+          <TouchableOpacity accessibilityRole="button" accessibilityLabel="任务日历" onPress={onCalendarPress} style={styles.filterBtn}>
+            <Ionicons name="calendar-outline" size={20} color={colors.textSecondary} />
+          </TouchableOpacity>
+          <TouchableOpacity accessibilityRole="button" accessibilityLabel="任务筛选" onPress={() => setFilterVisible(true)} style={styles.filterBtn}>
+            <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+          </TouchableOpacity>
+        </View>
+      </View>
+      {errorMessage && filteredTodayTasks.length > 0 ? (
+        <View style={styles.errorBar}>
+          <Text style={styles.errorText}>{errorMessage}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
+
+  /** iOS 列表头（保持既有单列表结构不变）；Android 使用下方双保活面板，避免切 Tab 拆建任务行与 Pin 行。 */
+  const ListHeader = hasBusinessHeader ? (
+    <View style={showPinHeader ? styles.pinHeaderWrap : styles.taskHeaderWrap}>
+      {hasPins ? (
+        <View
+          style={showPinHeader ? undefined : styles.hiddenKeepAlive}
+          pointerEvents={showPinHeader ? 'auto' : 'none'}
+          accessibilityElementsHidden={!showPinHeader}
+          importantForAccessibility={showPinHeader ? 'auto' : 'no-hide-descendants'}
+        >
+          <PinnedConversationsSection
+            items={pinnedItems}
+            controller={pinController}
+            swipeController={swipeController}
+            headerStyle={pinSectionHeaderStyle}
+            titleStyle={styles.sectionTitle}
+            headerRight={pinFilterControl}
+            showWhenEmpty
+            emptyHint={null}
+          />
+        </View>
+      ) : null}
+      {showTaskPanel ? (
         <>
-          <View style={styles.sectionRow}>
-            <Text style={styles.sectionTitle}>
-              今日 {filteredTodayTasks.length} 个任务
-            </Text>
-            <TouchableOpacity
-              onPress={() => setFilterVisible(true)}
-              activeOpacity={0.7}
-            >
-              <View style={styles.filterBtn}>
-                <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
-              </View>
+          {isAheadOfToday ? (
+            <TouchableOpacity accessibilityRole="button" style={styles.panelLink} onPress={cancelAheadOfToday}>
+              <Text style={styles.aheadHint}>预览明日 · 点取消</Text>
             </TouchableOpacity>
+          ) : null}
+          <View style={styles.sectionRow}>
+            <Text style={styles.sectionTitle}>进行中 · {filteredTodayTasks.length} 个任务</Text>
+            <View style={styles.taskSectionActions}>
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel="任务日历" onPress={onCalendarPress} style={styles.filterBtn}>
+                <Ionicons name="calendar-outline" size={20} color={colors.textSecondary} />
+              </TouchableOpacity>
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel="任务筛选" onPress={() => setFilterVisible(true)} style={styles.filterBtn}>
+                <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
           </View>
-          {errorMessage ? (
+          {errorMessage && filteredTodayTasks.length > 0 ? (
             <View style={styles.errorBar}>
               <Text style={styles.errorText}>{errorMessage}</Text>
             </View>
@@ -970,78 +1338,169 @@ export function TodayScreen() {
         </>
       ) : null}
     </View>
-  );
+  ) : null;
 
-  /** 对话筛选菜单：两项互斥，iOS 走原生 UIMenu / Android 走自绘 popover */
-  const convFilterMenuActions = useMemo<ReadonlyArray<AnimatedCircleButtonMenuAction>>(
-    () => [
-      { id: 'all',    title: '全部对话', image: 'tray.full',          state: (showUnreadOnly ? 'off' : 'on') as 'on' | 'off' },
-      { id: 'unread', title: '仅未读',   image: 'circle.badge.fill',  state: (showUnreadOnly ? 'on'  : 'off') as 'on' | 'off' },
-      ...(archiveSupported ? [{ id: 'archived', title: '已归档的对话', image: 'archivebox' }] : []),
-    ],
-    [archiveSupported, showUnreadOnly],
-  );
-  const onConvFilterSelect = useCallback((id: string) => {
-    if (id === 'archived') setArchiveOpen(true);
-    else setShowUnreadOnly(id === 'unread');
-  }, []);
-  const onConvFilterMenuView = useCallback(
-    (e: { nativeEvent: { event: string } }) => onConvFilterSelect(e.nativeEvent.event),
-    [onConvFilterSelect],
-  );
+  const isPinLoadingRaw = pinIds.length === 0 && convPending && !convError;
+  const isTaskLoadingRaw = localTaskOrder.length === 0 && taskLoading && !errorMessage;
+  const isPinCenteredEmpty = pinnedItems.length === 0 && !isPinLoadingRaw;
+  const isTaskCenteredEmpty = localTaskOrder.length === 0 && !isTaskLoadingRaw;
+  const isPinLoading = showPinPanel && isPinLoadingRaw;
+  const isTaskLoadingState = showTaskPanel && isTaskLoadingRaw;
+  const isPinEmpty = showPinPanel && pinnedItems.length === 0;
+  const isTaskEmpty = showTaskPanel && localTaskOrder.length === 0;
+  const isBusinessEmpty = isPinEmpty || isTaskEmpty;
+  const isBusinessCenteredEmpty = isBusinessEmpty && !isPinLoading && !isTaskLoadingState;
 
-  /* 筛选按钮：filter 菜单键与"×"清除键**条件渲染**，同一时刻只有一个挂在 DOM 上 —— 彻底
-   *  消灭"透明却仍吃点击"的幽灵层，也不再需要小框 + padding hack 那套（会被父节点裁掉命中区）。
-   *  filter ↔ ✕ 的切换靠 Reanimated 的 entering/exiting（FadeIn/FadeOut）做出现/消失动画。
-   *  filterMenuOpenSV 只管一件事：菜单打开时把 filter 图标整枚淡到 0，关闭淡回 1（原生 UIMenu
-   *  弹出时图标让位）。它跟 unread 无关；返回 filter 视图时在 × 的 onPress 里顺手归 0 复位。 */
-  const filterMenuOpenSV = useSharedValue(0);
-  const onFilterMenuOpen = useCallback(() => {
-    setPinFilterMenuOpen(false);
-    setMenuOpen(true);
-    filterMenuOpenSV.value = withTiming(1, { duration: 150 });
-  }, [filterMenuOpenSV, setMenuOpen]);
-  const onFilterMenuClose = useCallback(() => {
-    setMenuOpen(false);
-    filterMenuOpenSV.value = withTiming(0, { duration: 150 });
-  }, [filterMenuOpenSV, setMenuOpen]);
-  const filterIconAnimStyle = useAnimatedStyle(() => ({
-    opacity: 1 - filterMenuOpenSV.value,
-  }));
-
-  /* Android 自绘 popover 的落点：按下时用按钮 ref measureInWindow 拿到屏幕坐标，让菜单贴按钮
-   *  下边缘**向下**弹。之前写死 top=headerHeight+120，可按钮在 footer 里、位置随列表长度浮动，
-   *  菜单永远飘在 list 上方 → 看着像"向上展开"。iOS 走原生 UIMenu，不用这套。 */
-  const filterBtnRef = useRef<View>(null);
-  const [filterMenuPos, setFilterMenuPos] = useState({ top: 0, right: 20 });
-  const openAndroidFilterMenu = useCallback(() => {
-    const show = () => { setFilterMenuOpen(true); onFilterMenuOpen(); };
-    const node = filterBtnRef.current;
-    if (node?.measureInWindow) {
-      node.measureInWindow((x, y, w, h) => {
-        setFilterMenuPos({ top: y + h + 6, right: Math.max(12, layoutWidth - (x + w)) });
-        show();
-      });
-    } else {
-      show();
+  const pinEmptyComponent = (() => {
+    if (pinnedItems.length > 0) return null;
+    if (pinIds.length === 0) {
+      if (convPending && !convError) {
+        return (
+          <ConversationListSkeleton
+            testID="today-pin-loading-state"
+            count={5}
+          />
+        );
+      }
+      if (convError) {
+        return (
+          <ListEmptyState
+            testID="today-pin-error-state"
+            tone="error"
+            title="置顶对话加载失败"
+            description={convError}
+            action={{
+              label: '重试',
+              testID: 'today-pin-retry-button',
+              onPress: () => void refreshConversations({ reset: true }),
+            }}
+          />
+        );
+      }
+      return (
+        <ListEmptyState
+          testID="today-pin-empty-state"
+          icon="pin-outline"
+          title="暂无置顶对话"
+          description="长按任意对话可置顶到这里，方便随时继续"
+        />
+      );
     }
-  }, [onFilterMenuOpen, layoutWidth]);
-
-  /** 当前可见对话切片 + 是否还有更多（本地未渲染的 或 服务端还没拉的） */
-  const filteredConvList = showUnreadOnly ? convList.filter((c) => chatV2UnreadByConv[c.id]) : convList;
-  const visibleConvs = search.searching ? search.visibleRows : filteredConvList.slice(0, convVisibleCount);
-  const hasMoreConvs = !search.searching && (convVisibleCount < filteredConvList.length || serverHasMoreConvs);
-  const loadMoreConvs = useCallback(() => {
-    if (search.searching) return;
-    // 首次触底加载后才开始显示滚动进度条（之前首屏只有几条时滚动条很突兀）
-    setHasEverPagedMore(true);
-    // 先放本地切片（纯 slice，瞬时）
-    setConvVisibleCount((n) => (n < filteredConvList.length ? n + CONV_PAGE_SIZE : n));
-    // 手上剩余不足一屏 → 顺手从服务端补下一页（context 内部有并发闸 + hasMore 守卫，重复调用无害）
-    if (filteredConvList.length - convVisibleCount <= CONV_PAGE_SIZE) {
-      void loadMoreConvsFromServer();
+    if (collapsedPinIds.length > 0 && !showCollapsedPins) {
+      return (
+        <ListEmptyState
+          testID="today-pin-collapsed-empty-state"
+          titleTestID="pinned-empty-hint"
+          icon="eye-off-outline"
+          title={`已折叠 ${collapsedPinIds.length} 个 Pin 对话`}
+          description="可展开查看，或点击右上角筛选切换"
+          action={{
+            label: '显示已折叠的对话',
+            testID: 'today-pin-show-collapsed-button',
+            onPress: () => {
+              setShowCollapsedPins(true);
+              pinFilterMenuOpenSV.value = 0;
+            },
+          }}
+        />
+      );
     }
-  }, [search.searching, filteredConvList.length, convVisibleCount, loadMoreConvsFromServer]);
+    return (
+      <ListEmptyState
+        testID="today-pin-unavailable-state"
+        icon="pin-outline"
+        title="暂无可显示的置顶对话"
+        description="已置顶的对话可能已归档或暂不可用"
+      />
+    );
+  })();
+
+  const taskEmptyComponent = (() => {
+    if (localTaskOrder.length > 0) return null;
+    if (taskLoading && !errorMessage) {
+      return (
+        <TaskListSkeleton
+          testID="today-task-loading-state"
+          count={4}
+        />
+      );
+    }
+    if (errorMessage) {
+      return (
+        <ListEmptyState
+          testID="today-task-error-state"
+          tone="error"
+          title="任务加载失败"
+          description={errorMessage}
+          action={{
+            label: '重试',
+            testID: 'today-task-retry-button',
+            onPress: () => {
+              clearError();
+              void loadTasks(true);
+            },
+          }}
+        />
+      );
+    }
+    if (allDoingTodayCount > 0) {
+      return (
+        <ListEmptyState
+          testID="today-task-filter-empty-state"
+          icon="funnel-outline"
+          title="当前筛选条件下无进行中任务"
+          description="调整状态筛选后可查看全部进行中任务"
+          action={{
+            label: '重置筛选',
+            testID: 'today-task-reset-filter-button',
+            onPress: () => setStatusLevel(3),
+          }}
+        />
+      );
+    }
+    return (
+      <ListEmptyState
+        testID="today-task-empty-state"
+        icon="checkmark-done-outline"
+        title="暂无进行中的任务"
+        description={
+          isAheadOfToday
+            ? '明日暂无标记为进行中的任务'
+            : '标记为进行中的今日任务会显示在这里'
+        }
+        action={
+          isAheadOfToday
+            ? {
+                label: '返回今日',
+                testID: 'today-task-return-today-button',
+                onPress: cancelAheadOfToday,
+              }
+            : null
+        }
+      />
+    );
+  })();
+
+  const businessEmptyComponent = showPinPanel
+    ? pinEmptyComponent
+    : showTaskPanel
+      ? taskEmptyComponent
+      : null;
+
+  const searchRows = search.searching ? search.visibleRows : EMPTY_CONVERSATION_ROWS;
+
+  const renderSearchItem = useCallback(
+    ({ item }: { item: ConversationListItem }) => (
+      <NormalConversationMenuRow
+        rowId={`search:${item.id}`}
+        testID={`search-conv-row-${item.id}`}
+        item={buildMenuItemData(item, 'normal')}
+        controller={pinController}
+        swipeController={swipeController}
+      />
+    ),
+    [buildMenuItemData, pinController, swipeController],
+  );
 
   /* ---------- 渲染 ---------- */
   if (!session) {
@@ -1052,7 +1511,6 @@ export function TodayScreen() {
     );
   }
 
-  const searchTitle = `搜索“${searchQuery.trim()}”的结果：`;
   const searchBusy = indexProgress !== null || search.pending;
   const searchStatus = searchIndexError
     ? '索引更新失败，结果可能不完整。'
@@ -1072,92 +1530,102 @@ export function TodayScreen() {
     </View>
   );
 
-  /** 列表尾：[结束今天]（新建任务已去掉，走右下角 FAB）+ 对话段 */
-  const ListFooter = (
-    <View style={styles.footerWrap}>
-      {showEndToday ? (
-        <View style={styles.taskActionRow}>
-          <AnimatedCircleButton iosForceWorklet style={styles.endTodayBtn} onPress={endToday}>
-            <Text style={styles.endTodayText}>结束今天</Text>
-          </AnimatedCircleButton>
-        </View>
+  const renderSearchHeaderRow = () => (
+    <View style={styles.sectionRow}>
+      <Text
+        style={[styles.sectionTitle, styles.searchTitle]}
+        numberOfLines={1}
+        accessibilityRole="header"
+        accessibilityLabel="搜索对话"
+      >搜索对话</Text>
+      {search.searching && !search.pending && (search.rows.length > 0 || (!searchBusy && !searchStatus)) ? (
+        <Text style={styles.searchStatus} accessibilityLiveRegion="polite">{search.rows.length} 个结果</Text>
       ) : null}
+    </View>
+  );
 
-      <View style={styles.sectionRow}>
-        {search.searching ? (
-          <Text
-            style={[styles.sectionTitle, styles.searchTitle]}
-            numberOfLines={1}
-            accessibilityRole="header"
-            accessibilityLabel={searchTitle}
-          >{searchTitle}</Text>
-        ) : (
-          <Text style={styles.sectionTitle}>对话</Text>
-        )}
-        {!search.searching ? <View style={{ flex: 1 }} /> : null}
-        {/* filter 菜单键 ↔ "×"清除键 条件渲染：任一时刻只有一个挂载，无叠层、无裁剪父节点，
-         *  命中区就是按钮自身（内层 filterBtn padding 撑出 ≈40x40，不再被小框裁掉）。
-         *  切换用 FadeIn/FadeOut 做交叉出现/消失动画。iOS 仍走原生 MenuView。 */}
-        {searchActive && (search.searching || indexProgress || searchIndexError) ? (
-          search.searching && !search.pending && (search.rows.length > 0 || (!searchBusy && !searchStatus)) ? (
-            <Text style={styles.searchStatus} accessibilityLiveRegion="polite">{search.rows.length} 个结果</Text>
-          ) : null
-        ) : showUnreadOnly ? (
-          <Animated.View key="filter-clear" entering={FadeIn.duration(300)} exiting={FadeOut.duration(300)}>
-            <TouchableOpacity
-              onPress={() => { setShowUnreadOnly(false); filterMenuOpenSV.value = 0; }}
-              activeOpacity={0.7}
-              hitSlop={8}
-            >
-              <View style={styles.filterBtn}>
-                <Ionicons name="close-circle" size={20} color={colors.primary} />
-              </View>
-            </TouchableOpacity>
-          </Animated.View>
-        ) : (
-          /* entering(layout animation) 与 opacity animated style 分挂两层：同一 Animated.View
-           *  上两者都动 opacity 会触发 Reanimated "may be overwritten by a layout animation" 警告 */
-          <Animated.View key="filter-menu" entering={FadeIn.duration(300)}>
-            <Animated.View style={filterIconAnimStyle}>
-              {Platform.OS === 'ios' ? (
-                <MenuView
-                  title=""
-                  actions={convFilterMenuActions as unknown as any[]}
-                  onPressAction={onConvFilterMenuView}
-                  onOpenMenu={onFilterMenuOpen}
-                  onCloseMenu={onFilterMenuClose}
-                  shouldOpenOnLongPress={false}
-                >
-                  <View style={styles.filterBtn}>
-                    <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
-                  </View>
-                </MenuView>
-              ) : (
-                <TouchableOpacity
-                  onPress={openAndroidFilterMenu}
-                  activeOpacity={0.7}
-                  hitSlop={8}
-                >
-                  <View ref={filterBtnRef} style={styles.filterBtn}>
-                    <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
-                  </View>
-                </TouchableOpacity>
-              )}
-            </Animated.View>
-          </Animated.View>
-        )}
-      </View>
+  const renderSearchEmpty = () => {
+    if (searchBusy) return null;
+    if (searchIndexError) {
+      return (
+        <ListEmptyState
+          testID="today-search-error-state"
+          compact
+          tone="error"
+          title="搜索索引更新失败"
+          description="无法完成全部对话检索，请稍后重试"
+          action={
+            !indexProgress
+              ? {
+                  label: '重试',
+                  testID: 'today-search-retry-button',
+                  onPress: () => void ensureFresh(),
+                }
+              : null
+          }
+        />
+      );
+    }
+    if (!search.searching) {
+      return (
+        <ListEmptyState
+          testID="today-search-standby-state"
+          compact
+          icon="search-outline"
+          title="输入关键词搜索对话"
+          description="支持按对话标题快速检索"
+        />
+      );
+    }
+    if (search.incomplete) {
+      return (
+        <ListEmptyState
+          testID="today-search-incomplete-empty-state"
+          compact
+          icon="search-outline"
+          title="当前可解密对话中无匹配结果"
+          description="部分对话标题尚未解密，可尝试更换关键词"
+          action={{
+            label: '清空搜索',
+            testID: 'today-search-clear-button',
+            onPress: () => setSearchQuery(''),
+          }}
+        />
+      );
+    }
+    return (
+      <ListEmptyState
+        testID="today-search-no-results-state"
+        compact
+        icon="search-outline"
+        title="没有匹配的对话"
+        description="试试更换关键词或检查拼写"
+        action={{
+          label: '清空搜索',
+          testID: 'today-search-clear-button',
+          onPress: () => setSearchQuery(''),
+        }}
+      />
+    );
+  };
 
-      {searchActive && indexProgress?.phase === 'preparing' ? (
+  const showSearchInlineErrorBar = Boolean(
+    searchStatus && (searchRows.length > 0 || (!searchIndexError && search.incomplete)),
+  );
+
+  const searchHeader = searchActive ? (
+    <View style={styles.footerWrap}>
+      {renderSearchHeaderRow()}
+      {indexProgress?.phase === 'preparing' ? (
         <View style={styles.searchProgress} accessible accessibilityRole="progressbar" accessibilityLabel="正在准备搜索索引">
           <ActivityIndicator size="small" color={colors.primary} />
           <Text style={styles.searchStatus}>正在准备搜索索引…</Text>
         </View>
       ) : null}
-      {searchActive && indexProgress?.phase === 'updating'
+      {indexProgress?.phase === 'updating'
         ? renderSearchProgress('正在更新搜索索引', indexProgress.done, indexProgress.total) : null}
       {search.progress ? renderSearchProgress('正在扫描本机', search.progress.checked, search.progress.total) : null}
-      {searchActive && searchStatus ? (
+      {showSearchInlineErrorBar ? (
         <View style={styles.errorBar}>
           <Text style={styles.errorText} accessibilityLiveRegion="polite">{searchStatus}</Text>
           {searchIndexError && !indexProgress ? (
@@ -1167,56 +1635,55 @@ export function TodayScreen() {
           ) : null}
         </View>
       ) : null}
-      {search.searching && !visibleConvs.length && (searchBusy || searchStatus) ? null
-      : (!search.searching && convPending && convList.length === 0) ? (
-        /* 冷启动没快照可秒开时的加载态：骨架行而非居中菊花——预告内容形状，且行几何与
-           ConversationRow 一致，真列表到位时页面不跳。有快照的路径走不到这里。 */
-        <ConversationListSkeleton count={CONV_PAGE_SIZE} />
-      ) : (search.searching ? visibleConvs.length === 0 : convList.length === 0) ? (
-        <View style={styles.convEmpty}>
-          <Ionicons
-            name="chatbubbles-outline"
-            size={48}
-            color={colors.border}
-          />
-          {!search.searching && hasMoreConvs ? (
-            <TouchableOpacity accessibilityRole="button" onPress={loadMoreConvs}>
-              <Text style={styles.convEmptyText}>加载更多对话</Text>
-            </TouchableOpacity>
-          ) : (
-            <Text style={styles.convEmptyText}>{search.searching ? '没有匹配的对话' : '暂无历史对话'}</Text>
-          )}
-        </View>
-      ) : (
-        <>
-          {visibleConvs.map((c) => (
-            <NormalConversationMenuRow
-              key={c.id}
-              rowId={`conv:${c.id}`}
-              testID={`conv-row-${c.id}`}
-              item={buildMenuItemData(c, 'normal')}
-              controller={pinController}
-              swipeController={swipeController}
-            />
-          ))}
-          {/* 还有更多：占位加载行（滚到底由 onEndReached 触发 loadMoreConvs 放出下一页）。
-           *  本地还有未渲染的切片时几乎瞬时；切到底了则是在等服务端下一页，同一个占位复用。 */}
-          {search.searching && search.hasMore ? (
-            <TouchableOpacity style={styles.convLoading} accessibilityRole="button" onPress={search.loadMore}>
-              <Text style={styles.searchStatus}>显示更多结果</Text>
-            </TouchableOpacity>
-          ) : null}
-          {hasMoreConvs ? (
-            <View style={styles.convLoading}>
-              <ActivityIndicator size="small" color={colors.primary} />
-            </View>
-          ) : null}
-        </>
-      )}
-
-      {/* 留出空间不让搜索框遮内容 */}
-      <View style={{ height: 80 }} />
     </View>
+  ) : null;
+
+  const searchFooter = searchRows.length > 0 ? (
+    <>
+      {search.searching && search.hasMore ? (
+        <TouchableOpacity style={styles.convLoading} accessibilityRole="button" onPress={search.loadMore}>
+          <Text style={styles.searchStatus}>显示更多结果</Text>
+        </TouchableOpacity>
+      ) : null}
+      <View style={styles.conversationFooterSpace} />
+    </>
+  ) : null;
+
+  const handleTaskDragBegin = useCallback(() => {
+    swipeController.closeOpenRow();
+    pinController.dismissMenu();
+  }, [pinController, swipeController]);
+
+  const handleTaskDragEnd = useCallback(({ data }: { data: ListRow[] }) => {
+    setLocalTaskOrder(data);
+  }, []);
+
+  const handleListTouchStart = useCallback(
+    (e: Parameters<typeof swipeController.handleOutsideTouchStart>[0]) => {
+      Keyboard.dismiss();
+      swipeController.handleOutsideTouchStart(e);
+    },
+    [swipeController],
+  );
+
+  const handleListScrollBeginDrag = useCallback(() => {
+    swipeController.closeOpenRow();
+    pinController.dismissMenu();
+  }, [pinController, swipeController]);
+
+  const renderTaskItem = useCallback(
+    ({ item, drag }: { item: ListRow; drag: () => void }) => (
+      <TaskRow
+        task={item}
+        showProjectName={showProjectName}
+        showTimeLabel={showTimeLabels}
+        projectName={item.project_id ? projectNameById.get(item.project_id) : undefined}
+        onPressTask={onTaskPress}
+        onToggleTaskCompletion={toggleTaskCompletion}
+        drag={drag}
+      />
+    ),
+    [onTaskPress, projectNameById, showProjectName, showTimeLabels, toggleTaskCompletion],
   );
 
   /* SafeAreaView edges 去掉 'bottom'：改用手动 paddingBottom = bottomInset（native 同步、首帧即正确），
@@ -1228,137 +1695,270 @@ export function TodayScreen() {
       style={[styles.container, { paddingBottom: bottomInset }]}
       edges={[]}
       onTouchStart={swipeController.handleOutsideTouchStart}
-      /* 量本屏容器实际宽度：iPad 侧栏模式下 = 主区 pane 宽（非全屏），底部搜索框据此算宽，避免戳出 pane。 */
+      /* iPad 侧栏模式下筛选菜单按主区 pane 宽定位。 */
       onLayout={(e) => {
         const w = e.nativeEvent.layout.width;
         if (w > 0 && w !== containerWidth) setContainerWidth(w);
       }}
     >
-    <KeyboardAvoidingView
-      style={styles.kavInner}
-      /* lib KAV 两端都用 'padding'：lib 内部走 WindowInsets.ime（Android）/
-       *  UIKeyboardLayoutGuide（iOS）拿 frame，paddingBottom 由 lib 直接驱动。Android 不再像
-       *  RN 自带 KAV 那样跟 adjustResize 双重处理——lib KAV 不依赖 adjustResize，传 undefined
-       *  会走到内部 default 分支变 no-op（content 不动）。edge-to-edge 模式下尤其要这样配，
-       *  因为 adjustResize 本身行为被 fitsSystemWindows=false 改变了。 */
-      behavior="padding"
-      keyboardVerticalOffset={0}
-    >
-      {/* SafeAreaView 在外 + KAV 在内（跟 ChatScreen 同款顺序）：
-       *  - 无键盘：SafeAreaView 给整个 layout 加 insets.bottom 的下 padding，所有 absolute
-       *    bottom:0 的子元素都在 home indicator 上方
-       *  - 有键盘：iOS 报 insets.bottom=0 → SafeAreaView padding 自动消失；KAV 加 kbHeight
-       *    padding → kavInner 缩小让 absolute children 跟着原生上浮
-       *  零 JS 动画，跟 iOS 键盘 100% sync。
-       *  注：之前 KAV 在外、SafeAreaView 在内的顺序不奏效，SafeAreaView 内的 absolute
-       *  children 在 Yoga 里 anchor 到 outer border 而非 padding box。
-       *  内层 <View flex:1> wrapper 必须存在：KAV padding 缩小 KAV 自己的 content area，
-       *  absolute children 直接挂 KAV 上是按 outer border 定位的（padding 不影响），所以套
-       *  一层 flex:1 让 padding 通过 flex 链 propagate 给它，absolute children 才能跟着上浮。 */}
-      <View style={styles.kavInner}>
+    <View style={styles.kavInner} pointerEvents="box-none">
       {/* 顶部 header（绝对定位，blur 背景） */}
-      {!searchActive && (
-        <View style={[styles.topBar, { paddingTop: insets.top + 8 }]} pointerEvents="box-none">
-          <BlurHeaderBackground
-            style={StyleSheet.absoluteFill}
-            topSolidHeight={insets.top + 8}
-            gradientBaseHex={colors.chatScreenBackground}
-          />
-          <HamburgerButton />
-          <View style={styles.topBarCenter} pointerEvents="none">
-            <Text style={styles.todayTitle}>{formatTodayDate(todayDate, timeZone)}</Text>
-            {isAheadOfToday ? (
-              <TouchableOpacity onPress={cancelAheadOfToday} activeOpacity={0.7}>
-                <Text style={styles.aheadHint}>预览明日 · 点取消</Text>
-              </TouchableOpacity>
-            ) : null}
-          </View>
+      <Animated.View
+        style={[styles.topBar, { paddingTop: insets.top + 8 }, businessContentTransition]}
+        pointerEvents={showHeader ? 'box-none' : 'none'}
+        accessibilityElementsHidden={!showHeader}
+        importantForAccessibility={showHeader ? 'auto' : 'no-hide-descendants'}
+      >
+        <BlurHeaderBackground
+          style={StyleSheet.absoluteFill}
+          topSolidHeight={insets.top + 8}
+          gradientBaseHex={colors.chatScreenBackground}
+        />
+        <HamburgerButton />
+        <View style={styles.topBarCenter} pointerEvents="box-none">
+          <Text style={styles.todayTitle} numberOfLines={1}>{formatTodayDate(todayDate, timeZone)}</Text>
+        </View>
+        {IS_IOS_LIQUID_GLASS ? (
           <AnimatedCircleButton
             style={styles.headerCircleBtn}
-            onPress={onCalendarPress}
-            iosSfSymbol={{ name: 'calendar', size: HEADER_CIRCLE_SF_ICON_SIZE, color: colors.textSecondary }}
+            menuActions={headerMenuActions}
+            onMenuAction={onHeaderMenuAction}
+            onMenuWillShow={openNativeAnchoredMenu}
+            onMenuDidDismiss={onNativeMenuClose}
+            iosSfSymbol={{ name: 'ellipsis', size: 16, color: colors.textSecondary }}
           >
-            <Ionicons name="calendar-outline" size={HEADER_CIRCLE_IONICON_SIZE} color={colors.textSecondary} />
-          </AnimatedCircleButton>
-        </View>
-      )}
-
-      {/* 主列表。加载态是**整页骨架**而不是居中大菊花：菊花那条路把整个内容区（含
-          ListFooterComponent 里的对话段）都换掉了，对话骨架根本没机会挂载——冷启动看到的
-          就是「header + 全屏菊花 → 直接真内容」。骨架 paddingTop 跟下面 list 的
-          contentContainerStyle 对齐，替换时第一行不跳。 */}
-      {taskLoading && visiblePinnedConversations.length === 0 ? (
-        <TodayContentSkeleton paddingTop={listTopInset + 8} />
-      ) : (
-        <DraggableFlatList<ListRow>
-          ref={draggableListRef as never}
-          containerStyle={{ flex: 1 }}
-          data={search.searching ? [] : localTaskOrder}
-          keyExtractor={(item) => item.id}
-          onDragBegin={() => {
-            swipeController.closeOpenRow();
-            pinController.dismissMenu();
-          }}
-          onDragEnd={({ data }) => setLocalTaskOrder(data)}
-          /* 任何 list 区域的 touchStart 都让输入框失焦并收起展开的对话左滑项 —— tap 跟滚动都从 touchStart 起步,
-           * 覆盖两种交互。keyboardDismissMode 是 RN 内置的滚动 dismiss 双保险（特别是 iOS
-           * 上的 interactive dismiss）。 */
-          onTouchStart={(e) => {
-            Keyboard.dismiss();
-            swipeController.handleOutsideTouchStart(e);
-          }}
-          onScrollBeginDrag={() => {
-            swipeController.closeOpenRow();
-            pinController.dismissMenu();
-          }}
-          keyboardDismissMode="on-drag"
-          ListHeaderComponent={ListHeader}
-          ListFooterComponent={ListFooter}
-          ListEmptyComponent={search.searching ? null : (
-            <View style={styles.taskEmpty}>
-              <Ionicons
-                name="checkmark-done-outline"
-                size={48}
-                color={colors.placeholder}
-              />
-              <Text style={styles.taskEmptyText}>今日无任务</Text>
+            <View accessible accessibilityRole="button" accessibilityLabel="今日菜单">
+              <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
             </View>
-          )}
-          renderItem={({ item, drag }) => (
-            <TaskRow
-              task={item}
-              showProjectName={showProjectName}
-              showTimeLabel={showTimeLabels}
-              projectName={
-                projects.find((p) => p.id === item.project_id)?.name ?? undefined
-              }
-              onPress={() => onTaskPress(item)}
-              onToggleCompletion={() => toggleTaskCompletion(item)}
-              drag={drag}
-            />
-          )}
-          onScroll={Platform.OS === 'ios' ? handleScroll : undefined}
-          scrollEventThrottle={16}
-          /* 首次触底加载后才显示滚动进度条；下拉刷新时重置。 */
-          showsVerticalScrollIndicator={hasEverPagedMore}
-          /* 滚到底放出下一页对话（footer 里的对话段分页）。0.5 = 距底半屏即触发，提前补充更顺滑。 */
-          onEndReached={loadMoreConvs}
-          onEndReachedThreshold={0.5}
-          refreshControl={
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={onRefresh}
-              colors={[colors.primary]}
-              tintColor={colors.primary}
-              progressViewOffset={Platform.OS === 'android' ? listTopInset : undefined}
-            />
-          }
-          contentContainerStyle={[
-            styles.listContent,
-            { paddingTop: listTopInset + 8 },
-          ]}
-        />
-      )}
+          </AnimatedCircleButton>
+        ) : Platform.OS === 'ios' ? (
+          <MenuView
+            actions={headerMenuActions}
+            onPressAction={event => onHeaderMenuAction(event.nativeEvent.event)}
+            onOpenMenu={openNativeAnchoredMenu}
+            onCloseMenu={onNativeMenuClose}
+          >
+            <View style={styles.headerCircleBtn} accessible accessibilityRole="button" accessibilityLabel="今日菜单">
+              <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
+            </View>
+          </MenuView>
+        ) : (
+          <Animated.View style={androidHeaderMenuTriggerAnimStyle}>
+            <AnimatedCircleButton style={styles.headerCircleBtn} onPress={openHeaderPopover}>
+              <View accessible accessibilityRole="button" accessibilityLabel="今日菜单">
+                <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
+              </View>
+            </AnimatedCircleButton>
+          </Animated.View>
+        )}
+      </Animated.View>
+
+      {/* Keep the business list and its scroll state underneath the search surface. */}
+      <Animated.View
+        style={[styles.kavInner, businessContentTransition]}
+        pointerEvents={searchActive ? 'none' : 'auto'}
+        accessibilityElementsHidden={searchActive}
+        importantForAccessibility={searchActive ? 'no-hide-descendants' : 'auto'}
+      >
+        {Platform.OS === 'android' ? (
+          /* Android 双业务面板常驻保活 + UI 线程 GPU opacity 切换：切「对话 ↔ 任务」
+           * 不再卸载/冷挂载 15+ TaskRow 或反复 display:none 重排 Pin 列表，彻底消除切 Tab 动画卡顿。 */
+          <View style={styles.kavInner}>
+            <Animated.View
+              testID="today-android-pins-pane"
+              style={[
+                StyleSheet.absoluteFill,
+                { zIndex: showPinPanel ? 1 : 0 },
+                androidPinPaneStyle,
+              ]}
+              pointerEvents={showPinPanel ? 'auto' : 'none'}
+              accessibilityElementsHidden={!showPinPanel}
+              importantForAccessibility={showPinPanel ? 'auto' : 'no-hide-descendants'}
+            >
+              <ScrollView
+                ref={androidPinScrollRef}
+                style={styles.kavInner}
+                showsVerticalScrollIndicator={false}
+                keyboardDismissMode="on-drag"
+                onTouchStart={handleListTouchStart}
+                onScrollBeginDrag={handleListScrollBeginDrag}
+                refreshControl={
+                  <RefreshControl
+                    refreshing={refreshing}
+                    onRefresh={onRefresh}
+                    colors={[colors.primary]}
+                    tintColor={colors.primary}
+                    progressViewOffset={headerHeight}
+                  />
+                }
+                contentContainerStyle={[
+                  styles.listContent,
+                  isPinCenteredEmpty && styles.emptyListContent,
+                  { paddingTop: headerHeight + (hasPins ? TODAY_PIN_HEADER_TOP_GAP : TODAY_LIST_TOP_GAP) },
+                ]}
+              >
+                {hasPins ? (
+                  <View style={styles.pinHeaderWrap}>
+                    <PinnedConversationsSection
+                      items={pinnedItems}
+                      controller={pinController}
+                      swipeController={swipeController}
+                      headerStyle={pinSectionHeaderStyle}
+                      titleStyle={styles.sectionTitle}
+                      headerRight={pinFilterControl}
+                      showWhenEmpty
+                      emptyHint={null}
+                    />
+                  </View>
+                ) : null}
+                {pinEmptyComponent}
+              </ScrollView>
+            </Animated.View>
+            <Animated.View
+              testID="today-android-tasks-pane"
+              style={[
+                StyleSheet.absoluteFill,
+                { zIndex: showTaskPanel ? 1 : 0 },
+                androidTaskPaneStyle,
+              ]}
+              pointerEvents={showTaskPanel ? 'auto' : 'none'}
+              accessibilityElementsHidden={!showTaskPanel}
+              importantForAccessibility={showTaskPanel ? 'auto' : 'no-hide-descendants'}
+            >
+              <DraggableFlatList<ListRow>
+                ref={draggableListRef as never}
+                containerStyle={{ flex: 1 }}
+                data={localTaskOrder}
+                keyExtractor={(item) => item.id}
+                onDragBegin={handleTaskDragBegin}
+                onDragEnd={handleTaskDragEnd}
+                onTouchStart={handleListTouchStart}
+                onScrollBeginDrag={handleListScrollBeginDrag}
+                keyboardDismissMode="on-drag"
+                ListHeaderComponent={taskSectionHeader}
+                ListFooterComponent={showEndToday ? (
+                  <View style={styles.taskActionRow}>
+                    <AnimatedCircleButton iosForceWorklet style={styles.endTodayBtn} onPress={endToday}>
+                      <Text style={styles.endTodayText}>结束今天</Text>
+                    </AnimatedCircleButton>
+                  </View>
+                ) : null}
+                ListEmptyComponent={taskEmptyComponent}
+                renderItem={renderTaskItem}
+                showsVerticalScrollIndicator={false}
+                refreshControl={
+                  <RefreshControl
+                    refreshing={refreshing}
+                    onRefresh={onRefresh}
+                    colors={[colors.primary]}
+                    tintColor={colors.primary}
+                    progressViewOffset={headerHeight}
+                  />
+                }
+                contentContainerStyle={[
+                  styles.listContent,
+                  isTaskCenteredEmpty && styles.emptyListContent,
+                  { paddingTop: headerHeight + TODAY_LIST_TOP_GAP },
+                ]}
+              />
+            </Animated.View>
+          </View>
+        ) : (
+          <DraggableFlatList<ListRow>
+            ref={draggableListRef as never}
+            containerStyle={{ flex: 1 }}
+            data={showTaskPanel ? localTaskOrder : EMPTY_TASK_ROWS}
+            keyExtractor={(item) => item.id}
+            onDragBegin={handleTaskDragBegin}
+            onDragEnd={handleTaskDragEnd}
+            /* 任何 list 区域的 touchStart 都让输入框失焦并收起展开的对话左滑项 —— tap 跟滚动都从 touchStart 起步,
+             * 覆盖两种交互。keyboardDismissMode 是 RN 内置的滚动 dismiss 双保险（特别是 iOS
+             * 上的 interactive dismiss）。 */
+            onTouchStart={handleListTouchStart}
+            onScrollBeginDrag={handleListScrollBeginDrag}
+            keyboardDismissMode="on-drag"
+            ListHeaderComponent={ListHeader}
+            ListFooterComponent={showTaskPanel && showEndToday ? (
+              <View style={styles.taskActionRow}>
+                <AnimatedCircleButton iosForceWorklet style={styles.endTodayBtn} onPress={endToday}>
+                  <Text style={styles.endTodayText}>结束今天</Text>
+                </AnimatedCircleButton>
+              </View>
+            ) : null}
+            ListEmptyComponent={businessEmptyComponent}
+            renderItem={renderTaskItem}
+            onScroll={Platform.OS === 'ios' ? handleScroll : undefined}
+            scrollEventThrottle={16}
+            showsVerticalScrollIndicator={false}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={onRefresh}
+                colors={[colors.primary]}
+                tintColor={colors.primary}
+                progressViewOffset={undefined}
+              />
+            }
+            contentContainerStyle={[
+              styles.listContent,
+              isBusinessCenteredEmpty && styles.emptyListContent,
+              { paddingTop: businessListPaddingTop },
+            ]}
+          />
+        )}
+      </Animated.View>
+
+      <KeyboardAvoidingView
+        style={StyleSheet.absoluteFill}
+        pointerEvents="box-none"
+        behavior="padding"
+        keyboardVerticalOffset={0}
+      >
+      <View style={styles.kavInner} pointerEvents="box-none">
+      {searchActive ? (
+        <Animated.View
+          collapsable={false}
+          style={[styles.searchContentPane, searchContentTransition]}
+          pointerEvents={searchReady && !searchClosing ? 'auto' : 'none'}
+          accessibilityElementsHidden={!searchReady || searchClosing}
+          importantForAccessibility={searchReady && !searchClosing ? 'auto' : 'no-hide-descendants'}
+        >
+          <Animated.FlatList<ConversationListItem>
+            data={searchRows}
+            keyExtractor={item => item.id}
+            renderItem={renderSearchItem}
+            initialNumToRender={6}
+            maxToRenderPerBatch={6}
+            windowSize={5}
+            ListHeaderComponent={searchHeader}
+            ListFooterComponent={searchFooter}
+            ListEmptyComponent={renderSearchEmpty()}
+            keyboardDismissMode="on-drag"
+            keyboardShouldPersistTaps="handled"
+            onScrollBeginDrag={() => {
+              swipeController.closeOpenRow();
+              pinController.dismissMenu();
+            }}
+            onScroll={Platform.OS === 'ios' ? handleSearchScroll : undefined}
+            scrollEventThrottle={16}
+            showsVerticalScrollIndicator={false}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={onRefresh}
+                colors={[colors.primary]}
+                tintColor={colors.primary}
+                progressViewOffset={Platform.OS === 'android' ? insets.top : undefined}
+              />
+            }
+            contentContainerStyle={[
+              styles.listContent,
+              searchRows.length === 0 && styles.searchEmptyListContent,
+              { paddingTop: insets.top + 8 },
+            ]}
+          />
+        </Animated.View>
+      ) : null}
 
       {Platform.OS === 'ios' ? (
         <View
@@ -1389,8 +1989,7 @@ export function TodayScreen() {
            * - 总高 = wrapper 顶端到底端的距离 = FADE_TOP_ABOVE_KAV - (-FADE_BOTTOM_BELOW_KAV)
            *   = FADE_TOP_ABOVE_KAV + FADE_BOTTOM_BELOW_KAV
            * 所以调 FADE_TOP_ABOVE_KAV 只影响 fade 顶端位置；调 FADE_BOTTOM_BELOW_KAV 只影响底端。 */
-          { height: FADE_TOP_ABOVE_KAV + FADE_BOTTOM_BELOW_KAV },
-          kbBottomFadeStyle,
+          { height: FADE_TOP_ABOVE_KAV + FADE_BOTTOM_BELOW_KAV, bottom: -FADE_BOTTOM_BELOW_KAV },
         ]}
         pointerEvents="none"
       >
@@ -1400,26 +1999,18 @@ export function TodayScreen() {
         />
       </Animated.View>
 
-      {/* 底部 sticky：搜索框 + 新对话 FAB 单行并列。跟 ProjectScreen 底部"tab + FAB 单行"
-          同一个布局语言。 */}
       <Animated.View
+        pointerEvents={searchBarInteractive ? 'auto' : 'box-none'}
+        accessibilityElementsHidden={!searchBarInteractive}
+        importantForAccessibility={searchBarInteractive ? 'auto' : 'no-hide-descendants'}
         style={[
           styles.searchWrap,
-          /* paddingBottom 由 kbSearchWrapStyle 管：无键盘时 = max(insets.bottom, 8) 补 safe-area；
-           * 键盘弹起时 = 0（键盘自己占了底部空间，不再需要 safe-area inset）。
-           * paddingHorizontal 由 searchWrapPaddingStyle 管：focused 时 26→12 收窄。 */
-          kbSearchWrapStyle,
-          searchWrapPaddingStyle,
+          { bottom: searchRestingGap },
+          searchWrapStyle,
         ]}
       >
         <View style={styles.searchRow}>
-          {/* FAB 菜单打开时搜索框 morph 成 52pt 圆，只留 search icon——让位给上方 UIMenu。
-              BouncyGlassCard / View 套一层 Animated.View 控宽度；内部 icon + TextInput 套一
-              层 contentAnimatedStyle 控 opacity （宽收完前已经透明，避免文字露出来）。
-              flexShrink: 0 是关键——searchRow 是 row 容器，默认 flexShrink:1 会被 FAB / gap
-              挤压宽度（动画驱动的 width 又被 layout 压缩 → 两套尺寸打架）。pin 死宽度由
-              animated style 单方驱动。 */}
-          <Animated.View style={[styles.searchInputAnim, searchBoxAnimatedStyle]}>
+          <View style={styles.searchInputAnim}>
             {IS_IOS_LIQUID_GLASS ? (
               <BouncyGlassCard
                 style={[styles.searchInputBoxGlass, styles.searchInputBoxFill]}
@@ -1428,26 +2019,27 @@ export function TodayScreen() {
                 /* 整个胶囊点哪都进输入态 —— TextInput 物理区域比胶囊小（左边 icon 占
                    一部分），点 icon 区或左边空白本来 TextInput 抓不到 focus。BouncyGlassCard
                    自己的 UITapGestureRecognizer 已经 cancelsTouchesInView=NO，touch 仍可正常
-                   传给 TextInput；这里 onPress 是"点胶囊其它区域也焦"的补漏。menu 关闭后
-                   500ms 内的 tap 在 onSearchPress 里被 skip，避免关菜单那一下误 focus。 */
+                   传给 TextInput；onPress 也让胶囊的空白区域可以聚焦。 */
                 onPress={onSearchPress}
               >
                 <Ionicons name="search" size={18} color={colors.textMuted} />
-                <Animated.View style={[styles.searchInputTextWrap, searchContentAnimatedStyle]}>
+                <View style={styles.searchInputTextWrap} pointerEvents={searchEditable ? 'auto' : 'none'}>
                   <TextInput
                     ref={searchInputRef}
                     style={styles.searchInput}
                     value={searchQuery}
                     onChangeText={setSearchQuery}
+                    editable={searchEditable}
+                    accessible={showSearchBar}
+                    accessibilityLabel="搜索对话"
+                    onLayout={syncSearchInputTarget}
                     onFocus={onSearchFocus}
-                    onBlur={onSearchBlur}
                     onSubmitEditing={Keyboard.dismiss}
                     placeholder="搜索对话"
                     placeholderTextColor={colors.placeholder}
                     returnKeyType="search"
-                    editable={!fabMenuOpen}
                   />
-                </Animated.View>
+                </View>
               </BouncyGlassCard>
             ) : (
               /* Android 路径胶囊按下放大：用 RN raw onTouch* 而非 RNGH（gesture 在
@@ -1464,63 +2056,174 @@ export function TodayScreen() {
                 onTouchCancel={onSearchBoxTouchCancel}
               >
                 <Ionicons name="search" size={18} color={colors.textMuted} />
-                <Animated.View style={[styles.searchInputTextWrap, searchContentAnimatedStyle]}>
+                <View style={styles.searchInputTextWrap} pointerEvents={searchEditable ? 'auto' : 'none'}>
                   <TextInput
                     ref={searchInputRef}
                     style={styles.searchInput}
                     value={searchQuery}
                     onChangeText={setSearchQuery}
+                    editable={searchEditable}
+                    accessible={showSearchBar}
+                    accessibilityLabel="搜索对话"
+                    onLayout={syncSearchInputTarget}
                     onFocus={onSearchFocus}
-                    onBlur={onSearchBlur}
                     onSubmitEditing={Keyboard.dismiss}
                     placeholder="搜索对话"
                     placeholderTextColor={colors.placeholder}
                     returnKeyType="search"
-                    editable={!fabMenuOpen}
                   />
-                </Animated.View>
+                </View>
               </Animated.View>
             )}
-          </Animated.View>
-          {/* 两个圆钮常驻，避免重建原生 glass/menu；X 与搜索胶囊同高、占用原 FAB 位置。 */}
-          <View style={styles.fabSwapWrap}>
-            <Animated.View style={[StyleSheet.absoluteFill, fabCloseAnimStyle]}>
-              <Fab
-                ionicon="close"
-                sfSymbol="xmark"
-                onPress={onCloseFabPress}
-              />
-            </Animated.View>
-            <Animated.View style={[StyleSheet.absoluteFill, fabPlusAnimStyle]}>
+          </View>
+          <Fab key="cancel-search" ionicon="close" sfSymbol="xmark" onPress={onCloseFabPress} />
+        </View>
+      </Animated.View>
+      <Animated.View
+        pointerEvents={searchActive && !searchClosing ? 'none' : 'auto'}
+        accessibilityElementsHidden={searchActive && !searchClosing}
+        importantForAccessibility={searchActive && !searchClosing ? 'no-hide-descendants' : 'auto'}
+        style={[
+          styles.bottomTabsWrap,
+          { bottom: bottomTabsOffset, paddingLeft: bottomTabsLeft, paddingRight: searchRestingPaddingH },
+          bottomTabsTransition,
+        ]}
+      >
+          <View style={styles.bottomTabsRow}>
+            {IS_IOS_LIQUID_GLASS ? (
+              /* Intercept taps on the trailing "搜索" slot before UITabBar receives
+               * touchesBegan so UIKit never slides the selection pill to "搜索".
+               * Keep NativeTabBar.selectedKey on the active business tab unless
+               * UIKit itself selected "搜索" via a scrub-drag from another tab. */
+              <Animated.View
+                testID="today-native-tabs-wrap"
+                style={[styles.nativeTabsWrap, nativeTabsCollapseStyle]}
+                hitSlop={{ bottom: 12 }}
+              >
+                <NativeTabBar<TodayBottomTab>
+                  style={styles.nativeTabs}
+                  selectedTintColor={tabBarColors.nativeSelectedTint}
+                  items={createMenuCollapsed ? activeNativeTabItems : TODAY_BOTTOM_TABS}
+                  selectedKey={nativeSearchSelected ? 'search' : todayTab}
+                  onChange={selectBottomTab}
+                  iconSize={14}
+                  titleSize={9}
+                />
+                <Pressable
+                  style={styles.nativeSearchSlot}
+                  pointerEvents={createMenuCollapsed ? 'none' : 'auto'}
+                  accessibilityRole="button"
+                  accessibilityLabel="搜索对话"
+                  accessibilityHint="打开对话搜索"
+                  onPressIn={onBottomSearchPressIn}
+                  onPressOut={onBottomSearchPressOut}
+                  onPress={onBottomSearchPress}
+                >
+                  <Animated.View
+                    pointerEvents="none"
+                    style={[
+                      styles.nativeSearchPressPill,
+                      { backgroundColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0.08)' },
+                      bottomSearchPressStyle,
+                    ]}
+                  />
+                </Pressable>
+              </Animated.View>
+            ) : (
+              <Animated.View
+                testID="today-fallback-tabs"
+                style={[styles.bottomTabs, fallbackTabsCollapseStyle]}
+              >
+                <Animated.View
+                  testID="today-fallback-active-pill"
+                  pointerEvents="none"
+                  style={[
+                    styles.bottomTabActivePill,
+                    {
+                      width: fallbackSlotWidth,
+                      backgroundColor: tabBarColors.fallbackActiveBg,
+                    },
+                    fallbackActivePillStyle,
+                  ]}
+                />
+                {TODAY_BOTTOM_TABS.map(({ key, title, icon }) => {
+                  const isActiveBusinessTab = todayTab === key;
+                  const onTabPress =
+                    key === 'search'
+                      ? onBottomSearchPress
+                      : key === 'conversations'
+                        ? onSelectConversationsTab
+                        : onSelectTasksTab;
+                  const slotAnimStyle =
+                    key === 'conversations'
+                      ? fallbackConvSlotStyle
+                      : key === 'tasks'
+                        ? fallbackTasksSlotStyle
+                        : fallbackSearchSlotStyle;
+                  return (
+                    <Animated.View
+                      key={key}
+                      testID={`today-tab-slot-${key}`}
+                      pointerEvents={createMenuCollapsed && !isActiveBusinessTab ? 'none' : 'auto'}
+                      style={[
+                        styles.bottomTabSlot,
+                        { width: fallbackSlotWidth },
+                        slotAnimStyle,
+                      ]}
+                    >
+                      <ProjectStyleTabButton
+                        label={title}
+                        icon={icon}
+                        active={isActiveBusinessTab}
+                        hideActiveBg={key !== 'search'}
+                        disabled={createMenuCollapsed && !isActiveBusinessTab}
+                        accessibilityRole={key === 'search' ? 'button' : 'tab'}
+                        holdPressHighlight={key === 'search' && searchActive && !searchClosing}
+                        onPress={onTabPress}
+                        activeBg={tabBarColors.fallbackActiveBg}
+                        activeFg={tabBarColors.fallbackActiveFg}
+                        inactiveFg={tabBarColors.fallbackInactiveFg}
+                      />
+                    </Animated.View>
+                  );
+                })}
+              </Animated.View>
+            )}
+            {IS_IOS_LIQUID_GLASS ? (
               <Fab
                 ionicon="add"
                 sfSymbol="plus"
-                onPress={IS_IOS_LIQUID_GLASS ? undefined : openFabMenu}
-                menuActions={IS_IOS_LIQUID_GLASS ? fabMenuActions : undefined}
-                onMenuAction={IS_IOS_LIQUID_GLASS ? onFabMenuPick : undefined}
-                onMenuWillShow={IS_IOS_LIQUID_GLASS ? openFabMenu : undefined}
-                onMenuDidDismiss={IS_IOS_LIQUID_GLASS ? closeFabMenu : undefined}
+                size={60}
+                style={{ transform: [{ translateY: 8 }] }}
+                menuActions={CREATE_MENU_ACTIONS}
+                onMenuAction={onCreateMenuAction}
+                onMenuWillShow={openNativeCreateMenu}
+                onMenuDidDismiss={closeNativeCreateMenu}
               />
-            </Animated.View>
+            ) : (
+              <Animated.View
+                testID="today-android-fab-wrap"
+                pointerEvents={createMenuOpen ? 'none' : 'auto'}
+                style={androidFabPlusAnimStyle}
+              >
+                <Fab
+                  ionicon="add"
+                  sfSymbol="plus"
+                  size={60}
+                  onPress={openCreatePopover}
+                />
+              </Animated.View>
+            )}
           </View>
-        </View>
-      </Animated.View>
+        </Animated.View>
       </View>
     </KeyboardAvoidingView>
+    </View>
 
       {/* 统一长按预览 + 菜单浮层（Pinned 与普通列表共用；同 GestureHandlerRootView，支持菜单后抓卡拖拽不断触） */}
       <PinnedConversationMenuHost controller={pinController} resolveMenuItem={resolveMenuItem} />
 
       {/* 重命名对话 */}
-      {archiveOpen && archiveSupported ? (
-        <ArchivedConversationsModal
-          onClose={() => setArchiveOpen(false)}
-          onOpen={row => {
-            setArchiveOpen(false);
-            onConvPress(row);
-          }}
-        />
-      ) : null}
       <ConversationRenameModal
         visible={renameTarget != null}
         initialTitle={renameTarget?.title}
@@ -1568,17 +2271,24 @@ export function TodayScreen() {
         onCancelAheadOfToday={cancelAheadOfToday}
       />
 
+      {/* iOS 原生 UIMenu 打开期间的全屏防穿透层：覆盖顶部 header / 列表 / 底部 Tab 与 FAB，
+          只消费 outside tap 让原生菜单收起，避免同时触发下层按钮、切 Tab 或打开对话。 */}
+      <MenuDismissBackdrop
+        testID="today-native-menu-backdrop"
+        mode="native-menu"
+        visible={nativeMenuBackdrop.backdropActive}
+        onTouchEnd={onNativeMenuBackdropTouchEnd}
+      />
+
       {/* Android Pin 筛选 popover（iOS 走原生 UIMenu 不进这里） */}
       {!IS_IOS_LIQUID_GLASS && Platform.OS !== 'ios' && pinFilterMenuOpen ? (
         <>
-          <View
+          <MenuDismissBackdrop
             testID="pin-filter-menu-backdrop"
-            style={[StyleSheet.absoluteFill, styles.menuBackdrop]}
-            pointerEvents="auto"
-            onStartShouldSetResponder={() => true}
-            onMoveShouldSetResponder={() => true}
-            onResponderTerminationRequest={() => false}
-            onResponderRelease={() => {
+            mode="popover"
+            visible
+            accessibilityLabel="关闭筛选菜单"
+            onDismiss={() => {
               setPinFilterMenuOpen(false);
               onPinFilterMenuClose();
             }}
@@ -1647,122 +2357,93 @@ export function TodayScreen() {
         </>
       ) : null}
 
-      {/* Android 对话筛选 popover（iOS 走原生 UIMenu 不进这里） */}
-      {!IS_IOS_LIQUID_GLASS && Platform.OS !== 'ios' && filterMenuOpen ? (
-        <>
-          {/* backdrop 必须**真吞掉** outside tap，否则触摸会穿透到底层 FlatList / ConversationRow
-           *  触发误触（点进对话）。Pressable+onPress 不够：它只在 touchEnd 兜底，且 Android 上
-           *  elevation 0 的 backdrop 不压制底层触摸。改成显式 responder：onStart/onMove 都 return
-           *  true 抢下 responder，terminationRequest return false 拒绝被 RNGH Pan 抢走，
-           *  onResponderRelease 里才关菜单。zIndex/elevation 9000（< 菜单卡 9999）压制底层。 */}
-          <View
-            style={[StyleSheet.absoluteFill, styles.menuBackdrop]}
-            pointerEvents="auto"
-            onStartShouldSetResponder={() => true}
-            onMoveShouldSetResponder={() => true}
-            onResponderTerminationRequest={() => false}
-            onResponderRelease={() => { setFilterMenuOpen(false); onFilterMenuClose(); }}
-          />
-          <View style={[styles.filterMenuCard, {
-            top: filterMenuPos.top,
-            right: filterMenuPos.right,
-          }]}>
-            <TouchableOpacity
-              style={styles.fabMenuItem}
-              activeOpacity={0.6}
-              onPress={() => { setFilterMenuOpen(false); onFilterMenuClose(); setShowUnreadOnly(false); }}
-            >
-              <Ionicons name="chatbubbles-outline" size={20} color={colors.textPrimary} />
-              <Text style={styles.fabMenuItemText}>全部对话</Text>
-              {!showUnreadOnly ? <Ionicons name="checkmark" size={16} color={colors.primary} style={{ marginLeft: 'auto' }} /> : null}
-            </TouchableOpacity>
-            <View style={styles.fabMenuDivider} />
-            <TouchableOpacity
-              style={styles.fabMenuItem}
-              activeOpacity={0.6}
-              onPress={() => { setFilterMenuOpen(false); onFilterMenuClose(); setShowUnreadOnly(true); }}
-            >
-              <Ionicons name="mail-unread-outline" size={20} color={colors.textPrimary} />
-              <Text style={styles.fabMenuItemText}>仅未读</Text>
-              {showUnreadOnly ? <Ionicons name="checkmark" size={16} color={colors.primary} style={{ marginLeft: 'auto' }} /> : null}
-            </TouchableOpacity>
-            {archiveSupported ? (
-              <>
-                <View style={styles.fabMenuDivider} />
-                <TouchableOpacity
-                  style={styles.fabMenuItem}
-                  activeOpacity={0.6}
-                  onPress={() => { setFilterMenuOpen(false); onFilterMenuClose(); setArchiveOpen(true); }}
-                >
-                  <Ionicons name="archive-outline" size={20} color={colors.textPrimary} />
-                  <Text style={styles.fabMenuItemText}>已归档的对话</Text>
-                </TouchableOpacity>
-              </>
-            ) : null}
-          </View>
-        </>
-      ) : null}
-
-      {/* 非 iOS 26 走自绘 popover；iOS 26 走原生 UIMenu 不渲染。
-       *
-       * 改造历史：以前用 <Modal>，Android 上 native dialog 冷启动 200-400ms；后来去掉
-       * Modal 直接 absolute View，但 fabMenuOpen ? <menu/> : null 还是 conditional mount,
-       * Yoga layout + native view 创建几十 ms。现在 menu 跟 backdrop 全部 **常驻 mount**,
-       * 可见性靠 SharedValue 驱动 opacity / scale / pointerEvents，开菜单 worklet 一帧
-       * 直接切，无 mount 延迟。
-       *
-       * 位置：right / bottom 比 FAB 各偏移一点点（右 26→30, 底 +8），让 menu 卡片覆盖
-       * 整个 FAB 范围 + 视觉上向左上长出来。borderRadius 跟 FAB 一致。 */}
       {!IS_IOS_LIQUID_GLASS ? (
         <>
+          <MenuDismissBackdrop
+            testID="create-menu-backdrop"
+            mode="popover"
+            alwaysMounted
+            visible={createMenuOpen}
+            onDismiss={closeCreatePopover}
+            accessibilityLabel="关闭创建菜单"
+          />
           <Animated.View
-            style={[StyleSheet.absoluteFill, styles.fabMenuBackdrop, fabMenuBackdropAnimStyle]}
-          >
-            {/* 同 filter backdrop：显式 responder 真吞掉 outside tap，杜绝穿透到底层误触。
-             *  外层 Animated.View 已用 fabMenuBackdropAnimStyle 的 pointerEvents 控开合。 */}
-            <View
-              style={StyleSheet.absoluteFill}
-              onStartShouldSetResponder={() => true}
-              onMoveShouldSetResponder={() => true}
-              onResponderTerminationRequest={() => false}
-              onResponderRelease={closeFabMenu}
-            />
-          </Animated.View>
-          <Animated.View
+            testID="create-menu-card"
+            pointerEvents={createMenuOpen ? 'auto' : 'none'}
+            accessibilityElementsHidden={!createMenuOpen}
+            importantForAccessibility={createMenuOpen ? 'auto' : 'no-hide-descendants'}
             style={[
-              styles.fabMenuCard,
-              {
-                bottom: Math.max(bottomInset, 8) + 8,
-                /* right 26 跟 FAB 右沿（searchWrap.paddingHorizontal）对齐 —— 菜单右边
-                 * 不向内错开，跟 FAB 右沿一根垂直线。 */
-                right: 26,
-              },
-              fabMenuCardAnimStyle,
+              styles.filterMenuCard,
+              styles.createMenuCard,
+              /* 恢复旧版 HEAD (6627d78) 定位：覆盖右下 FAB 原位并沿右下角向左上长出
+               * （FAB 底沿距屏底 = Math.max(bottomInset, 12) + 4，右沿 = searchRestingPaddingH）。 */
+              { bottom: Math.max(bottomInset, 12) + 4, right: searchRestingPaddingH },
+              createMenuCardAnimStyle,
             ]}
           >
-            <TouchableOpacity
-              style={styles.fabMenuItem}
-              activeOpacity={0.6}
-              onPress={() => {
-                closeFabMenu();
-                onCreateChat();
-              }}
-            >
-              <Ionicons name="chatbubble-outline" size={20} color={colors.textPrimary} />
-              <Text style={styles.fabMenuItemText}>新建对话</Text>
-            </TouchableOpacity>
-            <View style={styles.fabMenuDivider} />
-            <TouchableOpacity
-              style={styles.fabMenuItem}
-              activeOpacity={0.6}
-              onPress={() => {
-                closeFabMenu();
-                onCreateTask();
-              }}
-            >
-              <Ionicons name="checkbox-outline" size={20} color={colors.textPrimary} />
-              <Text style={styles.fabMenuItemText}>新建任务</Text>
-            </TouchableOpacity>
+            {CREATE_MENU_ACTIONS.map((action, index) => (
+              <React.Fragment key={action.id}>
+                {index > 0 ? <View style={styles.fabMenuDivider} /> : null}
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  activeOpacity={0.6}
+                  style={styles.fabMenuItem}
+                  onPress={() => onCreateMenuAction(action.id)}
+                >
+                  <Ionicons name={action.icon} size={20} color={colors.textPrimary} />
+                  <Text style={styles.fabMenuItemText}>{action.title}</Text>
+                </TouchableOpacity>
+              </React.Fragment>
+            ))}
+          </Animated.View>
+        </>
+      ) : null}
+      {Platform.OS !== 'ios' ? (
+        <>
+          <MenuDismissBackdrop
+            testID="header-menu-backdrop"
+            mode="popover"
+            alwaysMounted
+            visible={headerMenuOpen}
+            onDismiss={closeHeaderPopover}
+            accessibilityLabel="关闭今日菜单"
+          />
+          <Animated.View
+            testID="header-menu-card"
+            pointerEvents={headerMenuOpen ? 'auto' : 'none'}
+            accessibilityElementsHidden={!headerMenuOpen}
+            importantForAccessibility={headerMenuOpen ? 'auto' : 'no-hide-descendants'}
+            style={[
+              styles.filterMenuCard,
+              styles.headerMenuCard,
+              { top: insets.top + 8 + 4 },
+              styles.headerMenuPosition,
+              headerMenuCardAnimStyle,
+            ]}
+          >
+            {headerMenuActions.map(action => (
+              <React.Fragment key={action.id}>
+                {action.sectionBreakBefore ? <View style={styles.fabMenuDivider} /> : null}
+                {action.id === 'tts' ? (
+                  <View style={styles.fabMenuItem}>
+                    <Ionicons name="volume-high-outline" size={20} color={colors.textPrimary} />
+                    <Text style={[styles.fabMenuItemText, styles.menuLabel]}>{action.title}</Text>
+                    <IOSStyleSwitch value={ttsAutoplay} onValueChange={setTtsDeviceEnabled} />
+                  </View>
+                ) : (
+                  <TouchableOpacity
+                    style={styles.fabMenuItem}
+                    accessibilityRole={action.state ? 'radio' : 'button'}
+                    accessibilityState={action.state ? { checked: action.state === 'on' } : undefined}
+                    onPress={() => onHeaderMenuAction(action.id)}
+                  >
+                    {action.id === 'broadcast' ? <Ionicons name="radio-outline" size={20} color={colors.textPrimary} /> : null}
+                    <Text style={[styles.fabMenuItemText, styles.menuLabel]}>{action.title}</Text>
+                    {action.state === 'on' ? <Ionicons name="checkmark" size={18} color={colors.primary} /> : null}
+                  </TouchableOpacity>
+                )}
+              </React.Fragment>
+            ))}
           </Animated.View>
         </>
       ) : null}
@@ -1791,8 +2472,49 @@ function createStyles(c: AppColors) {
       paddingHorizontal: 16,
       paddingBottom: 12,
     },
-    topBarCenter: { alignItems: 'center', flex: 1 },
     todayTitle: { fontSize: TASK_FONT_SIZE_TITLE, fontWeight: '700', color: c.textHeader },
+    topBarCenter: { alignItems: 'center', flex: 1 },
+    taskSectionActions: { flexDirection: 'row', alignItems: 'center' },
+    panelLink: { minHeight: 44, alignSelf: 'flex-start', justifyContent: 'center' },
+    menuLabel: { flexGrow: 1 },
+    headerMenuPosition: { right: 16 },
+    headerMenuCard: { borderRadius: 22, paddingHorizontal: 14 },
+    createMenuCard: { minWidth: 240, borderRadius: 26, paddingHorizontal: 18 },
+    bottomTabsWrap: { position: 'absolute', left: 0, right: 0, paddingTop: 10 },
+    bottomTabsRow: { flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', height: 60, gap: 12 },
+    nativeTabsWrap: { height: 52 },
+    nativeTabs: { flex: 1 },
+    /* Covers the trailing "搜索" slot inside iOS 26 floating UITabBar (measured on
+     * 280pt pill: items span x=25..255 with midpoint between 任务 and 搜索 at ~177pt,
+     * button height extends ~6pt below the 52pt container). */
+    nativeSearchSlot: { position: 'absolute', top: 0, bottom: -12, right: 0, width: '36.8%' },
+    nativeSearchPressPill: { position: 'absolute', top: 4, left: 0, right: 24, height: 54, borderRadius: 27 },
+    bottomTabs: {
+      height: 60,
+      flexShrink: 0,
+      paddingHorizontal: FALLBACK_TABS_PADDING_H,
+      flexDirection: 'row',
+      alignItems: 'center',
+      borderRadius: 999,
+      overflow: 'hidden',
+      backgroundColor: c.surface,
+      ...shadowCircleButtonThemed(c),
+    },
+    bottomTabActivePill: {
+      position: 'absolute',
+      left: FALLBACK_TABS_PADDING_H,
+      top: 4,
+      bottom: 4,
+      borderRadius: 999,
+    },
+    bottomTabSlot: {
+      height: '100%',
+      flexShrink: 0,
+      overflow: 'hidden',
+    },
+    hiddenKeepAlive: {
+      display: 'none',
+    },
     aheadHint: { fontSize: 12, color: c.primary, marginTop: 2 },
     headerCircleBtn: {
       width: HEADER_CIRCLE_BTN_SIZE,
@@ -1814,6 +2536,7 @@ function createStyles(c: AppColors) {
       borderColor: c.borderMuted,
     },
     taskHeaderWrap: { paddingTop: 8, paddingBottom: 4 },
+    pinHeaderWrap: { paddingTop: 0, paddingBottom: 4 },
     sectionRow: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -1821,6 +2544,7 @@ function createStyles(c: AppColors) {
       marginVertical: 8,
       paddingHorizontal: 18,
     },
+    pinSectionRow: { marginTop: 0 },
     sectionTitle: { fontSize: 14, fontWeight: '600', color: c.textSecondary },
     searchTitle: { flex: 1, minWidth: 0, marginRight: 8 },
     searchStatus: { fontSize: 13, color: c.textSecondary },
@@ -1839,7 +2563,11 @@ function createStyles(c: AppColors) {
     },
     /** 列表不做页面级横向 padding（=0）：每类内容各自 padding 16，任务行全宽顶到两端
      *  （按下高亮也整条铺满），圆环靠卡片自身默认内边距(16)落在 x=16，跟段标题/对话行同一线。 */
+    searchContentPane: StyleSheet.absoluteFillObject,
+    conversationFooterSpace: { height: 80 },
     listContent: { paddingHorizontal: 0, paddingBottom: LIST_PADDING_BOTTOM_WITH_FOOTER },
+    emptyListContent: { flexGrow: 1 },
+    searchEmptyListContent: { flexGrow: 1, paddingBottom: COMPOSER_PILL_SIZE + 28 },
     footerWrap: { paddingTop: 12 },
     taskActionRow: {
       flexDirection: 'row',
@@ -1916,34 +2644,16 @@ function createStyles(c: AppColors) {
          同款）。content 那侧 paddingBottom 已经给了 LIST_PADDING_BOTTOM_WITH_FOOTER 留位，
          不会永久挡住最后几条。 */
     },
-    /* 搜索 + FAB 单行：searchInputAnim 宽度由 animated style 单方驱动，FAB 固定 52pt。
-       justifyContent: space-between 让 FAB 死贴右沿——之前默认 flex-start，搜索框收缩时
-       FAB 跟着左移、展开时右移，看着像"按钮被拽来拽去"。space-between 下：展开态两者
-       宽和 ≈ row 总宽（无空隙），collapsed 态搜索贴左、FAB 贴右、中间空白，FAB 位置稳定不动。
-       gap 10 在 collapsed 态会被 space-between 的间距盖掉（间距大于 gap 时 gap 不显），
-       展开态两 item 紧贴反而是 gap 10 控间距——两种态下间距连续过渡。 */
+    /* 搜索胶囊占满关闭按钮左侧的空间。 */
     searchRow: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
       gap: 10,
     },
-    /* searchInputAnim：搜索框外层 wrapper，宽度由 searchBoxAnimatedStyle 单方驱动（不
-       走 flex）。height 跟 FAB 等高 (52pt)，菜单打开收成 52pt 圆。flexShrink:0 防止
-       搜索框被 searchRow 的 flex layout 二次压缩，跟 animated width 打架。 */
-    searchInputAnim: { height: COMPOSER_PILL_SIZE, flexShrink: 0, justifyContent: 'center' },
-    /* searchInputBoxFill：让内部 BouncyGlassCard / View 撑满 searchInputAnim 的宽度（动画
-       驱动），而不是 flex:1（跟 parent flex 抢宽）。 */
+    searchInputAnim: { flex: 1, height: COMPOSER_PILL_SIZE, justifyContent: 'center' },
     searchInputBoxFill: { width: '100%' },
-    /* dual Fab 包层：固定 FAB 尺寸的 wrapper，两个 Fab 都 absoluteFill 进去 stack 叠放。
-       state 切只动子 wrapper 的 opacity（Reanimated worklet 驱动，UI 线程 220ms 渐变）+
-       pointerEvents（React state 切 hit-test target），不动子 Fab 自身 prop，UIButton 内部
-       完全稳定无 layout re-pass。 */
-    fabSwapWrap: { width: FAB_SIZE, height: FAB_SIZE },
-    /* TextInput / placeholder 套这一层，opacity 跟 searchContentAnimatedStyle 联动 ——
-       菜单打开收圆时文字先 fade out 再宽度收完，避免文字被压扁/挤出来。flex:1 让它在
-       icon 旁吃满剩余宽度。overflow:hidden 收圆时把溢出文字裁掉。 */
-    searchInputTextWrap: { flex: 1, overflow: 'hidden' },
+    searchInputTextWrap: { flex: 1, marginLeft: 8 },
     /* pillBtn / pillBtnText 还在被"任务段"的新建任务按钮（inline 在 sectionRow 里）用着，
        底部 sticky 的"新对话 pill"已经换成 Fab——所以 pillBtn 的 callsite 只剩一处。 */
     pillBtn: {
@@ -1957,13 +2667,6 @@ function createStyles(c: AppColors) {
       ...shadowMenu,
     },
     pillBtnText: { fontSize: 15, fontWeight: '600', color: c.onPrimary },
-    /* height: 52 跟旁边 FAB（FAB_SIZE）等高；borderRadius: 26 = height/2 capsule 形状。
-       paddingVertical 去掉——固定高度下 alignItems: center 已经把 icon + 输入框居中。
-       paddingLeft = 17 = borderRadius − icon半宽 = 26 − 9：让 search icon 的水平中心
-       永远落在 capsule 左半圆圆心 (x=26) 上，长条 / 圆形两态都对齐。paddingRight 留 14
-       给文字 padding；圆形态 textWrap flex:1 占满右侧 slack，icon 位置不被它影响。
-       gap 移除：FAB 菜单打开时 search morph 成 52pt 圆，row gap 即使 textWrap 0 宽也会
-       算占位（导致 icon 被裁）。改由 searchInputTextWrap 的 marginLeft 控间距，动画到 0。 */
     searchInputBox: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -2000,31 +2703,6 @@ function createStyles(c: AppColors) {
         textAlignVertical: 'center' as const,
       }),
     },
-    /* FAB 菜单 popover（仅 iOS<26 / Android 走这套；iOS 26 上原生 UIMenu 接管，
-       本 Modal 不渲染）。视觉与 ChatScreen 的 convMenu* 系列同款，便于以后抽。 */
-    /* backdrop 用 absoluteFill 全屏覆盖；只用来捕获 outside tap 关菜单，不变暗——
-     * 跟 ChatScreen 的 convMenuBackdrop 同款，让 menu 跟背景靠 shadow / surface 区分,
-     * 不是靠全屏遮罩。elevation 9000 < menu 9999，确保 backdrop 在 menu 下方。 */
-    fabMenuBackdrop: {
-      backgroundColor: 'transparent',
-      zIndex: 9000,
-      elevation: 9000,
-    },
-    fabMenuCard: {
-      position: 'absolute',
-      minWidth: 240,
-      backgroundColor: c.surface,
-      /* 圆角跟 FAB 一致 (FAB borderRadius = FAB_SIZE/2 = 26)，视觉上"圆按钮长大成菜单"。
-       * 不要 border —— 跟 ChatScreen convMenuCard 一样，靠 shadowMenu 跟背景区分。 */
-      borderRadius: FAB_SIZE / 2,
-      overflow: 'hidden',
-      /* 卡片内 items 离卡片边距留 padding，配合 borderRadius 26 让 item 不顶到圆角。 */
-      paddingVertical: 6,
-      paddingHorizontal: 18,
-      zIndex: 9999,
-      elevation: 9999,
-      ...shadowMenu,
-    },
     fabMenuItem: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -2039,7 +2717,7 @@ function createStyles(c: AppColors) {
     },
     /* 透明全屏 tap-catcher：只吞 outside tap 关菜单，不变暗。Android 靠 elevation 9000
      *  （< 菜单卡 9999）压在底层内容之上、菜单之下，确保触摸落到 backdrop 而非底层行。 */
-    menuBackdrop: { backgroundColor: 'transparent', zIndex: 9000, elevation: 9000 },
+    menuBackdrop: { backgroundColor: 'rgba(0,0,0,0.001)', zIndex: 9000, elevation: 9000 },
     filterMenuCard: {
       position: 'absolute',
       minWidth: 180,

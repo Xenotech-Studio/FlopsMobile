@@ -52,6 +52,9 @@ type Props = {
   /** iOS 26+ glass 路径上"按下直接弹原生 UIMenu"模式。非空时 onPress 不发，改发 onMenuAction */
   menuActions?: ReadonlyArray<AnimatedCircleButtonMenuAction>;
   onMenuAction?: (actionId: string) => void;
+  /** iOS 26+ glass + menuActions：原生 UIMenu 弹出 / 关闭成对回调（用于挂载防穿透 backdrop） */
+  onMenuWillShow?: () => void;
+  onMenuDidDismiss?: () => void;
   /** 仅在需要叠加 disabled opacity / 额外定位时覆盖；一般不传 */
   styleOverride?: StyleProp<ViewStyle>;
 };
@@ -67,6 +70,8 @@ export function HeaderCircleButton({
   hitSlop,
   menuActions,
   onMenuAction,
+  onMenuWillShow,
+  onMenuDidDismiss,
   styleOverride,
 }: Props) {
   const { colors } = useAppTheme();
@@ -80,6 +85,8 @@ export function HeaderCircleButton({
       hitSlop={hitSlop}
       menuActions={menuActions}
       onMenuAction={onMenuAction}
+      onMenuWillShow={onMenuWillShow}
+      onMenuDidDismiss={onMenuDidDismiss}
       iosSfSymbol={{ name: sfSymbol, size: sfSymbolSize, color: iconColor }}
     >
       <Ionicons name={ionicon} size={iconSize} color={iconColor} />

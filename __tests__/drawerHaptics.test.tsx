@@ -88,11 +88,13 @@ jest.mock('../src/screens/shell/DrawerContent', () => ({
     return null;
   },
 }));
+jest.mock('../src/screens/shell/DrawerTargetStageView', () => ({ DrawerTargetStageView: () => null }));
 jest.mock('../src/screens/TodayScreen', () => ({ TodayScreen: () => null }));
 jest.mock('../src/screens/ProjectScreen', () => ({ ProjectScreen: () => null }));
 jest.mock('../src/screens/DocsScreen', () => ({ DocsScreen: () => null }));
 jest.mock('../src/screens/ChatScreen', () => ({ ChatScreen: () => null }));
 jest.mock('../src/screens/MiniAppListScreen', () => ({ MiniAppListScreen: () => null }));
+jest.mock('../src/screens/AllConversationsScreen', () => ({ AllConversationsScreen: () => null }));
 jest.mock('../src/navigation/MainPaneNavigator', () => ({ MainPaneNavigator: () => null }));
 jest.mock('../src/screens/shell/MainPaneContext', () => ({
   MainPaneProvider: ({ children }: any) => children,

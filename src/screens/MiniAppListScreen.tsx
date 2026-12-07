@@ -17,7 +17,6 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import type { StackNavigationProp } from '@react-navigation/stack';
-import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
 import type { RootStackParamList } from '../navigation/types';
@@ -28,6 +27,8 @@ import { getApp } from '../flowbase/api';
 import { useSession } from '../context/SessionContext';
 import type { App } from '../flowbase/types';
 import { AppIcon } from '../components/AppIcons';
+import { ListEmptyState } from '../components/ListEmptyState';
+import { MiniAppGridSkeleton } from '../components/Skeleton';
 
 // 抽屉内部页：navigate('Applet') 会从当前 navigator 冒泡到 RootStack（Applet 所在栈）解析。
 type Nav = StackNavigationProp<RootStackParamList>;
@@ -148,17 +149,14 @@ export function MiniAppListScreen() {
         <View style={styles.headerRightSpacer} />
       </View>
       {loading ? (
-        <View style={styles.empty}>
-          <Text style={styles.emptyText}>加载中…</Text>
-        </View>
+        <MiniAppGridSkeleton testID="miniapps-loading-state" count={8} />
       ) : applets.length === 0 ? (
-        <View style={styles.empty}>
-          <Ionicons name="apps-outline" size={40} color={colors.placeholder} />
-          <Text style={styles.emptyText}>还没有小应用</Text>
-          <Text style={styles.emptyHint}>
-            打开任意手机版应用，点右上角胶囊菜单，选择「添加到我的小应用」
-          </Text>
-        </View>
+        <ListEmptyState
+          testID="miniapps-empty-state"
+          icon="apps-outline"
+          title="还没有小应用"
+          description="打开任意手机版应用，点右上角胶囊菜单，选择「添加到我的小应用」"
+        />
       ) : (
         <FlatList
           data={items}

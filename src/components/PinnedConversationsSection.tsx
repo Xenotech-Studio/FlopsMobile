@@ -1434,9 +1434,11 @@ type PinnedConversationsSectionProps = {
   showWhenEmpty?: boolean;
   /** items 为空且保留段头时的轻量提示文案 */
   emptyHint?: string | null;
+  /** items 为空且保留段头时的自定义空态内容（若传入则优先替代 emptyHint） */
+  emptyContent?: React.ReactNode;
 };
 
-export function PinnedConversationsSection({
+export const PinnedConversationsSection = React.memo(function PinnedConversationsSection({
   items,
   controller,
   swipeController,
@@ -1445,6 +1447,7 @@ export function PinnedConversationsSection({
   headerRight,
   showWhenEmpty = false,
   emptyHint,
+  emptyContent,
 }: PinnedConversationsSectionProps) {
   const { colors } = useAppTheme();
   const { syncItemCount, dismissMenu, flushPendingReorderReset } = controller;
@@ -1494,6 +1497,8 @@ export function PinnedConversationsSection({
             swipeController={swipeController}
           />
         ))
+      ) : emptyContent ? (
+        emptyContent
       ) : emptyHint ? (
         <View style={styles.emptyHintRow}>
           <Text testID="pinned-empty-hint" style={[styles.emptyHintText, { color: colors.placeholder }]}>
@@ -1503,7 +1508,7 @@ export function PinnedConversationsSection({
       ) : null}
     </View>
   );
-}
+});
 
 type NormalConversationMenuRowProps = {
   rowId: string;

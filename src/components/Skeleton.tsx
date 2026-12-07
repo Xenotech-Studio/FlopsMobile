@@ -11,7 +11,7 @@
  * ROW_STAGGER_MS，光沿列表往下淌。系统开了「减弱动态效果」则退化成静态灰块。
  */
 import React, { useEffect, useMemo } from 'react';
-import { StyleSheet, View, type DimensionValue, type LayoutChangeEvent } from 'react-native';
+import { StyleSheet, View, useWindowDimensions, type DimensionValue, type LayoutChangeEvent } from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import LinearGradient from 'react-native-linear-gradient';
 import Animated, {
@@ -73,7 +73,7 @@ type SkeletonBarProps = {
 /** 一根带扫光的占位条。宽度可以给百分比——扫光行程按 onLayout 量到的实际宽度算。 */
 export function SkeletonBar({ width, height, radius, delay = 0 }: SkeletonBarProps) {
   const { colors } = useAppTheme();
-  const reduceMotion = useReducedMotion();
+  const reduceMotion = typeof useReducedMotion === 'function' ? useReducedMotion() : false;
   const progress = useSharedValue(0);
   /** 实测宽度。放 shared value 而非 state：布局回调不触发 re-render，扫光行程在 UI 线程算。 */
   const barW = useSharedValue(0);
@@ -159,12 +159,14 @@ function ConversationRowSkeleton({ index }: { index: number }) {
 export function ConversationListSkeleton({
   count = 6,
   startIndex = 0,
+  testID,
 }: {
   count?: number;
   startIndex?: number;
+  testID?: string;
 }) {
   return (
-    <View accessible accessibilityLabel="正在加载对话列表">
+    <View testID={testID} accessible accessibilityLabel="正在加载对话列表">
       {Array.from({ length: count }, (_, i) => (
         <ConversationRowSkeleton key={i} index={startIndex + i} />
       ))}
@@ -188,6 +190,109 @@ function TaskRowSkeleton({ index }: { index: number }) {
           <SkeletonBar width={104} height={10} delay={delay} />
         </View>
       </View>
+    </View>
+  );
+}
+
+/** 任务列表骨架（今日页进行中任务 / 项目页任务列表）。 */
+export function TaskListSkeleton({
+  count = 5,
+  startIndex = 0,
+  testID,
+}: {
+  count?: number;
+  startIndex?: number;
+  testID?: string;
+}) {
+  return (
+    <View testID={testID} accessible accessibilityLabel="正在加载任务列表">
+      {Array.from({ length: count }, (_, i) => (
+        <TaskRowSkeleton key={i} index={startIndex + i} />
+      ))}
+    </View>
+  );
+}
+
+/** 已归档对话弹窗列表骨架：左单行标题条 + 右「恢复」操作位条，对齐 ArchivedConversationsModal 行高。 */
+export function ArchivedConversationListSkeleton({
+  count = 6,
+  testID,
+}: {
+  count?: number;
+  testID?: string;
+}) {
+  const { colors } = useAppTheme();
+  const s = useMemo(() => createArchivedStyles(colors), [colors]);
+  return (
+    <View testID={testID} accessible accessibilityLabel="正在加载已归档对话">
+      {Array.from({ length: count }, (_, i) => {
+        const delay = i * ROW_STAGGER_MS;
+        return (
+          <View key={i} style={s.row}>
+            <View style={s.titleWrap}>
+              <SkeletonBar width={TITLE_WIDTHS[i % TITLE_WIDTHS.length]} height={13} delay={delay} />
+            </View>
+            <SkeletonBar width={34} height={13} delay={delay} />
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+/** 小应用 4 列网格骨架：对齐 MiniAppListScreen 的圆角图标方块 + 底部名称条。 */
+export function MiniAppGridSkeleton({
+  count = 8,
+  testID,
+}: {
+  count?: number;
+  testID?: string;
+}) {
+  const { width } = useWindowDimensions();
+  const numColumns = 4;
+  const hPadding = 16;
+  const cellW = Math.max(64, (width - hPadding * 2) / numColumns);
+  const iconSize = Math.min(60, Math.max(40, cellW - 16));
+  return (
+    <View testID={testID} style={miniAppStyles.grid} accessible accessibilityLabel="正在加载小应用列表">
+      {Array.from({ length: count }, (_, i) => {
+        const delay = Math.floor(i / numColumns) * ROW_STAGGER_MS;
+        return (
+          <View key={i} style={[miniAppStyles.cell, { width: cellW }]}>
+            <SkeletonBar width={iconSize} height={iconSize} radius={16} delay={delay} />
+            <View style={miniAppStyles.labelWrap}>
+              <SkeletonBar width={Math.round(iconSize * 0.72)} height={10} delay={delay} />
+            </View>
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+/** 抽屉 Projects 段骨架：对齐 DrawerContent 的 MenuRow（左侧图标位 + 单行项目名）。 */
+export function DrawerProjectsSkeleton({
+  count = 3,
+  testID,
+}: {
+  count?: number;
+  testID?: string;
+}) {
+  return (
+    <View testID={testID} style={drawerStyles.group} accessible accessibilityLabel="正在加载项目列表">
+      {Array.from({ length: count }, (_, i) => {
+        const delay = i * ROW_STAGGER_MS;
+        return (
+          <View key={i} style={drawerProjectStyles.row}>
+            <View style={drawerProjectStyles.iconSlot}>
+              <SkeletonBar width={19} height={19} radius={5} delay={delay} />
+            </View>
+            <View style={drawerProjectStyles.labelWrap}>
+              <SkeletonBar width={TITLE_WIDTHS[i % TITLE_WIDTHS.length]} height={13} delay={delay} />
+            </View>
+          </View>
+        );
+      })}
     </View>
   );
 }
@@ -289,6 +394,57 @@ function createConvStyles(c: AppColors) {
 }
 
 /* 下面几张表都不吃主题色（灰块颜色在 SkeletonBar 里拿），所以是模块级常量表。 */
+
+function createArchivedStyles(c: AppColors) {
+  return StyleSheet.create({
+    row: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 16,
+      paddingHorizontal: 18,
+      minHeight: 50,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: c.conversationListSeparator,
+    },
+    titleWrap: { flex: 1, minWidth: 0, justifyContent: 'center' },
+  });
+}
+
+const miniAppStyles = StyleSheet.create({
+  grid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    padding: 16,
+  },
+  cell: {
+    alignItems: 'center',
+    marginBottom: 20,
+  },
+  labelWrap: {
+    marginTop: 8,
+    alignItems: 'center',
+  },
+});
+
+const drawerProjectStyles = StyleSheet.create({
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 12,
+    gap: 14,
+  },
+  iconSlot: {
+    width: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  labelWrap: {
+    flex: 1,
+    height: TITLE_LINE_H,
+    justifyContent: 'center',
+  },
+});
 
 /** 抽屉 Recents：对齐 DrawerContent 的 MenuRow + menuGroup。 */
 const drawerStyles = StyleSheet.create({

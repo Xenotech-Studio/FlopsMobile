@@ -72,8 +72,11 @@ type TaskRowProps = {
   showProjectName?: boolean;
   showTimeLabel?: boolean;
   projectName?: string;
-  onPress: () => void;
-  onToggleCompletion: () => void;
+  onPress?: () => void;
+  onToggleCompletion?: () => void;
+  /** 稳定回调变体（供列表层传同一个 useCallback，配合 React.memo 避免整表随父组件状态重渲染） */
+  onPressTask?: (task: TaskItem) => void;
+  onToggleTaskCompletion?: (task: TaskItem) => void;
   /** 今日页拖拽排序。500ms 可拖拽（iOS 直接进拖拽，Android 移动后拖拽）；同时开始剩余 500ms 计时，无大幅移动则满 1000ms 出菜单。 */
   drag?: () => void;
   /** 行左内边距覆盖：list 自带 paddingHorizontal 的页面（今日页）传小值让圆环对齐内容左缘；
@@ -88,13 +91,15 @@ const CONTEXT_MENU_DELAY_MS = 1000;
 /** 进入可拖拽后的剩余计时（ms），到时无大幅移动则打开菜单 */
 const REMAINING_FOR_MENU_MS = CONTEXT_MENU_DELAY_MS - DRAG_ACTIVATION_DELAY_MS;
 
-export function TaskRow({
+export const TaskRow = React.memo(function TaskRow({
   task,
   showProjectName,
   showTimeLabel = true,
   projectName,
   onPress,
   onToggleCompletion,
+  onPressTask,
+  onToggleTaskCompletion,
   drag,
   rowPaddingLeft,
 }: TaskRowProps) {
@@ -185,6 +190,11 @@ export function TaskRow({
     setVisualDone(task.done);
   }, [task.done]);
 
+  const triggerToggleCompletion = () => {
+    if (onToggleTaskCompletion) onToggleTaskCompletion(task);
+    else onToggleCompletion?.();
+  };
+
   const handleToggle = () => {
     if (!task.done) {
       if (Platform.OS === 'android') {
@@ -196,10 +206,10 @@ export function TaskRow({
         }, 55);
       }
       setVisualDone(true);
-      setTimeout(() => onToggleCompletion(), 400);
+      setTimeout(triggerToggleCompletion, 400);
     } else {
       setVisualDone(false);
-      onToggleCompletion();
+      triggerToggleCompletion();
     }
   };
 
@@ -235,7 +245,8 @@ export function TaskRow({
               openedMenuThisTouchRef.current = false;
               return;
             }
-            onPress();
+            if (onPressTask) onPressTask(task);
+            else onPress?.();
           }}
           onPressIn={
             drag
@@ -287,21 +298,23 @@ export function TaskRow({
           />
         </TouchableOpacity>
       </View>
-      <TaskRowContextMenu
-        task={task}
-        visible={contextMenuVisible}
-        anchorLayout={anchorLayout}
-        rowPreview={rowPreview}
-        onClose={() => {
-          setContextMenuVisible(false);
-          setAnchorLayout(null);
-          setRowPreview(null);
-        }}
-        onDragInstead={drag}
-      />
+      {contextMenuVisible ? (
+        <TaskRowContextMenu
+          task={task}
+          visible={contextMenuVisible}
+          anchorLayout={anchorLayout}
+          rowPreview={rowPreview}
+          onClose={() => {
+            setContextMenuVisible(false);
+            setAnchorLayout(null);
+            setRowPreview(null);
+          }}
+          onDragInstead={drag}
+        />
+      ) : null}
     </>
   );
-}
+});
 
 const styles = StyleSheet.create({
   row: {

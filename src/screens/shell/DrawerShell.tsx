@@ -46,6 +46,7 @@ import Animated, {
   useAnimatedProps,
   useAnimatedReaction,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
   withSpring,
   withTiming,
@@ -55,12 +56,14 @@ import type { DrawerActive } from '../../navigation/types';
 import { useAppTheme } from '../../context/ThemeContext';
 import { DrawerProvider, type DrawerHandle } from './DrawerContext';
 import { DrawerContent } from './DrawerContent';
+import { DrawerTargetStageView } from './DrawerTargetStageView';
 import { ProfileSheet } from './ProfileSheet';
 import { TodayScreen } from '../TodayScreen';
 import { ProjectScreen } from '../ProjectScreen';
 import { DocsScreen } from '../DocsScreen';
 import { ChatScreen } from '../ChatScreen';
 import { MiniAppListScreen } from '../MiniAppListScreen';
+import { AllConversationsScreen } from '../AllConversationsScreen';
 import { subscribeClientOutdated } from '../../utils/clientCompatBus';
 import { triggerDrawerHaptic } from '../../utils/pinLiftHaptics';
 import { getScreenCornerRadius, inferScreenCornerRadius, isSquareScreen } from '../../utils/screenInfo';
@@ -146,12 +149,35 @@ const SIDEBAR_ANIM_DURATION = 280;
 /** 文档页提交后先留出确认切换的时间，再启动侧栏收起动画。 */
 const DOCS_SIDEBAR_CLOSE_DELAY = 500;
 
+/** compact 抽屉滑过该闭合阈值（已覆盖 >95% 屏宽）时接管完整目标页挂载，避免关闭起手阻塞 UI 线程，也省去 spring 长尾等待。 */
+const COMPACT_COMMIT_PROGRESS_THRESHOLD = 0.05;
+
 function isSameDocsTarget(current: DrawerActive, next: DrawerActive): boolean {
   if (current.kind !== 'docs' || next.kind !== 'docs') return false;
   // Today the global docs entry has no ID; preserve distinct targets if callers supply one.
   const currentDoc = current as typeof current & { id?: string; docId?: string };
   const nextDoc = next as typeof next & { id?: string; docId?: string };
   return currentDoc.id === nextDoc.id && currentDoc.docId === nextDoc.docId;
+}
+
+function isSameDrawerTarget(current: DrawerActive, next: DrawerActive): boolean {
+  if (current.kind !== next.kind) return false;
+  switch (current.kind) {
+    case 'today':
+    case 'miniApps':
+    case 'allConversations':
+      return true;
+    case 'docs':
+      return isSameDocsTarget(current, next);
+    case 'project':
+      return next.kind === 'project' && current.projectId === next.projectId;
+    case 'chat':
+      return (
+        next.kind === 'chat' &&
+        Boolean(current.conversationId) &&
+        current.conversationId === next.conversationId
+      );
+  }
 }
 
 /* 分界线切换钮的尺寸/位置常量 + 胶囊视觉 + 拦截带 style 抽到 ./DividerHandle 共享
@@ -189,10 +215,18 @@ export function DrawerShell() {
   const { colors, isDark } = useAppTheme();
   const styles = useMemo(() => createStyles(isDark), [isDark]);
   const { sidebarShell, sidebarDefaultOpen, sidebarWidth, expanded } = useResponsive();
-  /** active 顶层页（compact 用；sidebarShell 下导航由主区嵌套栈接管，active 仅用于 DrawerContent 高亮） */
+  const reduceMotion = typeof useReducedMotion === 'function' ? useReducedMotion() : false;
+  const reduceMotionRef = useRef(reduceMotion);
+  reduceMotionRef.current = reduceMotion;
+  /** active：抽屉菜单高亮与逻辑选中态（点击瞬间立刻切换）。 */
   const [active, setActive] = useState<DrawerActive>({ kind: 'today' });
+  /** renderedActive：compact 主区完整交互页；关闭滑行中由轻量真实首帧 DrawerTargetStageView 同步呈现，覆盖到位后无缝接管。 */
+  const [renderedActive, setRenderedActive] = useState<DrawerActive>({ kind: 'today' });
+  /** stagingTarget：compact 关闭滑行期间覆盖在 mainInner 顶层的轻量真实目标页首帧（零白屏、零假数据、不阻塞 spring 首帧）。 */
+  const [stagingTarget, setStagingTarget] = useState<DrawerActive | null>(null);
   // Updated synchronously by both drawer actions and nested navigation reports.
   const activeRef = useRef(active);
+  const renderedActiveRef = useRef(renderedActive);
 
   // Navigation identity must survive rotation and narrow iPad multitasking windows.
   const [tabletNavigation] = useState(() => Platform.OS === 'ios' ? Platform.isPad : expanded);
@@ -223,8 +257,19 @@ export function DrawerShell() {
   }, [nativeCornerRadius, insets.top]);
 
   /** 抽屉展开比例：0 = 关闭，1 = 完全展开。reanimated shared value，UI 线程驱动动画。
-   *  手机与 iPad overlay 共用；进入 overlay 或导航时归零，不参与横屏记忆。 */
+   *  手机与 iPad overlay 共用；进入 overlay 或导航时收起，不参与横屏记忆。 */
   const progress = useSharedValue(0);
+  const reduceMotionSV = useSharedValue(reduceMotion);
+  useEffect(() => {
+    reduceMotionSV.value = reduceMotion;
+  }, [reduceMotion, reduceMotionSV]);
+  /** compact 正在执行程序化关闭动画（如点击抽屉项切换页面），用于避免重复触感、保护正在进行的关闭动画不被覆盖、以及手势介入时让位。 */
+  const compactClosing = useSharedValue(false);
+  /** 拖动起始 progress：支持在关闭动画中途抓回抽屉而无跳变。 */
+  const openDragStartProgress = useSharedValue(0);
+  const closeDragStartProgress = useSharedValue(1);
+  /** compact 关闭滑行期间待挂载的完整目标页（由真实动画进度驱动提交，无固定延迟；快速连点只保留最新目标）。 */
+  const pendingCompactTargetRef = useRef<DrawerActive | null>(null);
 
   /** 让位左缘开抽屉手势：文档板块（DocsScreen）focus 时置 true → iOS 左缘 strip 失活，
    *  把屏幕左缘让给文档自己的左缘手势（目录里开全局 / 预览里露目录），且不吞文档折叠点击。
@@ -241,7 +286,12 @@ export function DrawerShell() {
   // Desktop's historyDropdownOpen is session-only; do not persist these preferences.
   // Project shares the Today/list preference; miniApps has its own slot.
   // Landscape defaults must not depend on whether the app started in portrait.
-  const sidebarMemory = useRef<{ today: boolean; chat?: boolean; miniApps?: boolean }>({
+  const sidebarMemory = useRef<{
+    today: boolean;
+    chat?: boolean;
+    miniApps?: boolean;
+    allConversations?: boolean;
+  }>({
     today: true,
   });
   const sidebarShellRef = useRef(sidebarShell);
@@ -283,9 +333,12 @@ export function DrawerShell() {
   const applySidebarOpen = useCallback(
     (next: boolean, remember = true) => {
       if (!sidebarShellRef.current) return;
-      sidebarAnimWidth.value = withTiming(next ? sidebarWidth : 0, {
-        duration: SIDEBAR_ANIM_DURATION,
-      });
+      const targetWidth = next ? sidebarWidth : 0;
+      sidebarAnimWidth.value = reduceMotionRef.current
+        ? targetWidth
+        : withTiming(targetWidth, {
+            duration: SIDEBAR_ANIM_DURATION,
+          });
       if (remember) rememberSidebarOpen(next);
       else setSidebarOpen(next);
     },
@@ -300,17 +353,147 @@ export function DrawerShell() {
   }, []);
   useEffect(() => cancelDocsSidebarClose, [cancelDocsSidebarClose]);
 
-  /** compact 是覆盖层：进入此模式或导航时立即关闭，绝不读写固定侧栏记忆。 */
-  const closeCompactOnNavigation = useCallback(() => {
+  const dispatchMainPaneTarget = useCallback(
+    (next: DrawerActive) => {
+      if (!tabletNavigation) return;
+      const ctrl = mainPaneControllerRef.current;
+      if (!ctrl) return;
+      switch (next.kind) {
+        case 'today':
+          ctrl.goToday();
+          break;
+        case 'docs':
+          ctrl.goDocs();
+          break;
+        case 'miniApps':
+          ctrl.goMiniApps();
+          break;
+        case 'allConversations':
+          ctrl.goAllConversations();
+          break;
+        case 'project':
+          ctrl.goProject(next.projectId, next.projectName);
+          break;
+        case 'chat':
+          ctrl.openChat({
+            conversationId: next.conversationId,
+            conversationTitle: next.conversationTitle,
+            createEncrypted: next.createEncrypted,
+          });
+          break;
+      }
+    },
+    [tabletNavigation]
+  );
+
+  /** 提交 compact 关闭滑行期间暂存的完整目标页（仅在抽屉滑过闭合阈值、动画结束、减少动态效果或外壳切换时触发）。 */
+  const commitPendingCompactTarget = useCallback(() => {
+    const target = pendingCompactTargetRef.current;
+    if (!target) return;
+    pendingCompactTargetRef.current = null;
+    renderedActiveRef.current = target;
+    activeRef.current = target;
+    setRenderedActive(target);
+    setActive(target);
+    dispatchMainPaneTarget(target);
+  }, [dispatchMainPaneTarget]);
+
+  /** 关闭动画被用户手势拉回打开态或重新打开打断时，取消待切换目标、卸载首帧层并恢复原页高亮。 */
+  const cancelPendingCompactTransition = useCallback(() => {
+    if (pendingCompactTargetRef.current) {
+      pendingCompactTargetRef.current = null;
+      const current = renderedActiveRef.current;
+      activeRef.current = current;
+      setActive(current);
+    }
+    setStagingTarget(null);
+  }, []);
+
+  /** compact 覆盖层立即复位（仅用于切换外壳形态、或 RootStack push 离开 DrawerShell 失焦）。 */
+  const resetCompactClosedImmediate = useCallback(() => {
+    commitPendingCompactTarget();
+    setStagingTarget(null);
+    compactClosing.value = false;
     if (!sidebarShellRef.current) progress.value = 0;
-  }, [progress]);
+  }, [commitPendingCompactTarget, progress, compactClosing]);
+
+  /** compact 覆盖层自然关闭过渡：与触感同拍即刻启动 UI 线程 spring（减少动态效果时直接落位；绝不读写固定侧栏记忆）。 */
+  const startCompactClose = useCallback(
+    (withHaptic: boolean) => {
+      if (sidebarShellRef.current) return;
+      const isOpen = progress.value > COMPACT_COMMIT_PROGRESS_THRESHOLD;
+      if (!isOpen) {
+        compactClosing.value = false;
+        progress.value = 0;
+        commitPendingCompactTarget();
+        setStagingTarget(null);
+        return;
+      }
+      if (withHaptic && !compactClosing.value) {
+        triggerDrawerCloseHaptic();
+      }
+      if (reduceMotionRef.current) {
+        compactClosing.value = false;
+        progress.value = 0;
+        commitPendingCompactTarget();
+        setStagingTarget(null);
+        return;
+      }
+      compactClosing.value = true;
+      progress.value = withSpring(0, SPRING_CONFIG, (finished) => {
+        'worklet';
+        if (finished) {
+          compactClosing.value = false;
+          runOnJS(commitPendingCompactTarget)();
+        }
+      });
+      // 兼容无帧推进的同步 mock（如 Jest withSpring 立即返回 0）或极近闭合态。
+      if (progress.value <= COMPACT_COMMIT_PROGRESS_THRESHOLD) {
+        compactClosing.value = false;
+        commitPendingCompactTarget();
+        setStagingTarget(null);
+      }
+    },
+    [progress, compactClosing, commitPendingCompactTarget]
+  );
+
+  /** UI 线程监听 compact 关闭到达阈值（>95% 已覆盖抽屉）：立刻提交完整目标页挂载，
+   *  确保关闭滑行全程 60/120fps 且无白屏，同时不必干等 spring 末端 150ms 长尾。 */
+  useAnimatedReaction(
+    () => compactClosing.value && progress.value <= COMPACT_COMMIT_PROGRESS_THRESHOLD,
+    (reached, prev) => {
+      'worklet';
+      if (reached && !prev) {
+        runOnJS(commitPendingCompactTarget)();
+      }
+    }
+  );
+
+  /** 完整目标页 commit 到 Fabric 后立刻撤掉轻量首帧层，无缝交还全部交互。 */
+  useEffect(() => {
+    setStagingTarget((prev) =>
+      prev && (renderedActive === prev || isSameDrawerTarget(renderedActive, prev)) ? null : prev
+    );
+  }, [renderedActive]);
+
+  /** MainPaneNavigator 内部路由变化（如 iPad 竖屏 overlay 下外部/嵌套导航）时关闭覆盖抽屉；
+   *  若此次导航由抽屉点击发起，则交由抽屉关闭过渡接管，不硬切 progress=0 打断动画。 */
+  const closeCompactOnMainPaneNavigation = useCallback(() => {
+    if (sidebarShellRef.current) return;
+    if (pendingCompactTargetRef.current || compactClosing.value) return;
+    startCompactClose(false);
+  }, [compactClosing, startCompactClose]);
+
   useLayoutEffect(() => {
     cancelDocsSidebarClose();
+    commitPendingCompactTarget();
+    setStagingTarget(null);
+    compactClosing.value = false;
     progress.value = 0;
-  }, [sidebarShell, progress, cancelDocsSidebarClose]);
+  }, [sidebarShell, progress, compactClosing, cancelDocsSidebarClose, commitPendingCompactTarget]);
 
   // Phone routes can leave the shell through the root stack rather than MainPaneNavigator.
-  useFocusEffect(useCallback(() => closeCompactOnNavigation, [closeCompactOnNavigation]));
+  useFocusEffect(useCallback(() => resetCompactClosedImmediate, [resetCompactClosedImmediate]));
 
   /** 只有固定侧栏恢复页面偏好。 */
   useLayoutEffect(() => {
@@ -330,7 +513,11 @@ export function DrawerShell() {
         (current.kind !== 'chat' || next.kind !== 'chat' || current.conversationId === next.conversationId) &&
         (current.kind !== 'project' || next.kind !== 'project' || current.projectId === next.projectId)) return;
     cancelDocsSidebarClose();
+    pendingCompactTargetRef.current = null;
+    setStagingTarget(null);
+    renderedActiveRef.current = next;
     activeRef.current = next;
+    setRenderedActive(next);
     setActive(next);
   }, [cancelDocsSidebarClose]);
 
@@ -414,11 +601,14 @@ export function DrawerShell() {
           /* 极端 flick 速度（实测见过 -6251）灌进 spring 会数值过冲、冲过目标再回弹 → 视觉"先弹开再塌"。
              ① 注入速度 clamp 到合理区间；② overshootClamping 锁死不许冲过目标（0 / sidebarWidth）。 */
           const clampedV = Math.max(-2500, Math.min(2500, e.velocityX));
-          sidebarAnimWidth.value = withSpring(open ? sidebarWidth : 0, {
-            ...SPRING_CONFIG,
-            overshootClamping: true,
-            velocity: clampedV,
-          });
+          const targetWidth = open ? sidebarWidth : 0;
+          sidebarAnimWidth.value = reduceMotionSV.value
+            ? targetWidth
+            : withSpring(targetWidth, {
+                ...SPRING_CONFIG,
+                overshootClamping: true,
+                velocity: clampedV,
+              });
           runOnJS(settleSidebarState)(open);
         })
         .onFinalize(() => {
@@ -470,28 +660,32 @@ export function DrawerShell() {
   /** 显式开合更新当前页记忆，保留固定侧栏 timing / 抽屉 spring 动画。 */
   const open = useCallback(() => {
     triggerDrawerOpenHaptic();
+    compactClosing.value = false;
+    cancelPendingCompactTransition();
     /** sidebarShell：命令原生立刻展开 push 侧栏（零延迟）；compact：拉开覆盖式抽屉（reanimated）。 */
     if (sidebarShell) applySidebarOpen(true);
-    else progress.value = withSpring(1, SPRING_CONFIG);
-  }, [sidebarShell, applySidebarOpen, progress]);
+    else progress.value = reduceMotionRef.current ? 1 : withSpring(1, SPRING_CONFIG);
+  }, [sidebarShell, applySidebarOpen, progress, compactClosing, cancelPendingCompactTransition]);
 
   const close = useCallback(() => {
-    triggerDrawerCloseHaptic();
-    if (sidebarShell) applySidebarOpen(false);
-    else progress.value = withSpring(0, SPRING_CONFIG);
-  }, [sidebarShell, applySidebarOpen, progress]);
+    cancelPendingCompactTransition();
+    if (sidebarShell) {
+      triggerDrawerCloseHaptic();
+      applySidebarOpen(false);
+    } else {
+      startCompactClose(true);
+    }
+  }, [sidebarShell, applySidebarOpen, startCompactClose, cancelPendingCompactTransition]);
 
   /** 切换开合。汉堡按钮用它。sidebarShell 走原生 command（零延迟）；compact 走 progress（读 UI 线程真实位置）。 */
   const toggle = useCallback(() => {
     const opening = sidebarShell ? !sidebarOpen : progress.value <= 0.5;
-    if (opening) triggerDrawerOpenHaptic();
-    else triggerDrawerCloseHaptic();
-    if (sidebarShell) {
-      applySidebarOpen(!sidebarOpen);
+    if (opening) {
+      open();
     } else {
-      progress.value = withSpring(opening ? 1 : 0, SPRING_CONFIG);
+      close();
     }
-  }, [progress, sidebarShell, applySidebarOpen, sidebarOpen]);
+  }, [progress, sidebarShell, sidebarOpen, open, close]);
 
   /** 仅纯点击 peek 卡片时关抽屉；左滑 / flick 手势已由 closeGesturePeek 处理，避免 onTouchEnd 重复触发震动。 */
   const handlePeekTouchEnd = useCallback(() => {
@@ -535,6 +729,9 @@ export function DrawerShell() {
         /* 读 progress.value 而不是 isOpen JS state：isOpen 在 spring 完成回调里才更新，关动画
            mid-flight 时 isOpen 还是 true，按返回会再调一次 close()（重启 spring + 第二次 haptic）。
            SharedValue.value 在 JS 线程也可读，反映抽屉当前真实位置。 */
+        if (compactClosing.value) {
+          return true;
+        }
         if (progress.value > 0.5) {
           close();
         } else {
@@ -543,54 +740,80 @@ export function DrawerShell() {
         return true;
       });
       return () => sub.remove();
-    }, [open, close, progress])
+    }, [open, close, progress, compactClosing])
   );
 
-  /** compact 所有导航立即关；固定侧栏恢复目标页记忆，文档延迟关闭。 */
+  /** compact 导航：点击确认瞬间与触感同拍启动关闭 spring，并立刻渲染轻量真实目标页首帧随卡片移动
+   *  （零白屏、零冷挂载停顿）；抽屉滑过闭合阈值后无缝接管完整交互页；同页点击零重挂直接收起；
+   *  固定侧栏恢复目标页记忆，文档延迟关闭。 */
   const setActiveAndClose = useCallback(
     (next: DrawerActive) => {
-      closeCompactOnNavigation();
+      if (!sidebarShellRef.current) {
+        const sameRenderedTarget = isSameDrawerTarget(renderedActiveRef.current, next);
+        if (sameRenderedTarget) {
+          cancelPendingCompactTransition();
+          if (tabletNavigation && !isSameDocsTarget(renderedActiveRef.current, next)) {
+            dispatchMainPaneTarget(next);
+          }
+          startCompactClose(true);
+          return;
+        }
+
+        cancelDocsSidebarClose();
+        activeRef.current = next;
+        setActive(next);
+        pendingCompactTargetRef.current = next;
+
+        const isDrawerOpen = progress.value > COMPACT_COMMIT_PROGRESS_THRESHOLD;
+        if (!isDrawerOpen || reduceMotionRef.current) {
+          compactClosing.value = false;
+          progress.value = 0;
+          commitPendingCompactTarget();
+          setStagingTarget(null);
+          return;
+        }
+
+        // 先即刻启动触感与 UI 线程 spring（零停顿），同步挂载极轻量真实目标页首帧随抽屉移动。
+        startCompactClose(true);
+        if (pendingCompactTargetRef.current) {
+          setStagingTarget(next);
+        }
+        return;
+      }
+
       if (isSameDocsTarget(activeRef.current, next)) {
         // A pending entry delay keeps its original deadline; otherwise only close the sidebar.
         if (docsCloseTimer.current === null) close();
         return;
       }
       cancelDocsSidebarClose();
+      pendingCompactTargetRef.current = null;
+      setStagingTarget(null);
+      renderedActiveRef.current = next;
       activeRef.current = next;
+      setRenderedActive(next);
       setActive(next);
       if (tabletNavigation) {
         /* sidebarShell：导航交给主区嵌套栈（push/reset，带右滑入动画 + 可返回），
          *  而不是原地 remount。今日/文档/项目 = reset 栈底；对话 = 在今日上 push。 */
-        const ctrl = mainPaneControllerRef.current;
-        if (ctrl) {
-          switch (next.kind) {
-            case 'today':
-              ctrl.goToday();
-              break;
-            case 'docs':
-              ctrl.goDocs();
-              break;
-            case 'miniApps':
-              ctrl.goMiniApps();
-              break;
-            case 'project':
-              ctrl.goProject(next.projectId, next.projectName);
-              break;
-            case 'chat':
-              ctrl.openChat({
-                conversationId: next.conversationId,
-                conversationTitle: next.conversationTitle,
-                createEncrypted: next.createEncrypted,
-              });
-              break;
-          }
-        }
+        dispatchMainPaneTarget(next);
         if (sidebarShell) {
           triggerDrawerCloseHaptic();
         }
       }
     },
-    [close, tabletNavigation, sidebarShell, cancelDocsSidebarClose, closeCompactOnNavigation]
+    [
+      close,
+      tabletNavigation,
+      sidebarShell,
+      cancelDocsSidebarClose,
+      cancelPendingCompactTransition,
+      commitPendingCompactTarget,
+      dispatchMainPaneTarget,
+      startCompactClose,
+      progress,
+      compactClosing,
+    ]
   );
 
   /** 左缘开抽屉手势：常挂载在覆盖手势条上，靠 openGestureWrapperProps 按 progress 切 pointerEvents 启停。 */
@@ -603,12 +826,14 @@ export function DrawerShell() {
           'worklet';
           openCommitArmed.value = false;
           openGestureMoved.value = false;
+          openDragStartProgress.value = progress.value;
         })
         .onUpdate((e) => {
           'worklet';
           openGestureMoved.value = true;
+          compactClosing.value = false;
           const t = Math.max(0, e.translationX);
-          progress.value = Math.min(1, t / maxTranslateX);
+          progress.value = Math.max(0, Math.min(1, openDragStartProgress.value + t / maxTranslateX));
           /* 双向 haptic：translation 双向跨 SWIPE_THRESHOLD 都响一次。「过线」=「松手就成」
              预反馈；「退线」=「反悔了」反馈，用户能感知到刚才那个确认被撤销。
              velocity 不参与 armed 状态判定（瞬时值易抖且不可逆），只在 release 时作为 flick
@@ -633,10 +858,33 @@ export function DrawerShell() {
           }
           /* 传 velocity 让 spring 继承手势离开瞬间的速度，避免 spring 从 0 开始加速的
              「先停一下再弹」感。velocityX(pt/s) ÷ maxTranslateX 换成 progress/s。 */
-          progress.value = withSpring(opening ? 1 : 0, {
-            ...SPRING_CONFIG,
-            velocity: e.velocityX / maxTranslateX,
-          });
+          const target = opening ? 1 : 0;
+          if (opening) {
+            compactClosing.value = false;
+            runOnJS(cancelPendingCompactTransition)();
+          } else {
+            compactClosing.value = true;
+          }
+          progress.value = reduceMotionSV.value
+            ? target
+            : withSpring(
+                target,
+                {
+                  ...SPRING_CONFIG,
+                  velocity: e.velocityX / maxTranslateX,
+                },
+                (finished) => {
+                  'worklet';
+                  if (finished && target === 0) {
+                    compactClosing.value = false;
+                    runOnJS(commitPendingCompactTarget)();
+                  }
+                }
+              );
+          if (!opening && progress.value <= COMPACT_COMMIT_PROGRESS_THRESHOLD) {
+            compactClosing.value = false;
+            runOnJS(commitPendingCompactTarget)();
+          }
         })
         .onFinalize((_e, success) => {
           'worklet';
@@ -649,11 +897,25 @@ export function DrawerShell() {
              抽屉时会被这里看到「progress 中段、靠开端」误 snap 回 1，盖掉 close 操作。 */
           if (!openGestureMoved.value) return;
           if (progress.value > 0 && progress.value < 1) {
-            const opening = progress.value > 0.5;
-            progress.value = withSpring(opening ? 1 : 0, SPRING_CONFIG);
+            const target = progress.value > 0.5 ? 1 : 0;
+            if (target === 1) {
+              compactClosing.value = false;
+              runOnJS(cancelPendingCompactTransition)();
+            } else {
+              compactClosing.value = true;
+            }
+            progress.value = reduceMotionSV.value
+              ? target
+              : withSpring(target, SPRING_CONFIG, (finished) => {
+                  'worklet';
+                  if (finished && target === 0) {
+                    compactClosing.value = false;
+                    runOnJS(commitPendingCompactTarget)();
+                  }
+                });
           }
         }),
-    [maxTranslateX, progress]
+    [maxTranslateX, progress, compactClosing, openDragStartProgress, reduceMotionSV, cancelPendingCompactTransition, commitPendingCompactTarget]
   );
 
   /** 关抽屉手势 builder：左滑 commit / flick / armed 反悔 一整套逻辑。
@@ -670,12 +932,14 @@ export function DrawerShell() {
           'worklet';
           closeCommitArmed.value = false;
           closeGestureMoved.value = false;
+          closeDragStartProgress.value = progress.value;
         })
         .onUpdate((e) => {
           'worklet';
           closeGestureMoved.value = true;
+          compactClosing.value = false;
           const t = e.translationX;
-          progress.value = Math.max(0, Math.min(1, 1 + t / maxTranslateX));
+          progress.value = Math.max(0, Math.min(1, closeDragStartProgress.value + t / maxTranslateX));
           /* 同 openGesture 双向 haptic：translation 跨 -SWIPE_THRESHOLD 双向都响，
              支持反悔。velocity 不参与 armed 状态，只 release 时 flick 兜底。 */
           const wouldCommit = e.translationX < -SWIPE_THRESHOLD;
@@ -695,10 +959,33 @@ export function DrawerShell() {
             runOnJS(triggerDrawerCloseHaptic)();
           }
           /* 同 openGesture：传 velocity 继承手势速度。 */
-          progress.value = withSpring(closing ? 0 : 1, {
-            ...SPRING_CONFIG,
-            velocity: e.velocityX / maxTranslateX,
-          });
+          const target = closing ? 0 : 1;
+          if (!closing) {
+            compactClosing.value = false;
+            runOnJS(cancelPendingCompactTransition)();
+          } else {
+            compactClosing.value = true;
+          }
+          progress.value = reduceMotionSV.value
+            ? target
+            : withSpring(
+                target,
+                {
+                  ...SPRING_CONFIG,
+                  velocity: e.velocityX / maxTranslateX,
+                },
+                (finished) => {
+                  'worklet';
+                  if (finished && target === 0) {
+                    compactClosing.value = false;
+                    runOnJS(commitPendingCompactTarget)();
+                  }
+                }
+              );
+          if (closing && progress.value <= COMPACT_COMMIT_PROGRESS_THRESHOLD) {
+            compactClosing.value = false;
+            runOnJS(commitPendingCompactTarget)();
+          }
         })
         .onFinalize((_e, success) => {
           'worklet';
@@ -708,11 +995,25 @@ export function DrawerShell() {
              onTouchEnd 会调 close()。这里不要 snap，否则会盖掉 close 的 spring。 */
           if (!closeGestureMoved.value) return;
           if (progress.value > 0 && progress.value < 1) {
-            const opening = progress.value > 0.5;
-            progress.value = withSpring(opening ? 1 : 0, SPRING_CONFIG);
+            const target = progress.value > 0.5 ? 1 : 0;
+            if (target === 1) {
+              compactClosing.value = false;
+              runOnJS(cancelPendingCompactTransition)();
+            } else {
+              compactClosing.value = true;
+            }
+            progress.value = reduceMotionSV.value
+              ? target
+              : withSpring(target, SPRING_CONFIG, (finished) => {
+                  'worklet';
+                  if (finished && target === 0) {
+                    compactClosing.value = false;
+                    runOnJS(commitPendingCompactTarget)();
+                  }
+                });
           }
         }),
-    [maxTranslateX, progress]
+    [maxTranslateX, progress, compactClosing, closeDragStartProgress, reduceMotionSV, cancelPendingCompactTransition, commitPendingCompactTarget]
   );
 
   /** 关抽屉手势 #1：挂在主页面 peek 卡片遮罩上（抽屉打开时主页面左滑回收） */
@@ -822,33 +1123,35 @@ export function DrawerShell() {
 
   /** 渲染 active 顶层页：用 key 强制 unmount/remount（user 定的「不保留状态」） */
   const activeElement = useMemo(() => {
-    switch (active.kind) {
+    switch (renderedActive.kind) {
       case 'today':
         return <TodayScreen key="today" />;
       case 'project':
         return (
           <ProjectScreen
-            key={`project-${active.projectId}`}
-            projectId={active.projectId}
-            projectName={active.projectName}
+            key={`project-${renderedActive.projectId}`}
+            projectId={renderedActive.projectId}
+            projectName={renderedActive.projectName}
           />
         );
       case 'docs':
         return <DocsScreen key="docs" />;
       case 'miniApps':
         return <MiniAppListScreen key="miniApps" />;
+      case 'allConversations':
+        return <AllConversationsScreen key="allConversations" />;
       case 'chat':
         return (
           <ChatScreen
-            key={`chat-${active.conversationId ?? `new-${active.nonce ?? 0}`}`}
+            key={`chat-${renderedActive.conversationId ?? `new-${renderedActive.nonce ?? 0}`}`}
             inDrawer
-            conversationIdOverride={active.conversationId}
-            conversationTitleOverride={active.conversationTitle}
-            createEncrypted={Boolean(active.createEncrypted)}
+            conversationIdOverride={renderedActive.conversationId}
+            conversationTitleOverride={renderedActive.conversationTitle}
+            createEncrypted={Boolean(renderedActive.createEncrypted)}
           />
         );
     }
-  }, [active]);
+  }, [renderedActive]);
 
 
   // Keep the same content ancestors in both modes: only geometry and gestures change.
@@ -911,6 +1214,9 @@ export function DrawerShell() {
         >
           {tabletNavigation ? <MainPaneNavigator /> : activeElement}
 
+          {/* compact 切页轻量真实首帧：点击瞬间随卡片与抽屉关闭同步呈现真实目标页内容（零白屏、零假数据、不阻断触控）。 */}
+          {!sidebarShell && stagingTarget ? <DrawerTargetStageView target={stagingTarget} /> : null}
+
           {/* 主页面 dim：抽屉越开右页越淡，凸显焦点在抽屉。pointerEvents none 不挡下方手势捕获层。 */}
           <Animated.View
             style={[styles.mainDim, animatedMainDimStyle]}
@@ -923,7 +1229,7 @@ export function DrawerShell() {
            *  onTouchEnd 始终绑 close —— pointerEvents='none' 时 touch 不会到，不会误触。 */}
           <GestureDetector gesture={closeGesturePeek}>
             <Animated.View
-              style={StyleSheet.absoluteFill}
+              style={styles.closeGestureOverlay}
               animatedProps={closeGestureWrapperProps}
               onTouchEnd={handlePeekTouchEnd}
             />
@@ -977,7 +1283,7 @@ export function DrawerShell() {
       {tabletNavigation ? (
         <MainPaneProvider
           onActiveChange={reportActive}
-          onNavigation={closeCompactOnNavigation}
+          onNavigation={closeCompactOnMainPaneNavigation}
           fixedSidebar={sidebarShell}
           globalSidebarOpen={sidebarShell && sidebarOpen}
           globalSidebarAnimWidth={sidebarAnimWidth}
@@ -1035,6 +1341,11 @@ const createStyles = (isDark: boolean) => StyleSheet.create({
   mainDim: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: isDark ? '#000' : '#fff',
+    zIndex: 30,
+  },
+  closeGestureOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 40,
   },
   drawerDim: {
     ...StyleSheet.absoluteFillObject,

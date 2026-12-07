@@ -50,6 +50,7 @@ import { READING_MAX_WIDTH } from '../../hooks/useResponsive';
 import { DocBodyView, type DocBodyViewHandle } from './DocBodyView';
 import { paperHasHtml, normalizeSubdocRefs, type ViewMode } from './PaperView';
 import { HeaderCircleButton } from '../../components/HeaderCircleButton';
+import { MenuDismissBackdrop, useNativeMenuBackdrop } from '../../components/NativeMenuBackdrop';
 import { MenuView } from '@react-native-menu/menu';
 import {
   IS_IOS_LIQUID_GLASS,
@@ -288,13 +289,24 @@ export const DocPreviewScreen = React.memo(function DocPreviewScreen({
     return [];
   }, [bodyDocType, isFolder, item, onFlowbaseRefresh, onCopyMarkdown, onReload]);
 
+  const nativeMenuBackdrop = useNativeMenuBackdrop();
+  const {
+    onNativeMenuOpen,
+    onNativeMenuClose,
+    consumeNativeMenuAction,
+    onBackdropTouchEnd: onNativeMenuBackdropTouchEnd,
+  } = nativeMenuBackdrop;
+
   const nativeMenuActions = useMemo<AnimatedCircleButtonMenuAction[]>(
     () => menuItems.map((m) => ({ id: m.id, title: m.title, image: m.sf })),
     [menuItems],
   );
   const onMenuSelect = useCallback(
-    (id: string) => menuItems.find((m) => m.id === id)?.run(),
-    [menuItems],
+    (id: string) => {
+      consumeNativeMenuAction();
+      menuItems.find((m) => m.id === id)?.run();
+    },
+    [consumeNativeMenuAction, menuItems],
   );
   const onMenuViewPress = useCallback(
     (e: { nativeEvent: { event: string } }) => onMenuSelect(e.nativeEvent.event),
@@ -477,6 +489,8 @@ export const DocPreviewScreen = React.memo(function DocPreviewScreen({
             sfSymbol="ellipsis"
             menuActions={nativeMenuActions}
             onMenuAction={onMenuSelect}
+            onMenuWillShow={onNativeMenuOpen}
+            onMenuDidDismiss={onNativeMenuClose}
             hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
           />
         ) : Platform.OS === 'ios' ? (
@@ -484,6 +498,8 @@ export const DocPreviewScreen = React.memo(function DocPreviewScreen({
             title=""
             actions={nativeMenuActions}
             onPressAction={onMenuViewPress}
+            onOpenMenu={onNativeMenuOpen}
+            onCloseMenu={onNativeMenuClose}
             shouldOpenOnLongPress={false}
           >
             <View style={styles.circleBtn}>
@@ -507,12 +523,22 @@ export const DocPreviewScreen = React.memo(function DocPreviewScreen({
         ) : null}
       </View>
 
+      <MenuDismissBackdrop
+        testID="doc-preview-native-menu-backdrop"
+        mode="native-menu"
+        visible={nativeMenuBackdrop.backdropActive}
+        onTouchEnd={onNativeMenuBackdropTouchEnd}
+      />
+
       {/* 更多菜单（Android 弹层；iOS 走原生 UIMenu 不进这里）。菜单项与原生一致，来自同一份 menuItems。 */}
       {optionsOpen && menuItems.length > 0 ? (
         <>
-          <Pressable
-            style={StyleSheet.absoluteFill}
-            onPress={() => setOptionsOpen(false)}
+          <MenuDismissBackdrop
+            testID="doc-preview-options-backdrop"
+            mode="popover"
+            visible
+            accessibilityLabel="关闭文档菜单"
+            onDismiss={() => setOptionsOpen(false)}
           />
           <View
             style={[
@@ -612,7 +638,8 @@ function createStyles(c: AppColors) {
     bottomFade: { position: 'absolute', left: 0, right: 0, bottom: 0 },
     optionsMenu: {
       position: 'absolute',
-      zIndex: 50,
+      zIndex: 9999,
+      elevation: 9999,
       backgroundColor: c.surface,
       borderRadius: 12,
       paddingVertical: 6,

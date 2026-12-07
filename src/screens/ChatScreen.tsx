@@ -97,8 +97,8 @@ import {
   clearActiveConversation as clearRealtimeActiveConversation,
   setTtsDeviceEnabled,
   useTtsDeviceEnabled,
-  setBroadcastMode,
 } from '../audio/ttsRealtime';
+import { confirmEnableBroadcastMode } from '../audio/confirmEnableBroadcastMode';
 import { bytesToBase64, getCachedKAgent, getCachedKConv } from '../lib/srp';
 import type { RootStackParamList } from '../navigation/types';
 import {
@@ -165,6 +165,7 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import Svg, { Path } from 'react-native-svg';
 import Clipboard from '@react-native-clipboard/clipboard';
 import { MenuView } from '@react-native-menu/menu';
+import { MenuDismissBackdrop, useNativeMenuBackdrop } from '../components/NativeMenuBackdrop';
 import { pick, types, errorCodes, isErrorWithCode } from '@react-native-documents/picker';
 import {
   launchImageLibrary,
@@ -4416,24 +4417,6 @@ export function ChatScreen({
   const persistTtsAutoplay = useCallback((next: boolean) => {
     setTtsDeviceEnabled(next);
   }, []);
-  /** 「开启播报模式」：弹二次确认 Alert，确认后开全局播报（沉浸式 overlay 由 BroadcastModeOverlay 呈现）。
-   *  开关本身 per-device 存本机（由 setBroadcastMode 落 AsyncStorage）。退出播报走 overlay 底部横条，不在这里管。 */
-  const handleEnableBroadcast = useCallback(() => {
-    Alert.alert(
-      '开启播报模式',
-      '像导航软件一样：开启后会监听你所有对话的语音，离开对话页、锁屏、切到其它 App 都持续朗读，并盖过桌面端/网页端的播报。\n\n屏幕会套上黑色边框 + 底部「语音播报中」横条，退出点那条横条上的按钮即可。',
-      [
-        { text: '取消', style: 'cancel' },
-        {
-          text: '开启',
-          onPress: () => {
-            setBroadcastMode(true);
-          },
-        },
-      ],
-    );
-  }, []);
-
   /* ⋯ 菜单项。自动播报是带勾选（state on/off）的开关行；开启播报模式是纯选项行（点了弹确认 Alert）。
      语音相关两项放在一个 displayInline 子菜单里 —— iOS UIMenu 对 displayInline 子菜单会自动在跟兄弟项
      之间画分隔线（这就是原生分组语义，@react-native-menu/menu 的 MenuAction 也直接支持 displayInline+
@@ -4480,14 +4463,23 @@ export function ChatScreen({
     }
     return out;
   }, [convMenuActions]);
+  const convNativeMenuBackdrop = useNativeMenuBackdrop();
+  const {
+    onNativeMenuOpen: onConvNativeMenuOpen,
+    onNativeMenuClose: onConvNativeMenuClose,
+    consumeNativeMenuAction: consumeConvNativeMenuAction,
+    onBackdropTouchEnd: onConvNativeMenuBackdropTouchEnd,
+  } = convNativeMenuBackdrop;
+
   const onConvMenuAction = useCallback(
     (id: string) => {
+      consumeConvNativeMenuAction();
       if (id === 'info') handleConvInfo();
       else if (id === 'tts') persistTtsAutoplay(!ttsAutoplay);
-      else if (id === 'broadcast') handleEnableBroadcast();
+      else if (id === 'broadcast') confirmEnableBroadcastMode();
       else if (id === 'diag') handleConvDiagCopy();
     },
-    [handleConvInfo, handleConvDiagCopy, persistTtsAutoplay, ttsAutoplay, handleEnableBroadcast],
+    [consumeConvNativeMenuAction, handleConvInfo, handleConvDiagCopy, persistTtsAutoplay, ttsAutoplay],
   );
   const onConvMenuPressAction = useCallback(
     (e: { nativeEvent: { event: string } }) => {
@@ -4501,6 +4493,7 @@ export function ChatScreen({
    *  对齐：按下放大到 1.12（紧、无 overshoot），关闭时回 1（一次 overshoot 再静下来）。 */
   const convMenuBtnScale = useRef(new Animated.Value(1)).current;
   const animateConvMenuPressDown = useCallback(() => {
+    onConvNativeMenuOpen();
     try {
       ReactNativeHapticFeedback.trigger('impactLight', { enableVibrateFallback: true });
     } catch {
@@ -4512,15 +4505,16 @@ export function ChatScreen({
       friction: 14,
       tension: 220,
     }).start();
-  }, [convMenuBtnScale]);
+  }, [convMenuBtnScale, onConvNativeMenuOpen]);
   const animateConvMenuPressUp = useCallback(() => {
+    onConvNativeMenuClose();
     Animated.spring(convMenuBtnScale, {
       toValue: 1,
       useNativeDriver: true,
       friction: 5.5,
       tension: 200,
     }).start();
-  }, [convMenuBtnScale]);
+  }, [convMenuBtnScale, onConvNativeMenuClose]);
 
   /** Android ⋯ 菜单：常驻 mount + SharedValue 驱动 opacity/scale/pointerEvents，跟
    *  TodayScreen FAB 菜单同款实现，消除 conditional mount / Modal 启动延迟。 */
@@ -6705,6 +6699,8 @@ export function ChatScreen({
       menuActions={glassMenuActions}
       iosSfSymbol={{ name: 'ellipsis', size: 16, color: colors.textSecondary }}
       onMenuAction={onConvMenuAction}
+      onMenuWillShow={onConvNativeMenuOpen}
+      onMenuDidDismiss={onConvNativeMenuClose}
     >
       <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
     </AnimatedCircleButton>
@@ -8199,14 +8195,22 @@ export function ChatScreen({
      *  - 菜单卡片 transformOrigin: right top，从 ⋯ 按钮位置"向左向下长出来"
      *  - backdrop 透明（不变暗），靠 shadowMenu 跟背景区分
      *  - ⋯ 按钮在菜单打开时缩小 + 淡出，视觉"被菜单吸收" */}
+    <MenuDismissBackdrop
+      testID="chat-conv-native-menu-backdrop"
+      mode="native-menu"
+      visible={convNativeMenuBackdrop.backdropActive}
+      onTouchEnd={onConvNativeMenuBackdropTouchEnd}
+    />
+
     {Platform.OS === 'android' ? (
       <>
         <Reanimated.View
           style={[StyleSheet.absoluteFill, styles.convMenuBackdrop, convMenuBackdropAnimStyle]}
+          pointerEvents={convMenuOpen ? 'auto' : 'none'}
         >
-          {/* 同上/同 TodayScreen：显式 responder 吞掉 outside tap，防穿透误触底层按钮。 */}
+          {/* 同上/同 TodayScreen：显式 responder + 非完全透明色吞掉 outside tap，防穿透误触底层按钮。 */}
           <View
-            style={StyleSheet.absoluteFill}
+            style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.001)' }]}
             onStartShouldSetResponder={() => true}
             onMoveShouldSetResponder={() => true}
             onResponderTerminationRequest={() => false}
@@ -8263,7 +8267,7 @@ export function ChatScreen({
             activeOpacity={0.6}
             onPress={() => {
               closeConvMenu();
-              handleEnableBroadcast();
+              confirmEnableBroadcastMode();
             }}
           >
             <Ionicons name="radio-outline" size={20} color={colors.textPrimary} />

@@ -6,6 +6,8 @@ import { fetchConversationsByIds, type ConversationListItem } from '../api';
 import { useConversationArchiveState } from '../context/ConversationContext';
 import { useSession } from '../context/SessionContext';
 import { useAppTheme } from '../context/ThemeContext';
+import { ListEmptyState } from './ListEmptyState';
+import { ArchivedConversationListSkeleton } from './Skeleton';
 
 const PAGE_SIZE = 30;
 
@@ -89,6 +91,9 @@ export function ArchivedConversationsModal({
     }
   };
 
+  const visibleRows = rows.filter(row => archivedIds.has(row.id));
+  const isLoadingEmpty = visibleRows.length === 0 && !error && loading;
+
   return (
     <Modal animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
       <SafeAreaView style={[styles.page, { backgroundColor: colors.chatScreenBackground }]}>
@@ -99,17 +104,39 @@ export function ArchivedConversationsModal({
           </Pressable>
         </View>
         <FlatList
-          data={rows.filter(row => archivedIds.has(row.id))}
+          data={visibleRows}
           keyExtractor={row => row.id}
-          refreshing={loading && offset === 0}
+          refreshing={loading && offset === 0 && visibleRows.length > 0}
           onRefresh={() => void refresh()}
           onEndReached={() => {
             if (!error && offset < archiveIds.length) void loadPage(offset);
           }}
-          ListEmptyComponent={!loading && !error && offset >= archiveIds.length
-            ? <Text style={[styles.message, { color: colors.textMuted }]}>暂无已归档对话</Text>
-            : null}
-          ListFooterComponent={error ? (
+          contentContainerStyle={visibleRows.length === 0 && !isLoadingEmpty ? styles.emptyListContent : undefined}
+          ListEmptyComponent={
+            error ? (
+              <ListEmptyState
+                testID="archived-error-state"
+                tone="error"
+                title="已归档对话加载失败"
+                description={error}
+                action={{
+                  label: '重试',
+                  testID: 'archived-retry-button',
+                  onPress: () => void refresh(),
+                }}
+              />
+            ) : loading ? (
+              <ArchivedConversationListSkeleton testID="archived-loading-state" count={6} />
+            ) : offset >= archiveIds.length ? (
+              <ListEmptyState
+                testID="archived-empty-state"
+                icon="archive-outline"
+                title="暂无已归档对话"
+                description="归档后的对话会收纳在这里，随时可恢复"
+              />
+            ) : null
+          }
+          ListFooterComponent={visibleRows.length === 0 ? null : error ? (
             <Pressable accessibilityRole="button" onPress={() => void refresh()}>
               <Text style={[styles.message, { color: colors.textPrimary }]}>{error} · 重试</Text>
             </Pressable>
@@ -140,5 +167,6 @@ const styles = StyleSheet.create({
   heading: { fontSize: 17, fontWeight: '600' },
   row: { flexDirection: 'row', alignItems: 'center', gap: 16, paddingHorizontal: 18, minHeight: 50 },
   title: { flex: 1, paddingVertical: 12 },
+  emptyListContent: { flexGrow: 1 },
   message: { padding: 18, textAlign: 'center' },
 });

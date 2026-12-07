@@ -25,17 +25,11 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TouchableOpacity,
   Vibration,
   View,
 } from 'react-native';
 import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
-import Animated, {
-  useAnimatedStyle,
-  useSharedValue,
-  withTiming,
-  runOnUI,
-} from 'react-native-reanimated';
+import { useSharedValue, runOnUI } from 'react-native-reanimated';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
@@ -68,7 +62,7 @@ import {
   PinnedConversationMenuHost,
   usePinnedConversationsController,
 } from '../components/PinnedConversationsSection';
-import { ConversationListSkeleton } from '../components/Skeleton';
+import { ConversationListSkeleton, TaskListSkeleton } from '../components/Skeleton';
 import type { RootStackParamList } from '../navigation/types';
 import { fetchTasks, type TaskItem } from '../taskApi';
 import { TaskRow } from '../components/TaskRow';
@@ -98,6 +92,8 @@ import {
   IS_IOS_LIQUID_GLASS,
 } from '../components/AnimatedCircleButton';
 import { Fab } from '../components/Fab';
+import { ListEmptyState } from '../components/ListEmptyState';
+import { ProjectStyleTabButton } from '../components/ProjectStyleTabButton';
 import { NativeTabBar } from '../components/NativeTabBar';
 import { useResponsive } from '../hooks/useResponsive';
 import { useAppTheme } from '../context/ThemeContext';
@@ -114,7 +110,6 @@ const SHOW_PROJECT_KEY = 'showProjectName_projectDetail';
 const PULL_RING_THRESHOLD = 120;
 const MIN_REFRESH_DURATION_MS = 1000;
 const TAB_CAPSULE_PADDING = 4;
-const TAB_ACTIVE_ANIM_DURATION = 200;
 
 function formatConvTime(isoString: string, timeZone: string): string {
   return formatUserInstant(isoString, timeZone, {
@@ -143,6 +138,8 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
     loadProjects,
     toggleTaskCompletion,
     isLoadingTasks,
+    errorMessage,
+    clearError,
     getAuth,
     mergeProjectTasksSnapshot,
   } = useTask();
@@ -558,21 +555,17 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
               onTouchStart={swipeController.handleOutsideTouchStart}
             >
               {convLoading && projectConvs.length === 0 ? (
-                <View style={styles.centered}>
-                  <ActivityIndicator size="small" color={colors.primary} />
-                </View>
+                <ConversationListSkeleton
+                  testID="project-conv-loading-state"
+                  count={6}
+                />
               ) : projectConvs.length === 0 ? (
-                <View style={styles.centered}>
-                  <Ionicons
-                    name="chatbubbles-outline"
-                    size={56}
-                    color={colors.placeholder}
-                  />
-                  <Text style={styles.emptyText}>暂无项目对话</Text>
-                  <Text style={styles.emptyHint}>
-                    项目内的对话会出现在这里
-                  </Text>
-                </View>
+                <ListEmptyState
+                  testID="project-conv-empty-state"
+                  icon="chatbubbles-outline"
+                  title="暂无项目对话"
+                  description="项目内的对话会出现在这里"
+                />
               ) : (
                 <>
                   {/* folder 维度胶囊 tab：横向滚动；首项「默认」恒挂，对应没归入子文件夹的对话。
@@ -626,7 +619,10 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
                   ) : null}
                   <ScrollView
                     style={styles.convScrollOuter}
-                    contentContainerStyle={styles.convScrollContent}
+                    contentContainerStyle={[
+                      styles.convScrollContent,
+                      visibleConvs.length === 0 && !convsLoading && styles.emptyScrollContent,
+                    ]}
                     onTouchStart={swipeController.handleOutsideTouchStart}
                     onScrollBeginDrag={() => {
                       swipeController.closeOpenRow();
@@ -655,9 +651,20 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
                          那就该老老实实显示空态。 */
                       <ConversationListSkeleton count={5} />
                     ) : visibleConvs.length === 0 ? (
-                      <View style={styles.convFolderEmpty}>
-                        <Text style={styles.convFolderEmptyText}>该文件夹下暂无对话</Text>
-                      </View>
+                      <ListEmptyState
+                        testID="project-folder-empty-state"
+                        icon="folder-open-outline"
+                        title="该文件夹下暂无对话"
+                        description="新建或移入该文件夹的对话会显示在这里"
+                        action={
+                          activeFolderId !== null && (convCountByFolder.get(null) ?? 0) > 0
+                            ? {
+                                label: '查看默认对话',
+                                onPress: () => setActiveFolderId(null),
+                              }
+                            : null
+                        }
+                      />
                     ) : (
                       visibleConvs.map((c) => (
                         <NormalConversationMenuRow
@@ -679,12 +686,12 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
 
           {tab === 'tasks' && (
             <>
-              {isLoadingTasks && projectTasks.length === 0 ? (
-                <View style={[styles.mainContent, { paddingTop: headerHeight }]}>
-                  <View style={styles.centered}>
-                    <ActivityIndicator size="large" color={colors.primary} />
-                    <Text style={styles.loadingText}>加载中...</Text>
-                  </View>
+              {isLoadingTasks && projectTasks.length === 0 && !errorMessage ? (
+                <View style={[styles.mainContent, { paddingTop: headerHeight + LIST_TOP_EXTRA }]}>
+                  <TaskListSkeleton
+                    testID="project-task-loading-state"
+                    count={5}
+                  />
                 </View>
               ) : (
                 <FlatList
@@ -713,14 +720,42 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
                     />
                   }
                   ListEmptyComponent={
-                    <View style={styles.emptyBox}>
-                      <Ionicons
-                        name="checkbox-outline"
-                        size={56}
-                        color={colors.placeholder}
+                    errorMessage && listTasks.length === 0 ? (
+                      <ListEmptyState
+                        testID="project-task-error-state"
+                        tone="error"
+                        title="项目任务加载失败"
+                        description={errorMessage}
+                        action={{
+                          label: '重试',
+                          onPress: () => {
+                            clearError();
+                            void onRefresh();
+                          },
+                        }}
                       />
-                      <Text style={styles.emptyText}>该项目暂无任务</Text>
-                    </View>
+                    ) : listTasks.length > 0 ? (
+                      <ListEmptyState
+                        testID="project-task-filter-empty-state"
+                        icon="funnel-outline"
+                        title="当前筛选条件下无任务"
+                        description="调整筛选条件后可查看项目内全部任务"
+                        action={{
+                          label: '重置筛选',
+                          onPress: () => {
+                            setShowOnlyMine(false);
+                            setStatusLevel(3);
+                          },
+                        }}
+                      />
+                    ) : (
+                      <ListEmptyState
+                        testID="project-task-empty-state"
+                        icon="checkbox-outline"
+                        title="该项目暂无任务"
+                        description="创建任务后会显示在这里"
+                      />
+                    )
                   }
                   contentContainerStyle={[
                     filteredProjectTasks.length === 0
@@ -850,7 +885,7 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
                   { tab: 'flow' as Tab, label: 'Flow', icon: 'git-network-outline' },
                 ] as const
               ).map(({ tab: t, label, icon }) => (
-                <TabBtn
+                <ProjectStyleTabButton
                   key={t}
                   label={label}
                   icon={icon}
@@ -917,76 +952,6 @@ export function ProjectScreen({ projectId, projectName }: ProjectScreenProps) {
   );
 }
 
-/* TabBtn —— Android / iOS<26 fallback。布局参考 iOS NativeTabBar（icon 上 / label 下
- *  stacked，capsule 高 60pt），但 active 视觉用我们原有的设计：active 段渲染填充背景
- *  pill（colors.userBubble），icon + label 翻到 colors.onUserBubble；非 active 段是
- *  colors.textMuted、无背景。pill 通过 Animated opacity 在 active 切换时淡入淡出 200ms。
- *
- *  capsule + overflow:hidden 让 absoluteFill 的 bg pill 跟 TabBtn 形状贴合。 */
-function TabBtn({
-  label,
-  icon,
-  active,
-  onPress,
-  activeBg,
-  activeFg,
-  inactiveFg,
-}: {
-  label: string;
-  icon: string;
-  active: boolean;
-  onPress: () => void;
-  activeBg: string;
-  activeFg: string;
-  inactiveFg: string;
-}) {
-  const fg = active ? activeFg : inactiveFg;
-
-  const v = useSharedValue(active ? 1 : 0);
-  useEffect(() => {
-    v.value = withTiming(active ? 1 : 0, { duration: TAB_ACTIVE_ANIM_DURATION });
-  }, [active, v]);
-
-  const bgStyle = useAnimatedStyle(() => ({ opacity: v.value }));
-
-  return (
-    <TouchableOpacity
-      style={tabStyles.btn}
-      onPress={onPress}
-      activeOpacity={0.7}
-    >
-      <Animated.View
-        style={[tabStyles.btnBg, bgStyle, { backgroundColor: activeBg }]}
-        pointerEvents="none"
-      />
-      <View style={tabStyles.btnContent}>
-        <Ionicons name={icon as never} size={22} color={fg} />
-        <Text style={[tabStyles.label, { color: fg }]}>{label}</Text>
-      </View>
-    </TouchableOpacity>
-  );
-}
-
-const tabStyles = StyleSheet.create({
-  btn: {
-    flex: 1,
-    flexDirection: 'column',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 8,
-    borderRadius: 999,
-    overflow: 'hidden',
-  },
-  btnBg: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, borderRadius: 999 },
-  btnContent: {
-    flexDirection: 'column',
-    alignItems: 'center',
-    gap: 1,
-    zIndex: 1,
-  },
-  label: { fontSize: 9, fontWeight: '600' },
-});
-
 function CalendarTab({
   headerHeight,
   selectedDate,
@@ -1037,15 +1002,21 @@ function CalendarTab({
       <View style={s.divider} />
       <ScrollView
         style={s.tasksScroll}
-        contentContainerStyle={{ paddingBottom: 120 }}
+        contentContainerStyle={[
+          { paddingBottom: 120 },
+          calendarTasks.length === 0 && { flexGrow: 1 },
+        ]}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
         showsVerticalScrollIndicator={false}
       >
         {calendarTasks.length === 0 ? (
-          <View style={s.empty}>
-            <Ionicons name="checkmark-done-outline" size={48} color={colors.placeholder} />
-            <Text style={s.emptyText}>当日无任务</Text>
-          </View>
+          <ListEmptyState
+            testID="project-calendar-empty-state"
+            compact
+            icon="calendar-outline"
+            title="当日无任务"
+            description="这一天还没有安排任务"
+          />
         ) : (
           calendarTasks.map((item) => (
             <TaskRow
@@ -1111,7 +1082,8 @@ function createStyles(c: AppColors) {
     centered: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 24 },
     loadingText: { marginTop: 12, fontSize: TASK_FONT_SIZE_SMALL, color: c.textMuted },
     listContent: { paddingBottom: LIST_PADDING_BOTTOM_DEFAULT },
-    emptyList: { flex: 1, paddingBottom: LIST_PADDING_BOTTOM_DEFAULT },
+    emptyList: { flexGrow: 1, paddingBottom: LIST_PADDING_BOTTOM_DEFAULT },
+    emptyScrollContent: { flexGrow: 1 },
     emptyBox: { paddingVertical: 48, alignItems: 'center' },
     emptyText: { marginTop: 12, fontSize: TASK_FONT_SIZE_SMALL, color: c.placeholder },
     emptyHint: {

@@ -40,6 +40,8 @@ export type MainPaneController = {
   goDocs: () => void;
   /** 重置到「小应用」页 */
   goMiniApps: () => void;
+  /** 重置到「全部会话」页 */
+  goAllConversations: () => void;
   /** 重置到某个「项目页」 */
   goProject: (projectId: string, projectName?: string) => void;
   /** 在主区栈上 push 一个对话（右滑入、可返回）。base 决定栈底是 today 还是当前 */
@@ -151,6 +153,7 @@ export function MainPaneProvider({
         case 'Docs':
         case 'DocPreview': onActiveChange({ kind: 'docs' }); break;
         case 'MiniApps': onActiveChange({ kind: 'miniApps' }); break;
+        case 'AllConversations': onActiveChange({ kind: 'allConversations' }); break;
       }
     };
     unsubscribeRef.current = nav.addListener('state', () => {
@@ -186,6 +189,11 @@ export function MainPaneProvider({
       goMiniApps: () => {
         navRef.current?.dispatch(
           CommonActions.reset({ index: 0, routes: [{ name: 'MiniApps' }] }),
+        );
+      },
+      goAllConversations: () => {
+        navRef.current?.dispatch(
+          CommonActions.reset({ index: 0, routes: [{ name: 'AllConversations' }] }),
         );
       },
       goProject: (projectId, projectName) => {

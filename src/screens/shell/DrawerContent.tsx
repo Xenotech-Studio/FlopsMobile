@@ -3,9 +3,9 @@
  *
  * 自上而下：
  *   1. App title "Flops"（serif 字体感）
- *   2. 一级菜单：今天 / 文档（带 icon + 文字 + active 高亮）
+ *   2. 一级菜单：今天 / 文档 / 小应用（带 icon + 文字 + active 高亮）
  *   3. "Projects" 段头 + 全量 project 列表（按 name 拼音/字母升序）
- *   4. "Recents" 段头 + 最近 5 条对话快捷
+ *   4. "OTHERS" 段头 + 「全部会话」独立页入口
  *   5. 底栏 sticky：左 = 圆头像（打开 ProfileSheet）；右 = 黑色胶囊 "+ New chat"（push Chat 无 conversationId）
  *
  * 当前 active 顶层页用 [[useDrawer]] 取，project 条目展开时高亮当前 projectId。
@@ -16,10 +16,10 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Image,
   Platform,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
-  TouchableOpacity,
   View,
   type StyleProp,
   type ViewStyle,
@@ -27,10 +27,13 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
+  cancelAnimation,
   runOnJS,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
   withSpring,
+  withTiming,
 } from 'react-native-reanimated';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useDrawer } from './DrawerContext';
@@ -39,13 +42,11 @@ import { useSession } from '../../context/SessionContext';
 import { useAppTheme } from '../../context/ThemeContext';
 import {
   getCurrentUserInfo,
-  type ConversationListItem,
 } from '../../api';
-import { useConversations, useConversationsStatus } from '../../context/ConversationContext';
-import { DrawerRecentsSkeleton } from '../../components/Skeleton';
 import type { AppColors } from '../../theme/appColors';
 import { IS_IOS_LIQUID_GLASS } from '../../components/AnimatedCircleButton';
 import { BouncyGlassCard } from '../../components/BouncyGlassCard';
+import { DrawerProjectsSkeleton } from '../../components/Skeleton';
 import { HEADER_CIRCLE_BTN_SIZE } from '../../theme/layout';
 import { androidCircleFabOutline } from '../../theme/shadows';
 import { PRESS_SPRING_CONFIG } from '../../constants/animation';
@@ -54,6 +55,20 @@ import { PRESS_SPRING_CONFIG } from '../../constants/animation';
 type DrawerProjectRow = { id: string; name: string };
 
 const PB_RELEASE_SPRING = { mass: 1, stiffness: 220, damping: 14 };
+/** 菜单行按下移动超过该位移（pt）即视为滚动/拖出，立即撤销按压底色。 */
+export const MENU_ROW_PRESS_CANCEL_SLOP = 10;
+/** 菜单行松手后按压覆盖层回落时长（ms）；触下瞬间直达峰值 1（0ms），拖出/取消/减少动态效果立即归 0。 */
+export const MENU_ROW_PRESS_RELEASE_MS = 110;
+/** 紧贴菜单行边界的 Pressable 留边，避免手指明显拖出行外后松手仍误触发导航。 */
+const MENU_ROW_PRESS_RETENTION_OFFSET = { top: 4, bottom: 4, left: 4, right: 4 } as const;
+
+/** 菜单行按压峰值覆盖色：保持原有中性灰风格，同时在深浅色下均与常规选中态（rowActive）区分。 */
+export function getDrawerRowPressOverlayColor(isDark: boolean, active: boolean): string {
+  if (isDark) {
+    return active ? 'rgba(255, 255, 255, 0.09)' : 'rgba(255, 255, 255, 0.19)';
+  }
+  return active ? 'rgba(0, 0, 0, 0.06)' : 'rgba(0, 0, 0, 0.09)';
+}
 
 /** 底栏专用 bouncy（Android / iOS<26 fallback 用；iOS26 走 BouncyGlassCard）。
  *  用 manualActivation 的 Pan：手指一落下就 activate() 抢占手势 → 外层抽屉/侧栏 Pan 被取消，
@@ -112,7 +127,13 @@ export function DrawerContent() {
   const styles = useMemo(() => createStyles(colors), [colors]);
   const { active, setActive, presentProfileSheet } = useDrawer();
   const { session, serverBaseUrl } = useSession();
-  const { projects, loadProjects } = useTask();
+  const {
+    projects,
+    loadProjects,
+    isLoadingProjects,
+    projectsEverLoaded,
+    projectsError,
+  } = useTask();
 
   /** 用户头像 / 昵称（用于底栏左侧圆按钮） */
   const [userInfo, setUserInfo] = useState<{ avatarUrl?: string; nickname?: string } | null>(null);
@@ -128,12 +149,6 @@ export function DrawerContent() {
       })
       .catch(() => {});
   }, [session, serverBaseUrl]);
-
-  /** Recents 列表（前 5 条）：取自全局 ConversationContext，零加载即用 */
-  const recents = useConversations().slice(0, 5);
-  /** 没快照可秒开时（冷启动首次 / 登出后重进）先画骨架，别让 Recents 一上来就写"暂无对话"。
-   *  pending 而非 loading：loading 初始是 false，首帧会先闪一下空态。 */
-  const { pending: convPending } = useConversationsStatus();
 
   /** Project context 在首次渲染时也要拉一遍，确保抽屉刚打开就能看到列表 */
   useEffect(() => {
@@ -162,15 +177,9 @@ export function DrawerContent() {
     [setActive]
   );
 
-  /** Recents 行点击 / 新对话 + 都走 setActive，把 Chat 提升为抽屉顶层页（不再 stack push） */
-  const onPickRecent = useCallback(
-    (conv: ConversationListItem) => {
-      setActive({
-        kind: 'chat',
-        conversationId: conv.id,
-        conversationTitle: (conv.title && conv.title.trim()) || '新对话',
-      });
-    },
+  /** 「全部会话」独立页入口（OTHERS 段）。 */
+  const onPickAllConversations = useCallback(
+    () => setActive({ kind: 'allConversations' }),
     [setActive]
   );
 
@@ -187,8 +196,8 @@ export function DrawerContent() {
   const isTodayActive = active.kind === 'today';
   const isDocsActive = active.kind === 'docs';
   const isMiniAppsActive = active.kind === 'miniApps';
+  const isAllConversationsActive = active.kind === 'allConversations';
   const activeProjectId = active.kind === 'project' ? active.projectId : null;
-  const activeChatId = active.kind === 'chat' ? active.conversationId : null;
 
   const initial = (userInfo?.nickname || session?.user_id || '?').slice(0, 1).toUpperCase();
 
@@ -257,7 +266,21 @@ export function DrawerContent() {
         {/* Projects 段头 */}
         <SectionLabel text="Projects" colors={colors} />
         {sortedProjects.length === 0 ? (
-          <Text style={styles.emptyHint}>暂无项目</Text>
+          projectsError ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                loadProjects(true).catch(() => {});
+              }}
+              style={styles.emptyHintBtn}
+            >
+              <Text style={styles.emptyHintError}>项目加载失败 · 点击重试</Text>
+            </Pressable>
+          ) : isLoadingProjects || projectsEverLoaded === false ? (
+            <DrawerProjectsSkeleton testID="drawer-projects-loading-state" count={3} />
+          ) : (
+            <Text style={styles.emptyHint}>暂无项目</Text>
+          )
         ) : (
           <View style={styles.menuGroup}>
             {sortedProjects.map((p) => (
@@ -274,26 +297,18 @@ export function DrawerContent() {
           </View>
         )}
 
-        {/* Recents 段头 + 5 条 */}
-        <SectionLabel text="Recents" colors={colors} />
-        {convPending && recents.length === 0 ? (
-          <DrawerRecentsSkeleton count={5} />
-        ) : recents.length === 0 ? (
-          <Text style={styles.emptyHint}>暂无对话</Text>
-        ) : (
-          <View style={styles.menuGroup}>
-            {recents.map((c) => (
-              <MenuRow
-                key={c.id}
-                label={(c.title && c.title.trim()) || '新对话'}
-                active={activeChatId === c.id}
-                onPress={() => onPickRecent(c)}
-                colors={colors}
-                isDark={isDark}
-              />
-            ))}
-          </View>
-        )}
+        {/* OTHERS 段头 + 全部会话 */}
+        <SectionLabel text="OTHERS" colors={colors} />
+        <View style={styles.menuGroup}>
+          <MenuRow
+            label="全部会话"
+            icon="chatbubbles-outline"
+            active={isAllConversationsActive}
+            onPress={onPickAllConversations}
+            colors={colors}
+            isDark={isDark}
+          />
+        </View>
       </ScrollView>
 
       {/* 底栏 sticky。包一层吸收横向拖的 Pan（阈值 ±1，小于关抽屉 −2 / 侧栏 ±6）→ 在底栏两个钮上
@@ -365,27 +380,178 @@ function MenuRow({
   isDark: boolean;
 }) {
   const styles = useMemo(() => createMenuRowStyles(colors, isDark), [colors, isDark]);
+  const reduceMotion = typeof useReducedMotion === 'function' ? useReducedMotion() : false;
+  const reduceMotionSV = useSharedValue(reduceMotion);
+  useEffect(() => {
+    reduceMotionSV.value = reduceMotion;
+  }, [reduceMotion, reduceMotionSV]);
+
+  const pressLevel = useSharedValue(0);
+  const rowWidth = useSharedValue(0);
+  const rowHeight = useSharedValue(0);
+  const touchStartX = useSharedValue(0);
+  const touchStartY = useSharedValue(0);
+  const touchTracked = useSharedValue(false);
+  const lastNativeTouchMs = useSharedValue(0);
+
+  const pressOverlayColor = getDrawerRowPressOverlayColor(isDark, active);
+  const pressOverlayStyle = useAnimatedStyle(() => ({
+    opacity: pressLevel.value,
+  }));
+
+  /** 被动 UI 线程触摸监听：不调用 manager.activate() 且 cancelsTouchesInView=false，
+   *  不抢占 ScrollView 纵向滚动或抽屉横向左滑，同时绕开 JS/React 与 Pressability 延迟，
+   *  手指触下首帧即刻把按压底色打满峰值，拖出/滑走/取消时立刻恢复。 */
+  const pressGesture = useMemo(
+    () =>
+      Gesture.Manual()
+        .cancelsTouchesInView(false)
+        .shouldCancelWhenOutside(true)
+        .onTouchesDown((e, manager) => {
+          'worklet';
+          lastNativeTouchMs.value = Date.now();
+          if (e.numberOfTouches !== 1) {
+            touchTracked.value = false;
+            cancelAnimation(pressLevel);
+            pressLevel.value = 0;
+            manager.fail();
+            return;
+          }
+          const touch = e.changedTouches[0] ?? e.allTouches[0];
+          if (touch) {
+            touchStartX.value = touch.x;
+            touchStartY.value = touch.y;
+          }
+          touchTracked.value = true;
+          cancelAnimation(pressLevel);
+          pressLevel.value = 1;
+        })
+        .onTouchesMove((e, manager) => {
+          'worklet';
+          if (!touchTracked.value) return;
+          if (e.numberOfTouches !== 1) {
+            touchTracked.value = false;
+            cancelAnimation(pressLevel);
+            pressLevel.value = 0;
+            manager.fail();
+            return;
+          }
+          const touch = e.allTouches[0] ?? e.changedTouches[0];
+          if (!touch) return;
+          const outsideBounds =
+            rowWidth.value > 0 &&
+            rowHeight.value > 0 &&
+            (touch.x < 0 ||
+              touch.y < 0 ||
+              touch.x > rowWidth.value ||
+              touch.y > rowHeight.value);
+          const movedTooFar =
+            Math.abs(touch.x - touchStartX.value) > MENU_ROW_PRESS_CANCEL_SLOP ||
+            Math.abs(touch.y - touchStartY.value) > MENU_ROW_PRESS_CANCEL_SLOP;
+          if (outsideBounds || movedTooFar) {
+            touchTracked.value = false;
+            cancelAnimation(pressLevel);
+            pressLevel.value = 0;
+            manager.fail();
+          }
+        })
+        .onTouchesUp((e, manager) => {
+          'worklet';
+          lastNativeTouchMs.value = Date.now();
+          if (e.numberOfTouches === 0) {
+            if (touchTracked.value) {
+              touchTracked.value = false;
+              cancelAnimation(pressLevel);
+              pressLevel.value = reduceMotionSV.value
+                ? 0
+                : withTiming(0, { duration: MENU_ROW_PRESS_RELEASE_MS });
+            }
+            manager.fail();
+          }
+        })
+        .onTouchesCancelled((_e, manager) => {
+          'worklet';
+          lastNativeTouchMs.value = Date.now();
+          touchTracked.value = false;
+          cancelAnimation(pressLevel);
+          pressLevel.value = 0;
+          manager.fail();
+        })
+        .onFinalize(() => {
+          'worklet';
+          if (touchTracked.value) {
+            touchTracked.value = false;
+            cancelAnimation(pressLevel);
+            pressLevel.value = 0;
+          }
+        }),
+    [
+      lastNativeTouchMs,
+      pressLevel,
+      reduceMotionSV,
+      rowHeight,
+      rowWidth,
+      touchStartX,
+      touchStartY,
+      touchTracked,
+    ]
+  );
+
+  const handlePressIn = useCallback(() => {
+    // 真实手指触摸已由 Gesture.Manual 在 UI 线程瞬间拉满峰值；此处仅兜底无障碍/键盘等非触摸激活。
+    if (touchTracked.value || Date.now() - lastNativeTouchMs.value < 250) return;
+    cancelAnimation(pressLevel);
+    pressLevel.value = 1;
+  }, [lastNativeTouchMs, pressLevel, touchTracked]);
+
+  const handlePressOut = useCallback(() => {
+    if (touchTracked.value || Date.now() - lastNativeTouchMs.value < 250) return;
+    cancelAnimation(pressLevel);
+    pressLevel.value = reduceMotionSV.value
+      ? 0
+      : withTiming(0, { duration: MENU_ROW_PRESS_RELEASE_MS });
+  }, [lastNativeTouchMs, pressLevel, reduceMotionSV, touchTracked]);
+
   return (
-    <TouchableOpacity
-      style={[styles.row, active && styles.rowActive]}
-      onPress={onPress}
-      activeOpacity={0.6}
-    >
-      {icon ? (
-        <Ionicons
-          name={icon as never}
-          size={21}
-          color={active ? colors.textHeader : colors.textSecondary}
-          style={styles.icon}
-        />
-      ) : null}
-      <Text
-        style={[styles.label, active && styles.labelActive]}
-        numberOfLines={1}
+    <GestureDetector gesture={pressGesture}>
+      <Pressable
+        style={[styles.row, active && styles.rowActive]}
+        onPress={onPress}
+        onPressIn={handlePressIn}
+        onPressOut={handlePressOut}
+        pressRetentionOffset={MENU_ROW_PRESS_RETENTION_OFFSET}
+        onLayout={(ev) => {
+          rowWidth.value = ev.nativeEvent.layout.width;
+          rowHeight.value = ev.nativeEvent.layout.height;
+        }}
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityState={{ selected: active }}
       >
-        {label}
-      </Text>
-    </TouchableOpacity>
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.pressOverlay,
+            { backgroundColor: pressOverlayColor },
+            pressOverlayStyle,
+          ]}
+        />
+        {icon ? (
+          <Ionicons
+            name={icon as never}
+            size={21}
+            color={active ? colors.textHeader : colors.textSecondary}
+            style={styles.icon}
+          />
+        ) : null}
+        <Text
+          style={[styles.label, active && styles.labelActive]}
+          numberOfLines={1}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    </GestureDetector>
   );
 }
 
@@ -432,6 +598,14 @@ function createStyles(c: AppColors) {
       color: c.placeholder,
       paddingHorizontal: 12,
       paddingVertical: 10,
+    },
+    emptyHintBtn: {
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+    },
+    emptyHintError: {
+      fontSize: 14,
+      color: c.danger,
     },
     bottomBar: {
       flexDirection: 'row',
@@ -543,12 +717,18 @@ function createMenuRowStyles(c: AppColors, isDark: boolean) {
       borderRadius: 12,
       /* iOS continuous corner curve（squircle）：选中高亮方块圆弧↔直边 G2 连续，跟系统圆角同质感。Android 忽略。 */
       borderCurve: 'continuous',
+      overflow: 'hidden',
       gap: 14,
     },
     /* 选中高亮：浅色主题用比抽屉画布(#ededef)更深的灰「变暗」；深色主题保持比底略亮(surfaceMuted)。
        字体不加粗——仅靠底色区分选中。 */
     rowActive: {
       backgroundColor: isDark ? c.surfaceMuted : '#e1e1e4',
+    },
+    pressOverlay: {
+      ...StyleSheet.absoluteFillObject,
+      borderRadius: 12,
+      borderCurve: 'continuous',
     },
     icon: { width: 24 },
     label: {
