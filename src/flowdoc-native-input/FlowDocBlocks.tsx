@@ -13,7 +13,7 @@
  * v1 支持：paragraph / heading-1..6 / code / quote / divider
  * v2 待补：bulletlistblock / numberedlistblock / image / file_attachment
  */
-import { isPlyAttachment, KIRI_VIEWER_URL } from './plyAttachment';
+import { FLOPS_PLY_VIEWER_URL, isPlyAttachment, KIRI_VIEWER_URL, plyViewerInjection } from './plyAttachment';
 import React, {
   forwardRef,
   useCallback,
@@ -1743,34 +1743,28 @@ function KiriAttachmentViewer({
   url,
   filename,
   inline,
-  onOpenPreview,
 }: {
   url: string;
   filename?: string;
   inline?: boolean;
-  onOpenPreview?: () => void;
 }) {
   const isPly = isPlyAttachment(filename);
+  const viewer = React.useRef<WebView>(null);
+  const plyMessage = isPly ? plyViewerInjection(url) : undefined;
 
   return (
-    <>
-      {isPly ? (
-        <Text style={modalUI.kiriImport} onPress={onOpenPreview}>
-          {inline
-            ? '打开预览弹窗下载附件，再在 KIRI 中选择「导入自有模型」。'
-            : '下载附件后，在 KIRI 中选择「导入自有模型」。KIRI 支持 Gaussian Splatting PLY。'}
-        </Text>
-      ) : null}
-      <WebView
-        source={{ uri: isPly ? KIRI_VIEWER_URL : splatvViewerUrl(url) }}
-        style={{ flex: 1, backgroundColor: '#000' }}
-        allowsFullscreenVideo
-        javaScriptEnabled
-        domStorageEnabled
-        injectedJavaScriptBeforeContentLoaded={inline ? SPLATV_HALF_ZOOM_JS : undefined}
-        injectedJavaScript={inline ? SPLATV_HALF_ZOOM_JS : undefined}
-      />
-    </>
+    <WebView
+      ref={viewer}
+      source={{ uri: isPly ? FLOPS_PLY_VIEWER_URL : splatvViewerUrl(url) }}
+      style={{ flex: 1, backgroundColor: '#000' }}
+      allowsFullscreenVideo
+      javaScriptEnabled
+      domStorageEnabled
+      onShouldStartLoadWithRequest={(request) => !isPly || request.url === FLOPS_PLY_VIEWER_URL}
+      injectedJavaScriptBeforeContentLoaded={inline && !isPly ? SPLATV_HALF_ZOOM_JS : undefined}
+      injectedJavaScript={inline && !isPly ? SPLATV_HALF_ZOOM_JS : undefined}
+      onLoad={plyMessage ? () => viewer.current?.injectJavaScript(plyMessage) : undefined}
+    />
   );
 }
 
@@ -2108,12 +2102,6 @@ function VideoPreviewPlayer({
 
 /** 全屏预览弹窗的暗色 UI（固定配色，不依赖主题） */
 const modalUI = StyleSheet.create({
-  kiriImport: {
-    padding: 8,
-    backgroundColor: '#181818',
-    color: '#fff',
-    textAlign: 'center',
-  },
   root: { flex: 1, backgroundColor: '#000' } as ViewStyle,
   topBar: {
     flexDirection: 'row',
@@ -2547,7 +2535,6 @@ function AttachmentPreviewRenderer({
               url={url}
               filename={block.filename}
               inline
-              onOpenPreview={onPressBody}
             />
           </View>
         ) : (
