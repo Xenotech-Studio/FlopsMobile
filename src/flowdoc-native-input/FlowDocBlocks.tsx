@@ -13,7 +13,7 @@
  * v1 支持：paragraph / heading-1..6 / code / quote / divider
  * v2 待补：bulletlistblock / numberedlistblock / image / file_attachment
  */
-import { FLOPS_PLY_VIEWER_URL, isPlyAttachment, KIRI_VIEWER_URL, plyViewerInjection } from './plyAttachment';
+import { isPlyAttachment, KIRI_VIEWER_URL, kiriPreviewUrl, kiriViewerInjection } from './plyAttachment';
 import React, {
   forwardRef,
   useCallback,
@@ -1715,11 +1715,6 @@ function previewKind(
   return 'other';
 }
 
-/** splatv（4D Gaussian Splatting）在线 viewer 地址，对齐 web AttachmentPreviewContent 的 iframe */
-function splatvViewerUrl(url: string): string {
-  return `${KIRI_VIEWER_URL}?model=${encodeURIComponent(url)}`;
-}
-
 /**
  * 把内嵌 viewer 网页缩放到 50%（对齐 web 的"放大 2 倍再 scale(0.5)"）。
  * 强制 viewport initial-scale=0.5：布局视口变 2 倍、内容渲染 0.5，canvas 仍铺满 WebView。
@@ -1750,20 +1745,21 @@ function KiriAttachmentViewer({
 }) {
   const isPly = isPlyAttachment(filename);
   const viewer = React.useRef<WebView>(null);
-  const plyMessage = isPly ? plyViewerInjection(url) : undefined;
+  const src = kiriPreviewUrl(url, isPly);
+  const modelMessage = src === KIRI_VIEWER_URL ? kiriViewerInjection(url, isPly) : undefined;
 
   return (
     <WebView
       ref={viewer}
-      source={{ uri: isPly ? FLOPS_PLY_VIEWER_URL : splatvViewerUrl(url) }}
+      source={{ uri: src }}
       style={{ flex: 1, backgroundColor: '#000' }}
       allowsFullscreenVideo
       javaScriptEnabled
       domStorageEnabled
-      onShouldStartLoadWithRequest={(request) => !isPly || request.url === FLOPS_PLY_VIEWER_URL}
-      injectedJavaScriptBeforeContentLoaded={inline && !isPly ? SPLATV_HALF_ZOOM_JS : undefined}
-      injectedJavaScript={inline && !isPly ? SPLATV_HALF_ZOOM_JS : undefined}
-      onLoad={plyMessage ? () => viewer.current?.injectJavaScript(plyMessage) : undefined}
+      onShouldStartLoadWithRequest={(request) => request.url === src}
+      injectedJavaScriptBeforeContentLoaded={inline ? SPLATV_HALF_ZOOM_JS : undefined}
+      injectedJavaScript={inline ? SPLATV_HALF_ZOOM_JS : undefined}
+      onLoad={modelMessage ? () => viewer.current?.injectJavaScript(modelMessage) : undefined}
     />
   );
 }

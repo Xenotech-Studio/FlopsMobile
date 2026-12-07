@@ -1,19 +1,26 @@
-export const FLOPS_PLY_VIEWER_URL = 'https://flops.xenotech.studio/ply-preview.html';
-export const KIRI_VIEWER_URL = 'https://4d.kiriengine.com/viewer';
+export const KIRI_VIEWER_URL = 'https://kiri4d.xenotech.studio/flops-viewer.html';
 
 export function isPlyAttachment(filename?: string) {
   return typeof filename === 'string' && /\.ply$/i.test(filename.trim());
 }
 
-export function plyViewerInjection(url: string): string {
+// Only known public object paths go in a navigation URL. Everything else uses
+// the viewer's message channel, including query-signed and opaque model URLs.
+export function kiriPreviewUrl(url: string, ply: boolean): string {
+  const publicObject = /^https:\/\/(?:flowtask-1302933783\.cos\.ap-guangzhou\.myqcloud\.com\/CHAT_FILES|holo-1302933783\.cos\.ap-guangzhou\.myqcloud\.com\/WEBSITE)\/[^?#\s]+$/i.test(url);
+  const extension = ply ? /\.ply$/i : /\.splatv$/i;
+  return publicObject && extension.test(url) ? `${KIRI_VIEWER_URL}?model=${encodeURIComponent(url)}` : KIRI_VIEWER_URL;
+}
+
+export function kiriViewerInjection(url: string, ply: boolean): string {
   return `
     (function () {
-      if (location.href === ${JSON.stringify(FLOPS_PLY_VIEWER_URL)}) {
+      if (location.href === ${JSON.stringify(KIRI_VIEWER_URL)}) {
         try {
-          const model = new URL(${JSON.stringify(url)}, location.origin);
-          window.postMessage({type: 'flops-ply-model', url: model.href}, location.origin);
+          const model = new URL(${JSON.stringify(url)}, 'https://flops.xenotech.studio');
+          window.postMessage({type: 'flops-viewer-model', url: model.href, ply: ${JSON.stringify(ply)}}, location.origin);
         } catch {
-          window.postMessage({type: 'flops-ply-model', url: ''}, location.origin);
+          window.postMessage({type: 'flops-viewer-model', url: '', ply: ${JSON.stringify(ply)}}, location.origin);
         }
       }
     })();
