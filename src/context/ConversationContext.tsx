@@ -147,6 +147,7 @@ type ConversationContextValue = {
     fallbackItem?: ConversationListItem | null,
   ) => void;
   markConversationUnread: (id: string) => Promise<void>;
+  setConversationUnreadState: (id: string, unread: boolean) => Promise<void>;
   isManualUnreadHeld: (id: string) => boolean;
   consumeManualUnreadHold: (id: string) => boolean;
   clearConversationOnBlur: (id: string) => void;
@@ -273,6 +274,18 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   }, []);
   const [runningMap, setRunningMap] = useState<BoolMap>({});
   const [unreadMap, setUnreadMap] = useState<BoolMap>({});
+  // 请求跟随当前账号，响应不能写入切换后的会话列表。
+  const unreadAccount = JSON.stringify([session?.user_id, session?.server_base_url]);
+  const unreadScopeRef = useRef({
+    account: unreadAccount,
+    requests: new Map<string, { unread: boolean; sent: boolean; received: boolean }>(),
+  });
+  const [pendingUnread, setPendingUnread] = useState<BoolMap>({});
+  if (unreadScopeRef.current.account !== unreadAccount) {
+    unreadScopeRef.current = { account: unreadAccount, requests: new Map() };
+    setPendingUnread({});
+  }
+  const unreadRequests = unreadScopeRef.current.requests;
   /** 「有后台任务在跑」的会话 → 任务 id 集合。**只由 inbox SSE 维护**：
    *  GET /api/conversations 的行投影里根本没有后台任务字段（server.py 的 _project），
    *  所以列表刷新既补不出它、也绝不能清它 —— mergeFlag 那套 running/unread 语义不碰这份。 */
@@ -817,6 +830,10 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       if (type === 'conversation_unread' && msg.conversation_id != null) {
         const id = String(msg.conversation_id);
         const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
+        const pending = unreadRequests.get(id);
+        if (pending?.sent && reason === 'manual' && msg.unread === pending.unread) {
+          pending.received = true;
+        }
         setUnreadMap((prev) => {
           const applied = applyInboxUnreadToMobileState({
             unreadMap: prev,
@@ -971,7 +988,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       ac = null;
       sub.remove();
     };
-  }, [session, markSearchIndexDirty, applyArchiveFrame, refreshArchives]);
+  }, [session, markSearchIndexDirty, applyArchiveFrame, refreshArchives, unreadRequests]);
 
   /** 活动会话未读兜底清点：只要「正打开着的对话」出现在 unreadMap 里就地灭点。
    *  覆盖 SSE 守卫吞不掉的入口——inbox_snapshot 整表 / loadConvs 的 mergeFlag（列表 chat_v2_unread）
@@ -988,53 +1005,90 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     });
   }, [activeConversationId, unreadMap]);
 
-  const markConversationUnread = useCallback(
-    async (id: string) => {
+  const setConversationUnreadState = useCallback(
+    async (id: string, unread: boolean) => {
       const key = String(id || '').trim();
-      if (!key || !session) return;
-      const isActive = Boolean(activeConversationIdRef.current && key === activeConversationIdRef.current);
-      if (isActive) {
+      if (!key || !session || unreadRequests.has(key)) return;
+      const pending = { unread, sent: false, received: false };
+      unreadRequests.set(key, pending);
+      const isActive = key === activeConversationIdRef.current;
+      const wasHeld = Boolean(manualUnreadHoldRef.current[key]);
+      if (unread && isActive) {
         manualUnreadHoldRef.current = setManualUnreadHold(manualUnreadHoldRef.current, key);
       }
-      setUnreadMap((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
-      // 若刚从该对话退出、失焦清未读 GET 仍在飞：先中止并短暂等待其落定，再发 POST /unread，
-      // 防止失焦 GET 晚到服务端或晚回广播把本次手动标未读洗回已读。
-      const inFlightBlur = blurClearInFlightRef.current[key];
-      if (inFlightBlur) {
-        try {
-          inFlightBlur.controller.abort();
-        } catch {
-          // ignore
-        }
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        try {
-          await Promise.race([
-            inFlightBlur.promise.catch(() => {}),
-            new Promise<void>((resolve) => {
-              timer = setTimeout(resolve, 1500);
-            }),
-          ]);
-        } finally {
-          if (timer !== null) clearTimeout(timer);
-        }
-      }
+      setPendingUnread((prev) => ({ ...prev, [key]: unread }));
       try {
-        await setConversationUnread(session, key, true);
+        // 先让失焦清未读请求落定，再手动标未读，避免迟到的 GET 覆盖它。
+        const inFlightBlur = unread ? blurClearInFlightRef.current[key] : undefined;
+        if (inFlightBlur) {
+          inFlightBlur.controller.abort();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              inFlightBlur.promise.catch(() => {}),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, 1500);
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+        if (unreadScopeRef.current.requests !== unreadRequests) return;
+        pending.sent = true;
+        const result = await setConversationUnread(session, key, unread);
+        if (unreadScopeRef.current.requests !== unreadRequests) return;
+        if (!result.ok) throw new Error('服务端未确认已读状态变更');
+        // 已收到手动回声时，以 SSE 为准，避免响应覆盖后续跨端更新。
+        if (!pending.received) {
+          setUnreadMap((prev) => {
+            const applied = applyInboxUnreadToMobileState({
+              unreadMap: prev,
+              holdMap: manualUnreadHoldRef.current,
+              conversationId: key,
+              unread: result.unread,
+              reason: result.unread === unread ? 'manual' : undefined,
+              activeConversationId: activeConversationIdRef.current,
+            });
+            manualUnreadHoldRef.current = applied.holdMap;
+            return applied.unreadMap;
+          });
+        }
       } catch (err) {
-        if (isActive) {
+        if (unreadScopeRef.current.requests !== unreadRequests) return;
+        if (unread && isActive && !wasHeld && !pending.received) {
           manualUnreadHoldRef.current = clearManualUnreadHold(manualUnreadHoldRef.current, key);
         }
-        setUnreadMap((prev) => {
-          if (!prev[key]) return prev;
-          const next = { ...prev };
-          delete next[key];
-          return next;
-        });
         throw err;
+      } finally {
+        unreadRequests.delete(key);
+        if (unreadScopeRef.current.requests === unreadRequests) {
+          setPendingUnread((prev) => {
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+        }
       }
     },
-    [session],
+    [session, unreadRequests],
   );
+
+  const markConversationUnread = useCallback(
+    (id: string) => setConversationUnreadState(id, true),
+    [setConversationUnreadState],
+  );
+
+  // 乐观值仅覆盖显示，失败时可直接恢复到最新服务端状态。
+  const displayedUnreadMap = useMemo(() => {
+    if (Object.keys(pendingUnread).length === 0) return unreadMap;
+    const next = { ...unreadMap };
+    for (const [id, unread] of Object.entries(pendingUnread)) {
+      if (unread) next[id] = true;
+      else delete next[id];
+    }
+    return next;
+  }, [pendingUnread, unreadMap]);
 
   const refreshConversations = useCallback(
     async (opts: { reset?: boolean } = {}) => {
@@ -1268,7 +1322,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     reorderPinnedConversation,
     convList,
     runningMap,
-    unreadMap,
+    unreadMap: displayedUnreadMap,
     bgTaskRunningMap,
     loading,
     error,
@@ -1284,6 +1338,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     updateConversationTitleOptimistic,
     updateConversationPlacementOptimistic,
     markConversationUnread,
+    setConversationUnreadState,
     isManualUnreadHeld,
     consumeManualUnreadHold,
     clearConversationOnBlur,
@@ -1418,6 +1473,7 @@ export function useConversationActions(): Pick<
   | 'updateConversationTitleOptimistic'
   | 'updateConversationPlacementOptimistic'
   | 'markConversationUnread'
+  | 'setConversationUnreadState'
 > {
   const {
     refreshConversations,
@@ -1428,6 +1484,7 @@ export function useConversationActions(): Pick<
     updateConversationTitleOptimistic,
     updateConversationPlacementOptimistic,
     markConversationUnread,
+    setConversationUnreadState,
   } = useConversationContext();
   return {
     refreshConversations,
@@ -1438,6 +1495,7 @@ export function useConversationActions(): Pick<
     updateConversationTitleOptimistic,
     updateConversationPlacementOptimistic,
     markConversationUnread,
+    setConversationUnreadState,
   };
 }
 

@@ -221,55 +221,27 @@ beforeEach(async () => {
 
 /* ---------------- 1. Swipe actions & Pin collapse semantics ---------------- */
 
-test('Pinned swipe has 折叠 (neutral) + 取消 Pin (strong); Normal swipe has Pin + 归档 (unavailable)', () => {
+test.each([false, true])('swipe labels and callbacks reflect unread=%s in both lists', (unread) => {
+  const onToggleUnread = jest.fn();
   const onCollapse = jest.fn();
-  const onUnpin = jest.fn();
-  const pinnedActions = buildPinnedSwipeActions({ onCollapse, onUnpin });
-  expect(pinnedActions.map((a) => ({ id: a.id, label: a.label, tone: a.tone }))).toEqual([
-    { id: 'collapse', label: '折叠', tone: 'neutral' },
-    { id: 'unpin', label: '取消 Pin', tone: 'strong' },
-  ]);
-
-  const onPin = jest.fn();
+  const onArchive = jest.fn();
   const onArchiveUnavailable = jest.fn();
-  const normalUnpinned = buildNormalSwipeActions({
-    pinState: 'unpinned',
-    onPin,
-    onUnpin,
-    onArchiveUnavailable,
-  });
-  expect(
-    normalUnpinned.map((a) => ({
-      id: a.id,
-      label: a.label,
-      tone: a.tone,
-      unavailable: Boolean(a.unavailable),
-    })),
-  ).toEqual([
-    { id: 'pin', label: 'Pin', tone: 'neutral', unavailable: false },
-    { id: 'archive', label: '归档', tone: 'neutral', unavailable: true },
-  ]);
+  const readLabel = unread ? '标为已读' : '标为未读';
+  const pinned = buildPinnedSwipeActions({ unread, onToggleUnread, pinState: 'pinned', onCollapse });
+  const normal = buildNormalSwipeActions({ unread, onToggleUnread, onArchive, onArchiveUnavailable });
 
-  // Collapsed pin in normal list still shows 'Pin' (tapping restores it from collapsed back into Pin section)
-  const normalCollapsed = buildNormalSwipeActions({
-    pinState: 'collapsed',
-    onPin,
-    onUnpin,
-    onArchiveUnavailable,
-  });
-  expect(normalCollapsed[0].id).toBe('pin');
-  expect(normalCollapsed[0].label).toBe('Pin');
+  expect(pinned.map((action) => action.label)).toEqual([readLabel, '折叠']);
+  expect(normal.map((action) => action.label)).toEqual([readLabel, '归档']);
+  pinned.forEach((action) => action.onPress());
+  normal.forEach((action) => action.onPress());
+  expect(onToggleUnread).toHaveBeenCalledTimes(2);
+  expect(onCollapse).toHaveBeenCalledTimes(1);
+  expect(onArchive).toHaveBeenCalledTimes(1);
 
-  // Visible pin in normal list allows unpinning
-  const normalVisiblePinned = buildNormalSwipeActions({
-    pinState: 'pinned',
-    onPin,
-    onUnpin,
-    onArchiveUnavailable,
-  });
-  expect(normalVisiblePinned[0].id).toBe('unpin');
-  expect(normalVisiblePinned[0].label).toBe('取消 Pin');
-  expect(normalVisiblePinned[1].unavailable).toBe(true);
+  const unavailable = buildNormalSwipeActions({ unread, onToggleUnread, onArchiveUnavailable })[1];
+  expect(unavailable.unavailable).toBe(true);
+  unavailable.onPress();
+  expect(onArchiveUnavailable).toHaveBeenCalledTimes(1);
 });
 
 test('collapsePinnedConversation hides from pinnedConversations while keeping item in convList, and pinConversation expands it back', async () => {
@@ -514,9 +486,8 @@ test('NormalConversationMenuRow opens unified Liquid Glass menu with project sub
       onSelectProject,
     },
     actions: buildNormalSwipeActions({
-      pinState: 'unpinned',
-      onPin,
-      onUnpin,
+      unread: false,
+      onToggleUnread: jest.fn(),
       onArchiveUnavailable: onArchive,
     }),
   };

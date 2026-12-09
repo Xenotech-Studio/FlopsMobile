@@ -42,6 +42,7 @@ import {
   triggerPinDropHaptic,
   triggerPinSlotTickHaptic,
 } from '../src/utils/pinLiftHaptics';
+import { buildPinnedSwipeActions } from '../src/components/conversationMenuHelpers';
 import { ThemeProvider, useAppTheme } from '../src/context/ThemeContext';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
@@ -447,6 +448,7 @@ function makeTestItems(
   callbacks: {
     onPress: jest.Mock;
     onUnpin: jest.Mock;
+    onCollapse?: jest.Mock;
     onDelete: jest.Mock;
   },
 ): PinnedConversationItemData[] {
@@ -458,10 +460,12 @@ function makeTestItems(
     onPress: () => callbacks.onPress(id),
     onUnpin: () => callbacks.onUnpin(id),
     onRequestDelete: () => callbacks.onDelete(id),
-    actions: [
-      { id: 'unpin', label: '取消 Pin', icon: 'pin-outline', tone: 'neutral', onPress: () => callbacks.onUnpin(id) },
-      { id: 'delete', label: '删除', icon: 'trash-outline', tone: 'strong', onPress: () => callbacks.onDelete(id) },
-    ],
+    actions: buildPinnedSwipeActions({
+      pinState: 'pinned',
+      unread: false,
+      onToggleUnread: jest.fn(),
+      onCollapse: () => callbacks.onCollapse?.(id),
+    }),
   }));
 }
 
@@ -493,6 +497,7 @@ function findPreviewDragPan(): MockGestureNode {
 test('PinnedConversationsSection supports tap, swipe actions, accessibility reorder, and single-pin edge case', async () => {
   const onPress = jest.fn();
   const onUnpin = jest.fn();
+  const onCollapse = jest.fn();
   const onDelete = jest.fn();
   const onReorder = jest.fn();
 
@@ -503,7 +508,7 @@ test('PinnedConversationsSection supports tap, swipe actions, accessibility reor
       onReorder,
       swipeController: swipe,
     });
-    const items = makeTestItems(ids, { onPress, onUnpin, onDelete });
+    const items = makeTestItems(ids, { onPress, onUnpin, onCollapse, onDelete });
     return (
       <ThemeProvider>
         <ConversationSwipeProvider controller={swipe}>
@@ -528,28 +533,29 @@ test('PinnedConversationsSection supports tap, swipe actions, accessibility reor
   });
   expect(onPress).toHaveBeenCalledWith('p1');
 
-  // Swipe delete pill invokes confirmation callback (never silent delete)
-  const deletePill = tree.root.findByProps({ testID: 'pin-row-p2-action-delete' });
+  const collapsePill = tree.root.findByProps({ testID: 'pin-row-p2-action-collapse' });
+  expect(tree.root.findAllByProps({ testID: 'pin-row-p2-action-unpin' })).toHaveLength(0);
   await act(async () => {
-    deletePill.props.onPress();
+    collapsePill.props.onPress();
   });
-  expect(onDelete).toHaveBeenCalledWith('p2');
+  expect(onCollapse).toHaveBeenCalledWith('p2');
+  expect(onUnpin).not.toHaveBeenCalled();
 
   // VoiceOver / TalkBack move_up & move_down actions
   expect(rowNodes[0].props.accessibilityActions.map((a: any) => a.name)).toEqual([
-    'unpin',
-    'delete',
+    'mark-unread',
+    'collapse',
     'move_down',
   ]);
   expect(rowNodes[1].props.accessibilityActions.map((a: any) => a.name)).toEqual([
-    'unpin',
-    'delete',
+    'mark-unread',
+    'collapse',
     'move_up',
     'move_down',
   ]);
   expect(rowNodes[2].props.accessibilityActions.map((a: any) => a.name)).toEqual([
-    'unpin',
-    'delete',
+    'mark-unread',
+    'collapse',
     'move_up',
   ]);
 
@@ -565,7 +571,7 @@ test('PinnedConversationsSection supports tap, swipe actions, accessibility reor
     tree.update(<Harness ids={['p1']} />);
   });
   const singleRow = tree.root.findByType(ConversationRow);
-  expect(singleRow.props.accessibilityActions.map((a: any) => a.name)).toEqual(['unpin', 'delete']);
+  expect(singleRow.props.accessibilityActions.map((a: any) => a.name)).toEqual(['mark-unread', 'collapse']);
 });
 
 test('semi-long-press drag before menu opens locks scroll, suppresses menu, and commits reorder', async () => {

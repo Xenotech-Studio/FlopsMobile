@@ -130,65 +130,46 @@ export function resolveConversationProjectStatus(params: {
   return { kind: 'unknown', projectId: normPid, label: '未知项目' };
 }
 
-/**
- * Pinned 区横滑操作：
- *  - 左：普通 Pin 态为「折叠」（neutral，常规灰）；在「包含折叠」筛选下展示的已折叠 Pin 为「展开」（neutral）
- *  - 右：取消 Pin（strong，高对比深色 —— 更严重的操作，更高视觉权重，不擅自加二次确认）
- */
-export function buildPinnedSwipeActions(handlers: {
-  pinState?: ConversationPinState;
+type ReadSwipeHandlers = {
+  unread: boolean;
+  onToggleUnread: () => void;
+};
+
+function buildReadSwipeAction({ unread, onToggleUnread }: ReadSwipeHandlers): ConversationSwipeAction {
+  return {
+    id: unread ? 'mark-read' : 'mark-unread',
+    label: unread ? '标为已读' : '标为未读',
+    icon: unread ? 'mail-open-outline' : 'mail-unread-outline',
+    tone: 'neutral',
+    onPress: onToggleUnread,
+  };
+}
+
+export function buildPinnedSwipeActions(params: ReadSwipeHandlers & {
+  pinState: ConversationPinState;
   onCollapse: () => void;
-  onExpand?: () => void;
-  onUnpin: () => void;
 }): ConversationSwipeAction[] {
-  const isCollapsed = handlers.pinState === 'collapsed' && typeof handlers.onExpand === 'function';
+  const isCollapsed = params.pinState === 'collapsed';
   return [
-    isCollapsed
-      ? {
-          id: 'expand',
-          label: '展开',
-          icon: 'eye-outline',
-          tone: 'neutral',
-          onPress: handlers.onExpand!,
-        }
-      : {
-          id: 'collapse',
-          label: '折叠',
-          icon: 'eye-off-outline',
-          tone: 'neutral',
-          onPress: handlers.onCollapse,
-        },
+    buildReadSwipeAction(params),
     {
-      id: 'unpin',
-      label: '取消 Pin',
-      icon: 'pin-outline',
-      tone: 'strong',
-      onPress: handlers.onUnpin,
+      id: 'collapse',
+      label: '折叠',
+      icon: 'eye-off-outline',
+      tone: 'neutral',
+      unavailable: isCollapsed,
+      accessibilityHint: isCollapsed ? '已折叠，可通过长按菜单展开' : undefined,
+      onPress: params.onCollapse,
     },
   ];
 }
 
-/**
- * 普通对话列表横滑操作（今日页普通对话 / 搜索结果 / 项目页 Chats 共用）：
- *  - 左：Pin（未 Pin 时 Pin；已折叠 Pin 时展开回 Pin 区；已在 Pin 区可见时支持取消 Pin）
- *  - 右：归档（旧服务端以 unavailable 呈现）
- */
-export function buildNormalSwipeActions(params: {
-  pinState: ConversationPinState;
-  onPin: () => void;
-  onUnpin: () => void;
+export function buildNormalSwipeActions(params: ReadSwipeHandlers & {
   onArchive?: () => void;
   onArchiveUnavailable: () => void;
 }): ConversationSwipeAction[] {
-  const isVisiblePinned = params.pinState === 'pinned';
   return [
-    {
-      id: isVisiblePinned ? 'unpin' : 'pin',
-      label: isVisiblePinned ? '取消 Pin' : 'Pin',
-      icon: isVisiblePinned ? 'pin-outline' : 'pin',
-      tone: 'neutral',
-      onPress: isVisiblePinned ? params.onUnpin : params.onPin,
-    },
+    buildReadSwipeAction(params),
     {
       id: 'archive',
       label: '归档',

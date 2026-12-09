@@ -1,5 +1,5 @@
 import React from 'react';
-import { AppState, BackHandler, Platform, View } from 'react-native';
+import { Alert, AppState, BackHandler, Platform, View } from 'react-native';
 import ReactTestRenderer, { act } from 'react-test-renderer';
 import {
   applyInboxUnreadToMobileState,
@@ -298,9 +298,8 @@ describe('Mobile long-press conversation menu exposes 标为未读', () => {
       onShowInfo: jest.fn(),
       onRequestDelete: jest.fn(),
       actions: buildNormalSwipeActions({
-        pinState: 'unpinned',
-        onPin: jest.fn(),
-        onUnpin: jest.fn(),
+        unread: false,
+        onToggleUnread: () => onMarkUnread?.(),
         onArchiveUnavailable: jest.fn(),
       }),
     };
@@ -635,66 +634,106 @@ describe('ConversationProvider manual unread integration', () => {
     });
   });
 
-  test('useConversationListMenu wires onMarkUnread only when read & idle and executes markConversationUnread', async () => {
-    let menu!: ReturnType<typeof useConversationListMenu>;
-    let unreadMap!: ReturnType<typeof useUnreadConvMap>;
+  test.each(['pinned', 'normal'] as const)(
+    '%s swipe updates immediately, rolls back failures, and follows inbox updates',
+    async (source) => {
+      let menu!: ReturnType<typeof useConversationListMenu>;
+      let unreadMap!: ReturnType<typeof useUnreadConvMap>;
 
-    function Host() {
-      const swipe = useConversationSwipeController();
-      return (
-        <ConversationSwipeProvider controller={swipe}>
-          <Probe swipe={swipe} />
-        </ConversationSwipeProvider>
-      );
-    }
+      function Host() {
+        const swipe = useConversationSwipeController();
+        return (
+          <ConversationSwipeProvider controller={swipe}>
+            <Probe swipe={swipe} />
+          </ConversationSwipeProvider>
+        );
+      }
 
-    function Probe({ swipe }: { swipe: ReturnType<typeof useConversationSwipeController> }) {
-      unreadMap = useUnreadConvMap();
-      menu = useConversationListMenu({
-        swipeController: swipe,
-        onOpenConversation: jest.fn(),
-        formatTimeLabel: () => '刚刚',
+      function Probe({ swipe }: { swipe: ReturnType<typeof useConversationSwipeController> }) {
+        unreadMap = useUnreadConvMap();
+        menu = useConversationListMenu({
+          swipeController: swipe,
+          onOpenConversation: jest.fn(),
+          formatTimeLabel: () => '刚刚',
+        });
+        return null;
+      }
+
+      let tree!: ReactTestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = ReactTestRenderer.create(
+          <ConversationProvider>
+            <Host />
+          </ConversationProvider>,
+        );
       });
-      return null;
-    }
 
-    let tree!: ReactTestRenderer.ReactTestRenderer;
-    await act(async () => {
-      tree = ReactTestRenderer.create(
-        <ConversationProvider>
-          <Host />
-        </ConversationProvider>,
+      const convReadIdle = { id: 'c_menu_1', title: 'Idle Conv', updated_at: '2026-12-07T00:00:00Z' };
+      const convRunning = { id: 'c_menu_run', title: 'Running Conv', updated_at: '2026-12-07T00:00:00Z' };
+
+      // Emit running state for c_menu_run
+      await act(async () => {
+        activeInboxEmit?.({ type: 'conversation_run', conversation_id: 'c_menu_run', running: true });
+      });
+
+      const current = () => menu.buildMenuItemData(convReadIdle, source);
+      const readItem = current();
+      const runningItem = menu.buildMenuItemData(convRunning, source);
+      expect(readItem.onMarkUnread).toEqual(expect.any(Function));
+      expect(runningItem.onMarkUnread).toBeUndefined();
+      expect(runningItem.actions[0].label).toBe('标为未读');
+      expect(readItem.actions.map((action) => action.label)).toEqual([
+        '标为未读',
+        source === 'pinned' ? '折叠' : '归档',
+      ]);
+
+      await act(async () => readItem.actions[0].onPress());
+      expect(mockSetConversationUnread).toHaveBeenLastCalledWith(
+        expect.objectContaining({ user_id: 'u-manual-unread' }), convReadIdle.id, true,
       );
-    });
+      expect(unreadMap[convReadIdle.id]).toBe(true);
+      expect(current().onMarkUnread).toBeUndefined();
+      expect(current().actions[0].label).toBe('标为已读');
 
-    const convReadIdle = { id: 'c_menu_1', title: 'Idle Conv', updated_at: '2026-12-07T00:00:00Z' };
-    const convRunning = { id: 'c_menu_run', title: 'Running Conv', updated_at: '2026-12-07T00:00:00Z' };
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+      let rejectMarkRead!: (error: Error) => void;
+      mockSetConversationUnread.mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        rejectMarkRead = reject;
+      }));
+      await act(async () => current().actions[0].onPress());
+      expect(mockSetConversationUnread).toHaveBeenLastCalledWith(
+        expect.objectContaining({ user_id: 'u-manual-unread' }), convReadIdle.id, false,
+      );
+      expect(unreadMap[convReadIdle.id]).toBeUndefined();
+      expect(current().actions[0].label).toBe('标为未读');
+      await act(async () => rejectMarkRead(new Error('连接失败')));
+      expect(alert).toHaveBeenCalledWith('标为已读失败', '连接失败');
+      expect(unreadMap[convReadIdle.id]).toBe(true);
 
-    // Emit running state for c_menu_run
-    await act(async () => {
-      activeInboxEmit?.({ type: 'conversation_run', conversation_id: 'c_menu_run', running: true });
-    });
+      await act(async () => current().actions[0].onPress());
+      expect(unreadMap[convReadIdle.id]).toBeUndefined();
+      mockSetConversationUnread.mockRejectedValueOnce(new Error('连接失败'));
+      await act(async () => current().actions[0].onPress());
+      expect(alert).toHaveBeenCalledWith('标为未读失败', '连接失败');
+      expect(unreadMap[convReadIdle.id]).toBeUndefined();
+      alert.mockRestore();
 
-    const readItem = menu.buildMenuItemData(convReadIdle, 'normal');
-    const runningItem = menu.buildMenuItemData(convRunning, 'normal');
-    expect(typeof readItem.onMarkUnread).toBe('function');
-    expect(runningItem.onMarkUnread).toBeUndefined();
+      await act(async () => {
+        activeInboxEmit?.({
+          type: 'conversation_unread', conversation_id: convReadIdle.id, unread: true, reason: 'manual',
+        });
+      });
+      expect(current().actions[0].label).toBe('标为已读');
+      await act(async () => {
+        activeInboxEmit?.({
+          type: 'conversation_unread', conversation_id: convReadIdle.id, unread: false, reason: 'manual',
+        });
+      });
+      expect(current().actions[0].label).toBe('标为未读');
 
-    // Clicking 标为未读 through the real hook handler marks c_menu_1 unread and hides the action afterward
-    await act(async () => {
-      readItem.onMarkUnread?.();
-      await Promise.resolve();
-    });
-    expect(mockSetConversationUnread).toHaveBeenCalledWith(
-      expect.objectContaining({ user_id: 'u-manual-unread' }),
-      'c_menu_1',
-      true,
-    );
-    expect(unreadMap.c_menu_1).toBe(true);
-    expect(menu.buildMenuItemData(convReadIdle, 'normal').onMarkUnread).toBeUndefined();
-
-    await act(async () => {
-      tree.unmount();
-    });
-  });
+      await act(async () => {
+        tree.unmount();
+      });
+    },
+  );
 });

@@ -90,7 +90,7 @@ export function useConversationListMenu({
     removeConversationOptimistic,
     updateConversationTitleOptimistic,
     updateConversationPlacementOptimistic,
-    markConversationUnread,
+    setConversationUnreadState,
   } = useConversationActions();
   const {
     projects,
@@ -483,19 +483,23 @@ export function useConversationListMenu({
         projectsError,
       });
 
+      const unread = Boolean(unreadMap[merged.id]);
+      const onToggleUnread = () => {
+        setConversationUnreadState(merged.id, !unread).catch((error: unknown) => {
+          Alert.alert(
+            unread ? '标为已读失败' : '标为未读失败',
+            error instanceof Error ? error.message : '请稍后重试',
+          );
+        });
+      };
+      const onCollapse = () => collapsePinnedConversation(merged.id);
       const onArchive = archiveSupported ? () => archiveConversation(merged.id) : undefined;
       const actions =
         source === 'pinned'
-          ? buildPinnedSwipeActions({
-              pinState,
-              onCollapse: () => collapsePinnedConversation(merged.id),
-              onExpand: () => pinConversation(merged.id),
-              onUnpin: () => unpinConversation(merged.id),
-            })
+          ? buildPinnedSwipeActions({ unread, onToggleUnread, pinState, onCollapse })
           : buildNormalSwipeActions({
-              pinState,
-              onPin: () => pinConversation(merged.id),
-              onUnpin: () => unpinConversation(merged.id),
+              unread,
+              onToggleUnread,
               onArchive,
               onArchiveUnavailable: handleArchiveUnavailable,
             });
@@ -506,24 +510,16 @@ export function useConversationListMenu({
         timeLabel: formatTimeLabel(merged.updated_at),
         running: runningMap[merged.id],
         bgRunning: bgRunningMap[merged.id],
-        unread: unreadMap[merged.id],
+        unread,
         source,
         pinState,
         onPress: () => onOpenConversation(merged),
         onPin: () => pinConversation(merged.id),
-        onCollapse: () => collapsePinnedConversation(merged.id),
+        onCollapse,
         onUnpin: () => unpinConversation(merged.id),
         onRename: () => requestRenameConversation(merged),
         renameDisabledReason: merged.locked_reason === 'need_parent' ? '需先解锁' : null,
-        onMarkUnread:
-          !unreadMap[merged.id] && !runningMap[merged.id]
-            ? () => {
-                markConversationUnread(merged.id).catch((err) => {
-                  const message = err instanceof Error ? err.message : '标为未读失败，请重试';
-                  Alert.alert('标为未读失败', message);
-                });
-              }
-            : undefined,
+        onMarkUnread: !unread && !runningMap[merged.id] ? onToggleUnread : undefined,
         onCopyRef: () => copyConversationReference(merged),
         onShowInfo: () => {
           showConversationInfo(merged).catch(() => {});
@@ -563,7 +559,7 @@ export function useConversationListMenu({
       isLoadingProjects,
       knownConvById,
       loadProjects,
-      markConversationUnread,
+      setConversationUnreadState,
       metaErrorById,
       metaLoadingById,
       moveConversationToProject,

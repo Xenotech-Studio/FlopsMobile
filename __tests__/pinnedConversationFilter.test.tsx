@@ -1,12 +1,12 @@
 /**
  * Pin 列表筛选（「正常显示」/「包含折叠」）单元测试与交互回归：
  *  1. 纯筛选逻辑 selectPinnedConversations 与文案常量（严格「正常显示」/「包含折叠」）。
- *  2. buildPinnedSwipeActions：普通 Pin 左滑「折叠 / 取消 Pin」、包含折叠下的已折叠 Pin 左滑「展开 / 取消 Pin」。
+ *  2. buildPinnedSwipeActions：Pin 左滑读态切换与折叠，已折叠行通过长按展开。
  *  3. ConversationProvider：allPinnedConversations 全量保序、pinnedConversations 仅正常项、
  *     切换筛选零写操作/不改 Pin 或折叠状态与顺序/不影响普通对话列表、
  *     reorderPinnedConversation 在正常显示与包含折叠两态下均生成正确原子 move 且不破坏折叠状态。
  *  4. PinnedConversationsSection + PinnedConversationMenuHost：headerRight 筛选入口、
- *     全折叠空态保留段头与筛选入口、已折叠行轻度标识与无障碍、左滑展开与长按菜单回归。
+ *     全折叠空态保留段头与筛选入口、已折叠行轻度标识与无障碍、左滑操作与长按菜单回归。
  */
 import React from 'react';
 import { AppState, Platform, Text, TouchableOpacity } from 'react-native';
@@ -321,39 +321,15 @@ test('selectPinnedConversations obeys exact labels, excludes collapsed in normal
   expect(collapsed).toEqual(collapsedSnap);
 });
 
-test('buildPinnedSwipeActions switches first action between 折叠 (pinned) and 展开 (collapsed) while keeping 取消 Pin', () => {
-  const onCollapse = jest.fn();
-  const onExpand = jest.fn();
-  const onUnpin = jest.fn();
-
-  const normalActions = buildPinnedSwipeActions({
-    pinState: 'pinned',
-    onCollapse,
-    onExpand,
-    onUnpin,
-  });
-  expect(normalActions.map((a) => ({ id: a.id, label: a.label }))).toEqual([
-    { id: 'collapse', label: '折叠' },
-    { id: 'unpin', label: '取消 Pin' },
-  ]);
-  normalActions[0].onPress();
-  expect(onCollapse).toHaveBeenCalledTimes(1);
-  expect(onExpand).not.toHaveBeenCalled();
-
-  const collapsedActions = buildPinnedSwipeActions({
+test('collapsed pins show their read action and an unavailable collapse action', () => {
+  const actions = buildPinnedSwipeActions({
     pinState: 'collapsed',
-    onCollapse,
-    onExpand,
-    onUnpin,
+    unread: true,
+    onToggleUnread: jest.fn(),
+    onCollapse: jest.fn(),
   });
-  expect(collapsedActions.map((a) => ({ id: a.id, label: a.label }))).toEqual([
-    { id: 'expand', label: '展开' },
-    { id: 'unpin', label: '取消 Pin' },
-  ]);
-  collapsedActions[0].onPress();
-  expect(onExpand).toHaveBeenCalledTimes(1);
-  collapsedActions[1].onPress();
-  expect(onUnpin).toHaveBeenCalledTimes(1);
+  expect(actions.map((a) => a.id)).toEqual(['mark-read', 'collapse']);
+  expect(actions[1].unavailable).toBe(true);
 });
 
 /* ---------------- 2. ConversationProvider integration ---------------- */
@@ -467,8 +443,8 @@ test('PinnedConversationsSection renders headerRight filter entry, supports show
     actions: buildPinnedSwipeActions({
       pinState: 'pinned',
       onCollapse,
-      onExpand: onPin,
-      onUnpin,
+      unread: false,
+      onToggleUnread: jest.fn(),
     }),
   };
 
@@ -490,8 +466,8 @@ test('PinnedConversationsSection renders headerRight filter entry, supports show
     actions: buildPinnedSwipeActions({
       pinState: 'collapsed',
       onCollapse,
-      onExpand: onPin,
-      onUnpin,
+      unread: false,
+      onToggleUnread: jest.fn(),
     }),
   };
 
@@ -565,12 +541,12 @@ test('PinnedConversationsSection renders headerRight filter entry, supports show
   ).toHaveLength(1);
   const collapsedRowNode = tree.root.findByProps({ testID: 'pin-row-p2' });
   expect(collapsedRowNode.findByProps({ accessibilityLabel: '折叠 Pin，已折叠' })).toBeTruthy();
-  // Collapsed row swipe action is 展开 (expand) and invokes onPin
-  const expandSwipeBtn = tree.root.findByProps({ testID: 'pin-row-p2-action-expand' });
-  await act(async () => {
-    expandSwipeBtn.props.onPress();
-  });
-  expect(onPin).toHaveBeenCalledTimes(1);
+  expect(tree.root.findByProps({ testID: 'pin-row-p2-action-mark-unread' })).toBeTruthy();
+  expect(tree.root.findByProps({
+    testID: 'pin-row-p2-action-collapse',
+    accessibilityLabel: '折叠（暂不可用）',
+  })).toBeTruthy();
+  expect(tree.root.findAllByProps({ testID: 'pin-row-p2-action-unpin' })).toHaveLength(0);
 
   // Open long-press menu on collapsed Pin (index 1) -> shows 移到最前, 展开到 Pin 区, 取消 Pin, plus original menu items
   await act(async () => {
