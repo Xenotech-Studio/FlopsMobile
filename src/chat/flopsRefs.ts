@@ -113,9 +113,10 @@ export function splitContentByRefs(
   const refList = refs.filter(
     (r) => typeof r.mention_text === 'string' && r.mention_text.length > 0,
   );
-  if (refList.length === 0 || !text) {
-    return text ? [{ kind: 'text', text }] : [];
+  if (!text.trim() && refList.length > 0) {
+    return refList.map(ref => ({ kind: 'pill', ref }));
   }
+  if (refList.length === 0) return text ? [{ kind: 'text', text }] : [];
   /* 长 mention 优先匹配，避免 "@DocA" 被 "@Doc" 截掉 */
   const sorted = [...refList].sort(
     (a, b) => String(b.mention_text).length - String(a.mention_text).length,

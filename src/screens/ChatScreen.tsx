@@ -1208,7 +1208,7 @@ export function ChatScreen({
   /** sendQueue 最新镜像：injectQueueItem 同步取被点项文本（不能靠 setSendQueue updater 副作用，那是异步的） */
   const sendQueueRef = useRef<typeof sendQueue>([]);
   sendQueueRef.current = sendQueue;
-  const [liveInjections, setLiveInjections] = useState<Array<{ id: string; text: string }>>([]);
+  const [liveInjections, setLiveInjections] = useState<Array<{ id: string; text: string; metadata?: SendQueueItem['metadata'] }>>([]);
   /** server SIGTERM 期间收到 v2_reload_pending：消息流末尾显示「服务器热更新中」banner，
    *  下一次 fetch 收到任意非 reload_pending 事件时清掉。 */
   const [reloadPending, setReloadPending] = useState(false);
@@ -3802,7 +3802,9 @@ export function ChatScreen({
       }
       const injText = found ? found.text || '' : '';
       setSendQueue((q) => q.filter((it) => it.id !== itemId));
-      if (injText) setLiveInjections((p) => [...p, { id: itemId, text: injText }]);
+      if (injText || flopsRefsForView(found.metadata).flops_refs?.length) {
+        setLiveInjections((p) => [...p, { id: itemId, text: injText, metadata: found.metadata }]);
+      }
       try {
         await injectSendQueueItem(session, id, itemId);
       } catch {

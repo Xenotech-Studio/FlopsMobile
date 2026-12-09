@@ -11,7 +11,7 @@
 import { ConversationReferencePill } from './ConversationReferences';
 import { isConversationRef } from './conversationReferences';
 import React, { useMemo } from 'react';
-import { StyleSheet, Text, View, type TextStyle } from 'react-native';
+import { Linking, StyleSheet, Text, View, type TextStyle } from 'react-native';
 import { splitContentByRefs, truncateMentionTitle, type FlopsRef } from './flopsRefs';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
@@ -19,6 +19,17 @@ import { FlowDocAttachment } from '../flowdoc-native-input/FlowDocBlocks';
 import type { UserMessageImage } from './userMessageMedia';
 import type { FlopsAttachment } from '../utils/chatLocalMessages';
 import { FLOPS_REFS_UNAVAILABLE_TEXT } from './flopsRefsState';
+
+function browserRefUrl(ref: FlopsRef): string | undefined {
+  if (ref.kind !== 'url_full' && !ref.kind.startsWith('browser_tab_')) return;
+  if (typeof ref.source?.url !== 'string') return;
+  try {
+    const url = new URL(ref.source.url);
+    if (url.protocol === 'https:' || url.protocol === 'http:') return url.href;
+  } catch {
+    return;
+  }
+}
 
 export type UserMessageContentProps = {
   content: string;
@@ -65,8 +76,11 @@ export function UserMessageContent({
             const label =
               (seg.ref.mention_text && seg.ref.mention_text.trim()) ||
               `@${truncateMentionTitle(seg.ref.title || '')}`;
+            const url = browserRefUrl(seg.ref);
             return (
-              <Text key={`p-${i}-${seg.ref.key}`} style={styles.pill}>
+              <Text key={`p-${i}-${seg.ref.key}`} style={styles.pill}
+                accessibilityRole={url ? 'link' : undefined}
+                onPress={url ? () => void Linking.openURL(url).catch(() => {}) : undefined}>
                 {label}
               </Text>
             );

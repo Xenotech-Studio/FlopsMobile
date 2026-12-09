@@ -279,7 +279,7 @@ export function coalesceAssistantTurn(messages: ConversationMessage[]): ChatMess
     ) {
       blocks.push(taskEventToBlock(msg));
       i++;
-    } else if (msg.role === 'user' && arrivalOf(msg) === 'injection') {
+    } else if (rawUserMessageIsInjection(msg)) {
       blocks.splice(0, blocks.length, ...upsertInjection(blocks, userInjectionToBlock(msg)));
       i++;
     } else {
@@ -372,7 +372,8 @@ export function rawUserMessageIsInjection(msg: ConversationMessage): boolean {
     !!msg &&
     msg.role === 'user' &&
     (msg as unknown as { kind?: unknown }).kind !== 'task_event' &&
-    arrivalOf(msg) === 'injection'
+    arrivalOf(msg) === 'injection' &&
+    !rawUserMessageIsMetaOnly(msg)
   );
 }
 

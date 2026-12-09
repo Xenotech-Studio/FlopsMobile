@@ -1,3 +1,4 @@
+import { flopsRefsForView } from '../../chat/flopsRefsState';
 import {resolveRegenerateAnchor, type RegenerateAnchor} from '../../utils/regenerateRequest';
 import {injectionBlocks, reconcileInjections, withoutPersistedInjections} from '../../utils/injectionIdentity';
 /**
@@ -81,7 +82,7 @@ export type ChatMessageAreaProps = {
   serverRawMessages: ConversationMessage[];
   currentAssistantBlocks: StreamBlock[];
   streamingText: string;
-  liveInjections: Array<{ id: string; text: string }>;
+  liveInjections: Array<{ id: string; text: string; metadata?: Record<string, unknown> | null }>;
   conversationAttachmentsMap: Map<string, ConversationAttachment> | null;
   contextCompressPlacement: ContextCompressDividerPlacement | null;
   /** 摘要分界行原生节点 ref：ChatScreen 持有（renderMessage 里也要挂），这里只是转交给分界行。 */
@@ -550,7 +551,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                     ) : null}
                     {liveInjections.length > 0
                       ? reconcileInjections(liveInjections, [...injectionBlocks(messages), ...currentAssistantBlocks]).map((inj) => (
-                          <UserInjectionInline key={`live-inj-${inj.id}`} content={inj.text} />
+                          <UserInjectionInline key={`live-inj-${inj.id}`} content={inj.text} {...flopsRefsForView(inj.metadata)} />
                         ))
                       : null}
                   </View>

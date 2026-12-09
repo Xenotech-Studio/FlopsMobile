@@ -1,10 +1,11 @@
 import '../test-support/flopsRefsTestSetup';
 import React from 'react';
 import Renderer, { act } from 'react-test-renderer';
-import { Text } from 'react-native';
+import { Linking, Text } from 'react-native';
 import wire from '../test-support/flops-refs-wire.json';
 import { base64ToBytes, decryptMessageLocal } from '../src/lib/srp';
 import { rawMessagesToLocal, type ChatMessage } from '../src/utils/chatLocalMessages';
+import { withoutPersistedInjections, upsertInjection } from '../src/utils/injectionIdentity';
 import type { ConversationMessage } from '../src/api';
 import { flopsRefsUnavailable, flopsRefsForView, requireReadableFlopsRefs, requireReadableQueueMessage } from '../src/chat/flopsRefsState';
 import { hydrateUserMessageToSlateDocument, serializeSlateDocumentToUserMessage } from '../src/chat/flopsRefs';
@@ -82,4 +83,29 @@ test('injection history also retains refs and unreadable ciphertext state', () =
 test('queue operations also reject unreadable body when refs alone are readable', () => {
   expect(() => requireReadableQueueMessage({ content_ciphertext: 'locked', metadata: wire.plain.metadata })).toThrow('待发消息');
   expect(() => requireReadableQueueMessage({ content: '[encrypted content — decrypt failed]' })).toThrow('待发消息');
+});
+
+
+test('ref-only steering renders a link and reconciles a pre-output history bubble by identity', () => {
+  const url = 'https://example.test/browser';
+  const metadata = {
+    flops_refs: [{
+      key: 'browser', kind: 'browser_tab_full', title: 'Browser', mention_text: '@Browser',
+      source: { url },
+    }],
+  };
+  const raw = { role: 'user' as const, arrival: 'injection', content: '', _msg_id: 'web-ref', metadata };
+  const [saved] = rawMessagesToLocal([raw]) as UserMessage[];
+  const [live] = upsertInjection([], raw);
+  expect(withoutPersistedInjections([live], [saved])).toEqual([]);
+  renderMessage(saved);
+  const open = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
+  try {
+    const link = tree.root.findAllByType(Text).find(node => node.props.accessibilityRole === 'link');
+    expect(link?.props.children).toBe('@Browser');
+    act(() => link?.props.onPress());
+    expect(open).toHaveBeenCalledWith(url);
+  } finally {
+    open.mockRestore();
+  }
 });
