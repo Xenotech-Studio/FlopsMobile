@@ -1,3 +1,5 @@
+import { UserMessageImages } from '../../chat/UserMessageImages';
+import type { UserMessageImage } from '../../chat/userMessageMedia';
 /**
  * 执行端异步事件卡片（RN）：后台命令完成 / 浏览器下载 …
  *
@@ -402,10 +404,11 @@ function TaskEventCardViewImpl({
 export const TaskEventCardView = React.memo(TaskEventCardViewImpl);
 
 /** P2 用户「立刻穿插」：assistant 工作块内的内联用户消息条（区别于独立 user 气泡） */
-function UserInjectionInlineImpl({ content, ...refs }: { content?: string } & FlopsRefsView) {
+function UserInjectionInlineImpl({ content, images, ...refs }: { content?: string; images?: UserMessageImage[] } & FlopsRefsView) {
   const { colors } = useAppTheme();
   const text = typeof content === 'string' ? content : '';
-  if (!text.trim() && !refs.flops_refs?.length && !flopsRefsUnavailable(refs)) return null;
+  const hasImages = Boolean(images?.length);
+  if (!hasImages && !text.trim() && !refs.flops_refs?.length && !flopsRefsUnavailable(refs)) return null;
   return (
     <View
       style={{
@@ -415,7 +418,8 @@ function UserInjectionInlineImpl({ content, ...refs }: { content?: string } & Fl
         marginVertical: 2,
         /* 高度统一到「穿插后台信号」卡（task_event head：paddingVertical 7 / horizontal 12） */
         paddingVertical: 7,
-        paddingHorizontal: 12,
+        paddingLeft: 12,
+        paddingRight: hasImages ? 38 : 12,
         borderRadius: 8,
         borderWidth: 1,
         borderColor: colors.borderMuted,
@@ -438,9 +442,10 @@ function UserInjectionInlineImpl({ content, ...refs }: { content?: string } & Fl
       </Text>
       <View style={{ flex: 1 }}>
         <UserMessageContent content={text} flopsRefs={refs.flops_refs}
-          refsUnavailable={flopsRefsUnavailable(refs)} selectable
+          refsUnavailable={flopsRefsUnavailable(refs)} selectable numberOfLines={hasImages ? 1 : undefined}
           textStyle={{ fontSize: 13, color: colors.textBody }} />
       </View>
+      {hasImages && <UserMessageImages images={images} compact />}
     </View>
   );
 }

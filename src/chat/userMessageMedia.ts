@@ -99,3 +99,12 @@ export function userMessageText(content: unknown): string {
     .map(p => p.text)
     .join('\n');
 }
+
+export function extractInjectionImages(content: unknown, metadata?: unknown): UserMessageImage[] {
+  return extractUserMessageImages(content, metadata).filter(({ url, filename }) =>
+    !/\.ply$/i.test(filename) && (
+      /^https?:\/\/[^\s]+$/i.test(url) ||
+      /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[a-z0-9+/=]+$/i.test(url)
+    ),
+  );
+}

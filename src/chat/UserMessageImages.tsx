@@ -7,22 +7,24 @@ import type { UserMessageImage } from './userMessageMedia';
 function ImageCard({
   image,
   onPress,
+  compactCount,
 }: {
   image: UserMessageImage;
   onPress: () => void;
+  compactCount?: number;
 }) {
   const { colors, isDark } = useAppTheme();
   const [failed, setFailed] = useState(false);
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`查看图片 ${image.filename}`}
+      accessibilityLabel={compactCount && compactCount > 1 ? `查看 ${compactCount} 张图片` : `查看图片 ${image.filename}`}
       onPress={onPress}
-      style={[styles.card, isDark ? styles.cardDark : styles.cardLight]}
+      style={[styles.card, isDark ? styles.cardDark : styles.cardLight, compactCount !== undefined && styles.compactCard]}
     >
       {failed ? (
         <Text style={[styles.error, { color: colors.textMuted }]}>
-          图片加载失败
+          {compactCount === undefined ? "图片加载失败" : "!"}
         </Text>
       ) : (
         <Image
@@ -32,6 +34,9 @@ function ImageCard({
           onError={() => setFailed(true)}
         />
       )}
+      {compactCount !== undefined && compactCount > 1 && (
+        <Text style={styles.count}>{compactCount > 9 ? "9+" : compactCount}</Text>
+      )}
     </Pressable>
   );
 }
@@ -39,11 +44,20 @@ function ImageCard({
 /** Sibling above the text bubble: transparent page background, right aligned wrapping cards. */
 export function UserMessageImages({
   images = [],
+  compact = false,
 }: {
   images?: UserMessageImage[];
+  compact?: boolean;
 }) {
   const viewer = useImageViewer();
   if (!images.length) return null;
+  if (compact) {
+    return (
+      <View style={styles.compact}>
+        <ImageCard image={images[0]} compactCount={images.length} onPress={() => viewer.open({ images, index: 0 })} />
+      </View>
+    );
+  }
   return (
     <View style={styles.container}>
       <View style={styles.row}>
@@ -60,6 +74,12 @@ export function UserMessageImages({
 }
 
 const styles = StyleSheet.create({
+  compact: { position: 'absolute', right: 12, top: '50%', transform: [{ translateY: -9 }] },
+  compactCard: { width: 18, height: 18, borderRadius: 3 },
+  count: {
+    position: 'absolute', right: 0, bottom: 0, paddingHorizontal: 1,
+    color: '#fff', backgroundColor: '#000b', fontSize: 8, lineHeight: 9,
+  },
   container: {
     maxWidth: 460,
     width: '100%',

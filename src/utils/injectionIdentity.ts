@@ -1,9 +1,11 @@
+import {extractInjectionImages, type UserMessageImage} from '../chat/userMessageMedia';
 import type {ChatMessage, StreamBlock} from './chatLocalMessages';
 
 export type Injection = {
   id?: string; _msg_id?: string | null; client_msg_id?: string;
   content?: unknown; text?: string; content_ciphertext?: unknown;
   metadata?: Record<string, unknown> | null;
+  images?: UserMessageImage[];
 };
 export function injectionKeys(value: Injection): string[] {
   const client = value.client_msg_id || value.metadata?.client_msg_id || value.id;
@@ -18,14 +20,16 @@ export function injectionText(value: Injection, allowFallback = true): string {
   const text = typeof content === 'string' ? content : Array.isArray(content)
     ? content.filter(p => p?.type === 'text' && typeof p.text === 'string').map(p => p.text).join('') : '';
   if (text.trim() || !allowFallback) return text;
-  if (Array.isArray(content) && content.some(p => p?.type === 'image_url' || p?.type === 'image')) return '图片消息';
+  if (value.images?.length || Array.isArray(content) && content.some(p => p?.type === 'image_url' || p?.type === 'image')) return '图片消息';
   if (Array.isArray(value.metadata?.flops_attachments) && value.metadata.flops_attachments.length) return '附件消息';
   if (Array.isArray(value.metadata?.flops_refs) && value.metadata.flops_refs.length) return '引用消息';
   if (value.content_ciphertext || value.metadata?.decrypt_error) return '消息暂时无法解密，请解锁会话后重试';
   return '';
 }
 export function injectionBlock(value: Injection): Extract<StreamBlock, {type:'user_injection'}> {
-  return {...value, type:'user_injection', arrival:'injection', content:injectionText(value, !Array.isArray(value.metadata?.flops_refs) || !value.metadata.flops_refs.length),
+  return {...value, type:'user_injection', arrival:'injection',
+    images: value.images ?? extractInjectionImages(value.content, value.metadata),
+    content:injectionText(value, !Array.isArray(value.metadata?.flops_refs) || !value.metadata.flops_refs.length),
     client_msg_id: String(value.client_msg_id || value.metadata?.client_msg_id || value.id || '') || undefined};
 }
 export function upsertInjection(blocks: StreamBlock[], value: Injection): StreamBlock[] {

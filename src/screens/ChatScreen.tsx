@@ -280,7 +280,7 @@ import {
   type FlopsRef,
 } from '../chat/flopsRefs';
 import { UserMessageImages } from '../chat/UserMessageImages';
-import { extractUserMessageImages } from '../chat/userMessageMedia';
+import { extractInjectionImages, extractUserMessageImages, type UserMessageImage } from '../chat/userMessageMedia';
 import { UserMessageContent } from '../chat/UserMessageContent';
 import { flopsRefsForView, flopsRefsUnavailable, requireReadableFlopsRefs, requireReadableQueueMessage } from '../chat/flopsRefsState';
 import { FlowDocPickerModal } from '../chat/FlowDocPickerModal';
@@ -1208,7 +1208,7 @@ export function ChatScreen({
   /** sendQueue 最新镜像：injectQueueItem 同步取被点项文本（不能靠 setSendQueue updater 副作用，那是异步的） */
   const sendQueueRef = useRef<typeof sendQueue>([]);
   sendQueueRef.current = sendQueue;
-  const [liveInjections, setLiveInjections] = useState<Array<{ id: string; text: string; metadata?: SendQueueItem['metadata'] }>>([]);
+  const [liveInjections, setLiveInjections] = useState<Array<{ id: string; text: string; metadata?: SendQueueItem['metadata']; images?: UserMessageImage[] }>>([]);
   /** server SIGTERM 期间收到 v2_reload_pending：消息流末尾显示「服务器热更新中」banner，
    *  下一次 fetch 收到任意非 reload_pending 事件时清掉。 */
   const [reloadPending, setReloadPending] = useState(false);
@@ -3800,10 +3800,11 @@ export function ChatScreen({
         setError(e instanceof Error ? e.message : String(e));
         return;
       }
-      const injText = found ? found.text || '' : '';
+      const injText = found.text || '';
+      const images = extractInjectionImages(found.content, found.metadata);
       setSendQueue((q) => q.filter((it) => it.id !== itemId));
-      if (injText || flopsRefsForView(found.metadata).flops_refs?.length) {
-        setLiveInjections((p) => [...p, { id: itemId, text: injText, metadata: found.metadata }]);
+      if (injText || images.length || flopsRefsForView(found.metadata).flops_refs?.length) {
+        setLiveInjections((p) => [...p, { id: itemId, text: injText, metadata: found.metadata, images }]);
       }
       try {
         await injectSendQueueItem(session, id, itemId);

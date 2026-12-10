@@ -21,3 +21,24 @@ test('multimodal replay and history hydrate keep one identity',()=>{
  expect(injectionBlocks(messages)).toHaveLength(1);
  expect(withoutPersistedInjections(blocks,messages)).toHaveLength(0);
 });
+
+test('inline history and replay keep only readable safe image parts for preview', () => {
+  const content = [
+    {type: 'image_url', image_url: {url: 'https://example.test/photo.png'}},
+    {type: 'image_url', image_url: {url: 'https://example.test/photo.png'}},
+    {type: 'image_url', image_url: {url: 'javascript:alert(1)'}},
+    {type: 'flops_attachment', url: 'https://example.test/report.pdf', filename: 'report.pdf'},
+  ];
+  const input = {role: 'user', arrival: 'injection', _msg_id: 'injected', content};
+  const [streamBlock] = upsertInjection([], input);
+  expect(streamBlock).toMatchObject({content: '图片消息', images: [{url: 'https://example.test/photo.png'}]});
+  const {messages} = rawMessagesToLocalWithUsageMap([
+    {role: 'assistant', content: 'work', _msg_id: 'work'}, input,
+  ] as ConversationMessage[]);
+  expect(injectionBlocks(messages)[0].images).toEqual(
+    streamBlock.type === 'user_injection' ? streamBlock.images : undefined,
+  );
+  expect(upsertInjection([], {
+    content_ciphertext: 'sealed', metadata: {flops_attachments: [{url: 'https://example.test/photo.png'}]},
+  })[0]).toMatchObject({images: []});
+});
