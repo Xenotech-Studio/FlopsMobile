@@ -8,10 +8,12 @@ function ImageCard({
   image,
   onPress,
   compactCount,
+  compactSize,
 }: {
   image: UserMessageImage;
   onPress: () => void;
   compactCount?: number;
+  compactSize?: number;
 }) {
   const { colors, isDark } = useAppTheme();
   const [failed, setFailed] = useState(false);
@@ -20,7 +22,7 @@ function ImageCard({
       accessibilityRole="button"
       accessibilityLabel={compactCount && compactCount > 1 ? `查看 ${compactCount} 张图片` : `查看图片 ${image.filename}`}
       onPress={onPress}
-      style={[styles.card, isDark ? styles.cardDark : styles.cardLight, compactCount !== undefined && styles.compactCard]}
+      style={[styles.card, isDark ? styles.cardDark : styles.cardLight, compactSize !== undefined && [styles.compactCard, { width: compactSize, height: compactSize }]]}
     >
       {failed ? (
         <Text style={[styles.error, { color: colors.textMuted }]}>
@@ -44,17 +46,20 @@ function ImageCard({
 /** Sibling above the text bubble: transparent page background, right aligned wrapping cards. */
 export function UserMessageImages({
   images = [],
-  compact = false,
+  compactRowHeight,
 }: {
   images?: UserMessageImage[];
-  compact?: boolean;
+  compactRowHeight?: number;
 }) {
   const viewer = useImageViewer();
   if (!images.length) return null;
-  if (compact) {
+  if (compactRowHeight !== undefined) {
+    // The old image was 20pt inside a 1pt border. Keep half its vertical clearance.
+    const size = Math.min(compactRowHeight, (compactRowHeight + 20) / 2 + 2);
     return (
-      <View style={styles.compact}>
-        <ImageCard image={images[0]} compactCount={images.length} onPress={() => viewer.open({ images, index: 0 })} />
+      <View style={[styles.compact, { transform: [{ translateY: -size / 2 }] }]}>
+        <ImageCard image={images[0]} compactCount={images.length} compactSize={size}
+          onPress={() => viewer.open({ images, index: 0 })} />
       </View>
     );
   }
@@ -73,11 +78,9 @@ export function UserMessageImages({
   );
 }
 
-export const INJECTION_THUMBNAIL_SIZE = 22;
-
 const styles = StyleSheet.create({
-  compact: { position: 'absolute', right: 12, top: '50%', transform: [{ translateY: -INJECTION_THUMBNAIL_SIZE / 2 }] },
-  compactCard: { width: INJECTION_THUMBNAIL_SIZE, height: INJECTION_THUMBNAIL_SIZE, borderRadius: 3 },
+  compact: { position: 'absolute', right: 5, top: '50%' },
+  compactCard: { borderRadius: 3 },
   count: {
     position: 'absolute', right: 0, bottom: 0, paddingHorizontal: 1,
     color: '#fff', backgroundColor: '#000b', fontSize: 8, lineHeight: 9,

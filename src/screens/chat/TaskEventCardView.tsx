@@ -1,4 +1,4 @@
-import { INJECTION_THUMBNAIL_SIZE, UserMessageImages } from '../../chat/UserMessageImages';
+import { UserMessageImages } from '../../chat/UserMessageImages';
 import type { UserMessageImage } from '../../chat/userMessageMedia';
 /**
  * 执行端异步事件卡片（RN）：后台命令完成 / 浏览器下载 …
@@ -408,9 +408,11 @@ function UserInjectionInlineImpl({ content, images, ...refs }: { content?: strin
   const { colors } = useAppTheme();
   const text = typeof content === 'string' ? content : '';
   const hasImages = Boolean(images?.length);
+  const [rowHeight, setRowHeight] = useState(32);
   if (!hasImages && !text.trim() && !refs.flops_refs?.length && !flopsRefsUnavailable(refs)) return null;
   return (
     <View
+      onLayout={hasImages ? event => setRowHeight(event.nativeEvent.layout.height) : undefined}
       style={{
         flexDirection: 'row',
         gap: 8,
@@ -419,7 +421,7 @@ function UserInjectionInlineImpl({ content, images, ...refs }: { content?: strin
         /* 高度统一到「穿插后台信号」卡（task_event head：paddingVertical 7 / horizontal 12） */
         paddingVertical: 7,
         paddingLeft: 12,
-        paddingRight: hasImages ? INJECTION_THUMBNAIL_SIZE + 20 : 12,
+        paddingRight: hasImages ? 42 : 12,
         borderRadius: 8,
         borderWidth: 1,
         borderColor: colors.borderMuted,
@@ -445,7 +447,7 @@ function UserInjectionInlineImpl({ content, images, ...refs }: { content?: strin
           refsUnavailable={flopsRefsUnavailable(refs)} selectable numberOfLines={hasImages || refs.flops_refs?.length ? 1 : undefined}
           textStyle={{ fontSize: 13, color: colors.textBody }} />
       </View>
-      {hasImages && <UserMessageImages images={images} compact />}
+      {hasImages && <UserMessageImages images={images} compactRowHeight={rowHeight} />}
     </View>
   );
 }

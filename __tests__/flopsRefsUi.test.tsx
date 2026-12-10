@@ -1,7 +1,7 @@
 import '../test-support/flopsRefsTestSetup';
 import React from 'react';
 import Renderer, { act } from 'react-test-renderer';
-import { Linking, Text } from 'react-native';
+import { Linking, StyleSheet, Text } from 'react-native';
 import wire from '../test-support/flops-refs-wire.json';
 import { base64ToBytes, decryptMessageLocal } from '../src/lib/srp';
 import { rawMessagesToLocal, type ChatMessage } from '../src/utils/chatLocalMessages';
@@ -10,9 +10,12 @@ import type { ConversationMessage } from '../src/api';
 import { flopsRefsUnavailable, flopsRefsForView, requireReadableFlopsRefs, requireReadableQueueMessage } from '../src/chat/flopsRefsState';
 import { hydrateUserMessageToSlateDocument, serializeSlateDocumentToUserMessage } from '../src/chat/flopsRefs';
 import { UserMessageContent } from '../src/chat/UserMessageContent';
+import { UserMessageImages } from '../src/chat/UserMessageImages';
 
 jest.mock('../src/context/ThemeContext', () => ({ useAppTheme: () => ({ colors: {}, isDark: false }) }));
 jest.mock('../src/flowdoc-native-input/FlowDocBlocks', () => ({ FlowDocAttachment: 'FlowDocAttachment' }));
+const mockOpenImageViewer = jest.fn();
+jest.mock('../src/components/imageViewer', () => ({ useImageViewer: () => ({ open: mockOpenImageViewer }) }));
 const key = base64ToBytes(wire.key_base64);
 type UserMessage = Extract<ChatMessage, { role: 'user' }>;
 let tree: Renderer.ReactTestRenderer;
@@ -108,4 +111,19 @@ test('ref-only steering renders a link and reconciles a pre-output history bubbl
   } finally {
     open.mockRestore();
   }
+});
+
+
+test('compact thumbnails use half of the available image clearance and open the full gallery', () => {
+  const images = ['first', 'second'].map(key => ({
+    key, url: `https://example.test/${key}.png`, filename: `${key}.png`, mimeType: 'image/png',
+  }));
+  act(() => {
+    tree = Renderer.create(<UserMessageImages images={images} compactRowHeight={34} />);
+  });
+  const card = tree.root.findAll(node => node.props.accessibilityLabel === '查看 2 张图片' && typeof node.props.onPress === 'function')[0];
+  expect(StyleSheet.flatten(card.props.style)).toMatchObject({ width: 29, height: 29 });
+  expect(card.props.accessibilityLabel).toBe('查看 2 张图片');
+  act(() => card.props.onPress());
+  expect(mockOpenImageViewer).toHaveBeenCalledWith({ images, index: 0 });
 });
