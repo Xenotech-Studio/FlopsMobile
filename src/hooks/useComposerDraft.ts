@@ -23,6 +23,7 @@ export function useComposerDraft(
   accountScope = '',
   reconcile?: ComposerDraftReconciler,
   onCarry?: (newKey: string, carried: ComposerDraft) => void,
+  onReady?: (key: string) => void,
 ) {
   const current = useRef<ComposerDraftSession | null>(null);
   const previous = useRef<{ key: string | null; scope: string } | null>(null);
@@ -33,6 +34,8 @@ export function useComposerDraft(
   reconcileRef.current = reconcile;
   const onCarryRef = useRef(onCarry);
   onCarryRef.current = onCarry;
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
 
   useLayoutEffect(() => {
     // Assigning a newly created conversation ID must retain typing/refs/attachments during first send.
@@ -54,6 +57,7 @@ export function useComposerDraft(
     if (carry) {
       onCarryRef.current?.(key, carry);
       draft.change(carry, { immediate: true });
+      onReadyRef.current?.(key);
     } else {
       draft
         .restore(
@@ -63,7 +67,9 @@ export function useComposerDraft(
           },
           reconcileRef.current,
         )
-        .catch(() => undefined);
+        .finally(() => {
+          if (current.current === draft) onReadyRef.current?.(key);
+        });
     }
     return () => {
       draft.close();

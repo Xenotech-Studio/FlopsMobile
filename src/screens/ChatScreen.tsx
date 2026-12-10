@@ -966,9 +966,11 @@ export function ChatScreen({
     setPendingImageMarkupTarget(null);
   }, [composerDraftStorageKey]);
 
+  const [restoredComposerKey, setRestoredComposerKey] = useState<string | null>(null);
   const updateComposerDraft = useComposerDraft(
     composerDraftStorageKey,
     (restored, meta) => {
+      if (meta.isReset) setRestoredComposerKey(null);
       const { doc, refDataByKey, content } = draftToSlateDocument(restored.draft);
       const nextAttachments = restored.draft.attachments.map(pendingFromDraftAttachment);
       composerDocRef.current = doc;
@@ -978,7 +980,7 @@ export function ChatScreen({
       setPendingAttachments(nextAttachments);
       setAttachThumbFallback({});
       setDraftRestoreWarning(meta.isReset ? '' : restored.warning || '');
-      composerAdapterRef.current?.setContent(content);
+      if (composerAccessRef.current.edit) composerAdapterRef.current?.setContent(content);
     },
     JSON.stringify([session?.server_base_url, session?.user_id]),
     async (draft, key) => {
@@ -992,6 +994,7 @@ export function ChatScreen({
     newKey => {
       rebindTransientDraftUploads(newKey);
     },
+    setRestoredComposerKey,
   );
 
   const commitPendingAttachments = useCallback(
@@ -1168,6 +1171,22 @@ export function ChatScreen({
   const [conversationHistoryLoading, setConversationHistoryLoading] = useState(
     () => !!params?.conversationId,
   );
+  const routeConversationId = params?.conversationId;
+  const [composerMetaAccess, setComposerMetaAccess] = useState<string | null>(null);
+  const [composerHistoryAccess, setComposerHistoryAccess] = useState<string | null>(null);
+  const composerRouteMatches = !routeConversationId || conversationId === routeConversationId;
+  const composerCanEdit = Boolean(session && composerRouteMatches &&
+    (!composerDraftStorageKey || restoredComposerKey === composerDraftStorageKey) &&
+    (!routeConversationId || (composerDraftStorageKey &&
+      (composerHistoryAccess === composerDraftStorageKey || composerMetaAccess === composerDraftStorageKey))));
+  const composerCanAct = composerCanEdit && !conversationHistoryLoading &&
+    (!routeConversationId || composerHistoryAccess === composerDraftStorageKey);
+  const composerAccessRef = useRef({ edit: false, act: false });
+  composerAccessRef.current = { edit: composerCanEdit, act: composerCanAct };
+  useLayoutEffect(() => {
+    composerAccessRef.current = { edit: composerCanEdit, act: composerCanAct };
+    return () => { composerAccessRef.current = { edit: false, act: false }; };
+  }, [composerCanEdit, composerCanAct]);
   /** 正在执行 resumeV2Stream（含 AppState 恢复），用于空占位文案显示 Resuming... */
   const [v2ResumeUiActive, setV2ResumeUiActive] = useState(false);
   /** bgPauseRecoveringRef 的渲染镜像：为 true 时不显示「Flops未回复任何内容」，
@@ -2737,7 +2756,7 @@ export function ChatScreen({
     composerStats.hasContent || dictationPendingText.trim().length > 0 || hasReadyAttachment;
 
   const canSend = Boolean(
-    session && composerStats.hasContent && !loading && !conversationHistoryLoading
+    composerCanAct && composerStats.hasContent && !loading
   );
 
   const runV2WithHandlers = useCallback(
@@ -3503,6 +3522,7 @@ export function ChatScreen({
   /** adapter onChange：native 内容为 truth 反向同步进 composerDoc。若有听写 commit 在途，
    *  同一渲染批里清 pending 镜像——doc 已含 committed 文本，composerTall 无缝接力不闪帧。 */
   const handleComposerDocChange = useCallback((doc: SlateDocument) => {
+    if (!composerAccessRef.current.edit) return;
     const pillKeys = (d: SlateDocument) =>
       d.flatMap(p =>
         p.children
@@ -3722,6 +3742,7 @@ export function ChatScreen({
    *  不动听写、不带引用。无该字段时行为不变。 */
   const queueSubmitPendingRef = useRef(false);
   const enqueueCurrentComposer = useCallback(async (opts?: {overrideText?:string; retry?:InputRecord}) => {
+    if (!composerAccessRef.current.act) return;
     const id = String(conversationIdRef.current || '').trim();
     if (!id || !session || queueSubmitPendingRef.current) return;
     const retry = opts?.retry;
@@ -3789,6 +3810,7 @@ export function ChatScreen({
   /** 把某条待发改为「立刻穿插」：移出队列 → 注入当前活跃 run（乐观钉在流式末尾）。 */
   const injectQueueItem = useCallback(
     async (itemId: string) => {
+      if (!composerAccessRef.current.act) return;
       const id = String(conversationIdRef.current || '').trim();
       if (!id || !session || !itemId || itemId.startsWith('tmp-')) return;
       // 同步从 ref 取文本（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到文本）
@@ -3819,6 +3841,7 @@ export function ChatScreen({
    *  不动听写、不带附件与引用；其余（建会话 / runV2WithHandlers / 收尾同步）与普通发送同路。
    *  注意本函数也直接挂在发送键 onPress 上（届时首参是 GestureResponderEvent，无该字段）→ 行为不变。 */
   const handleSendMessage = useCallback(async (opts?: { overrideText?: string; retry?: InputRecord }) => {
+    if (!composerAccessRef.current.act) return;
     const overrideText = typeof opts?.overrideText === 'string' ? opts.overrideText.trim() : '';
     const retry = opts?.retry;
     const isOverride = Boolean(overrideText || retry);
@@ -4175,7 +4198,7 @@ export function ChatScreen({
       confirmNonLatest?: boolean,
       savedRequest?: RegenerateSnapshot,
     ) => {
-      if (!session || !conversationId || conversationHistoryLoading) return;
+      if (!composerAccessRef.current.act || !session || !conversationId) return;
       if (savedRequest && savedRequest.convId !== conversationIdRef.current) {
         setError('确认请求属于原对话，请返回原对话后重试'); return;
       }
@@ -4758,7 +4781,7 @@ export function ChatScreen({
       replaceId?: string,
     ) => {
       const sess = session;
-      if (!sess) return;
+      if (!sess || !composerAccessRef.current.act) return;
       const draftKey = composerDraftKeyRef.current;
       const id = replaceId || `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const name = (file.name && file.name.trim()) || 'attachment';
@@ -4797,7 +4820,7 @@ export function ChatScreen({
   const retryPendingAttachment = useCallback(
     (id: string) => {
       const sess = session;
-      if (!sess) return;
+      if (!sess || !composerAccessRef.current.act) return;
       const target = pendingAttachmentsRef.current.find(a => a.id === id);
       if (!target || target.status !== 'error' || !target.canRetry) return;
       const draftKey = composerDraftKeyRef.current;
@@ -4923,6 +4946,7 @@ export function ChatScreen({
   /** 菜单项分发（iOS MenuView / Android popover 共用）。 */
   const onComposerAttachAction = useCallback(
     (id: string) => {
+      if (!composerAccessRef.current.act) return;
       if (id === 'conversation') setConversationRefPicker('composer');
       else if (id === 'flowdoc') setComposerPickerOpen(true);
       else if (id === 'photo-pick') void handlePhotoLibraryPick();
@@ -5327,24 +5351,49 @@ export function ChatScreen({
 
   // 从历史对话列表进入时，根据路由参数加载对话
   useEffect(() => {
-    const id = params?.conversationId;
+    const id = routeConversationId;
+    const draftKey = session && id ? composerDraftKey(session, id) : null;
     if (!id || !session) {
       loadedConversationIdRef.current = null;
       setConversationHistoryLoading(false);
       return;
     }
     // 同一会话已加载过：effect 因别的依赖抖动 re-fire 时不重拉重解密、保留现有(可能已分页的)消息
-    if (loadedConversationIdRef.current === id) {
+    if (loadedConversationIdRef.current === id && composerHistoryAccess === draftKey) {
       setConversationHistoryLoading(false);
       return;
     }
     let cancelled = false;
+    let failed = false;
+    const controller = new AbortController();
     const gen = ++conversationRouteFetchGenRef.current;
+    setComposerMetaAccess(null);
+    setComposerHistoryAccess(null);
     setConversationHistoryLoading(true);
+    if (conversationIdRef.current !== id) {
+      conversationIdRef.current = id;
+      setConversationId(id);
+      setMessages([]);
+    }
+    void getConversationMeta(session, id, controller.signal, { resolveComposerKey: true })
+      .then(({ conversation }) => {
+        if (!cancelled && !failed && gen === conversationRouteFetchGenRef.current &&
+            conversation.id === id && !conversation.locked_reason &&
+            (!conversation.encrypted || getCachedKConv(id))) {
+          setComposerMetaAccess(draftKey);
+        }
+      }).catch(() => {});
     getConversation(session, id, CHAT_MESSAGES_INITIAL_LIMIT)
       .then(({ conversation, messagesWindow }) => {
         if (cancelled || gen !== conversationRouteFetchGenRef.current) return;
         const tUi0 = perfNowMs();
+        if (conversation?.id !== id) throw new Error('对话标识不匹配');
+        if (!conversation.locked_reason && (!conversation.encrypted || getCachedKConv(id))) {
+          setComposerHistoryAccess(draftKey);
+        } else {
+          failed = true;
+          setComposerMetaAccess(null);
+        }
         setConversationHistoryLoading(false);
         const raw = conversation?.messages && Array.isArray(conversation.messages) ? conversation.messages : [];
         /* 打开对话：不是滚一次就完事——图片/附件/流式气泡的高度都是随后才量出来的，
@@ -5401,14 +5450,16 @@ export function ChatScreen({
       .catch((e) => {
         if (cancelled || gen !== conversationRouteFetchGenRef.current) return;
         setConversationHistoryLoading(false);
+        failed = true;
+        setComposerMetaAccess(null);
         setError(e instanceof Error ? e.message : '打开对话失败');
         setLoading(false);
       });
     return () => {
       cancelled = true;
-      setConversationHistoryLoading(false);
+      controller.abort();
     };
-  }, [params?.conversationId, session, resumeV2Stream, applyConversationUsageState]);
+  }, [routeConversationId, session, resumeV2Stream, applyConversationUsageState]);
 
   const subscribeHistoryInvalidation = useSubscribeHistoryInvalidation();
   const isFocused = useIsFocused();
@@ -7327,7 +7378,7 @@ export function ChatScreen({
                 </View>
               ) : null}
               {/* 草稿恢复部分异常提示（损坏草稿/引用/失效附件，不伪造可发送状态） */}
-              {draftRestoreWarning ? (
+              {composerCanEdit && draftRestoreWarning ? (
                 <View style={styles.composerDraftWarningBar} accessibilityRole="alert">
                   <Ionicons name="alert-circle-outline" size={16} color={colors.danger} />
                   <Text style={styles.composerDraftWarningText} numberOfLines={2}>
@@ -7344,7 +7395,7 @@ export function ChatScreen({
               ) : null}
               {/* 「发送文件」待发附件 chips（对齐 Desktop）：圆角卡片 + 48 缩略图（图片直接预览 /
                   文件按类型彩色图标）+ 文件名 + 大小；上传中暗蒙层转圈、失败红蒙层 + 重试/重选；右上角 × 移除。 */}
-              {pendingAttachments.length > 0 ? (
+              {composerCanEdit && pendingAttachments.length > 0 ? (
                 <View style={styles.composerAttachRow}>
                   {pendingAttachments.map((a) => {
                     const fb = attachThumbFallback[a.id];
@@ -7496,7 +7547,7 @@ export function ChatScreen({
                 const showSendBtn = Platform.OS === 'ios' || Platform.OS === 'android';
                 /* 「+」是附件菜单触发器：点开 → 引用 FlowDoc 文档 / 发送文件（停止交给右下角发送键的停止态）。
                    iOS 走原生 MenuView（打开时图标淡）；Android 走自绘 popover。 */
-                const plusDisabled = !session || conversationHistoryLoading;
+                const plusDisabled = !composerCanAct;
                 const plusIcon = (
                   <Reanimated.View style={composerAttachIconAnimStyle}>
                     <Ionicons name="add" size={22} color={colors.textSecondary} />
@@ -7539,9 +7590,8 @@ export function ChatScreen({
                 /* 语音听写 pending 也算"有内容"：录音中按发送要能点（会打断听写并把 pending 一起发），
                    所以停止态 / 禁用态都用 composerHasSendableContent 而非纯 composerStats.hasContent。 */
                 const sendIsStop = loading && !composerHasSendableContent;
-                const sendDisabled =
-                  !sendIsStop &&
-                  (!session || conversationHistoryLoading || !composerHasSendableContent);
+                const sendDisabled = !composerCanAct ||
+                  (!sendIsStop && !composerHasSendableContent);
                 const renderSendBtn = showSendBtn ? (
                   <TouchableOpacity
                     style={[
@@ -7580,7 +7630,7 @@ export function ChatScreen({
                       style={styles.composerMicBtnInner}
                       onPress={onMicPress}
                       onLongPress={onMicLongPress}
-                      disabled={!session}
+                      disabled={!composerCanAct}
                       accessibilityLabel={dictationActive ? '结束语音输入' : '语音输入'}
                       activeOpacity={0.7}
                       hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
@@ -7743,7 +7793,8 @@ export function ChatScreen({
                 const adapter = (
                   <FlowDocSlateAdapter
                     ref={composerAdapterRef}
-                    initialDocument={composerDoc}
+                    key={composerCanEdit ? 'accessible' : 'locked'}
+                    initialDocument={composerCanEdit ? composerDoc : draftToSlateDocument(EMPTY_COMPOSER_DRAFT).doc}
                     onChange={handleComposerDocChange}
                     onSubmitOnEnter={handleSendMessage}
                     placeholder={showEmpty ? '输入你的第一句话...' : '输入消息'}
@@ -7755,8 +7806,7 @@ export function ChatScreen({
                     /** 跟用户消息气泡 styles.userText 对齐：16 / 22 */
                     lineHeight={22}
                     pillMaxLabelTextWidth={100}
-                    /* agent 跑动时也可编辑：P2 待发队列 / 穿插消息需要 run 中输入。只在历史加载中禁用。 */
-                    editable={!conversationHistoryLoading}
+                    editable={composerCanEdit}
                     textContainerInset={
                       composerTall ? COMPOSER_TEXT_INSET_TALL : COMPOSER_TEXT_INSET_SHORT
                     }

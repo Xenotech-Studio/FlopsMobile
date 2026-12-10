@@ -39,12 +39,14 @@ function Composer({
   account = accountA,
   reconcile,
   onCarry,
+  onReady,
 }: {
   id: string;
   apply: ApplyComposerDraft;
   account?: typeof accountA;
   reconcile?: ComposerDraftReconciler;
   onCarry?: (newKey: string, carried: ComposerDraft) => void;
+  onReady?: (key: string) => void;
 }) {
   change = useComposerDraft(
     composerDraftKey(account, id),
@@ -52,6 +54,7 @@ function Composer({
     JSON.stringify([account.server_base_url, account.user_id]),
     reconcile,
     onCarry,
+    onReady,
   );
   return null;
 }
@@ -235,4 +238,33 @@ test('slow async reconcile from previous conversation never overwrites newly swi
   await act(async () => {
     root.unmount();
   });
+});
+
+test('signals readiness only for the live draft after the asynchronous read', async () => {
+  const keyA = composerDraftKey(accountA, 'a')!;
+  const keyB = composerDraftKey(accountA, 'b')!;
+  const getItem = jest.mocked(AsyncStorage.getItem).getMockImplementation()!;
+  let finishFirstRead!: (value: string | null) => void;
+  jest.spyOn(AsyncStorage, 'getItem').mockImplementation(key =>
+    key === keyA ? new Promise(resolve => { finishFirstRead = resolve; }) : getItem(key),
+  );
+  await AsyncStorage.setItem(legacyComposerDraftKey(accountA, 'b')!, 'draft for B');
+  const onReady = jest.fn();
+  const apply = jest.fn<void, Parameters<ApplyComposerDraft>>();
+  let root!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    root = TestRenderer.create(<Composer id="a" apply={apply} onReady={onReady} />);
+  });
+  expect(onReady).not.toHaveBeenCalled();
+  await act(async () => {
+    root.update(<Composer id="b" apply={apply} onReady={onReady} />);
+  });
+  expect(onReady).toHaveBeenCalledTimes(1);
+  expect(onReady).toHaveBeenCalledWith(keyB);
+  expect(draftPlainText(apply.mock.calls[apply.mock.calls.length - 1][0].draft)).toBe('draft for B');
+  await act(async () => { finishFirstRead(null); });
+  expect(onReady).toHaveBeenCalledTimes(1);
+  expect(draftPlainText(apply.mock.calls[apply.mock.calls.length - 1][0].draft)).toBe('draft for B');
+  await act(async () => { root.unmount(); });
+  jest.mocked(AsyncStorage.getItem).mockImplementation(getItem);
 });

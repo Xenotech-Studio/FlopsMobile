@@ -2014,6 +2014,7 @@ export async function getConversationMeta(
   session: Session,
   conversationId: string,
   signal?: AbortSignal,
+  options?: { resolveComposerKey: boolean },
 ): Promise<{ conversation: Partial<Conversation> & { active_chat_v2_run_id?: string } }> {
   const base = session.server_base_url;
   const res = await fetchWithDebugLog(`${base}api/conversations/${conversationId}/meta`, {
@@ -2027,7 +2028,21 @@ export async function getConversationMeta(
   }
   const conversation = (await res.json()) as Partial<Conversation> & {
     active_chat_v2_run_id?: string;
+    k_conv_blob?: string;
   };
+  if (options?.resolveComposerKey && conversation.id === conversationId &&
+      conversation.encrypted && !getCachedKConv(conversationId)) {
+    // Resolve a direct key early without loading or mutating conversation history.
+    // Parent-held keys still use the regular history recovery path.
+    try {
+      const key = await getStoredKUser();
+      if (!signal?.aborted && key && conversation.k_conv_blob) {
+        setCachedKConv(conversationId, deriveKConvFromBlob(conversation.k_conv_blob, base64ToBytes(key)));
+      }
+    } catch {
+      // The history request owns the normal error and key-recovery UI.
+    }
+  }
   return { conversation };
 }
 
