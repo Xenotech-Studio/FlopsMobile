@@ -1,4 +1,4 @@
-import { UserMessageImages } from '../../chat/UserMessageImages';
+import { INJECTION_THUMBNAIL_SIZE, UserMessageImages } from '../../chat/UserMessageImages';
 import type { UserMessageImage } from '../../chat/userMessageMedia';
 /**
  * 执行端异步事件卡片（RN）：后台命令完成 / 浏览器下载 …
@@ -419,7 +419,7 @@ function UserInjectionInlineImpl({ content, images, ...refs }: { content?: strin
         /* 高度统一到「穿插后台信号」卡（task_event head：paddingVertical 7 / horizontal 12） */
         paddingVertical: 7,
         paddingLeft: 12,
-        paddingRight: hasImages ? 38 : 12,
+        paddingRight: hasImages ? INJECTION_THUMBNAIL_SIZE + 20 : 12,
         borderRadius: 8,
         borderWidth: 1,
         borderColor: colors.borderMuted,
@@ -442,7 +442,7 @@ function UserInjectionInlineImpl({ content, images, ...refs }: { content?: strin
       </Text>
       <View style={{ flex: 1 }}>
         <UserMessageContent content={text} flopsRefs={refs.flops_refs}
-          refsUnavailable={flopsRefsUnavailable(refs)} selectable numberOfLines={hasImages ? 1 : undefined}
+          refsUnavailable={flopsRefsUnavailable(refs)} selectable numberOfLines={hasImages || refs.flops_refs?.length ? 1 : undefined}
           textStyle={{ fontSize: 13, color: colors.textBody }} />
       </View>
       {hasImages && <UserMessageImages images={images} compact />}

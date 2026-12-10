@@ -73,9 +73,11 @@ export function UserMessageImages({
   );
 }
 
+export const INJECTION_THUMBNAIL_SIZE = 22;
+
 const styles = StyleSheet.create({
-  compact: { position: 'absolute', right: 12, top: '50%', transform: [{ translateY: -9 }] },
-  compactCard: { width: 18, height: 18, borderRadius: 3 },
+  compact: { position: 'absolute', right: 12, top: '50%', transform: [{ translateY: -INJECTION_THUMBNAIL_SIZE / 2 }] },
+  compactCard: { width: INJECTION_THUMBNAIL_SIZE, height: INJECTION_THUMBNAIL_SIZE, borderRadius: 3 },
   count: {
     position: 'absolute', right: 0, bottom: 0, paddingHorizontal: 1,
     color: '#fff', backgroundColor: '#000b', fontSize: 8, lineHeight: 9,
