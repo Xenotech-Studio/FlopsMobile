@@ -421,7 +421,7 @@ function UserInjectionInlineImpl({ content, images, ...refs }: { content?: strin
         /* 高度统一到「穿插后台信号」卡（task_event head：paddingVertical 7 / horizontal 12） */
         paddingVertical: 7,
         paddingLeft: 12,
-        paddingRight: hasImages ? 42 : 12,
+        paddingRight: 12,
         borderRadius: 8,
         borderWidth: 1,
         borderColor: colors.borderMuted,
@@ -442,12 +442,12 @@ function UserInjectionInlineImpl({ content, images, ...refs }: { content?: strin
       >
         穿插
       </Text>
-      <View style={{ flex: 1 }}>
-        <UserMessageContent content={text} flopsRefs={refs.flops_refs}
-          refsUnavailable={flopsRefsUnavailable(refs)} selectable numberOfLines={hasImages || refs.flops_refs?.length ? 1 : undefined}
+      {hasImages && <UserMessageImages images={images} compactRowHeight={rowHeight} />}
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <UserMessageContent content={text || "\u00a0"} flopsRefs={refs.flops_refs}
+          refsUnavailable={flopsRefsUnavailable(refs)} selectable={Boolean(text)} numberOfLines={1}
           textStyle={{ fontSize: 13, color: colors.textBody }} />
       </View>
-      {hasImages && <UserMessageImages images={images} compactRowHeight={rowHeight} />}
     </View>
   );
 }

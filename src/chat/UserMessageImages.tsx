@@ -22,7 +22,15 @@ function ImageCard({
       accessibilityRole="button"
       accessibilityLabel={compactCount && compactCount > 1 ? `查看 ${compactCount} 张图片` : `查看图片 ${image.filename}`}
       onPress={onPress}
-      style={[styles.card, isDark ? styles.cardDark : styles.cardLight, compactSize !== undefined && [styles.compactCard, { width: compactSize, height: compactSize }]]}
+      style={[
+        styles.card,
+        isDark ? styles.cardDark : styles.cardLight,
+        // Keep the thumbnail in the touchable area without adding to the row height.
+        compactSize !== undefined && [
+          styles.compactCard,
+          { width: compactSize, height: compactSize, marginVertical: -compactSize / 2 },
+        ],
+      ]}
     >
       {failed ? (
         <Text style={[styles.error, { color: colors.textMuted }]}>
@@ -57,10 +65,8 @@ export function UserMessageImages({
     // The old image was 20pt inside a 1pt border. Keep half its vertical clearance.
     const size = Math.min(compactRowHeight, (compactRowHeight + 20) / 2 + 2);
     return (
-      <View style={[styles.compact, { transform: [{ translateY: -size / 2 }] }]}>
-        <ImageCard image={images[0]} compactCount={images.length} compactSize={size}
-          onPress={() => viewer.open({ images, index: 0 })} />
-      </View>
+      <ImageCard image={images[0]} compactCount={images.length} compactSize={size}
+        onPress={() => viewer.open({ images, index: 0 })} />
     );
   }
   return (
@@ -79,7 +85,6 @@ export function UserMessageImages({
 }
 
 const styles = StyleSheet.create({
-  compact: { position: 'absolute', right: 5, top: '50%' },
   compactCard: { borderRadius: 3 },
   count: {
     position: 'absolute', right: 0, bottom: 0, paddingHorizontal: 1,
