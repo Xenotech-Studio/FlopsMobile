@@ -84,7 +84,7 @@ export type StreamBlock =
       task_event: TaskEventPayload | null;
       arrival?: string;
     }
-  | ({ type: 'user_injection'; content: string; images?: UserMessageImage[]; arrival?: string; _msg_id?: string | null; client_msg_id?: string; metadata?: Record<string, unknown> | null } & FlopsRefsView)
+  | ({ type: 'user_injection'; content: string; images?: UserMessageImage[]; attachments?: FlopsAttachment[]; arrival?: string; _msg_id?: string | null; client_msg_id?: string; metadata?: Record<string, unknown> | null } & FlopsRefsView)
   | {
       type: 'thinking';
       content: string;

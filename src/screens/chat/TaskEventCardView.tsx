@@ -1,4 +1,4 @@
-import { UserMessageImages } from '../../chat/UserMessageImages';
+import { AttachmentIcon, AttachmentPreviewModal } from '../../flowdoc-native-input/FlowDocBlocks';
 import type { UserMessageImage } from '../../chat/userMessageMedia';
 /**
  * 执行端异步事件卡片（RN）：后台命令完成 / 浏览器下载 …
@@ -10,12 +10,12 @@ import type { UserMessageImage } from '../../chat/userMessageMedia';
  * - variant='injection'（工作期间穿插）：灰色全宽 inline 条。
  */
 import React, { useEffect, useRef, useState } from 'react';
-import { Animated, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Animated, Image, Pressable, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import Clipboard from '@react-native-clipboard/clipboard';
 import { useAppTheme } from '../../context/ThemeContext';
 import type { AppColors } from '../../theme/appColors';
-import { parseWechatSender, type TaskEventPayload } from '../../utils/chatLocalMessages';
+import { parseWechatSender, type FlopsAttachment, type TaskEventPayload } from '../../utils/chatLocalMessages';
 import { UserMessageContent } from '../../chat/UserMessageContent';
 import { flopsRefsUnavailable, type FlopsRefsView } from '../../chat/flopsRefsState';
 import { useTimeZone } from '../../context/TimeZoneContext';
@@ -404,50 +404,69 @@ function TaskEventCardViewImpl({
 export const TaskEventCardView = React.memo(TaskEventCardViewImpl);
 
 /** P2 用户「立刻穿插」：assistant 工作块内的内联用户消息条（区别于独立 user 气泡） */
-function UserInjectionInlineImpl({ content, images, ...refs }: { content?: string; images?: UserMessageImage[] } & FlopsRefsView) {
+function UserInjectionInlineImpl({ content, images = [], attachments = [], ...refs }: {
+  content?: string;
+  images?: UserMessageImage[];
+  attachments?: FlopsAttachment[];
+} & FlopsRefsView) {
   const { colors } = useAppTheme();
   const text = typeof content === 'string' ? content : '';
-  const hasImages = Boolean(images?.length);
-  const [rowHeight, setRowHeight] = useState(32);
-  if (!hasImages && !text.trim() && !refs.flops_refs?.length && !flopsRefsUnavailable(refs)) return null;
+  const imageUrls = new Set(images.map(image => image.url));
+  const previews = [
+    ...images.map(image => ({ ...image, mimeType: image.mimeType || 'image/*', isImage: true })),
+    ...attachments.filter(file => !imageUrls.has(file.url)).map(file => ({
+      ...file,
+      mimeType: file.mime_type,
+      isImage: !/\.ply$/i.test(file.filename) &&
+        (file.mime_type?.startsWith('image/') || /\.(?:png|jpe?g|gif|webp|avif|bmp)$/i.test(file.filename)),
+    })),
+  ];
+  const first = previews[0];
+  const [previewOpen, setPreviewOpen] = useState(false);
+  if (!first && !text.trim() && !refs.flops_refs?.length && !flopsRefsUnavailable(refs)) return null;
   return (
-    <View
-      onLayout={hasImages ? event => setRowHeight(event.nativeEvent.layout.height) : undefined}
-      style={{
-        flexDirection: 'row',
-        gap: 8,
-        alignItems: 'center',
-        marginVertical: 2,
-        /* 高度统一到「穿插后台信号」卡（task_event head：paddingVertical 7 / horizontal 12） */
-        paddingVertical: 7,
-        paddingLeft: 12,
-        paddingRight: 12,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: colors.borderMuted,
-        backgroundColor: colors.surfaceMuted,
-      }}
-    >
-      <Text
-        style={{
-          fontSize: 11,
-          fontWeight: '600',
-          color: colors.onUserBubble,
-          backgroundColor: colors.userBubble,
-          borderRadius: 4,
-          paddingHorizontal: 6,
-          paddingVertical: 1,
-          overflow: 'hidden',
-        }}
-      >
-        穿插
-      </Text>
-      {hasImages && <UserMessageImages images={images} compactRowHeight={rowHeight} />}
+    <View style={{
+      flexDirection: 'row', gap: 8, alignItems: 'center', marginVertical: 2,
+      paddingVertical: 7, paddingLeft: 12, paddingRight: first ? 4 : 12,
+      borderRadius: 8, borderWidth: 1, borderColor: colors.borderMuted,
+      backgroundColor: colors.surfaceMuted,
+    }}>
+      <Text style={{
+        fontSize: 11, fontWeight: '600', color: colors.onUserBubble,
+        backgroundColor: colors.userBubble, borderRadius: 4, paddingHorizontal: 6, paddingVertical: 1,
+      }}>穿插</Text>
+      {previews.some(item => item.isImage) && (
+        <View accessible accessibilityLabel="有图片附件"><Ionicons name="image-outline" size={14} color={colors.textMuted} /></View>
+      )}
+      {previews.some(item => !item.isImage) && (
+        <View accessible accessibilityLabel="有文件附件"><Ionicons name="attach-outline" size={14} color={colors.textMuted} /></View>
+      )}
       <View style={{ flex: 1, minWidth: 0 }}>
         <UserMessageContent content={text || "\u00a0"} flopsRefs={refs.flops_refs}
           refsUnavailable={flopsRefsUnavailable(refs)} selectable={Boolean(text)} numberOfLines={1}
           textStyle={{ fontSize: 13, color: colors.textBody }} />
       </View>
+      {first && (
+        <Pressable accessibilityRole="button" accessibilityLabel={`查看 ${previews.length} 个附件`}
+          onPress={() => setPreviewOpen(true)}
+          style={{
+            width: 24, height: 24, marginVertical: -12, borderRadius: 8, overflow: 'hidden',
+            borderWidth: 1, borderColor: colors.borderMuted, alignItems: 'center', justifyContent: 'center',
+          }}>
+          {first.isImage
+            ? <Image source={{ uri: first.url }} resizeMode="cover" style={{ width: '100%', height: '100%' }} />
+            : <AttachmentIcon filename={first.filename} mimeType={first.mimeType} size={16} />}
+          {previews.length > 1 && (
+            <Text style={{ position: 'absolute', right: 0, bottom: 0, paddingHorizontal: 1,
+              color: '#fff', backgroundColor: '#000b', fontSize: 8, lineHeight: 9 }}>
+              {previews.length > 9 ? '9+' : previews.length}
+            </Text>
+          )}
+        </Pressable>
+      )}
+      {previewOpen && previews.length > 0 && (
+        <AttachmentPreviewModal attachments={previews} initialIndex={0} onClose={() => setPreviewOpen(false)} />
+      )}
     </View>
   );
 }

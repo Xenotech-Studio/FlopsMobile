@@ -1450,7 +1450,7 @@ function attachmentCategory(filename?: string, mimeType?: string): string {
 }
 
 /** 按文件类型渲染对应 lucide 图标 + 颜色（对齐 web AttachmentIcon） */
-function AttachmentIcon({
+export function AttachmentIcon({
   filename,
   mimeType,
   size = 28,
@@ -2158,7 +2158,7 @@ const modalUI = StyleSheet.create({
 /** 应用内附件全屏预览弹窗（对齐 web AttachmentPreviewModal）：
  *  不透明全屏 Modal + 内层 SafeAreaProvider（关键：让安全区随 Modal 实际旋转重新测量，
  *  否则横屏会沿用竖屏 inset）。转屏解锁/复锁也在这层（不依赖 inset）。 */
-function AttachmentPreviewModal({
+export function AttachmentPreviewModal({
   attachments,
   initialIndex,
   onClose,

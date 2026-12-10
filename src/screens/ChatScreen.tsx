@@ -24,7 +24,7 @@ import {
   applyAnnotatedAttachmentReplacement,
   resolvePendingImagePreviewUri,
 } from '../components/imageViewer/imageMarkupMath';
-import {injectionBlocks, reconcileInjections, upsertInjection} from '../utils/injectionIdentity';
+import { injectionAttachments, injectionBlocks, reconcileInjections, upsertInjection} from '../utils/injectionIdentity';
 import {createRegenerateSnapshot, confirmedRegenerate, resolveRegenerateAnchor, findRegenerateTarget, MISSING_REGENERATE_ANCHOR, type RegenerateAnchor, type RegenerateSnapshot} from '../utils/regenerateRequest';
 import {newInputId, retainInput, listInputs, cancellationOutcome, type InputRecord} from '../utils/inputOutbox';
 import {startInputPresentation, projectInputs} from '../utils/inputPresentation';
@@ -143,6 +143,7 @@ import {
 import {
   rawMessagesToLocal,
   normalizeFlopsAttachments,
+  type FlopsAttachment,
   rawMessagesToLocalWithUsageMap,
   resolveLocalAssistantIndexFromRawUsageIndex,
   type PendingSafetyReview,
@@ -1227,7 +1228,7 @@ export function ChatScreen({
   /** sendQueue 最新镜像：injectQueueItem 同步取被点项文本（不能靠 setSendQueue updater 副作用，那是异步的） */
   const sendQueueRef = useRef<typeof sendQueue>([]);
   sendQueueRef.current = sendQueue;
-  const [liveInjections, setLiveInjections] = useState<Array<{ id: string; text: string; metadata?: SendQueueItem['metadata']; images?: UserMessageImage[] }>>([]);
+  const [liveInjections, setLiveInjections] = useState<Array<{ id: string; text: string; metadata?: SendQueueItem['metadata']; images?: UserMessageImage[]; attachments?: FlopsAttachment[] }>>([]);
   /** server SIGTERM 期间收到 v2_reload_pending：消息流末尾显示「服务器热更新中」banner，
    *  下一次 fetch 收到任意非 reload_pending 事件时清掉。 */
   const [reloadPending, setReloadPending] = useState(false);
@@ -3824,9 +3825,10 @@ export function ChatScreen({
       }
       const injText = found.text || '';
       const images = extractInjectionImages(found.content, found.metadata);
+      const attachments = injectionAttachments(found);
       setSendQueue((q) => q.filter((it) => it.id !== itemId));
-      if (injText || images.length || flopsRefsForView(found.metadata).flops_refs?.length) {
-        setLiveInjections((p) => [...p, { id: itemId, text: injText, metadata: found.metadata, images }]);
+      if (injText || images.length || attachments.length || flopsRefsForView(found.metadata).flops_refs?.length) {
+        setLiveInjections((p) => [...p, { id: itemId, text: injText, metadata: found.metadata, images, attachments }]);
       }
       try {
         await injectSendQueueItem(session, id, itemId);
@@ -6295,8 +6297,8 @@ export function ChatScreen({
     }
     if (msg.role === 'user' && msg.arrival === 'injection') {
       const images = filterInjectionImages(msg.images);
-      if (images.length > 0) {
-        return <UserInjectionInline key={stableKey} {...msg} content={msg.content || '图片消息'} images={images} />;
+      if (images.length > 0 || msg.attachments?.length) {
+        return <UserInjectionInline key={stableKey} {...msg} content={msg.content || (images.length ? '图片消息' : '附件消息')} images={images} />;
       }
     }
     const isUser = msg.role === 'user';
