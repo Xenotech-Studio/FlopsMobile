@@ -280,7 +280,7 @@ import {
   type FlopsRef,
 } from '../chat/flopsRefs';
 import { UserMessageImages } from '../chat/UserMessageImages';
-import { extractInjectionImages, extractUserMessageImages, type UserMessageImage } from '../chat/userMessageMedia';
+import { extractInjectionImages, extractUserMessageImages, filterInjectionImages, type UserMessageImage } from '../chat/userMessageMedia';
 import { UserMessageContent } from '../chat/UserMessageContent';
 import { flopsRefsForView, flopsRefsUnavailable, requireReadableFlopsRefs, requireReadableQueueMessage } from '../chat/flopsRefsState';
 import { FlowDocPickerModal } from '../chat/FlowDocPickerModal';
@@ -6241,6 +6241,12 @@ export function ChatScreen({
           reprocessDisabled={!conversationId || loading || conversationHistoryLoading}
         />
       );
+    }
+    if (msg.role === 'user' && msg.arrival === 'injection') {
+      const images = filterInjectionImages(msg.images);
+      if (images.length > 0) {
+        return <UserInjectionInline key={stableKey} {...msg} content={msg.content || '图片消息'} images={images} />;
+      }
     }
     const isUser = msg.role === 'user';
     const isLastAssistant = !isUser && msg.role === 'assistant' && idx === lastAssistantIdx;
