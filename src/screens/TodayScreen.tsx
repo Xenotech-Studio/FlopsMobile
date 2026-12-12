@@ -5,7 +5,7 @@
  *  1. 顶部 header：左 = 汉堡按钮（开抽屉）、中 = 今日日期/任务数、右 = 跨项目日历按钮
  *  2. 「今日 tasks」段头 + filter 按钮（右）+ 任务列表（拖拽排序，沿用 TasksHomeScreen 的状态/AsyncStorage key）
  *  3. 「对话」段头 + 历史对话列表（沿用 ConversationListScreen 的拉取、SSE running/unread 指示、长按删除）
- *  4. 底部 sticky 搜索框（服务端标题搜索）
+ *  4. 底部 sticky 搜索框（本机标题和 ID 搜索）
  *
  * 注意：
  *  - 旧 TasksHomeScreen 内的「左缘右滑开 ProjectList」手势 + 「项目入口圆钮」**移除**，由抽屉接管。
@@ -151,6 +151,7 @@ import { civilDateParts, formatUserInstant, userInstantParts } from '../utils/us
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 const PULL_RING_THRESHOLD = 120;
 const MIN_REFRESH_DURATION_MS = 1000;
+const SEARCH_PROGRESS_REVEAL_MS = 180;
 /** 今日页列表在 headerHeight 之下的默认顶部留白（任务/骨架/空态保持不变）。 */
 const TODAY_LIST_TOP_GAP = 8;
 /** 今日页「Pin 的对话」段头在 headerHeight 之下的收紧顶部留白：
@@ -310,6 +311,7 @@ export function TodayScreen() {
   const setSearchQuery = useCallback((text: string) => setSearchInput({ account: searchAccount, text }), [searchAccount]);
   const [searchPhase, setSearchPhase] = useState<'closed' | 'open' | 'closing'>('closed');
   const [searchReady, setSearchReady] = useState(false);
+  const [searchPresentationReady, setSearchPresentationReady] = useState(false);
   const [nativeSearchSelected, setNativeSearchSelected] = useState(false);
   const searchActive = searchPhase !== 'closed';
   const searchClosing = searchPhase === 'closing';
@@ -428,10 +430,24 @@ export function TodayScreen() {
       return;
     }
     // Cached search works immediately. Revalidate after the keyboard and pane settle.
-    if (!searchReady || indexProgress || (searchIndexChecked.current && (!indexDirty || searchIndexError))) return;
+    if (!searchReady) return;
+    setSearchPresentationReady(true);
+    if (indexProgress || (searchIndexChecked.current && (!indexDirty || searchIndexError))) return;
     searchIndexChecked.current = true;
     ensureFresh();
   }, [searchActive, searchClosing, searchReady, indexDirty, indexProgress, searchIndexError, ensureFresh]);
+  const searchBusy = indexProgress !== null || search.pending;
+  const [showIndexProgress, setShowIndexProgress] = useState(false);
+  const indexSyncing = indexProgress !== null;
+  useEffect(() => {
+    if (!searchPresentationReady || !indexSyncing) {
+      setShowIndexProgress(false);
+      return;
+    }
+    // Treat preparing and updating as a single episode, so short refreshes stay quiet.
+    const timer = setTimeout(() => setShowIndexProgress(true), SEARCH_PROGRESS_REVEAL_MS);
+    return () => clearTimeout(timer);
+  }, [searchPresentationReady, indexSyncing]);
   const swipeController = useConversationSwipeController();
   const draggableListRef = useRef<{ setNativeProps?: (props: { scrollEnabled: boolean }) => void } | null>(null);
   const androidPinScrollRef = useRef<ScrollView | null>(null);
@@ -742,6 +758,7 @@ export function TodayScreen() {
     if (!searchActiveRef.current || cancelRequested.current || searchCommittedRef.current) return;
     searchCommittedRef.current = true;
     setSearchReady(false);
+    setSearchPresentationReady(false);
     setSearchPhase('open');
   }, []);
   commitSearchOpenRef.current = commitSearchOpen;
@@ -1511,7 +1528,6 @@ export function TodayScreen() {
     );
   }
 
-  const searchBusy = indexProgress !== null || search.pending;
   const searchStatus = searchIndexError
     ? '索引更新失败，结果可能不完整。'
     : search.incomplete ? '部分对话标题无法解密，结果可能不完整。' : null;
@@ -1523,7 +1539,7 @@ export function TodayScreen() {
       accessibilityLabel={label}
       accessibilityValue={{ min: 0, now: done, max: total, text: `${done} / ${total} 条` }}
     >
-      <Text style={styles.searchStatus}>{label} · {done} / {total} 条</Text>
+      <Text style={styles.searchProgressLabel}>{label} · {done} / {total} 条</Text>
       <View style={styles.searchProgressTrack}>
         <View style={[styles.searchProgressFill, { width: `${100 * done / total}%` }]} />
       </View>
@@ -1538,18 +1554,20 @@ export function TodayScreen() {
         accessibilityRole="header"
         accessibilityLabel="搜索对话"
       >搜索对话</Text>
-      {search.searching && !search.pending && (search.rows.length > 0 || (!searchBusy && !searchStatus)) ? (
+      {search.rows.length > 0 ? (
         <Text style={styles.searchStatus} accessibilityLiveRegion="polite">{search.rows.length} 个结果</Text>
       ) : null}
     </View>
   );
 
   const renderSearchEmpty = () => {
-    if (searchBusy) return null;
+    if (!searchPresentationReady) return null;
+    if (searchBusy) return searchProgress;
     if (searchIndexError) {
       return (
         <ListEmptyState
           testID="today-search-error-state"
+          fill={false}
           compact
           tone="error"
           title="搜索索引更新失败"
@@ -1570,10 +1588,10 @@ export function TodayScreen() {
       return (
         <ListEmptyState
           testID="today-search-standby-state"
+          fill={false}
           compact
           icon="search-outline"
           title="输入关键词搜索对话"
-          description="支持按对话标题快速检索"
         />
       );
     }
@@ -1581,6 +1599,7 @@ export function TodayScreen() {
       return (
         <ListEmptyState
           testID="today-search-incomplete-empty-state"
+          fill={false}
           compact
           icon="search-outline"
           title="当前可解密对话中无匹配结果"
@@ -1596,6 +1615,7 @@ export function TodayScreen() {
     return (
       <ListEmptyState
         testID="today-search-no-results-state"
+        fill={false}
         compact
         icon="search-outline"
         title="没有匹配的对话"
@@ -1609,23 +1629,27 @@ export function TodayScreen() {
     );
   };
 
-  const showSearchInlineErrorBar = Boolean(
-    searchStatus && (searchRows.length > 0 || (!searchIndexError && search.incomplete)),
-  );
+  const indexStatus = !showIndexProgress ? null : indexProgress?.phase === 'preparing' ? (
+    <View style={styles.searchProgress} accessible accessibilityRole="progressbar" accessibilityLabel="正在准备搜索索引">
+      <ActivityIndicator size="small" color={colors.primary} />
+      <Text style={styles.searchProgressLabel}>正在准备搜索索引…</Text>
+    </View>
+  ) : indexProgress?.phase === 'updating'
+    ? renderSearchProgress('正在更新搜索索引', indexProgress.done, indexProgress.total) : null;
+  const scanStatus = search.progress
+    ? renderSearchProgress('正在扫描本机', search.progress.checked, search.progress.total) : null;
+  const searchProgress = indexStatus || scanStatus ? (
+    <View style={styles.searchProgressGroup}>
+      {indexStatus}
+      {scanStatus}
+    </View>
+  ) : null;
 
-  const searchHeader = searchActive ? (
+  const searchHeader = searchPresentationReady || searchRows.length > 0 ? (
     <View style={styles.footerWrap}>
       {renderSearchHeaderRow()}
-      {indexProgress?.phase === 'preparing' ? (
-        <View style={styles.searchProgress} accessible accessibilityRole="progressbar" accessibilityLabel="正在准备搜索索引">
-          <ActivityIndicator size="small" color={colors.primary} />
-          <Text style={styles.searchStatus}>正在准备搜索索引…</Text>
-        </View>
-      ) : null}
-      {indexProgress?.phase === 'updating'
-        ? renderSearchProgress('正在更新搜索索引', indexProgress.done, indexProgress.total) : null}
-      {search.progress ? renderSearchProgress('正在扫描本机', search.progress.checked, search.progress.total) : null}
-      {showSearchInlineErrorBar ? (
+      {searchRows.length > 0 ? searchProgress : null}
+      {searchRows.length > 0 && searchStatus ? (
         <View style={styles.errorBar}>
           <Text style={styles.errorText} accessibilityLiveRegion="polite">{searchStatus}</Text>
           {searchIndexError && !indexProgress ? (
@@ -1932,7 +1956,11 @@ export function TodayScreen() {
             windowSize={5}
             ListHeaderComponent={searchHeader}
             ListFooterComponent={searchFooter}
-            ListEmptyComponent={renderSearchEmpty()}
+            ListEmptyComponent={
+              <View style={styles.searchEmptyContent}>
+                {renderSearchEmpty()}
+              </View>
+            }
             keyboardDismissMode="on-drag"
             keyboardShouldPersistTaps="handled"
             onScrollBeginDrag={() => {
@@ -1953,7 +1981,12 @@ export function TodayScreen() {
             }
             contentContainerStyle={[
               styles.listContent,
-              searchRows.length === 0 && styles.searchEmptyListContent,
+              searchRows.length === 0 && {
+                flexGrow: 1,
+                // KeyboardAvoidingView removes the keyboard area. Reserve the floating
+                // search field and its larger resting gap for the no-IME case.
+                paddingBottom: COMPOSER_PILL_SIZE + Math.max(12, searchRestingGap) + 12,
+              },
               { paddingTop: insets.top + 8 },
             ]}
           />
@@ -2548,7 +2581,10 @@ function createStyles(c: AppColors) {
     sectionTitle: { fontSize: 14, fontWeight: '600', color: c.textSecondary },
     searchTitle: { flex: 1, minWidth: 0, marginRight: 8 },
     searchStatus: { fontSize: 13, color: c.textSecondary },
-    searchProgress: { marginHorizontal: 18, marginBottom: 8, gap: 4, alignItems: 'flex-start' },
+    searchEmptyContent: { flexGrow: 1, justifyContent: 'center', paddingVertical: 12 },
+    searchProgressGroup: { width: '100%', maxWidth: 320, alignSelf: 'center', paddingHorizontal: 24, paddingVertical: 8, gap: 12 },
+    searchProgress: { gap: 8, alignItems: 'center' },
+    searchProgressLabel: { fontSize: 13, color: c.textSecondary, textAlign: 'center' },
     searchProgressTrack: { alignSelf: 'stretch', height: 3, borderRadius: 2, backgroundColor: c.borderMuted, overflow: 'hidden' },
     searchProgressFill: { height: '100%', backgroundColor: c.primary },
     /* 筛选按钮命中区：正常 padding 把 20px 图标撑到 ≈40x40，父节点自然尺寸不裁剪，命中区真实生效 */
@@ -2567,7 +2603,6 @@ function createStyles(c: AppColors) {
     conversationFooterSpace: { height: 80 },
     listContent: { paddingHorizontal: 0, paddingBottom: LIST_PADDING_BOTTOM_WITH_FOOTER },
     emptyListContent: { flexGrow: 1 },
-    searchEmptyListContent: { flexGrow: 1, paddingBottom: COMPOSER_PILL_SIZE + 28 },
     footerWrap: { paddingTop: 12 },
     taskActionRow: {
       flexDirection: 'row',

@@ -1,5 +1,5 @@
 import React from 'react';
-import { FlatList, Keyboard, StyleSheet, Text, TextInput } from 'react-native';
+import { FlatList, Keyboard, Platform, StyleSheet, Text, TextInput } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import { KeyboardAvoidingView, useKeyboardHandler, type KeyboardHandler } from 'react-native-keyboard-controller';
 import { useSearchKeyboardTransition } from '../src/hooks/useSearchKeyboardTransition';
@@ -106,6 +106,7 @@ jest.mock('../src/context/ThemeContext', () => ({
 }));
 jest.mock('../src/context/TimeZoneContext', () => ({ useTimeZone: () => ({ timeZone: 'Asia/Shanghai' }) }));
 const mockEnsureFresh = jest.fn();
+let mockIndexError: string | null = null;
 let mockIndexProgress: { phase: 'preparing' } | { phase: 'updating'; done: number; total: number } | null = null;
 
 jest.mock('../src/context/ConversationContext', () => {
@@ -113,7 +114,7 @@ jest.mock('../src/context/ConversationContext', () => {
   const archivedIds = new Set();
   return {
     useConversations: () => rows,
-    useSearchIndex: () => ({ rows, ensureFresh: mockEnsureFresh, progress: mockIndexProgress }),
+    useSearchIndex: () => ({ rows, ensureFresh: mockEnsureFresh, progress: mockIndexProgress, error: mockIndexError }),
     useConversationArchiveState: () => ({ archivedIds }),
     useConversationPaging: () => ({}),
     useUnreadConvMap: () => ({}),
@@ -203,6 +204,7 @@ beforeEach(async () => {
 });
 afterEach(() => {
   mockIndexProgress = null;
+  mockIndexError = null;
   act(() => renderer.unmount());
   jest.restoreAllMocks();
 });
@@ -805,11 +807,11 @@ test('search pane uses 搜索对话 header without filter and standby empty stat
   expect(searchPaneTexts()).toContain('1 个结果');
   expect(searchPaneHasFilter()).toBe(false);
 
-  // 4. Non-matching keyword keeps 搜索对话 title, shows 0 results + no-match state, no filter button.
+  // 4. Non-matching keyword keeps 搜索对话 title, shows a single no-match message, no filter button.
   await setQuery('不存在的词');
   expect(searchList().props.data).toHaveLength(0);
   expect(searchPaneTexts()).toContain('搜索对话');
-  expect(searchPaneTexts()).toContain('0 个结果');
+  expect(searchPaneTexts()).not.toContain('0 个结果');
   expect(searchPaneTexts()).toContain('没有匹配的对话');
   expect(searchPaneHasFilter()).toBe(false);
 
@@ -821,16 +823,7 @@ test('search pane uses 搜索对话 header without filter and standby empty stat
   expect(searchPaneTexts().some(t => t.includes('个结果'))).toBe(false);
   expect(searchPaneHasFilter()).toBe(false);
 
-  // 6. Loading / indexing state keeps 搜索对话 title, hides filter and duplicate standby text.
-  mockIndexProgress = { phase: 'preparing' };
-  await setQuery(' ');
-  expect(searchPaneTexts()).toContain('搜索对话');
-  expect(searchPaneTexts()).toContain('正在准备搜索索引…');
-  expect(searchPaneTexts()).not.toContain('输入关键词搜索对话');
-  expect(searchPaneHasFilter()).toBe(false);
-  mockIndexProgress = null;
-
-  // 7. Exiting search closes search pane cleanly and restores header menu.
+  // Exiting search closes the pane cleanly and restores the header menu.
   const close = renderer.root.findAllByType(Fab).find(node => node.props.ionicon === 'close');
   act(() => close!.props.onPress());
   keyboardFrame('onStart', 0, 0);
@@ -838,4 +831,55 @@ test('search pane uses 搜索对话 header without filter and standby empty stat
   keyboardFrame('onMove', 0, 0);
   expect(renderer.root.findAllByType(FlatList)).toHaveLength(0);
   expect(headerMenu()).toBeDefined();
+});
+
+test.each(['ios', 'android'] as const)('%s keeps short refreshes quiet and centers search progress and failure', async (platform) => {
+  jest.replaceProperty(Platform, 'OS', platform);
+  mockIndexProgress = { phase: 'preparing' };
+  await act(async () => {
+    renderer.update(<React.Profiler id="Today" onRender={recordCommit}><TodayScreen /></React.Profiler>);
+  });
+  act(() => bottomSearchTrigger().props.onPress());
+  keyboardFrame('onStart', 1, 300);
+  keyboardFrame('onMove', 0.5, 150);
+  expect(title('正在准备搜索索引…')).toBeUndefined();
+  expect(title('输入关键词搜索对话')).toBeUndefined();
+  keyboardFrame('onMove', 1, 300);
+
+  const update = async (delay = 0) => {
+    await act(async () => {
+      renderer.update(<React.Profiler id="Today" onRender={recordCommit}><TodayScreen /></React.Profiler>);
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    });
+  };
+  const emptyCell = () => searchList().props.ListEmptyComponent;
+  expect(StyleSheet.flatten(emptyCell().props.style).justifyContent).toBe('center');
+  expect(title('正在准备搜索索引…')).toBeUndefined();
+
+  mockIndexProgress = null;
+  await update();
+  expect(title('输入关键词搜索对话')).toBeDefined();
+
+  mockIndexProgress = { phase: 'preparing' };
+  await update();
+  act(() => input().props.onChangeText('不会命中'));
+  expect(title('没有匹配的对话')).toBeUndefined();
+  expect(title('正在准备搜索索引…')).toBeUndefined();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
+  expect(title('正在准备搜索索引…')).toBeDefined();
+  expect(emptyCell().props.children.props.children[0].props.accessibilityValue).toBeUndefined();
+  expect(searchList().props.ListHeaderComponent.props.children[1]).toBeNull();
+
+  mockIndexProgress = { phase: 'updating', done: 500, total: 1298 };
+  await update();
+  expect(emptyCell().props.children.props.children[0].props.accessibilityValue).toMatchObject({ now: 500, max: 1298 });
+  expect(title('正在准备搜索索引…')).toBeUndefined();
+  expect(title('没有匹配的对话')).toBeUndefined();
+
+  mockIndexProgress = null;
+  mockIndexError = 'offline';
+  await update();
+  expect(title('搜索索引更新失败')).toBeDefined();
+  expect(title('没有匹配的对话')).toBeUndefined();
+  expect(title('0 个结果')).toBeUndefined();
 });
