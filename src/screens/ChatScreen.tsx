@@ -284,6 +284,11 @@ import {
   buildFlowDocFullRef,
   type FlopsRef,
 } from '../chat/flopsRefs';
+import {
+  applyToolPackageNavResultToOpened,
+  formatAutoOpenPackagesHint,
+  resolvePendingAutoOpenPackages,
+} from '../chat/refAutoOpenPackages';
 import { UserMessageImages } from '../chat/UserMessageImages';
 import { extractInjectionImages, extractUserMessageImages, filterInjectionImages, type UserMessageImage } from '../chat/userMessageMedia';
 import { UserMessageContent } from '../chat/UserMessageContent';
@@ -845,6 +850,8 @@ export function ChatScreen({
   const [activeContextSummaryId, setActiveContextSummaryId] = useState('');
   /** 后端按需返回的上下文 L1 投影；composer 旁环形进度条算"已用比例"用 */
   const [contextProjectionL1, setContextProjectionL1] = useState<Record<string, unknown> | null>(null);
+  const [openedToolPackages, setOpenedToolPackages] = useState<string[]>([]);
+  const [skillOverlayPackages, setSkillOverlayPackages] = useState<string[]>([]);
   const [usageStats, setUsageStats] = useState<UsageStats | null>(null);
   const [usageRuns, setUsageRuns] = useState<UsageRun[]>([]);
   /** 会话级附件（助手/任务产出文件）：assistant markdown 里指向这些 url 的链接段落会渲染成文件卡片。 */
@@ -945,6 +952,18 @@ export function ChatScreen({
   useEffect(() => {
     composerDocRef.current = composerDoc;
   }, [composerDoc]);
+  /** 发送前纯只读预告：草稿里引用的结构化资源在发送后将自动激活哪些尚未打开的工具包。 */
+  const pendingAutoOpenPackages = useMemo(() => {
+    const { flops_refs } = serializeSlateDocumentToUserMessage(composerDoc, composerRefDataByKeyRef.current);
+    return resolvePendingAutoOpenPackages(flops_refs, {
+      openedPackages: openedToolPackages,
+      overlayPackages: skillOverlayPackages,
+    });
+  }, [composerDoc, openedToolPackages, skillOverlayPackages]);
+  const pendingAutoOpenHintText = useMemo(
+    () => formatAutoOpenPackagesHint(pendingAutoOpenPackages),
+    [pendingAutoOpenPackages],
+  );
   /** 「发送文件」待发附件（上传中 / 就绪 / 失败）；发送时就绪项进 flops_attachment 数组消息。 */
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
@@ -2193,6 +2212,12 @@ export function ChatScreen({
     setActiveContextSummaryId(typeof aid === 'string' ? aid.trim() : '');
     const proj = conversation.context_projection_l1;
     setContextProjectionL1(proj && typeof proj === 'object' ? proj : null);
+    setOpenedToolPackages(
+      Array.isArray(conversation.opened_tool_packages) ? conversation.opened_tool_packages : [],
+    );
+    setSkillOverlayPackages(
+      Array.isArray(conversation.skill_tool_package_overlay) ? conversation.skill_tool_package_overlay : [],
+    );
     const nextMeta = {
       bound_agent_id: typeof conversation.bound_agent_id === 'string' ? conversation.bound_agent_id : undefined,
       agent_profile: conversation.agent_profile,
@@ -3231,6 +3256,11 @@ export function ChatScreen({
               );
             }
             const name = event.tool_name;
+            if (name === 'open_tool_packages' || name === 'close_tool_packages') {
+              setOpenedToolPackages((prev) =>
+                applyToolPackageNavResultToOpened(prev, name, event.result),
+              );
+            }
             const idx = (event as { index?: number }).index;
             if (typeof idx === 'number') {
               const i = findLastToolBlockByIndex(idx);
@@ -5017,6 +5047,8 @@ export function ChatScreen({
     setServerRawMessages([]);
     setContextSummaries([]);
     setActiveContextSummaryId('');
+    setOpenedToolPackages([]);
+    setSkillOverlayPackages([]);
     setUsageStats(null);
     setUsageRuns([]);
     conversationMetaRef.current = null;
@@ -7422,6 +7454,15 @@ export function ChatScreen({
                   </Text>
                 </View>
               ) : null}
+              {/* 发送前工具包自动激活预告（纯只读，未发送不改服务端状态） */}
+              {composerCanEdit && pendingAutoOpenHintText ? (
+                <View style={styles.composerAutoOpenHintBar} accessibilityRole="text">
+                  <Ionicons name="construct-outline" size={14} color={colors.textSecondary} />
+                  <Text style={styles.composerAutoOpenHintText} numberOfLines={2}>
+                    {pendingAutoOpenHintText}
+                  </Text>
+                </View>
+              ) : null}
               {/* 草稿恢复部分异常提示（损坏草稿/引用/失效附件，不伪造可发送状态） */}
               {composerCanEdit && draftRestoreWarning ? (
                 <View style={styles.composerDraftWarningBar} accessibilityRole="alert">
@@ -8145,8 +8186,8 @@ export function ChatScreen({
     <FlowDocPickerModal
       visible={composerPickerOpen}
       onClose={() => setComposerPickerOpen(false)}
-      onPickDoc={(docId, name) => {
-        const ref = buildFlowDocFullRef(docId, name);
+      onPickDoc={(docId, name, docType) => {
+        const ref = buildFlowDocFullRef(docId, name, docType);
         composerRefDataByKeyRef.current.set(ref.key, ref);
         const mention = ref.mention_text || `@${ref.title || ''}`;
         composerAdapterRef.current?.insertPill(ref.key, mention, ref.title || '', !ref.content_md);
@@ -8165,8 +8206,8 @@ export function ChatScreen({
     <FlowDocPickerModal
       visible={editPickerOpen}
       onClose={() => setEditPickerOpen(false)}
-      onPickDoc={(docId, name) => {
-        const ref = buildFlowDocFullRef(docId, name);
+      onPickDoc={(docId, name, docType) => {
+        const ref = buildFlowDocFullRef(docId, name, docType);
         setUserMessageEdit((prev) => {
           if (!prev) return prev;
           const next = new Map(prev.refDataByKey);

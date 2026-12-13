@@ -293,17 +293,21 @@ export function truncateMentionTitle(s: string, maxChars = 12): string {
   return arr.slice(0, maxChars).join('') + '…';
 }
 
-/** 整篇引用 helper：(docId, title) → 一条 flowdoc_full FlopsRef */
-export function buildFlowDocFullRef(docId: string, title: string): FlopsRef {
+/** 整篇引用 helper：(docId, title, docType?) → 一条 flowdoc_full FlopsRef */
+export function buildFlowDocFullRef(docId: string, title: string, docType?: string): FlopsRef {
   const id = docId.trim();
   const name = title.trim() || id;
+  const dt = typeof docType === 'string' ? docType.trim().toLowerCase() : '';
   return {
     key: `flowdoc_full:${id}`,
     kind: 'flowdoc_full',
     title: name,
     content_md: '',
     char_count: 0,
-    source: { doc_id: id },
+    source: {
+      doc_id: id,
+      ...(dt ? { doc_type: dt } : {}),
+    },
     mention_text: `@${truncateMentionTitle(name)}`,
   };
 }

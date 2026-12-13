@@ -26,7 +26,7 @@ import type { AppColors } from '../theme/appColors';
 export type FlowDocPickerModalProps = {
   visible: boolean;
   onClose: () => void;
-  onPickDoc: (docId: string, name: string) => void;
+  onPickDoc: (docId: string, name: string, docType?: string) => void;
   /** Modal dismiss 动画走完之后才 fire；iOS 走 Modal.onDismiss，Android 在 visible
    *  从 true → false 时用 useEffect 触发（无原生 dismiss 回调）。
    *  caller 用来"等模态彻底消失之后再 focus underlying input"。 */
@@ -117,7 +117,7 @@ export function FlowDocPickerModal({
   const onSelect = useCallback(
     (item: FlowDocTreeItem) => {
       if (SELECTABLE_DOC_TYPES.has(item.type)) {
-        onPickDoc(item.id, item.name || '');
+        onPickDoc(item.id, item.name || '', item.type);
         onClose();
       }
       /* folder / cooperateInbox：折叠状态由 DocsSidebar 内部管，这里不动 */

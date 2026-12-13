@@ -1591,6 +1591,24 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
     fontSize: 12,
     color: c.danger,
   },
+  composerAutoOpenHintBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginHorizontal: 14,
+    marginBottom: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: c.borderMuted,
+    backgroundColor: c.surfaceMuted,
+  },
+  composerAutoOpenHintText: {
+    flex: 1,
+    fontSize: 12,
+    color: c.textSecondary,
+  },
   /** × 移除键：小圆按钮，靠右。 */
   composerAttachRemove: {
     width: 20,

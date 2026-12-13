@@ -826,6 +826,10 @@ export type Conversation = {
   /** 上下文 L1 投影：主 system / 摘要注入 / 逐字尾 / 工具 schema 各自的 L1 字符数 + 上限。
    *  用于 composer 旁环形进度条算"上下文已用比例"。后端按需返回，缺省时退化用"消息条数已压缩"。 */
   context_projection_l1?: Record<string, unknown>;
+  /** 当前对话已打开的工具包路径列表 */
+  opened_tool_packages?: string[];
+  /** 当前技能临时叠加的工具包路径列表 */
+  skill_tool_package_overlay?: string[];
   /**
    * S9 加密子对话解不开时的原因。'need_parent' = K_conv 存在**父对话 meta 的加密字段**里，
    * 而那个父对话已被删除 / 不在当前账号下（正常情况 getConversation 会自动去捞，捞到就没这个字段）。
