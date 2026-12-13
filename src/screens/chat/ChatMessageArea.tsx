@@ -83,6 +83,7 @@ export type ChatMessageAreaProps = {
   serverRawMessages: ConversationMessage[];
   currentAssistantBlocks: StreamBlock[];
   streamingText: string;
+  trailingThinkingText?: string | null;
   liveInjections: Array<{ id: string; text: string; metadata?: Record<string, unknown> | null; images?: UserMessageImage[]; attachments?: import('../../utils/chatLocalMessages').FlopsAttachment[] }>;
   conversationAttachmentsMap: Map<string, ConversationAttachment> | null;
   contextCompressPlacement: ContextCompressDividerPlacement | null;
@@ -163,6 +164,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
       serverRawMessages,
       currentAssistantBlocks,
       streamingText,
+      trailingThinkingText = null,
       liveInjections,
       conversationAttachmentsMap,
       contextCompressPlacement,
@@ -545,9 +547,14 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                         );
                       })
                     ) : null}
-                    {currentAssistantBlocks.length === 0 ? (
+                    {currentAssistantBlocks.length === 0 && (streamingText || streamBubblePlaceholderText) ? (
                       <View style={styles.assistantTextBlock}>
                         <MarkdownContent text={streamingText || streamBubblePlaceholderText} />
+                      </View>
+                    ) : null}
+                    {trailingThinkingText ? (
+                      <View style={styles.assistantTextBlock}>
+                        <MarkdownContent text={trailingThinkingText} />
                       </View>
                     ) : null}
                     {liveInjections.length > 0

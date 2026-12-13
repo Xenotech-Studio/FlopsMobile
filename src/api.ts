@@ -88,6 +88,12 @@ export type UsageRun = {
 export type ChatStreamEvent =
   | { type: 'v2_run'; run_id?: string }
   | { type: 'v2_reload_pending'; message?: string }
+  | { type: 'v2_step_rollback'; run_id?: string; reason?: string }
+  | { type: 'llm_call_start'; llm_call?: { run_id?: string; request_id?: string; step?: number; attempt?: number } }
+  | { type: 'llm_call_end'; metadata?: Record<string, unknown>; llm_call?: { run_id?: string; request_id?: string; step?: number; attempt?: number } }
+  | { type: 'llm_retrying'; attempt?: number; max_attempts?: number; backoff_s?: number; llm_call?: { run_id?: string; request_id?: string; step?: number; attempt?: number } }
+  | { type: 'llm_attempt_reset'; reason?: string; scope?: string; llm_call?: { run_id?: string; request_id?: string; step?: number; attempt?: number } }
+  | { type: 'prefill_progress'; phase?: number; text?: string; elapsed_ms?: number; llm_call?: { run_id?: string; request_id?: string; step?: number; attempt?: number } }
   | { type: 'thinking' }
   | { type: 'thinking_delta'; content?: string }
   | { type: 'user_injection' | 'send_queue_trigger'; _msg_id?: string; client_msg_id?: string; content?: string | unknown[]; metadata?: Record<string, unknown>; arrival?: string }

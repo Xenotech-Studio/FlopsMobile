@@ -28,6 +28,10 @@ import { injectionAttachments, injectionBlocks, reconcileInjections, upsertInjec
 import {createRegenerateSnapshot, confirmedRegenerate, resolveRegenerateAnchor, findRegenerateTarget, MISSING_REGENERATE_ANCHOR, type RegenerateAnchor, type RegenerateSnapshot} from '../utils/regenerateRequest';
 import {newInputId, retainInput, listInputs, cancellationOutcome, type InputRecord} from '../utils/inputOutbox';
 import {startInputPresentation, projectInputs} from '../utils/inputPresentation';
+import {
+  createThinkingHeartbeatController,
+  type ThinkingHeartbeatEventPayload,
+} from '../utils/thinkingHeartbeatState';
 import { resolveConversationRef } from '../api';
 import { ConversationReferencesContext } from '../chat/ConversationReferences';
 import { ConversationReferencePicker } from '../chat/ConversationReferencePicker';
@@ -1195,6 +1199,7 @@ export function ChatScreen({
   const [bgPauseRecovering, setBgPauseRecovering] = useState(false);
   const [streamingText, setStreamingText] = useState('');
   const [streamStatus, setStreamStatus] = useState('');
+  const [trailingThinkingText, setTrailingThinkingText] = useState<string | null>(null);
   /** P2 待发队列（agent 在跑时用户发的消息排这里，服务端存、多端可见）+ 立刻穿插乐观钉 */
   const [sendQueue, setSendQueue] = useState<Array<SendQueueItem & { text: string; pending?: boolean }>>(
     [],
@@ -2786,7 +2791,15 @@ export function ChatScreen({
         .map((b) => b.content)
         .join('');
       let streamDone = false;
+      let stepStartBlocksIdx = localBlocks.length;
       streamCaptureRef.current = { text: finalText, blocks: [...localBlocks] };
+      let streamClosed = false;
+      const thinkingHeartbeat = createThinkingHeartbeatController({
+        onChange: (text) => {
+          if (!streamClosed) setTrailingThinkingText(text);
+        },
+      });
+      thinkingHeartbeat.beginRun({ resume: opts.start.tag === 'resume' });
 
       /* ── 回放段批量应用 ──────────────────────────────────────────────────
        * 打开一个还在跑的对话时，服务端先补全部历史（回放段）再追实时。回放帧和实时帧
@@ -2975,7 +2988,6 @@ export function ChatScreen({
         }
       };
 
-      let streamClosed = false;
       let historyRequested = 0;
       let historyApplied = 0;
       const onEvent = (event: ChatStreamEvent, meta?: ChatStreamFrameMeta) => {
@@ -2987,6 +2999,9 @@ export function ChatScreen({
         /* 本帧是不是回放段：syncBlocks 据此决定「攒着」还是「立刻画」。
            缺省当实时处理 —— 老行为，宁可多渲染也不会漏画。 */
         currentFrameIsReplay = meta?.replayed === true;
+        thinkingHeartbeat.onEvent(event as unknown as ThinkingHeartbeatEventPayload, {
+          replayed: currentFrameIsReplay,
+        });
         /* 回放→实时的交界：在这里就把攒着的画出来，不能等某个实时帧恰好调 syncBlocks。
            像 usage / v2_run 这类帧不碰 blocks，若只在 syncBlocks 里 flush，回放内容会一直
            挂着不显示，直到下一个内容帧或流结束。 */
@@ -3041,6 +3056,30 @@ export function ChatScreen({
         }
         if ('error' in event && event.error) throw new Error(String(event.error));
         if ('type' in event) {
+          if (event.type === 'prefill_progress') return;
+          if (event.type === 'llm_call_start') {
+            if (!currentFrameIsReplay) setStreamStatus('thinking');
+            return;
+          }
+          if (event.type === 'llm_call_end') {
+            closeOpenThinking();
+            return;
+          }
+          if (event.type === 'step_complete') {
+            closeOpenThinking();
+            stepStartBlocksIdx = localBlocks.length;
+            if (!currentFrameIsReplay) setStreamStatus('thinking');
+            return;
+          }
+          if (event.type === 'v2_step_rollback' || event.type === 'llm_retrying') {
+            closeOpenThinking();
+            if (stepStartBlocksIdx < localBlocks.length) {
+              localBlocks.splice(stepStartBlocksIdx);
+              syncBlocks();
+            }
+            if (!currentFrameIsReplay) setStreamStatus('thinking');
+            return;
+          }
           if (event.type === 'thinking') setStreamStatus('thinking');
           if (event.type === 'thinking_delta') {
             setStreamStatus('thinking');
@@ -3253,6 +3292,7 @@ export function ChatScreen({
                 : [...prev, ...delivered];
             });
             localBlocks.length = 0;
+            stepStartBlocksIdx = 0;
             /* immediate：这一帧把当前回合定格成一条 assistant 消息 + 清空流式气泡。两件事必须
                同一次提交里生效，否则合帧窗口内会出现「消息里一份、气泡里还留着一份」的重影。 */
             syncBlocks(true);
@@ -3421,6 +3461,8 @@ export function ChatScreen({
         });
       } finally {
         streamClosed = true;
+        thinkingHeartbeat.dispose();
+        setTrailingThinkingText(null);
         /* 兜底 flush：整轮全是回放（run 已跑完、末尾直接 done）时永远等不到「实时帧」那个
            交界，攒着的内容就画不出来。done / cancelled / reader 结束 / abort / 抛错 —— 所有
            出口都会走到这里，统一补一次。没攒东西时是空操作。 */
@@ -4144,6 +4186,7 @@ export function ChatScreen({
     setLoading(false);
     setStreamStatus('');
     setStreamingText('');
+    setTrailingThinkingText(null);
     setCurrentAssistantBlocks([]);
   }, [session, conversationId, currentAssistantBlocks, streamingText]);
 
@@ -6637,28 +6680,27 @@ export function ChatScreen({
     }
     return false;
   })();
-  const streamStatusBracketLabel = streamEmptyPlaceholderResume
-    ? 'thinking' // 续起 run 占位与 Desktop 一致用 thinking，不显示 resuming
-    : streamStatus === 'thinking'
+  const streamStatusBracketLabel =
+    trailingThinkingText
       ? 'thinking'
-      : streamStatus === 'checking_tools'
-        ? 'checking tools'
-        : streamStatus === 'tool_running' || streamStatus === 'tool_result'
-          ? 'calling tools'
-          : streamStatus === 'awaiting_safety_confirmation'
-            ? 'awaiting confirmation'
-            : 'talking';
+      : streamEmptyPlaceholderResume
+        ? 'thinking' // 续起 run 占位与 Desktop 一致用 thinking，不显示 resuming
+        : streamStatus === 'thinking'
+          ? 'thinking'
+          : streamStatus === 'checking_tools'
+            ? 'checking tools'
+            : streamStatus === 'tool_running' || streamStatus === 'tool_result'
+              ? 'calling tools'
+              : streamStatus === 'awaiting_safety_confirmation'
+                ? 'awaiting confirmation'
+                : 'talking';
   const streamStatusLabel =
-    streamStatus === 'thinking'
-      ? 'Thinking...'
-      : streamStatus === 'checking_tools'
-        ? 'Checking tools...'
-        : streamStatus === 'awaiting_safety_confirmation'
-          ? '等待安全确认'
-          : 'Thinking...';
-  const streamBubblePlaceholderText = streamEmptyPlaceholderResume
-    ? 'Thinking...' // 续起首 token 前占位与 Desktop 一致用 Thinking…，不显示 Resuming…
-    : streamStatusLabel;
+    streamStatus === 'checking_tools'
+      ? 'Checking tools...'
+      : streamStatus === 'awaiting_safety_confirmation'
+        ? '等待安全确认'
+        : '';
+  const streamBubblePlaceholderText = streamStatusLabel;
 
   /* 未登录早退。**位置很重要**：必须在本组件所有 Hook 之后 —— 原来它在消息预计算那个
      useMemo 上面，属于「条件调用 Hook」（eslint react-hooks/rules-of-hooks 一直在报），
@@ -6681,6 +6723,7 @@ export function ChatScreen({
       serverRawMessages={serverRawMessages}
       currentAssistantBlocks={currentAssistantBlocks}
       streamingText={streamingText}
+      trailingThinkingText={trailingThinkingText}
       liveInjections={liveInjections}
       conversationAttachmentsMap={conversationAttachmentsMap}
       contextCompressPlacement={contextCompressPlacement}
