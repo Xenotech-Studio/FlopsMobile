@@ -17,6 +17,7 @@ import { useAppTheme } from '../../context/ThemeContext';
 import type { AppColors } from '../../theme/appColors';
 import { parseWechatSender, type FlopsAttachment, type TaskEventPayload } from '../../utils/chatLocalMessages';
 import { UserMessageContent } from '../../chat/UserMessageContent';
+import { parseEncryptedSubagentDoneContent } from '../../chat/directSubagent';
 import { flopsRefsUnavailable, type FlopsRefsView } from '../../chat/flopsRefsState';
 import { useTimeZone } from '../../context/TimeZoneContext';
 import { userInstantParts } from '../../utils/userTime';
@@ -27,6 +28,7 @@ const SUBAGENT_KIND_LABEL: Record<string, string> = {
   claude: 'Claude Code',
   cursor: 'Cursor',
   codex: 'Codex CLI',
+  agy: 'Antigravity CLI',
 };
 
 function formatRuntime(sec?: number): string | null {
@@ -64,6 +66,7 @@ function formatClock(iso: string | undefined, timeZone: string): string {
 function TaskEventCardViewImpl({
   taskEvent,
   content,
+  conversationLocked = false,
   onReprocess,
   reprocessDisabled,
   variant = 'injection',
@@ -72,6 +75,7 @@ function TaskEventCardViewImpl({
 }: {
   taskEvent: TaskEventPayload | null;
   content?: string;
+  conversationLocked?: boolean;
   onReprocess?: () => void;
   reprocessDisabled?: boolean;
   variant?: 'trigger' | 'injection';
@@ -123,10 +127,37 @@ function TaskEventCardViewImpl({
     wxBodyState === 'ready' && wxText
       ? wxText
       : wxPreview || (wxBodyState === 'deferred' ? '(正文暂缺，节点没抢到微信窗口)' : '');
-  // 子 agent 完成字段（flops=云端对话，claude/cursor=执行端 CLI）
+  // 子 agent 完成字段（flops=云端对话，claude/cursor/codex/agy=执行端 CLI）
   const saKind = String(ev.subagent_kind || '').trim().toLowerCase();
   const saLabel = SUBAGENT_KIND_LABEL[saKind] || '子 agent';
+  const saCloud = saKind === 'flops' || saKind === 'grok';
   const saSession = String(ev.session_id || ev.child_conversation_id || '').trim();
+  const rawContent = typeof content === 'string' ? content.trim() : '';
+  const encryptedSaParsed =
+    isSubagentDone && ev.encrypted_content_only
+      ? parseEncryptedSubagentDoneContent(rawContent, { locked: conversationLocked })
+      : null;
+  const saConclusion =
+    String(ev.summary || ev.result_text || '').trim() ||
+    (encryptedSaParsed?.conclusion || '');
+  const saSubject =
+    String(ev.title || ev.prompt_preview || ev.description || '').trim() ||
+    (encryptedSaParsed?.title || '');
+  const saErrorText =
+    (ev.terminal_error && typeof ev.terminal_error === 'object'
+      ? String(
+          (ev.terminal_error as Record<string, unknown>).message ||
+            (ev.terminal_error as Record<string, unknown>).code ||
+            '',
+        ).trim()
+      : typeof ev.terminal_error === 'string'
+        ? ev.terminal_error.trim()
+        : '') ||
+    (encryptedSaParsed?.errorText || '');
+  const saEncryptedFallback =
+    encryptedSaParsed && !saConclusion
+      ? (encryptedSaParsed.fallbackBody || encryptedSaParsed.lockedNotice || '')
+      : '';
 
   /** **只有明确的失败信号才算失败**，其余（含进行中、未知）一律中性。
    *
@@ -166,7 +197,7 @@ function TaskEventCardViewImpl({
     : isWechat
       ? wxBody.replace(/\s+/g, ' ')
       : isSubagentDone
-        ? String(ev.title || ev.prompt_preview || ev.description || '').trim()
+        ? saSubject
         : typeof ev.description === 'string'
           ? ev.description.trim()
           : '';
@@ -247,14 +278,24 @@ function TaskEventCardViewImpl({
                 ['发信人', wxSender],
                 ['时间', wxObservedAt],
               ] as Array<[string, unknown]>)
-            : ([
-                ['task_id', ev.task_id],
-                ['command', ev.command],
-                ['cwd', ev.cwd],
-                ['log', logVal],
-                ['device_id', ev.device_id],
-                ['ended_at', ev.ended_at],
-              ] as Array<[string, unknown]>)
+            : isSubagentDone
+              ? ([
+                  ['子 agent', saLabel],
+                  ['session_id', saSession],
+                  ['task_id', ev.task_id],
+                  ['模型', ev.model],
+                  ...(!saCloud ? ([['cwd', ev.agent_cwd || ev.cwd], ['device_id', ev.device_id]] as Array<[string, unknown]>) : []),
+                  ['错误', saErrorText],
+                  ['完成时间', ev.observed_at || ev.ended_at],
+                ] as Array<[string, unknown]>)
+              : ([
+                  ['task_id', ev.task_id],
+                  ['command', ev.command],
+                  ['cwd', ev.cwd],
+                  ['log', logVal],
+                  ['device_id', ev.device_id],
+                  ['ended_at', ev.ended_at],
+                ] as Array<[string, unknown]>)
         ).map(([k, v]) =>
           v == null || v === '' ? null : (
             <View style={styles.field} key={String(k)}>
@@ -275,7 +316,23 @@ function TaskEventCardViewImpl({
             </Text>
           </View>
         ) : null}
-        {tail ? (
+        {isSubagentDone && saConclusion ? (
+          <View style={styles.tailWrap}>
+            <Text style={[styles.fieldKey, { color: fgMuted }]}>它的结论</Text>
+            <Text style={[styles.tailText, { color: fg }]} selectable>
+              {saConclusion}
+            </Text>
+          </View>
+        ) : null}
+        {isSubagentDone && !saConclusion && saEncryptedFallback ? (
+          <View style={styles.tailWrap}>
+            <Text style={[styles.fieldKey, { color: fgMuted }]}>完成详情</Text>
+            <Text style={[styles.tailText, { color: fg }]} selectable>
+              {saEncryptedFallback}
+            </Text>
+          </View>
+        ) : null}
+        {tail && !(isSubagentDone && saConclusion) ? (
           <View style={styles.tailWrap}>
             <Text style={[styles.fieldKey, { color: fgMuted }]}>
               输出片段（log 尾部）{ev.log_tail_truncated ? ' · 已截断' : ''}
@@ -294,7 +351,9 @@ function TaskEventCardViewImpl({
               : '文件已经在执行端本机，可直接用 local_read_file 处理它。'
             : isWechat
               ? '这条来自你挂的微信监听器。回复用 resource_node_wechat_send。'
-              : '完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。'}
+              : isSubagentDone
+                ? `看完整过程用 subagent_get_session(agent_type="${saKind || '…'}", session_id="${saSession || '…'}")；要它接着做用 subagent_continue。`
+                : '完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。'}
         </Text>
       </View>
     ) : null;

@@ -74,6 +74,11 @@ export type TaskEventPayload = {
   title?: string;
   prompt_preview?: string;
   model?: string;
+  encrypted_content_only?: boolean;
+  terminal_error?: unknown;
+  background_tools_pending?: boolean;
+  execution_status?: string;
+  result_state?: string;
 };
 
 export type StreamBlock =

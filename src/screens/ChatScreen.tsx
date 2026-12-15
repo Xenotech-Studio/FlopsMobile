@@ -1008,7 +1008,7 @@ export function ChatScreen({
   const directSlashQuery = useMemo(() => {
     if (directCmd) return null;
     if (composerPlainText.includes('\n')) return null;
-    const m = composerPlainText.match(/^\/([^\s]*)$/);
+    const m = composerPlainText.match(/^\/([^\s]+)$/);
     return m ? m[1] : null;
   }, [directCmd, composerPlainText]);
   const directMatchedCmds = useMemo(
@@ -1095,6 +1095,13 @@ export function ChatScreen({
 
   const handleSelectDirectSess = useCallback(
     (sess: DirectSessionOption) => {
+      if (!sess.isNew && (sess.selectable === false || sess.cwd_unknown)) {
+        setDirectError(
+          sess.disabledReason ||
+            '该外部会话未记录原始工作目录（cwd_unknown），为避免在错误仓库执行，暂不支持直接续聊；请选择 @new 新建。',
+        );
+        return;
+      }
       setDirectSess(sess);
       setDirectError('');
       clearComposerInputOnly();
@@ -7869,8 +7876,16 @@ export function ChatScreen({
                     <View style={{ gap: 4 }}>
                       {directSessionsLoading ? <Text style={{ fontSize: 12, color: colors.textSecondary }}>读取会话中…</Text> : null}
                       {directSessionOptions.slice(0, 6).map((s) => (
-                        <TouchableOpacity key={s.key} onPress={() => handleSelectDirectSess(s)} style={{ paddingVertical: 4 }}>
-                          <Text style={{ fontSize: 13, fontWeight: '600', color: colors.textBody }} numberOfLines={1}>{s.primaryLabel}{s.running ? ' · 运行中' : ''}</Text>
+                        <TouchableOpacity
+                          key={s.key}
+                          onPress={() => handleSelectDirectSess(s)}
+                          style={{ paddingVertical: 4, opacity: s.selectable === false ? 0.5 : 1 }}
+                        >
+                          <Text style={{ fontSize: 13, fontWeight: '600', color: colors.textBody }} numberOfLines={1}>
+                            {s.primaryLabel}
+                            {s.running ? ' · 运行中' : ''}
+                            {s.cwd_unknown ? ' · 目录未知' : ''}
+                          </Text>
                           {s.secondaryLabel ? <Text style={{ fontSize: 11, color: colors.textSecondary }} numberOfLines={1}>{s.secondaryLabel}</Text> : null}
                         </TouchableOpacity>
                       ))}

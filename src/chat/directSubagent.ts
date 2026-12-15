@@ -372,3 +372,85 @@ export function formatDirectSubagentDisplay(directMeta: Record<string, unknown> 
     prompt: typeof directMeta.prompt === 'string' ? directMeta.prompt : null,
   };
 }
+
+export type ParsedEncryptedSubagentDone = {
+  title: string;
+  errorText: string;
+  conclusion: string;
+  fallbackBody: string;
+  lockedNotice: string;
+};
+
+export function parseEncryptedSubagentDoneContent(
+  rawContent: unknown,
+  opts?: { locked?: boolean },
+): ParsedEncryptedSubagentDone {
+  const locked = Boolean(opts?.locked);
+  const text = typeof rawContent === 'string' ? rawContent.trim() : '';
+  const looksUndecrypted =
+    locked ||
+    !text ||
+    text === '[加密消息]' ||
+    text === '[已加密]' ||
+    /^\[encrypted\b/i.test(text);
+  if (looksUndecrypted) {
+    return {
+      title: '',
+      errorText: '',
+      conclusion: '',
+      fallbackBody: '',
+      lockedNotice: '对话尚未解锁，解锁后可查看加密完成内容。',
+    };
+  }
+
+  const footerIdx = text.lastIndexOf('\n\n要看完整过程/结果：');
+  const body = (footerIdx >= 0 ? text.slice(0, footerIdx) : text).trim();
+
+  const titleMatch = body.match(/^- 标题:\s*(.+)$/m);
+  const title = titleMatch ? titleMatch[1].trim() : '';
+
+  let errorText = '';
+  const errMarker = '【原始终止错误】\n';
+  const errIdx = body.indexOf(errMarker);
+  if (errIdx >= 0) {
+    const rest = body.slice(errIdx + errMarker.length);
+    const nextSection = rest.search(/\n【|\n\n/);
+    const rawErr = (nextSection >= 0 ? rest.slice(0, nextSection) : rest).trim();
+    if (rawErr) {
+      try {
+        const parsed = JSON.parse(rawErr) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object') {
+          errorText = String(parsed.message || parsed.code || rawErr).trim();
+        } else {
+          errorText = rawErr;
+        }
+      } catch {
+        errorText = rawErr;
+      }
+    }
+  }
+
+  let conclusion = '';
+  const concMatch = body.match(/【它的结论[^】]*】\n([\s\S]*)$/);
+  if (concMatch) {
+    conclusion = concMatch[1].trim();
+  }
+
+  let fallbackBody = '';
+  if (!conclusion) {
+    const lines = body.split('\n');
+    const stripped =
+      lines.length > 1 && lines[0].startsWith('【子 agent 完成')
+        ? lines.slice(1).join('\n').trim()
+        : body;
+    fallbackBody = stripped || body;
+  }
+
+  return {
+    title,
+    errorText,
+    conclusion,
+    fallbackBody,
+    lockedNotice: '',
+  };
+}
