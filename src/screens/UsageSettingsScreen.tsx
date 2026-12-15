@@ -35,6 +35,7 @@ import {
 import { formatUsdCnyEstimate } from '../utils/usageDisplay';
 import {
   DEFAULT_MID_GEN_SEND_MODE,
+  MID_GEN_SEND_MODE_BOTH_INTERJECT,
   MID_GEN_SEND_MODE_ENTER_INTERJECT,
   MID_GEN_SEND_MODE_ENTER_QUEUE,
   normalizeMidGenerationSendMode,
@@ -307,13 +308,14 @@ export function UsageSettingsScreen() {
         <View style={styles.card}>
           <Text style={styles.cardTitle}>回复生成中的发送方式</Text>
           <Text style={styles.cardDesc}>
-            与 Web / Desktop 共用服务端偏好。默认生成回复时直接立即穿插（桌面/网页端 Enter 立即穿插、Command/Control + Enter 加入待发），可切换为加入待发；已穿插未消化的消息可点「收回待发」退回待发队列。
+            与 Web / Desktop 共用服务端偏好。默认生成回复时直接立即穿插（桌面/网页端 Enter 立即穿插、Command/Control + Enter 加入待发），也可切换为加入待发，或设为桌面/网页端两种按键都立即穿插（不通过快捷键送入待发区）；已有待发队列与「收回待发」功能均会保留。
           </Text>
           <View style={styles.radioGroup}>
             {(
               [
                 [MID_GEN_SEND_MODE_ENTER_INTERJECT, '立即穿插（默认）'],
                 [MID_GEN_SEND_MODE_ENTER_QUEUE, '加入待发队列'],
+                [MID_GEN_SEND_MODE_BOTH_INTERJECT, '始终立即穿插（桌面/网页端两键均不进待发区）'],
               ] as const
             ).map(([val, label]) => (
               <TouchableOpacity
