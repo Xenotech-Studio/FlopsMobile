@@ -10,7 +10,7 @@ import type { UserMessageImage } from '../../chat/userMessageMedia';
  * - variant='injection'（工作期间穿插）：灰色全宽 inline 条。
  */
 import React, { useEffect, useRef, useState } from 'react';
-import { Animated, Image, Pressable, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Animated, Image, Pressable, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import Clipboard from '@react-native-clipboard/clipboard';
 import { useAppTheme } from '../../context/ThemeContext';
@@ -461,24 +461,27 @@ function UserInjectionInlineImpl({
       {onRecall && (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="收回待发"
+          accessibilityLabel={recalling ? '正在收回待发' : '收回待发'}
+          accessibilityHint="若助手尚未消化，移回待发队列"
           accessibilityState={{ disabled: isBtnDisabled, busy: recalling }}
           disabled={isBtnDisabled}
           onPress={onRecall}
-          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
           style={({ pressed }) => ({
-            paddingVertical: 3,
-            paddingHorizontal: 8,
+            width: 24,
+            height: 24,
             borderRadius: 6,
-            borderWidth: 1,
-            borderColor: colors.borderMuted,
-            backgroundColor: colors.surface,
-            opacity: isBtnDisabled ? 0.55 : pressed ? 0.7 : 1,
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: pressed && !isBtnDisabled ? colors.surface : 'transparent',
+            opacity: isBtnDisabled ? 0.48 : pressed ? 0.72 : 1,
           })}
         >
-          <Text style={{ fontSize: 11, fontWeight: '600', color: colors.textPrimary }}>
-            {recalling ? '收回中…' : '收回待发'}
-          </Text>
+          {recalling ? (
+            <ActivityIndicator size="small" color={colors.textMuted} style={{ transform: [{ scale: 0.7 }] }} />
+          ) : (
+            <Ionicons name="arrow-undo-outline" size={15} color={colors.textMuted} />
+          )}
         </Pressable>
       )}
       {first && (
