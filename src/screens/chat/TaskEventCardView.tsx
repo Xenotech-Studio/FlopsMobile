@@ -404,10 +404,21 @@ function TaskEventCardViewImpl({
 export const TaskEventCardView = React.memo(TaskEventCardViewImpl);
 
 /** P2 用户「立刻穿插」：assistant 工作块内的内联用户消息条（区别于独立 user 气泡） */
-function UserInjectionInlineImpl({ content, images = [], attachments = [], ...refs }: {
+function UserInjectionInlineImpl({
+  content,
+  images = [],
+  attachments = [],
+  onRecall,
+  recalling = false,
+  recallDisabled = false,
+  ...refs
+}: {
   content?: string;
   images?: UserMessageImage[];
   attachments?: FlopsAttachment[];
+  onRecall?: () => void;
+  recalling?: boolean;
+  recallDisabled?: boolean;
 } & FlopsRefsView) {
   const { colors } = useAppTheme();
   const text = typeof content === 'string' ? content : '';
@@ -424,10 +435,11 @@ function UserInjectionInlineImpl({ content, images = [], attachments = [], ...re
   const first = previews[0];
   const [previewOpen, setPreviewOpen] = useState(false);
   if (!first && !text.trim() && !refs.flops_refs?.length && !flopsRefsUnavailable(refs)) return null;
+  const isBtnDisabled = recalling || recallDisabled;
   return (
     <View style={{
       flexDirection: 'row', gap: 8, alignItems: 'center', marginVertical: 2,
-      paddingVertical: 7, paddingLeft: 12, paddingRight: first ? 4 : 12,
+      paddingVertical: 7, paddingLeft: 12, paddingRight: first ? 4 : onRecall ? 6 : 12,
       borderRadius: 8, borderWidth: 1, borderColor: colors.borderMuted,
       backgroundColor: colors.surfaceMuted,
     }}>
@@ -446,6 +458,29 @@ function UserInjectionInlineImpl({ content, images = [], attachments = [], ...re
           refsUnavailable={flopsRefsUnavailable(refs)} selectable={Boolean(text)} numberOfLines={1}
           textStyle={{ fontSize: 13, color: colors.textBody }} />
       </View>
+      {onRecall && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="收回待发"
+          accessibilityState={{ disabled: isBtnDisabled, busy: recalling }}
+          disabled={isBtnDisabled}
+          onPress={onRecall}
+          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+          style={({ pressed }) => ({
+            paddingVertical: 3,
+            paddingHorizontal: 8,
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: colors.borderMuted,
+            backgroundColor: colors.surface,
+            opacity: isBtnDisabled ? 0.55 : pressed ? 0.7 : 1,
+          })}
+        >
+          <Text style={{ fontSize: 11, fontWeight: '600', color: colors.textPrimary }}>
+            {recalling ? '收回中…' : '收回待发'}
+          </Text>
+        </Pressable>
+      )}
       {first && (
         <Pressable accessibilityRole="button" accessibilityLabel={`查看 ${previews.length} 个附件`}
           onPress={() => setPreviewOpen(true)}

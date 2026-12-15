@@ -2220,6 +2220,8 @@ export async function enqueueSendQueue(
 
 export type SendQueueItem = Record<string, unknown> & {
   id: string;
+  client_msg_id?: string;
+  arrival?: string;
   state?: string;
   message_id?: string;
   delivered_at?: string;
@@ -2284,13 +2286,51 @@ export async function injectSendQueueItem(
   session: Session,
   conversationId: string,
   itemId: string
-): Promise<void> {
+): Promise<{ ok: boolean; status: number; detail?: string }> {
   const base = session.server_base_url;
-  await fetchWithDebugLog(`${base}api/conversations/${conversationId}/send_queue/${itemId}/inject`, {
+  const res = await fetchWithDebugLog(`${base}api/conversations/${conversationId}/send_queue/${itemId}/inject`, {
     method: 'POST',
     headers: { ...authHeaders(session.access_token), 'Content-Type': 'application/json' },
     body: '{}',
-  }).catch(() => undefined);
+  });
+  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string };
+  return { ok: res.ok && data.ok !== false, status: res.status, detail: data.detail };
+}
+
+export type UninjectSendQueueResult = {
+  ok: boolean;
+  status: number;
+  protocol?: number;
+  recalled?: boolean;
+  already_pending?: boolean;
+  reason?: string | null;
+  detail?: string | null;
+  receipt?: Record<string, unknown> | null;
+  item?: SendQueueItem | null;
+};
+
+/** 收回待发：仅服务端原子确认消息尚未被 agent 消化时才移回待发队列，并在本机解密返回条目。 */
+export async function uninjectSendQueueItem(
+  session: Session,
+  conversationId: string,
+  itemId: string
+): Promise<UninjectSendQueueResult> {
+  const base = session.server_base_url;
+  const res = await fetchWithDebugLog(`${base}api/conversations/${conversationId}/send_queue/${itemId}/uninject`, {
+    method: 'POST',
+    headers: { ...authHeaders(session.access_token), 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  const data = (await res.json().catch(() => ({}))) as UninjectSendQueueResult;
+  const rawItem = data.item && typeof data.item === 'object'
+    ? (decryptMessageLocal(data.item, getCachedKConv(conversationId)) as SendQueueItem)
+    : null;
+  return {
+    ...data,
+    ok: res.ok && data.ok !== false,
+    status: res.status,
+    item: rawItem,
+  };
 }
 
 /**

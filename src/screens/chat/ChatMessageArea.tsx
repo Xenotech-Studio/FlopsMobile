@@ -84,7 +84,10 @@ export type ChatMessageAreaProps = {
   currentAssistantBlocks: StreamBlock[];
   streamingText: string;
   trailingThinkingText?: string | null;
-  liveInjections: Array<{ id: string; text: string; metadata?: Record<string, unknown> | null; images?: UserMessageImage[]; attachments?: import('../../utils/chatLocalMessages').FlopsAttachment[] }>;
+  liveInjections: Array<{ id: string; text: string; content?: unknown; pending?: boolean; consumed?: boolean; metadata?: Record<string, unknown> | null; images?: UserMessageImage[]; attachments?: import('../../utils/chatLocalMessages').FlopsAttachment[] }>;
+  onRecallInjection?: (itemId: string) => void;
+  recallingInjectionIds?: ReadonlySet<string>;
+  composerCanAct?: boolean;
   conversationAttachmentsMap: Map<string, ConversationAttachment> | null;
   contextCompressPlacement: ContextCompressDividerPlacement | null;
   /** 摘要分界行原生节点 ref：ChatScreen 持有（renderMessage 里也要挂），这里只是转交给分界行。 */
@@ -166,6 +169,9 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
       streamingText,
       trailingThinkingText = null,
       liveInjections,
+      onRecallInjection,
+      recallingInjectionIds,
+      composerCanAct = true,
       conversationAttachmentsMap,
       contextCompressPlacement,
       contextCompressAnchorRef,
@@ -559,7 +565,16 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                     ) : null}
                     {liveInjections.length > 0
                       ? reconcileInjections(liveInjections, [...injectionBlocks(messages), ...currentAssistantBlocks]).map((inj) => (
-                          <UserInjectionInline key={`live-inj-${inj.id}`} content={inj.text} images={inj.images} attachments={inj.attachments} {...flopsRefsForView(inj.metadata)} />
+                          <UserInjectionInline
+                            key={`live-inj-${inj.id}`}
+                            content={inj.text}
+                            images={inj.images}
+                            attachments={inj.attachments}
+                            onRecall={!inj.consumed && onRecallInjection && !inj.id.startsWith('tmp-') ? () => onRecallInjection(inj.id) : undefined}
+                            recalling={Boolean(recallingInjectionIds?.has(inj.id))}
+                            recallDisabled={Boolean(inj.pending) || !composerCanAct}
+                            {...flopsRefsForView(inj.metadata)}
+                          />
                         ))
                       : null}
                   </View>

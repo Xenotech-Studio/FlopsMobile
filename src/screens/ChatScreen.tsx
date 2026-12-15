@@ -115,6 +115,7 @@ import {
   type SendQueueItem,
   deleteSendQueueItem,
   injectSendQueueItem,
+  uninjectSendQueueItem,
   submitSafetyDecision,
   submitConversationAccessDecision,
   submitConversationTitlesDecision,
@@ -1252,7 +1253,14 @@ export function ChatScreen({
   /** sendQueue 最新镜像：injectQueueItem 同步取被点项文本（不能靠 setSendQueue updater 副作用，那是异步的） */
   const sendQueueRef = useRef<typeof sendQueue>([]);
   sendQueueRef.current = sendQueue;
-  const [liveInjections, setLiveInjections] = useState<Array<{ id: string; text: string; metadata?: SendQueueItem['metadata']; images?: UserMessageImage[]; attachments?: FlopsAttachment[] }>>([]);
+  const [liveInjections, setLiveInjections] = useState<Array<{ id: string; text: string; content?: unknown; pending?: boolean; consumed?: boolean; metadata?: SendQueueItem['metadata']; images?: UserMessageImage[]; attachments?: FlopsAttachment[] }>>([]);
+  const liveInjectionsRef = useRef(liveInjections);
+  liveInjectionsRef.current = liveInjections;
+  const [recallingInjectionIds, setRecallingInjectionIds] = useState<Set<string>>(() => new Set());
+  const recallingInjectionIdsRef = useRef<Set<string>>(new Set());
+  const injectingIdsRef = useRef<Set<string>>(new Set());
+  const loadingRef = useRef(false);
+  loadingRef.current = loading;
   /** server SIGTERM 期间收到 v2_reload_pending：消息流末尾显示「服务器热更新中」banner，
    *  下一次 fetch 收到任意非 reload_pending 事件时清掉。 */
   const [reloadPending, setReloadPending] = useState(false);
@@ -3529,10 +3537,35 @@ export function ChatScreen({
       try {
         const items = await getSendQueue(session, id);
         if (String(conversationIdRef.current || '').trim() !== id) return;
+        const active = loadingRef.current;
+        const remoteInjections = active
+          ? items.filter((m) => m.arrival === 'injection' && !m.direct_input && !(m.metadata as { supersede_suspension?: boolean } | undefined)?.supersede_suspension)
+          : [];
+        const remoteQueued = active
+          ? items.filter((m) => m.arrival !== 'injection' || m.direct_input || Boolean((m.metadata as { supersede_suspension?: boolean } | undefined)?.supersede_suspension))
+          : items;
         setSendQueue(current => {
           const ids = new Set(items.map(i => i.id));
-          return [...items.map(m => ({...m,text:_extractQueueText(m.content)})),...current.filter(i => (i.pending || i.local_pending) && !ids.has(i.id))];
+          return [...remoteQueued.map(m => ({...m,text:_extractQueueText(m.content)})),...current.filter(i => (i.pending || i.local_pending) && !ids.has(i.id))];
         });
+        if (active) {
+          setLiveInjections(current => {
+            const incomingIds = new Set(remoteInjections.map(i => i.id));
+            const preserved = current.filter(i => i.pending && !incomingIds.has(i.id));
+            return [
+              ...remoteInjections.map(m => ({
+                id: m.id,
+                text: _extractQueueText(m.content),
+                content: m.content,
+                metadata: m.metadata,
+                images: extractInjectionImages(m.content, m.metadata),
+                attachments: injectionAttachments(m),
+                pending: false,
+              })),
+              ...preserved,
+            ];
+          });
+        }
       } catch (e) {
         setQueueNotice(e instanceof Error ? e.message : String(e));
       }
@@ -3886,12 +3919,18 @@ export function ChatScreen({
       if (!composerAccessRef.current.act) return;
       const id = String(conversationIdRef.current || '').trim();
       if (!id || !session || !itemId || itemId.startsWith('tmp-')) return;
+      if (injectingIdsRef.current.has(itemId)) return;
+      injectingIdsRef.current.add(itemId);
       // 同步从 ref 取文本（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到文本）
       const found = sendQueueRef.current.find((it) => it.id === itemId);
-      if (!found) return;
+      if (!found) {
+        injectingIdsRef.current.delete(itemId);
+        return;
+      }
       try {
         requireReadableQueueMessage(found);
       } catch (e) {
+        injectingIdsRef.current.delete(itemId);
         setError(e instanceof Error ? e.message : String(e));
         return;
       }
@@ -3900,15 +3939,84 @@ export function ChatScreen({
       const attachments = injectionAttachments(found);
       setSendQueue((q) => q.filter((it) => it.id !== itemId));
       if (injText || images.length || attachments.length || flopsRefsForView(found.metadata).flops_refs?.length) {
-        setLiveInjections((p) => [...p, { id: itemId, text: injText, metadata: found.metadata, images, attachments }]);
+        setLiveInjections((p) => [
+          ...p.filter((it) => it.id !== itemId),
+          { id: itemId, text: injText, content: found.content, metadata: found.metadata, images, attachments, pending: true },
+        ]);
       }
       try {
-        await injectSendQueueItem(session, id, itemId);
-      } catch {
-        /* ignore */
+        const res = await injectSendQueueItem(session, id, itemId);
+        if (!res.ok) {
+          setLiveInjections((p) => p.filter((it) => it.id !== itemId));
+          if (res.detail) setQueueNotice(res.detail);
+          await fetchSendQueue(id);
+          return;
+        }
+        setLiveInjections((p) => p.map((it) => (it.id === itemId ? { ...it, pending: false } : it)));
+      } catch (e) {
+        setLiveInjections((p) => p.filter((it) => it.id !== itemId));
+        setQueueNotice(e instanceof Error ? e.message : String(e));
+        await fetchSendQueue(id);
+      } finally {
+        injectingIdsRef.current.delete(itemId);
       }
     },
-    [session],
+    [session, fetchSendQueue],
+  );
+  /** 「收回待发」：仅在服务端真实原子确认消息尚未被 agent 消化时才移回待发队列。 */
+  const recallInjection = useCallback(
+    async (itemId: string) => {
+      if (!composerAccessRef.current.act) return;
+      const id = String(conversationIdRef.current || '').trim();
+      if (!id || !session || !itemId || itemId.startsWith('tmp-')) return;
+      if (recallingInjectionIdsRef.current.has(itemId)) return;
+      recallingInjectionIdsRef.current.add(itemId);
+      setRecallingInjectionIds(new Set(recallingInjectionIdsRef.current));
+      const found = liveInjectionsRef.current.find((it) => it.id === itemId);
+      try {
+        const res = await uninjectSendQueueItem(session, id, itemId);
+        if (String(conversationIdRef.current || '').trim() !== id) return;
+        if (res.ok && res.protocol === 2 && (res.recalled === true || res.already_pending === true)) {
+          setLiveInjections((p) => p.filter((it) => it.id !== itemId));
+          const serverItem = res.item;
+          if (serverItem) {
+            setSendQueue((q) => [
+              ...q.filter((it) => it.id !== serverItem.id),
+              { ...serverItem, arrival: 'trigger', text: _extractQueueText(serverItem.content) || found?.text || '' },
+            ]);
+          } else if (found) {
+            setSendQueue((q) => [
+              ...q.filter((it) => it.id !== itemId),
+              { id: itemId, arrival: 'trigger', content: found.content ?? found.text, text: found.text, metadata: found.metadata },
+            ]);
+          }
+          await fetchSendQueue(id);
+          return;
+        }
+        if (res.status === 409) {
+          const recState = String((res.receipt as { state?: string } | null)?.state || '');
+          if (recState === 'delivered' || recState === 'completed' || res.reason === 'already_consumed') {
+            setLiveInjections((p) => p.map((it) => (it.id === itemId ? { ...it, consumed: true } : it)));
+          } else {
+            setLiveInjections((p) => p.filter((it) => it.id !== itemId));
+          }
+          setQueueNotice(res.detail || '消息已被助手接收，无法收回待发');
+          await fetchSendQueue(id);
+          return;
+        }
+        setQueueNotice(res.detail || '收回待发失败，请刷新后重试');
+        await fetchSendQueue(id);
+      } catch (e) {
+        if (String(conversationIdRef.current || '').trim() === id) {
+          setQueueNotice(e instanceof Error ? e.message : '网络异常，收回待发未确认，请稍后重试');
+          await fetchSendQueue(id);
+        }
+      } finally {
+        recallingInjectionIdsRef.current.delete(itemId);
+        setRecallingInjectionIds(new Set(recallingInjectionIdsRef.current));
+      }
+    },
+    [session, _extractQueueText, fetchSendQueue],
   );
 
   /** opts.overrideText：程序化发一条纯文本消息（show_visual 图卡回注），不读/不清 composer、
@@ -6757,6 +6865,9 @@ export function ChatScreen({
       streamingText={streamingText}
       trailingThinkingText={trailingThinkingText}
       liveInjections={liveInjections}
+      onRecallInjection={recallInjection}
+      recallingInjectionIds={recallingInjectionIds}
+      composerCanAct={composerCanAct}
       conversationAttachmentsMap={conversationAttachmentsMap}
       contextCompressPlacement={contextCompressPlacement}
       contextCompressAnchorRef={contextCompressAnchorRef}
