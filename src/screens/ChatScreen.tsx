@@ -118,6 +118,8 @@ import {
   NonLatestRegenerateConfirmError,
   enqueueSendQueue,
   getSendQueue,
+  getLocalExecutorDevices,
+  getLocalExecutorCodingSessions,
   type SendQueueItem,
   deleteSendQueueItem,
   injectSendQueueItem,
@@ -296,6 +298,18 @@ import {
   formatAutoOpenPackagesHint,
   resolvePendingAutoOpenPackages,
 } from '../chat/refAutoOpenPackages';
+import {
+  DIRECT_SUBAGENT_SOURCE,
+  buildDirectSessionOptions,
+  buildDirectSubagentSubmission,
+  detectDirectSubagentCommand,
+  filterAndSortDirectDevices,
+  isDirectSubagentQueueItem,
+  matchDirectSubagentCommands,
+  type DirectDeviceOption,
+  type DirectSessionOption,
+  type DirectSubagentCommandSpec,
+} from '../chat/directSubagent';
 import { UserMessageImages } from '../chat/UserMessageImages';
 import { extractInjectionImages, extractUserMessageImages, filterInjectionImages, type UserMessageImage } from '../chat/userMessageMedia';
 import { UserMessageContent } from '../chat/UserMessageContent';
@@ -573,12 +587,14 @@ function subagentAgentLabel(block: Extract<StreamBlock, { type: 'tool' }>): stri
   if (block.tool_name === 'local_claude_agent') return 'Claude Code';
   if (block.tool_name === 'local_cursor_agent') return 'Cursor';
   if (block.tool_name === 'local_codex_agent') return 'Codex CLI';
+  if (block.tool_name === 'local_agy_agent') return 'Antigravity CLI';
   try {
     const obj = JSON.parse(block.arguments || '{}') as { agent_type?: string };
     const at = String(obj.agent_type || '').trim().toLowerCase();
     if (at === 'claude') return 'Claude Code';
     if (at === 'cursor') return 'Cursor';
     if (at === 'codex') return 'Codex CLI';
+    if (at === 'agy') return 'Antigravity CLI';
   } catch {
     /* ignore */
   }
@@ -913,11 +929,11 @@ export function ChatScreen({
   const [subagentViewVisible, setSubagentViewVisible] = useState(false);
   const [subagentViewTarget, setSubagentViewTarget] = useState('');
   const [subagentViewTitle, setSubagentViewTitle] = useState<string | undefined>(undefined);
-  const [subagentViewAgentType, setSubagentViewAgentType] = useState<'flops' | 'claude' | 'cursor' | 'codex'>('flops');
+  const [subagentViewAgentType, setSubagentViewAgentType] = useState<'flops' | 'claude' | 'cursor' | 'codex' | 'agy'>('flops');
   const [subagentViewDeviceId, setSubagentViewDeviceId] = useState('');
   const [subagentViewCwd, setSubagentViewCwd] = useState('');
   const openSubagentView = useCallback(
-    (args: { sessionId: string; title?: string; agentType?: 'flops' | 'claude' | 'cursor' | 'codex'; deviceId?: string; cwd?: string }) => {
+    (args: { sessionId: string; title?: string; agentType?: 'flops' | 'claude' | 'cursor' | 'codex' | 'agy'; deviceId?: string; cwd?: string }) => {
       const sid = String(args?.sessionId || '').trim();
       if (!sid) return;
       setSubagentViewTarget(sid);
@@ -973,6 +989,117 @@ export function ChatScreen({
   const pendingAutoOpenHintText = useMemo(
     () => formatAutoOpenPackagesHint(pendingAutoOpenPackages),
     [pendingAutoOpenPackages],
+  );
+
+  /* 直调 Coding Agent (/codex /cc /cursor /agy)：三阶段触摸选择 + 原话直发（零主模型调用） */
+  const [directCmd, setDirectCmd] = useState<DirectSubagentCommandSpec | null>(null);
+  const [directDev, setDirectDev] = useState<DirectDeviceOption | null>(null);
+  const [directSess, setDirectSess] = useState<DirectSessionOption | null>(null);
+  const [directDevices, setDirectDevices] = useState<Array<Record<string, unknown>>>([]);
+  const [directDevicesLoading, setDirectDevicesLoading] = useState(false);
+  const [directSessionsResp, setDirectSessionsResp] = useState<Record<string, unknown> | null>(null);
+  const [directSessionsLoading, setDirectSessionsLoading] = useState(false);
+  const [directError, setDirectError] = useState('');
+
+  const composerPlainText = useMemo(
+    () => serializeSlateDocumentToUserMessage(composerDoc, composerRefDataByKeyRef.current).content,
+    [composerDoc],
+  );
+  const directSlashQuery = useMemo(() => {
+    if (directCmd) return null;
+    if (composerPlainText.includes('\n')) return null;
+    const m = composerPlainText.match(/^\/([^\s]*)$/);
+    return m ? m[1] : null;
+  }, [directCmd, composerPlainText]);
+  const directMatchedCmds = useMemo(
+    () => (directSlashQuery !== null ? matchDirectSubagentCommands(directSlashQuery) : []),
+    [directSlashQuery],
+  );
+  const directRankedDevices = useMemo(
+    () =>
+      directCmd && !directDev
+        ? filterAndSortDirectDevices(directDevices, directCmd.agent_type, composerPlainText)
+        : [],
+    [directCmd, directDev, directDevices, composerPlainText],
+  );
+  const directSessionOptions = useMemo(
+    () => (directCmd && directDev && !directSess ? buildDirectSessionOptions(directSessionsResp, composerPlainText) : []),
+    [directCmd, directDev, directSess, directSessionsResp, composerPlainText],
+  );
+
+  const clearComposerInputOnly = useCallback(() => {
+    const emptyDoc: SlateDocument = [{ type: 'paragraph', children: [{ text: '' }] }];
+    composerDocRef.current = emptyDoc;
+    setComposerDoc(emptyDoc);
+    composerAdapterRef.current?.clear();
+  }, []);
+
+  const resetDirectSubagent = useCallback(() => {
+    setDirectCmd(null);
+    setDirectDev(null);
+    setDirectSess(null);
+    setDirectSessionsResp(null);
+    setDirectError('');
+  }, []);
+
+  const handleSelectDirectCmd = useCallback(
+    (cmd: DirectSubagentCommandSpec) => {
+      setDirectCmd(cmd);
+      setDirectDev(null);
+      setDirectSess(null);
+      setDirectSessionsResp(null);
+      setDirectError('');
+      clearComposerInputOnly();
+      if (session) {
+        setDirectDevicesLoading(true);
+        void getLocalExecutorDevices(session)
+          .then((res) => setDirectDevices(Array.isArray(res?.devices) ? res.devices : []))
+          .catch((e) => setDirectError(e instanceof Error ? e.message : '加载设备失败'))
+          .finally(() => setDirectDevicesLoading(false));
+      }
+    },
+    [session, clearComposerInputOnly],
+  );
+
+  const handleSelectDirectDev = useCallback(
+    (dev: DirectDeviceOption) => {
+      if (!dev.selectable) {
+        setDirectError(`设备 ${dev.device_name} 不可用：${dev.disabledReason || '离线或未安装 CLI'}`);
+        return;
+      }
+      setDirectDev(dev);
+      setDirectSess(null);
+      setDirectSessionsResp(null);
+      setDirectError('');
+      clearComposerInputOnly();
+      if (session && directCmd) {
+        setDirectSessionsLoading(true);
+        void getLocalExecutorCodingSessions(session, dev.device_id, directCmd.agent_type, {
+          conversationId: conversationIdRef.current || undefined,
+          limit: 30,
+        })
+          .then((res) => setDirectSessionsResp(res))
+          .catch((e) => {
+            setDirectSessionsResp({
+              default_cwd: dev.workspace_root,
+              workspace_root: dev.workspace_root,
+              sessions: [],
+            });
+            setDirectError(e instanceof Error ? e.message : '拉取会话列表失败（仍可选 @new）');
+          })
+          .finally(() => setDirectSessionsLoading(false));
+      }
+    },
+    [session, directCmd, clearComposerInputOnly],
+  );
+
+  const handleSelectDirectSess = useCallback(
+    (sess: DirectSessionOption) => {
+      setDirectSess(sess);
+      setDirectError('');
+      clearComposerInputOnly();
+    },
+    [clearComposerInputOnly],
   );
   /** 「发送文件」待发附件（上传中 / 就绪 / 失败）；发送时就绪项进 flops_attachment 数组消息。 */
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
@@ -3878,14 +4005,44 @@ export function ChatScreen({
     const ser = isOverride ? {content:opts?.overrideText || '',flops_refs:[]}
       : serializeSlateDocumentToUserMessage(composerDocRef.current,composerRefDataByKeyRef.current);
     const ready = isOverride ? [] : readyAttachmentsToFlops(pendingAttachmentsRef.current);
-    const text = (ser.content + (isOverride ? '' : cancelActiveDictation())).trim();
-    if (!retry && !text && !ser.flops_refs.length && !ready.length) return;
-    const record: InputRecord = retry || {id:newInputId(),conversationId:id,
-      message:buildOutboundChatMessage(text,ready),flops_refs:ser.flops_refs,direct_input:false,createdAt:Date.now()};
+    const rawCombined = ser.content + (isOverride ? '' : cancelActiveDictation());
+    const text = rawCombined.trim();
+    let directSubagentPayload: Record<string, unknown> | undefined = retry?.direct_subagent;
+    let outboundMsg: InputRecord['message'] = retry?.message || buildOutboundChatMessage(text, ready);
+    if (!isOverride && (directCmd || detectDirectSubagentCommand(rawCombined))) {
+      const built = buildDirectSubagentSubmission({
+        command: directCmd,
+        device: directDev,
+        session: directSess,
+        rawPrompt: rawCombined,
+        hasAttachments: pendingAttachmentsRef.current.length > 0,
+      });
+      if (!built.ok) {
+        setDirectError(built.error);
+        setError(built.error);
+        return;
+      }
+      directSubagentPayload = built.direct_subagent as unknown as Record<string, unknown>;
+      outboundMsg = built.displayMessage;
+    }
+    if (!retry && !text && !ser.flops_refs.length && !ready.length && !directSubagentPayload) return;
+    const effectiveInjectImmediately = Boolean(injectImmediately && !directSubagentPayload);
+    const record: InputRecord = retry || {
+      id: newInputId(),
+      conversationId: id,
+      message: outboundMsg,
+      flops_refs: ser.flops_refs,
+      ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+      direct_input: false,
+      createdAt: Date.now(),
+    };
     const queuedText = _extractQueueText(record.message);
     const optimisticMeta = {
       flops_refs: record.flops_refs,
       ...(ready.length > 0 ? { flops_attachments: ready } : {}),
+      ...(record.direct_subagent
+        ? { direct_subagent: record.direct_subagent, direct_subagent_kind: DIRECT_SUBAGENT_SOURCE }
+        : {}),
     };
     const optimisticImages = extractInjectionImages(record.message, optimisticMeta);
     const optimisticAttachments = injectionAttachments({ content: record.message, metadata: optimisticMeta });
@@ -3905,9 +4062,10 @@ export function ChatScreen({
         updateComposerDraft(EMPTY_COMPOSER_DRAFT, { explicitClear: true, immediate: true });
         setComposerDoc(emptyDoc);
         composerAdapterRef.current?.clear();
+        if (directSubagentPayload) resetDirectSubagent();
       }
     }, item => {
-      if (injectImmediately) {
+      if (effectiveInjectImmediately) {
         setLiveInjections(current => [
           ...current.filter(i => i.id !== item.id),
           {
@@ -3928,8 +4086,8 @@ export function ChatScreen({
     });
     try {
       await retainInput(session,record);
-      await enqueueSendQueue(session,id,record.message,record.flops_refs,record.id);
-      if (injectImmediately) {
+      await enqueueSendQueue(session,id,record.message,record.flops_refs,record.id,record.direct_subagent);
+      if (effectiveInjectImmediately) {
         const injRes = await injectSendQueueItem(session, id, record.id);
         if (injRes.ok) {
           setLiveInjections(current => current.map(i => i.id === record.id ? {...i, pending:false} : i));
@@ -3941,7 +4099,7 @@ export function ChatScreen({
         setSendQueue(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:false} : i));
       }
     } catch (e) {
-      if (injectImmediately) {
+      if (effectiveInjectImmediately) {
         setLiveInjections(current => current.filter(i => i.id !== record.id));
         setSendQueue(current => [
           ...current.filter(i => i.id !== record.id),
@@ -3952,7 +4110,7 @@ export function ChatScreen({
       }
       setError(e instanceof Error ? e.message : String(e));
     } finally {queueSubmitPendingRef.current = false;}
-  },[session,composerDoc,cancelActiveDictation,_extractQueueText,updateComposerDraft,fetchSendQueue]);
+  },[session,composerDoc,cancelActiveDictation,_extractQueueText,updateComposerDraft,fetchSendQueue,directCmd,directDev,directSess,resetDirectSubagent]);
   const deleteQueueItem = useCallback(async (itemId:string) => {
     const id = String(conversationIdRef.current || '').trim();
     if (!id || !session) return;
@@ -4134,12 +4292,37 @@ export function ChatScreen({
       : serializeSlateDocumentToUserMessage(composerDocRef.current, composerRefDataByKeyRef.current);
     /* 确定发送 → 立刻打断听写（cancel 会话 + 丢 native 灰字），pending 文字通过 dictationTail 并进 content。 */
     if (!isOverride) cancelActiveDictation();
-    const nextMessage = (rawContent + dictationTail).trim();
-    if (!nextMessage && flops_refs.length === 0 && readyAtts.length === 0) return;
-    /* 有附件 → message 走多模态数组（text + flops_attachment parts）；无附件保持纯字符串旧行为。 */
-    const outboundMessage = retry?.message || buildOutboundChatMessage(nextMessage, readyAtts);
-    const record: InputRecord = retry || {id:newInputId(),conversationId:conversationId || '',message:outboundMessage,
-      flops_refs,direct_input:true,createdAt:Date.now(),historyLength:messagesRef.current.length};
+    const rawCombined = rawContent + dictationTail;
+    const nextMessage = rawCombined.trim();
+    let directSubagentPayload: Record<string, unknown> | undefined = retry?.direct_subagent;
+    let outboundMessage: InputRecord['message'] = retry?.message || buildOutboundChatMessage(nextMessage, readyAtts);
+    if (!isOverride && (directCmd || detectDirectSubagentCommand(rawCombined))) {
+      const built = buildDirectSubagentSubmission({
+        command: directCmd,
+        device: directDev,
+        session: directSess,
+        rawPrompt: rawCombined,
+        hasAttachments: pendingAttachmentsRef.current.length > 0,
+      });
+      if (!built.ok) {
+        setDirectError(built.error);
+        setError(built.error);
+        return;
+      }
+      directSubagentPayload = built.direct_subagent as unknown as Record<string, unknown>;
+      outboundMessage = built.displayMessage;
+    }
+    if (!nextMessage && flops_refs.length === 0 && readyAtts.length === 0 && !directSubagentPayload) return;
+    const record: InputRecord = retry || {
+      id: newInputId(),
+      conversationId: conversationId || '',
+      message: outboundMessage,
+      flops_refs,
+      ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+      direct_input: true,
+      createdAt: Date.now(),
+      historyLength: messagesRef.current.length,
+    };
     startInputPresentation(record,() => {
     if (!isOverride) {
       /* 附件已随本次发送带走 → 清空待发附件 chips 并清理临时文件。 */
@@ -4156,10 +4339,8 @@ export function ChatScreen({
       composerRefDataByKeyRef.current = new Map();
       updateComposerDraft(EMPTY_COMPOSER_DRAFT, { explicitClear: true, immediate: true });
       setComposerDoc(emptyDoc);
-      /* 可靠清空：imperative 命令直接清 native 内容。不靠 keyed-remount 重读空 initialContent——
-         Fabric view 回收 + initialContentApplied 守卫让 remount 清空不可靠（旧文本残留）；
-         保持同一 native view + setContent('[]') 是可靠路径。切页回来重对齐也是同一套（见 useFocusEffect）。 */
       composerAdapterRef.current?.clear();
+      if (directSubagentPayload) resetDirectSubagent();
     }
     },item => setDirectInputs(current => [...current.filter(i => i.id !== item.id),item]));
     setError('');
@@ -4220,7 +4401,13 @@ export function ChatScreen({
     try {
       const { streamDone, finalText, localBlocks, lastConvId } = await runV2WithHandlers({
         convId,
-        start: { tag: 'new_message', client_msg_id:record.id, message: outboundMessage, flops_refs },
+        start: {
+          tag: 'new_message',
+          client_msg_id: record.id,
+          message: outboundMessage,
+          flops_refs,
+          ...(record.direct_subagent ? { direct_subagent: record.direct_subagent } : {}),
+        },
         signal: controller.signal,
       });
       clearTimeout(timeout);
@@ -4330,6 +4517,10 @@ export function ChatScreen({
     midGenerationSendMode,
     cancelActiveDictation,
     _extractQueueText,
+    directCmd,
+    directDev,
+    directSess,
+    resetDirectSubagent,
   ]);
   /** 发送键的 onPress 适配：吞掉 GestureResponderEvent，别让它落到 handleSendMessage 的 opts 上。 */
   const handleSendPress = useCallback(() => {
@@ -6412,6 +6603,7 @@ export function ChatScreen({
       block.tool_name === 'local_cursor_agent' ||
       block.tool_name === 'local_claude_agent' ||
       block.tool_name === 'local_codex_agent' ||
+      block.tool_name === 'local_agy_agent' ||
       block.tool_name === 'subagent_start' ||
       block.tool_name === 'subagent_continue'
     ) {
@@ -6783,6 +6975,7 @@ export function ChatScreen({
                   images={msg.role === 'user' ? messageImages : undefined}
                   content={msg.content}
                   flopsRefs={msg.role === 'user' ? msg.flops_refs : undefined}
+                  directSubagent={msg.role === 'user' ? msg.direct_subagent : undefined}
                   refsUnavailable={flopsRefsUnavailable(msg)}
                   attachments={msg.role === 'user' ? msg.attachments : undefined}
                   textStyle={styles.userText}
@@ -7556,6 +7749,7 @@ export function ChatScreen({
                           images={extractUserMessageImages(it.content,it.metadata)}
                           attachments={normalizeFlopsAttachments(it.metadata?.flops_attachments || (Array.isArray(it.content) ? it.content.filter(p => p?.type === 'flops_attachment') : []))}
                           flopsRefs={flopsRefsForView(it.metadata).flops_refs}
+                          directSubagent={(it.metadata?.direct_subagent as Record<string, unknown> | undefined) || undefined}
                           refsUnavailable={flopsRefsUnavailable(it.metadata)}
                           numberOfLines={2}
                           textStyle={{ fontSize: 14, lineHeight: 20, color: colors.textBody }}
@@ -7565,7 +7759,7 @@ export function ChatScreen({
                         id:it.id,conversationId:conversationId || '',message:it.content as InputRecord['message'],
                         flops_refs:(it.metadata?.flops_refs || []) as unknown[],direct_input:false,createdAt:Date.now(),
                       }})}><Text style={{color:colors.accentPurple}}>重试</Text></TouchableOpacity> : null}
-                      {loading && !it.local_pending && !it.pending ? (
+                      {loading && !it.local_pending && !it.pending && !isDirectSubagentQueueItem(it) ? (
                         <TouchableOpacity
                           onPress={() => injectQueueItem(it.id)}
                           hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
@@ -7619,6 +7813,64 @@ export function ChatScreen({
                   <Text style={styles.composerDictationErrorText} numberOfLines={2}>
                     {dictationError}
                   </Text>
+                </View>
+              ) : null}
+              {/* 直调 Coding Agent 选择条（/codex /cc /cursor /agy → @设备 → @会话/@new） */}
+              {composerCanEdit && (directCmd || directMatchedCmds.length > 0 || directError) ? (
+                <View style={{ marginBottom: 6, borderRadius: 12, borderWidth: 1, borderColor: colors.borderMuted, backgroundColor: colors.surface, padding: 8, gap: 6 }}>
+                  {directCmd ? (
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                      <Text style={{ fontSize: 12, fontWeight: '600', color: colors.accentPurple }}>{directCmd.command}</Text>
+                      {directDev ? (
+                        <Text style={{ fontSize: 12, fontWeight: '600', color: colors.textBody }}>@{directDev.display_label}</Text>
+                      ) : (
+                        <Text style={{ fontSize: 12, color: colors.textSecondary }}>选 @设备名…</Text>
+                      )}
+                      {directDev ? (
+                        directSess ? (
+                          <Text style={{ fontSize: 12, fontWeight: '600', color: colors.textBody }}>{directSess.primaryLabel}</Text>
+                        ) : (
+                          <Text style={{ fontSize: 12, color: colors.textSecondary }}>选 @会话/@new…</Text>
+                        )
+                      ) : null}
+                      <TouchableOpacity onPress={resetDirectSubagent} style={{ marginLeft: 'auto' }}>
+                        <Text style={{ fontSize: 12, color: colors.textSecondary }}>取消</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ) : null}
+                  {!directCmd && directMatchedCmds.length > 0 ? (
+                    <View style={{ gap: 4 }}>
+                      {directMatchedCmds.map((c) => (
+                        <TouchableOpacity key={c.command} onPress={() => handleSelectDirectCmd(c)} style={{ flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 4 }}>
+                          <Text style={{ fontSize: 13, fontWeight: '600', color: colors.textBody }}>{c.command} · {c.label}</Text>
+                          <Text style={{ fontSize: 11, color: colors.textSecondary }}>零主模型直调</Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  ) : null}
+                  {directCmd && !directDev ? (
+                    <View style={{ gap: 4 }}>
+                      {directDevicesLoading ? <Text style={{ fontSize: 12, color: colors.textSecondary }}>加载设备中…</Text> : null}
+                      {directRankedDevices.slice(0, 6).map((d) => (
+                        <TouchableOpacity key={d.device_id} onPress={() => handleSelectDirectDev(d)} style={{ flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 4, opacity: d.selectable ? 1 : 0.5 }}>
+                          <Text style={{ fontSize: 13, fontWeight: '600', color: colors.textBody }}>@{d.display_label}{d.shared ? ' · 共享' : ''}</Text>
+                          <Text style={{ fontSize: 11, color: colors.textSecondary }}>{d.selectable ? '在线' : d.disabledReason}</Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  ) : null}
+                  {directCmd && directDev && !directSess ? (
+                    <View style={{ gap: 4 }}>
+                      {directSessionsLoading ? <Text style={{ fontSize: 12, color: colors.textSecondary }}>读取会话中…</Text> : null}
+                      {directSessionOptions.slice(0, 6).map((s) => (
+                        <TouchableOpacity key={s.key} onPress={() => handleSelectDirectSess(s)} style={{ paddingVertical: 4 }}>
+                          <Text style={{ fontSize: 13, fontWeight: '600', color: colors.textBody }} numberOfLines={1}>{s.primaryLabel}{s.running ? ' · 运行中' : ''}</Text>
+                          {s.secondaryLabel ? <Text style={{ fontSize: 11, color: colors.textSecondary }} numberOfLines={1}>{s.secondaryLabel}</Text> : null}
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  ) : null}
+                  {directError ? <Text style={{ fontSize: 12, color: colors.danger }}>{directError}</Text> : null}
                 </View>
               ) : null}
               {/* 发送前工具包自动激活预告（纯只读，未发送不改服务端状态） */}

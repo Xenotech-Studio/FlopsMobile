@@ -170,7 +170,7 @@ export function normalizeFlopsAttachments(raw: unknown): FlopsAttachment[] {
 }
 
 export type ChatMessage = (
-  | ({ role: 'user'; _msg_id?: string; content: string; attachments?: FlopsAttachment[]; images?: UserMessageImage[] } & FlopsRefsView)
+  | ({ role: 'user'; _msg_id?: string; content: string; attachments?: FlopsAttachment[]; images?: UserMessageImage[]; direct_subagent?: Record<string, unknown> } & FlopsRefsView)
   | { role: 'assistant'; run_id?: string; content: string; blocks?: StreamBlock[]; audio?: MessageAudio }
   | { role: 'task_event'; _msg_id?: string; content: string; task_event: TaskEventPayload | null; arrival?: string }
   | { role: 'error'; content: string }
@@ -441,7 +441,18 @@ export function rawMessagesToLocalWithUsageMap(raw: ConversationMessage[]): RawM
             : [],
       );
       const images = extractUserMessageImages(msg.content, md);
-      const userMsg: Extract<ChatMessage, { role: 'user' }> = { role: 'user', _msg_id: msg._msg_id, arrival: arrivalOf(msg), client_msg_id: typeof md?.client_msg_id === 'string' ? md.client_msg_id : undefined, content, _key: i, ...flopsRefsForView(md) };
+      const userMsg: Extract<ChatMessage, { role: 'user' }> = {
+        role: 'user',
+        _msg_id: msg._msg_id,
+        arrival: arrivalOf(msg),
+        client_msg_id: typeof md?.client_msg_id === 'string' ? md.client_msg_id : undefined,
+        content,
+        _key: i,
+        ...(md && typeof md.direct_subagent === 'object' && md.direct_subagent !== null
+          ? { direct_subagent: md.direct_subagent as Record<string, unknown> }
+          : {}),
+        ...flopsRefsForView(md),
+      };
       if (images.length > 0) userMsg.images = images;
       if (attachments.length > 0) userMsg.attachments = attachments;
       messages.push(userMsg);

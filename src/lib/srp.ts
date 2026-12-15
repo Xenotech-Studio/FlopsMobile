@@ -486,6 +486,24 @@ export function decryptMessageLocal(
     }
     out.metadata = refsMeta;
   }
+  const curMeta = out.metadata;
+  if (curMeta && typeof curMeta === 'object' && Object.prototype.hasOwnProperty.call(curMeta, 'direct_subagent_ciphertext')) {
+    const dsMeta = { ...(curMeta as Record<string, unknown>) };
+    delete dsMeta.direct_subagent;
+    try {
+      const dsObj = decodeJson(dsMeta.direct_subagent_ciphertext);
+      if (!dsObj || typeof dsObj !== 'object' || Array.isArray(dsObj)) {
+        throw new Error('direct_subagent must be a JSON object');
+      }
+      dsMeta.direct_subagent = dsObj;
+      delete dsMeta.direct_subagent_ciphertext;
+      delete dsMeta.direct_subagent_decryption_error;
+    } catch {
+      dsMeta.direct_subagent_decryption_error = kConvBytes
+        ? 'decrypt_failed' : (dsMeta.direct_subagent_decryption_error || 'missing_key');
+    }
+    out.metadata = dsMeta;
+  }
   if (!kConvBytes) return out;
   for (const [plain, ct] of fields) {
     if (typeof out[ct] !== 'string') continue;

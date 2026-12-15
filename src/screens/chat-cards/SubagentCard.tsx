@@ -84,7 +84,7 @@ type Props = {
   onOpenSubagentView?: (args: {
     sessionId: string;
     title?: string;
-    agentType?: 'flops' | 'claude' | 'cursor' | 'codex';
+    agentType?: 'flops' | 'claude' | 'cursor' | 'codex' | 'agy';
     deviceId?: string;
     cwd?: string;
   }) => void;
@@ -385,20 +385,24 @@ function SubagentCardImpl({
   // 有效 agent 类型：local_claude/cursor/codex_agent → claude/cursor/codex；否则取 agent_type 参数，缺省 flops。
   // flops / claude / cursor / codex 四种均可查看其子对话（各走不同后端端点）。
   const agentTypeArg = String((args.agent_type ?? '') as string).trim().toLowerCase();
-  const effectiveType: 'flops' | 'claude' | 'cursor' | 'codex' =
+  const effectiveType: 'flops' | 'claude' | 'cursor' | 'codex' | 'agy' =
     block.tool_name === 'local_claude_agent'
       ? 'claude'
       : block.tool_name === 'local_cursor_agent'
         ? 'cursor'
         : block.tool_name === 'local_codex_agent'
           ? 'codex'
-          : agentTypeArg === 'claude'
-            ? 'claude'
-            : agentTypeArg === 'cursor'
-              ? 'cursor'
-              : agentTypeArg === 'codex'
-                ? 'codex'
-                : 'flops';
+          : block.tool_name === 'local_agy_agent'
+            ? 'agy'
+            : agentTypeArg === 'claude'
+              ? 'claude'
+              : agentTypeArg === 'cursor'
+                ? 'cursor'
+                : agentTypeArg === 'codex'
+                  ? 'codex'
+                  : agentTypeArg === 'agy'
+                    ? 'agy'
+                    : 'flops';
   const childSessionId = String(
     (res?.session_id as string) || (res?.child_conversation_id as string) || sid || ''
   ).trim();
@@ -414,7 +418,10 @@ function SubagentCardImpl({
     childSessionId &&
       onOpenSubagentView &&
       (effectiveType === 'flops' ||
-        ((effectiveType === 'claude' || effectiveType === 'cursor' || effectiveType === 'codex') &&
+        ((effectiveType === 'claude' ||
+          effectiveType === 'cursor' ||
+          effectiveType === 'codex' ||
+          effectiveType === 'agy') &&
           isBackgroundTrack)),
   );
   const verb = isResumed ? '继续会话' : '新建会话';

@@ -13,6 +13,7 @@ export type InputRecord = {
   conversationId: string;
   message: string | Array<Record<string, unknown>>;
   flops_refs: unknown[];
+  direct_subagent?: Record<string, unknown>;
   direct_input: boolean;
   createdAt: number;
   historyLength?: number;

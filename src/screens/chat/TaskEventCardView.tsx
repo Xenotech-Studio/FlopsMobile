@@ -79,7 +79,7 @@ function TaskEventCardViewImpl({
   onOpenSubagentView?: (args: {
     sessionId: string;
     title?: string;
-    agentType?: 'flops' | 'claude' | 'cursor' | 'codex';
+    agentType?: 'flops' | 'claude' | 'cursor' | 'codex' | 'agy';
     deviceId?: string;
     cwd?: string;
   }) => void;
@@ -310,7 +310,7 @@ function TaskEventCardViewImpl({
           sessionId: saSession,
           title: saLabel,
           // canOpenView 已保证 saKind ∈ SUBAGENT_KIND_LABEL（flops/claude/cursor）
-          agentType: saKind as 'flops' | 'claude' | 'cursor' | 'codex',
+          agentType: saKind as 'flops' | 'claude' | 'cursor' | 'codex' | 'agy',
           deviceId: String(ev.device_id || ''),
           cwd: String(ev.agent_cwd || ev.cwd || ''),
         })

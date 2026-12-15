@@ -52,7 +52,7 @@ type Props = {
   targetSessionId: string;
   title?: string;
   /** 子agent 类型：flops 走 subagent_view；claude/cursor/codex 走 executor_subagent_view。 */
-  agentType?: 'flops' | 'claude' | 'cursor' | 'codex';
+  agentType?: 'flops' | 'claude' | 'cursor' | 'codex' | 'agy';
   deviceId?: string;
   cwd?: string;
   onClose: () => void;

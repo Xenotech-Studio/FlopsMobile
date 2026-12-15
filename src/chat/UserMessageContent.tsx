@@ -19,6 +19,7 @@ import { FlowDocAttachment } from '../flowdoc-native-input/FlowDocBlocks';
 import type { UserMessageImage } from './userMessageMedia';
 import type { FlopsAttachment } from '../utils/chatLocalMessages';
 import { FLOPS_REFS_UNAVAILABLE_TEXT } from './flopsRefsState';
+import { formatDirectSubagentDisplay } from './directSubagent';
 
 function browserRefUrl(ref: FlopsRef): string | undefined {
   if (ref.kind !== 'url_full' && !ref.kind.startsWith('browser_tab_')) return;
@@ -35,6 +36,7 @@ export type UserMessageContentProps = {
   content: string;
   images?: UserMessageImage[];
   flopsRefs?: FlopsRef[];
+  directSubagent?: Record<string, unknown> | null;
   refsUnavailable?: boolean;
   numberOfLines?: number;
   selectable?: boolean;
@@ -47,6 +49,7 @@ export type UserMessageContentProps = {
 export function UserMessageContent({
   content,
   flopsRefs,
+  directSubagent,
   refsUnavailable = false,
   numberOfLines,
   selectable = false,
@@ -56,10 +59,28 @@ export function UserMessageContent({
 }: UserMessageContentProps) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const directDisplay = useMemo(
+    () => (directSubagent ? formatDirectSubagentDisplay(directSubagent) : null),
+    [directSubagent],
+  );
   const segments = useMemo(
     () => splitContentByRefs(content ?? '', refsUnavailable ? [] : (flopsRefs ?? [])),
     [content, flopsRefs, refsUnavailable],
   );
+  if (directDisplay) {
+    return (
+      <View style={styles.directWrap}>
+        <View style={styles.directHeader}>
+          <Text style={[styles.directPill, textStyle]}>{directDisplay.command}</Text>
+          {directDisplay.deviceLabel ? <Text style={[styles.directPill, textStyle]}>{directDisplay.deviceLabel}</Text> : null}
+          <Text style={[styles.directPill, textStyle]}>{directDisplay.sessionLabel}</Text>
+        </View>
+        <Text style={textStyle} numberOfLines={numberOfLines} selectable={selectable}>
+          {directDisplay.prompt !== null ? directDisplay.prompt : content}
+        </Text>
+      </View>
+    );
+  }
 
   const attachments = allAttachments?.filter((a) => !images?.some((image) => image.url === a.url.trim()));
   const hasText = segments.length > 0;
@@ -130,6 +151,23 @@ function createStyles(_c: AppColors) {
        *  视觉上也算"pill-y"够用，跟 markdown code 行内态一致。 */
       backgroundColor: 'rgba(255,255,255,0.16)',
       /* 内边距用户感观上靠 fontVariant + 字号即可；不加 paddingHorizontal，避免 RN 行内 Text padding 被忽略导致 layout 错位 */
+    },
+    directWrap: {
+      gap: 4,
+    },
+    directHeader: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 4,
+    },
+    directPill: {
+      backgroundColor: 'rgba(255,255,255,0.18)',
+      borderRadius: 5,
+      paddingHorizontal: 5,
+      paddingVertical: 1,
+      fontSize: 12,
+      fontWeight: '600',
+      overflow: 'hidden',
     },
   });
 }

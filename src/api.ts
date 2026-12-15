@@ -1655,7 +1655,7 @@ export async function getSubagentView(
  */
 export async function getExecutorSubagentView(
   session: Session,
-  opts: { parentConversationId: string; sessionId: string; agentType: 'claude' | 'cursor' | 'codex'; deviceId?: string; cwd?: string }
+  opts: { parentConversationId: string; sessionId: string; agentType: 'claude' | 'cursor' | 'codex' | 'agy'; deviceId?: string; cwd?: string }
 ): Promise<any> {
   const base = session.server_base_url;
   const parentId = String(opts.parentConversationId || '').trim();
@@ -2174,20 +2174,74 @@ async function requireDurableProtocol(session: Session, conversationId: string):
   }
 }
 
+export async function getLocalExecutorDevices(
+  session: Session,
+): Promise<{ devices: Array<Record<string, unknown>> }> {
+  const base = session.server_base_url;
+  const res = await fetchWithDebugLog(`${base}api/local_executor/devices`, {
+    method: 'GET',
+    headers: authHeaders(session.access_token),
+  });
+  if (!res.ok) throw new Error(`获取设备列表失败: ${res.status}`);
+  return (await res.json()) as { devices: Array<Record<string, unknown>> };
+}
+
+export async function getLocalExecutorCodingSessions(
+  session: Session,
+  deviceId: string,
+  agentType: 'codex' | 'claude' | 'cursor' | 'agy',
+  opts?: { conversationId?: string; limit?: number; cwd?: string; query?: string },
+): Promise<Record<string, unknown>> {
+  const base = session.server_base_url;
+  const params = new URLSearchParams({
+    agent_type: agentType,
+    limit: String(opts?.limit ?? 30),
+  });
+  if (opts?.conversationId) params.set('conversation_id', opts.conversationId);
+  if (opts?.cwd) params.set('cwd', opts.cwd);
+  if (opts?.query) params.set('query', opts.query);
+  const res = await fetchWithDebugLog(
+    `${base}api/local_executor/${encodeURIComponent(deviceId)}/coding_sessions?${params.toString()}`,
+    {
+      method: 'GET',
+      headers: authHeaders(session.access_token),
+    },
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || `获取会话列表失败: ${res.status}`);
+  }
+  return (await res.json()) as Record<string, unknown>;
+}
+
 export async function enqueueSendQueue(
   session: Session,
   conversationId: string,
   message: unknown,
   flopsRefs?: unknown[],
   clientMsgId = newInputId(),
+  directSubagent?: Record<string, unknown>,
 ): Promise<{ id: string }> {
   const base = session.server_base_url;
-  const original = await retainInput(session, {id:clientMsgId, conversationId,
-    message:message as InputRecord['message'], flops_refs:flopsRefs || [], direct_input:false, createdAt:Date.now()});
-  message = original.message; flopsRefs = original.flops_refs;
-  const body: Record<string, unknown> = { message, client_msg_id:clientMsgId,
-    ...await prepareFlopsRefCredentials(session, conversationId, flopsRefs) };
+  const original = await retainInput(session, {
+    id: clientMsgId,
+    conversationId,
+    message: message as InputRecord['message'],
+    flops_refs: flopsRefs || [],
+    ...(directSubagent ? { direct_subagent: directSubagent } : {}),
+    direct_input: false,
+    createdAt: Date.now(),
+  });
+  message = original.message;
+  flopsRefs = original.flops_refs;
+  const resolvedDirect = original.direct_subagent || directSubagent;
+  const body: Record<string, unknown> = {
+    message,
+    client_msg_id: clientMsgId,
+    ...(await prepareFlopsRefCredentials(session, conversationId, flopsRefs)),
+  };
   if (Array.isArray(flopsRefs) && flopsRefs.length > 0) body.flops_refs = flopsRefs;
+  if (resolvedDirect && typeof resolvedDirect === 'object') body.direct_subagent = resolvedDirect;
   await requireDurableProtocol(session, conversationId);
   const kConv = getCachedKConv(conversationId);
   const meta = await fetchConversationMeta(session,conversationId);
@@ -2642,7 +2696,7 @@ export class NonLatestRegenerateConfirmError extends Error {
 export type ChatV2StreamStart =
   /** message：纯字符串（旧行为），或多模态 content 数组（含 flops_attachment 附件 part）。
    *  server _normalize_client_chat_message 兼容两者；附件只在数组形态下才被解析。 */
-  | { tag: 'new_message'; client_msg_id?: string; message: string | Array<Record<string, unknown>>; flops_refs?: unknown[] }
+  | { tag: 'new_message'; client_msg_id?: string; message: string | Array<Record<string, unknown>>; flops_refs?: unknown[]; direct_subagent?: Record<string, unknown> }
   | {
       tag: 'regenerate';
       after_user_index?: number;
@@ -2932,6 +2986,9 @@ export async function streamChatV2Loop(
         client_msg_id: start.client_msg_id,
         ...(Array.isArray(start.flops_refs) && start.flops_refs.length > 0
           ? { flops_refs: start.flops_refs }
+          : {}),
+        ...(start.direct_subagent && typeof start.direct_subagent === 'object'
+          ? { direct_subagent: start.direct_subagent }
           : {}),
       };
     } else if (start.tag === 'regenerate') {
