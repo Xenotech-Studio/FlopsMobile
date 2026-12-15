@@ -101,6 +101,7 @@ export type ChatMessageAreaProps = {
   loading: boolean;
   bgPauseRecovering: boolean;
   conversationHistoryLoading: boolean;
+  conversationLocked?: boolean;
   reloadPending: boolean;
   loadingOlder: boolean;
   /** 窗口上方还有更旧的消息（= messageWindowMeta.hasOlder），顶部到边才值得触发分页。 */
@@ -180,6 +181,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
       loading,
       bgPauseRecovering,
       conversationHistoryLoading,
+      conversationLocked = false,
       reloadPending,
       loadingOlder,
       hasOlder,
@@ -526,6 +528,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                               key={`stream-taskevent-${bi}`}
                               taskEvent={block.task_event}
                               content={block.content}
+                              conversationLocked={conversationLocked}
                               variant="injection"
                               onOpenSubagentView={onOpenSubagentView}
                               onOpenConversation={onOpenConversation}

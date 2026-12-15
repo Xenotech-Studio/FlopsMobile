@@ -6727,6 +6727,7 @@ export function ChatScreen({
           key={stableKey}
           taskEvent={msg.task_event}
           content={msg.content}
+          conversationLocked={Boolean(convLockedReason)}
           variant="trigger"
           onOpenSubagentView={openSubagentView}
         onOpenConversation={openConversationById}
@@ -6860,6 +6861,7 @@ export function ChatScreen({
                       key={`msg-taskevent-${idx}-${bi}`}
                       taskEvent={block.task_event}
                       content={block.content}
+                      conversationLocked={Boolean(convLockedReason)}
                       variant="injection"
                       onOpenSubagentView={openSubagentView}
         onOpenConversation={openConversationById}
@@ -7144,6 +7146,7 @@ export function ChatScreen({
       streamBubblePlaceholderText={streamBubblePlaceholderText}
       streamIsResumeContinuation={streamIsResumeContinuation}
       renderedMessages={renderedMessages}
+      conversationLocked={Boolean(convLockedReason)}
       renderToolBlock={renderToolBlock}
       onOpenSubagentView={openSubagentView}
         onOpenConversation={openConversationById}
