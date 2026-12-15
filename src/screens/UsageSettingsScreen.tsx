@@ -33,6 +33,13 @@ import {
   type UsageCurrencyMode,
 } from '../constants/pricingDisplay';
 import { formatUsdCnyEstimate } from '../utils/usageDisplay';
+import {
+  DEFAULT_MID_GEN_SEND_MODE,
+  MID_GEN_SEND_MODE_ENTER_INTERJECT,
+  MID_GEN_SEND_MODE_ENTER_QUEUE,
+  normalizeMidGenerationSendMode,
+  type MidGenerationSendMode,
+} from '../utils/midGenerationSendMode';
 import { IOSStyleSwitch } from '../components/IOSStyleSwitch';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
@@ -145,6 +152,9 @@ export function UsageSettingsScreen() {
   const gestureStartX = React.useRef(0);
 
   const [showTokenUsageInChat, setShowTokenUsageInChat] = useState(true);
+  const [midGenerationSendMode, setMidGenerationSendMode] = useState<MidGenerationSendMode>(
+    DEFAULT_MID_GEN_SEND_MODE
+  );
   const [usageCurrencyDisplay, setUsageCurrencyDisplay] = useState<UsageCurrencyMode>(() =>
     normalizeUsageCurrencyMode(undefined)
   );
@@ -182,6 +192,7 @@ export function UsageSettingsScreen() {
       if (prefs.usage_currency_display != null) {
         setUsageCurrencyDisplay(normalizeUsageCurrencyMode(prefs.usage_currency_display));
       }
+      setMidGenerationSendMode(normalizeMidGenerationSendMode(prefs.mid_generation_send_mode));
     } catch {
       /* 保持默认 */
     }
@@ -224,6 +235,17 @@ export function UsageSettingsScreen() {
     if (!session) return;
     try {
       await setLayoutPreferences(session, { usage_currency_display: next });
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const persistMidGenSendMode = async (next: MidGenerationSendMode) => {
+    const normalized = normalizeMidGenerationSendMode(next);
+    setMidGenerationSendMode(normalized);
+    if (!session) return;
+    try {
+      await setLayoutPreferences(session, { mid_generation_send_mode: normalized });
     } catch {
       /* ignore */
     }
@@ -279,6 +301,35 @@ export function UsageSettingsScreen() {
           <View style={styles.switchRow}>
             <Text style={styles.switchLabel}>在对话中显示 token 用量</Text>
             <IOSStyleSwitch value={showTokenUsageInChat} onValueChange={persistShowUsage} />
+          </View>
+        </View>
+
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>回复生成中的发送方式</Text>
+          <Text style={styles.cardDesc}>
+            与 Web / Desktop 共用服务端偏好。默认生成回复时直接立即穿插（桌面/网页端 Enter 立即穿插、Command/Control + Enter 加入待发），可切换为加入待发；已穿插未消化的消息可点「收回待发」退回待发队列。
+          </Text>
+          <View style={styles.radioGroup}>
+            {(
+              [
+                [MID_GEN_SEND_MODE_ENTER_INTERJECT, '立即穿插（默认）'],
+                [MID_GEN_SEND_MODE_ENTER_QUEUE, '加入待发队列'],
+              ] as const
+            ).map(([val, label]) => (
+              <TouchableOpacity
+                key={val}
+                style={styles.radioRow}
+                onPress={() => persistMidGenSendMode(val)}
+                activeOpacity={0.7}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: midGenerationSendMode === val }}
+              >
+                <View style={[styles.radioOuter, midGenerationSendMode === val && styles.radioOuterOn]}>
+                  {midGenerationSendMode === val ? <View style={styles.radioInner} /> : null}
+                </View>
+                <Text style={styles.radioLabel}>{label}</Text>
+              </TouchableOpacity>
+            ))}
           </View>
         </View>
 

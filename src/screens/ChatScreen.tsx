@@ -25,6 +25,12 @@ import {
   resolvePendingImagePreviewUri,
 } from '../components/imageViewer/imageMarkupMath';
 import { injectionAttachments, injectionBlocks, reconcileInjections, upsertInjection} from '../utils/injectionIdentity';
+import {
+  DEFAULT_MID_GEN_SEND_MODE,
+  normalizeMidGenerationSendMode,
+  resolveMobileMidGenerationAction,
+  type MidGenerationSendMode,
+} from '../utils/midGenerationSendMode';
 import {createRegenerateSnapshot, confirmedRegenerate, resolveRegenerateAnchor, findRegenerateTarget, MISSING_REGENERATE_ANCHOR, type RegenerateAnchor, type RegenerateSnapshot} from '../utils/regenerateRequest';
 import {newInputId, retainInput, listInputs, cancellationOutcome, type InputRecord} from '../utils/inputOutbox';
 import {startInputPresentation, projectInputs} from '../utils/inputPresentation';
@@ -858,6 +864,9 @@ export function ChatScreen({
   /** 会话级附件（助手/任务产出文件）：assistant markdown 里指向这些 url 的链接段落会渲染成文件卡片。 */
   const [conversationAttachments, setConversationAttachments] = useState<ConversationAttachment[]>([]);
   const [showTokenUsageInChat, setShowTokenUsageInChat] = useState(true);
+  const [midGenerationSendMode, setMidGenerationSendMode] = useState<MidGenerationSendMode>(
+    DEFAULT_MID_GEN_SEND_MODE
+  );
   /** 本机朗读开关（per-device AsyncStorage，不跨设备同步）：直接订阅 ttsRealtime 单一真相源。
    *  播报模式(tts_broadcast_mode_local) 同为本机级全局态、由 ttsRealtime + BroadcastModeOverlay 管。 */
   const ttsAutoplay = useTtsDeviceEnabled();
@@ -2481,6 +2490,7 @@ export function ChatScreen({
         if (prefs.usage_currency_display != null) {
           setUsageCurrencyDisplay(normalizeUsageCurrencyMode(prefs.usage_currency_display));
         }
+        setMidGenerationSendMode(normalizeMidGenerationSendMode(prefs.mid_generation_send_mode));
       })
       .catch(() => {});
   }, [session]);
@@ -3847,12 +3857,13 @@ export function ChatScreen({
    *  opts.overrideText：程序化入队一条纯文本（show_visual 图卡忙态回注），不读/不清 composer、
    *  不动听写、不带引用。无该字段时行为不变。 */
   const queueSubmitPendingRef = useRef(false);
-  const enqueueCurrentComposer = useCallback(async (opts?: {overrideText?:string; retry?:InputRecord}) => {
+  const enqueueCurrentComposer = useCallback(async (opts?: {overrideText?:string; retry?:InputRecord; injectImmediately?:boolean}) => {
     if (!composerAccessRef.current.act) return;
     const id = String(conversationIdRef.current || '').trim();
     if (!id || !session || queueSubmitPendingRef.current) return;
     const retry = opts?.retry;
     const isOverride = Boolean(opts?.overrideText || retry);
+    const injectImmediately = Boolean(opts?.injectImmediately && !isOverride);
     const unreadyQueueAtts = isOverride
       ? []
       : pendingAttachmentsRef.current.filter(a => a.status !== 'ready' || !a.url);
@@ -3871,6 +3882,13 @@ export function ChatScreen({
     if (!retry && !text && !ser.flops_refs.length && !ready.length) return;
     const record: InputRecord = retry || {id:newInputId(),conversationId:id,
       message:buildOutboundChatMessage(text,ready),flops_refs:ser.flops_refs,direct_input:false,createdAt:Date.now()};
+    const queuedText = _extractQueueText(record.message);
+    const optimisticMeta = {
+      flops_refs: record.flops_refs,
+      ...(ready.length > 0 ? { flops_attachments: ready } : {}),
+    };
+    const optimisticImages = extractInjectionImages(record.message, optimisticMeta);
+    const optimisticAttachments = injectionAttachments({ content: record.message, metadata: optimisticMeta });
     queueSubmitPendingRef.current = true;
     startInputPresentation(record,() => {
       if (!isOverride) {
@@ -3888,18 +3906,53 @@ export function ChatScreen({
         setComposerDoc(emptyDoc);
         composerAdapterRef.current?.clear();
       }
-    }, item => setSendQueue(current => [...current.filter(i => i.id !== item.id),{
-      id:item.id,content:item.message,text:_extractQueueText(item.message),metadata:{flops_refs:item.flops_refs},pending:true,
-    }]));
+    }, item => {
+      if (injectImmediately) {
+        setLiveInjections(current => [
+          ...current.filter(i => i.id !== item.id),
+          {
+            id: item.id,
+            text: queuedText,
+            content: item.message,
+            metadata: optimisticMeta,
+            images: optimisticImages,
+            attachments: optimisticAttachments,
+            pending: true,
+          },
+        ]);
+      } else {
+        setSendQueue(current => [...current.filter(i => i.id !== item.id),{
+          id:item.id,content:item.message,text:queuedText,metadata:optimisticMeta,pending:true,
+        }]);
+      }
+    });
     try {
       await retainInput(session,record);
       await enqueueSendQueue(session,id,record.message,record.flops_refs,record.id);
-      setSendQueue(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:false} : i));
+      if (injectImmediately) {
+        const injRes = await injectSendQueueItem(session, id, record.id);
+        if (injRes.ok) {
+          setLiveInjections(current => current.map(i => i.id === record.id ? {...i, pending:false} : i));
+        } else {
+          setLiveInjections(current => current.filter(i => i.id !== record.id));
+          await fetchSendQueue(id);
+        }
+      } else {
+        setSendQueue(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:false} : i));
+      }
     } catch (e) {
-      setSendQueue(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:true} : i));
+      if (injectImmediately) {
+        setLiveInjections(current => current.filter(i => i.id !== record.id));
+        setSendQueue(current => [
+          ...current.filter(i => i.id !== record.id),
+          { id: record.id, content: record.message, text: queuedText, metadata: optimisticMeta, pending: false, local_pending: true },
+        ]);
+      } else {
+        setSendQueue(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:true} : i));
+      }
       setError(e instanceof Error ? e.message : String(e));
     } finally {queueSubmitPendingRef.current = false;}
-  },[session,composerDoc,cancelActiveDictation,_extractQueueText,updateComposerDraft]);
+  },[session,composerDoc,cancelActiveDictation,_extractQueueText,updateComposerDraft,fetchSendQueue]);
   const deleteQueueItem = useCallback(async (itemId:string) => {
     const id = String(conversationIdRef.current || '').trim();
     if (!id || !session) return;
@@ -4032,7 +4085,7 @@ export function ChatScreen({
        放到确定要发送之后，避免 guard 未过就误杀听写。 */
     const dictationTail = isOverride ? '' : dictationSessionRef.current?.lastText ?? '';
     const hasDictationTail = dictationTail.trim().length > 0;
-    // P2：agent 在跑时回车 → 入待发队列（不打断当前 run）；enqueue 内部会自己打断听写并并入 tail
+    // P2：agent 在跑时发送 → 按账号偏好走默认「立即穿插」或「加入待发队列」；enqueue 内部会自己打断听写并并入 tail
     if (
       !isOverride &&
       loading &&
@@ -4040,7 +4093,9 @@ export function ChatScreen({
       (composerStats.hasContent || hasDictationTail || pendingAttachmentsRef.current.length > 0) &&
       conversationIdRef.current
     ) {
-      void enqueueCurrentComposer();
+      void enqueueCurrentComposer({
+        injectImmediately: resolveMobileMidGenerationAction(midGenerationSendMode) === 'interject',
+      });
       return;
     }
     /* 「发送文件」就绪附件：即便正文为空也可发送（对齐 web —— 会自动补一句提示文案）。 */
@@ -4272,6 +4327,7 @@ export function ChatScreen({
     consumeBackgroundAbortFlag,
     draftAgentId,
     enqueueCurrentComposer,
+    midGenerationSendMode,
     cancelActiveDictation,
     _extractQueueText,
   ]);
