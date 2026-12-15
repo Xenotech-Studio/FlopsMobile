@@ -55,6 +55,9 @@ export type DirectSessionOption = {
   primaryLabel: string;
   secondaryLabel: string;
   cwd: string;
+  cwd_unknown?: boolean;
+  selectable?: boolean;
+  disabledReason?: string;
   running: boolean;
   source: string;
   model?: string | null;
@@ -238,12 +241,14 @@ export function buildDirectSessionOptions(
       if (!hay.includes(q)) continue;
     }
 
+    const cwdUnknown = Boolean(s.cwd_unknown) || !cwd;
     const shortId = sid.length > 14 ? `${sid.slice(0, 12)}…` : sid;
     const primaryLabel = realTitle ? `@${realTitle}` : `@${shortId}`;
     const secondaryParts: string[] = [];
     if (realTitle) secondaryParts.push(shortId);
     if (preview) secondaryParts.push(preview.slice(0, 64));
     if (cwd) secondaryParts.push(compactCwdLabel(cwd));
+    else if (cwdUnknown) secondaryParts.push('工作目录未知（不可直接续聊，请用 @new）');
 
     options.push({
       key: sid,
@@ -255,6 +260,9 @@ export function buildDirectSessionOptions(
       primaryLabel,
       secondaryLabel: secondaryParts.join(' · '),
       cwd,
+      cwd_unknown: cwdUnknown,
+      selectable: !cwdUnknown,
+      disabledReason: cwdUnknown ? '外部会话未记录原工作目录，为避免错目录执行，请使用 @new' : '',
       running: Boolean(s.running),
       source: String(s.source || 'native'),
       model: s.model ? String(s.model) : null,
@@ -295,6 +303,12 @@ export function buildDirectSubagentSubmission(input: {
   }
   if (!session.isNew && (!session.session_id || !SESSION_ID_RE.test(session.session_id))) {
     return { ok: false, error: '所选会话 ID 非法，请重新选择已有会话或 @new。' };
+  }
+  if (!session.isNew && (session.cwd_unknown || session.selectable === false)) {
+    return {
+      ok: false,
+      error: session.disabledReason || '该外部会话未记录原始工作目录（cwd_unknown），为避免在错误仓库执行，暂不支持直接续聊；请使用 @new 新建。',
+    };
   }
   const promptStr = typeof rawPrompt === 'string' ? rawPrompt : '';
   if (!promptStr.trim()) {

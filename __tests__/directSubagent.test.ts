@@ -56,8 +56,30 @@ describe('FlopsMobile directSubagent helpers', () => {
       ],
     });
     expect(opts[0]).toMatchObject({ isNew: true, primaryLabel: '@new', cwd: '/repo/ws' });
-    expect(opts[1]).toMatchObject({ isNew: false, session_id: 'agy-1', title: null });
-    expect(opts[2]).toMatchObject({ isNew: false, session_id: 'agy-2', title: 'Explicit Title' });
+    expect(opts[1]).toMatchObject({ isNew: false, session_id: 'agy-1', title: null, cwd_unknown: true, selectable: false });
+    expect(opts[2]).toMatchObject({ isNew: false, session_id: 'agy-2', title: 'Explicit Title', cwd_unknown: false, selectable: true });
+
+    // Unknown-cwd external session MUST NOT silently submit
+    const blockedUnknown = buildDirectSubagentSubmission({
+      command: DIRECT_SUBAGENT_COMMANDS[3],
+      device: {
+        device_id: 'dev-1',
+        device_name: 'MyMac',
+        disambiguator: '',
+        display_label: 'MyMac',
+        online: true,
+        shared: false,
+        supported: true,
+        selectable: true,
+        isDefault: false,
+        workspace_root: '/repo/ws',
+        capabilities: ['executor.agy.agent'],
+        disabledReason: '',
+      },
+      session: opts[1],
+      rawPrompt: 'should be blocked',
+    });
+    expect(blockedUnknown.ok).toBe(false);
 
     const exactPrompt = '  line 1 @foo /bar\n`code`\nline 3  ';
     const submission = buildDirectSubagentSubmission({

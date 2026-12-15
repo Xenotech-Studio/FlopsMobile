@@ -4007,7 +4007,9 @@ export function ChatScreen({
     const ready = isOverride ? [] : readyAttachmentsToFlops(pendingAttachmentsRef.current);
     const rawCombined = ser.content + (isOverride ? '' : cancelActiveDictation());
     const text = rawCombined.trim();
-    let directSubagentPayload: Record<string, unknown> | undefined = retry?.direct_subagent;
+    let directSubagentPayload: Record<string, unknown> | undefined =
+      retry?.direct_subagent ||
+      ((retry as unknown as { metadata?: { direct_subagent?: Record<string, unknown> } } | undefined)?.metadata?.direct_subagent);
     let outboundMsg: InputRecord['message'] = retry?.message || buildOutboundChatMessage(text, ready);
     if (!isOverride && (directCmd || detectDirectSubagentCommand(rawCombined))) {
       const built = buildDirectSubagentSubmission({
@@ -4294,7 +4296,9 @@ export function ChatScreen({
     if (!isOverride) cancelActiveDictation();
     const rawCombined = rawContent + dictationTail;
     const nextMessage = rawCombined.trim();
-    let directSubagentPayload: Record<string, unknown> | undefined = retry?.direct_subagent;
+    let directSubagentPayload: Record<string, unknown> | undefined =
+      retry?.direct_subagent ||
+      ((retry as unknown as { metadata?: { direct_subagent?: Record<string, unknown> } } | undefined)?.metadata?.direct_subagent);
     let outboundMessage: InputRecord['message'] = retry?.message || buildOutboundChatMessage(nextMessage, readyAtts);
     if (!isOverride && (directCmd || detectDirectSubagentCommand(rawCombined))) {
       const built = buildDirectSubagentSubmission({
@@ -7757,7 +7761,9 @@ export function ChatScreen({
                       </View>
                       {it.local_pending ? <TouchableOpacity onPress={() => enqueueCurrentComposer({retry:{
                         id:it.id,conversationId:conversationId || '',message:it.content as InputRecord['message'],
-                        flops_refs:(it.metadata?.flops_refs || []) as unknown[],direct_input:false,createdAt:Date.now(),
+                        flops_refs:(it.metadata?.flops_refs || []) as unknown[],
+                        ...(it.metadata?.direct_subagent ? { direct_subagent: it.metadata.direct_subagent as Record<string, unknown> } : {}),
+                        direct_input:false,createdAt:Date.now(),
                       }})}><Text style={{color:colors.accentPurple}}>重试</Text></TouchableOpacity> : null}
                       {loading && !it.local_pending && !it.pending && !isDirectSubagentQueueItem(it) ? (
                         <TouchableOpacity
