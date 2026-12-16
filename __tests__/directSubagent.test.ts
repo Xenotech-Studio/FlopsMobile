@@ -4,12 +4,15 @@ import { aesGcmEncrypt, base64ToBytes, bytesToBase64, decryptMessageLocal } from
 import {
   DIRECT_SUBAGENT_COMMANDS,
   buildDirectSessionOptions,
+  buildDirectSubagentAutoResumeRecoveryText,
   buildDirectSubagentSubmission,
   detectDirectSubagentCommand,
+  extractPreviousTurnDirectSubagentTarget,
   filterAndSortDirectDevices,
   formatDirectSubagentDisplay,
   isDirectSubagentQueueItem,
   matchDirectSubagentCommands,
+  parseDirectSubagentAutoResumeShortcut,
 } from '../src/chat/directSubagent';
 
 const key = base64ToBytes(wire.key_base64);
@@ -106,7 +109,39 @@ describe('FlopsMobile directSubagent helpers', () => {
       expect(submission.direct_subagent.prompt).toBe(exactPrompt);
       expect(submission.direct_subagent.device_id).toBe('dev-1');
       expect(submission.direct_subagent.mode).toBe('start');
+      expect(submission.direct_subagent.background).toBe(false);
+      expect(submission.direct_subagent.execution_mode).toBe('foreground');
     }
+
+    // Bare `/` returns all 4 commands, auto-resume shortcut parses foreground vs --background without swallowing body flags
+    expect(matchDirectSubagentCommands('').map((c) => c.command)).toEqual(['/codex', '/cc', '/cursor', '/agy']);
+    const scFg = parseDirectSubagentAutoResumeShortcut('/codex explain --background flag');
+    expect(scFg).toMatchObject({ background: false, rawPrompt: 'explain --background flag' });
+    const scBg = parseDirectSubagentAutoResumeShortcut('/codex --background run tests');
+    expect(scBg).toMatchObject({ background: true, rawPrompt: 'run tests' });
+    expect(buildDirectSubagentAutoResumeRecoveryText({ command: '/codex', rawPrompt: '修复测试' })).toEqual({
+      text: '/codex @ 修复测试',
+      caretOffset: 8,
+    });
+    const prevHit = extractPreviousTurnDirectSubagentTarget(
+      [
+        { role: 'user', content: 'start' },
+        {
+          role: 'assistant',
+          blocks: [
+            {
+              type: 'tool',
+              tool_name: 'subagent_start',
+              arguments: JSON.stringify({ agent_type: 'codex', device_id: 'dev-1', cwd: '/repo/ws' }),
+              result: { ok: true, agent_type: 'codex', device_id: 'dev-1', session_id: 'codex-m1', cwd: '/repo/ws' },
+            },
+          ],
+        },
+      ],
+      'codex',
+    );
+    expect(prevHit).toMatchObject({ ok: true, device_id: 'dev-1', session_id: 'codex-m1' });
+    expect(extractPreviousTurnDirectSubagentTarget([], 'codex')).toMatchObject({ ok: false, code: 'no_previous_turn_session' });
   });
 
   test('blocks incomplete direct slash commands and identifies queued direct items', () => {
@@ -184,6 +219,7 @@ describe('FlopsMobile directSubagent helpers', () => {
       command: '/codex',
       deviceLabel: '@Mac',
       sessionLabel: '@new',
+      background: false,
       prompt: 'mobile secret prompt',
     });
 

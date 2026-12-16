@@ -27,6 +27,9 @@ export type DirectSubagentPayload = {
   session_id?: string;
   session_title_snapshot?: string;
   cwd?: string;
+  background?: boolean;
+  execution_mode?: 'foreground' | 'background';
+  auto_resumed?: boolean;
   prompt: string;
 };
 
@@ -277,9 +280,10 @@ export function buildDirectSubagentSubmission(input: {
   device: DirectDeviceOption | null;
   session: DirectSessionOption | null;
   rawPrompt: string;
+  background?: boolean;
   hasAttachments?: boolean;
 }): { ok: true; direct_subagent: DirectSubagentPayload; displayMessage: string } | { ok: false; error: string } {
-  const { command, device, session, rawPrompt, hasAttachments = false } = input;
+  const { command, device, session, rawPrompt, background = false, hasAttachments = false } = input;
   if (hasAttachments) {
     return { ok: false, error: '直调 Coding Agent 暂不支持附带图片或文件附件，请移除附件后发送。' };
   }
@@ -315,6 +319,7 @@ export function buildDirectSubagentSubmission(input: {
     return { ok: false, error: `正文不能为空：请输入要直接发送给 ${command.label} 的原始指令。` };
   }
 
+  const isBg = Boolean(background);
   const deviceNameSnap = String(device.device_name || device.device_id).trim();
   const mode = session.isNew ? 'start' : 'continue';
   const direct_subagent: DirectSubagentPayload = {
@@ -324,6 +329,8 @@ export function buildDirectSubagentSubmission(input: {
     device_id: device.device_id,
     device_name_snapshot: deviceNameSnap,
     mode,
+    background: isBg,
+    execution_mode: isBg ? 'background' : 'foreground',
     prompt: promptStr,
   };
   if (mode === 'continue') {
@@ -337,8 +344,164 @@ export function buildDirectSubagentSubmission(input: {
   }
 
   const sessionToken = session.isNew ? 'new' : (session.title && session.title.trim()) || session.session_id;
-  const displayMessage = `${command.command} @${deviceNameSnap} @${sessionToken}\n${promptStr}`;
+  const bgFlag = isBg ? ' --background' : '';
+  const displayMessage = `${command.command}${bgFlag} @${deviceNameSnap} @${sessionToken}\n${promptStr}`;
   return { ok: true, direct_subagent, displayMessage };
+}
+
+export function buildDirectSubagentAutoResumeRecoveryText(input: {
+  command: string;
+  background?: boolean;
+  rawPrompt?: string;
+}): { text: string; caretOffset: number } {
+  const cmd = String(input.command || '').trim();
+  const prefix = `${cmd}${input.background ? ' --background' : ''} @`;
+  const body = typeof input.rawPrompt === 'string' ? input.rawPrompt : '';
+  return {
+    text: body ? `${prefix} ${body}` : prefix,
+    caretOffset: prefix.length,
+  };
+}
+
+export function parseDirectSubagentAutoResumeShortcut(
+  rawText: string,
+): { command: DirectSubagentCommandSpec; background: boolean; rawPrompt: string } | null {
+  const cmd = detectDirectSubagentCommand(rawText);
+  if (!cmd) return null;
+  const after = rawText.slice(cmd.command.length);
+  if (!after || !/^([ \t]|\r?\n)/.test(after)) return null;
+  const sep = after.startsWith('\r\n') ? '\r\n' : after[0];
+  let cursor = after.slice(sep.length);
+  let background = false;
+  let horizontal = sep === ' ' || sep === '\t';
+
+  if (horizontal) {
+    const trimmed = cursor.replace(/^[ \t]+/, '');
+    const m = trimmed.match(/^(--background|--bg)([ \t]|\r?\n)([\s\S]*)$/i);
+    if (m) {
+      background = true;
+      horizontal = m[2] === ' ' || m[2] === '\t';
+      cursor = m[3];
+    } else if (/^(--background|--bg)$/i.test(trimmed)) {
+      return null;
+    }
+  }
+  if (horizontal && cursor.replace(/^[ \t]+/, '').startsWith('@')) {
+    return null;
+  }
+  if (horizontal) {
+    const esc = cursor.match(/^--([ \t]|\r?\n)([\s\S]*)$/);
+    if (esc) cursor = esc[2];
+  }
+  if (!cursor.trim()) return null;
+  return { command: cmd, background, rawPrompt: cursor };
+}
+
+function parseJsonObj(raw: unknown): Record<string, unknown> | null {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (s.startsWith('{') && s.endsWith('}')) {
+      try {
+        const p = JSON.parse(s);
+        if (p && typeof p === 'object' && !Array.isArray(p)) return p as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+export function extractPreviousTurnDirectSubagentTarget(
+  messages: Array<Record<string, unknown>>,
+  agentType: DirectSubagentAgentType,
+):
+  | { ok: true; device_id: string; session_id: string; cwd: string; device_name_snapshot: string | null; session_title_snapshot: string | null }
+  | { ok: false; code: string; reason: string } {
+  const target = String(agentType || '').trim().toLowerCase();
+  const list = Array.isArray(messages) ? messages : [];
+  let lastUserIdx = -1;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const m = list[i];
+    if (m && m.role === 'user' && !m.isMeta && m.kind !== 'task_event') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx < 0) {
+    return { ok: false, code: 'no_previous_turn_session', reason: '当前对话尚无上一轮记录，请选择目标 @设备 与 @会话/@new。' };
+  }
+  const turnMsgs = list.slice(lastUserIdx);
+  const prevMeta = (turnMsgs[0]?.direct_subagent ||
+    (turnMsgs[0]?.metadata as Record<string, unknown> | undefined)?.direct_subagent) as Record<string, unknown> | undefined;
+
+  const toolResultsById = new Map<string, Record<string, unknown>>();
+  for (const m of turnMsgs) {
+    if (m.role !== 'tool') continue;
+    const tcid = String(m.tool_call_id || '').trim();
+    const parsed = parseJsonObj(m.content);
+    if (tcid && parsed) toolResultsById.set(tcid, parsed);
+  }
+
+  const otherAgents: string[] = [];
+  let sameAgentAttempted = false;
+  const byKey = new Map<string, { device_id: string; session_id: string; cwd: string; device_name_snapshot: string | null; session_title_snapshot: string | null }>();
+
+  const ingest = (fnName: string, argsObj: Record<string, unknown> | null, resObj: Record<string, unknown> | null) => {
+    if (fnName !== 'subagent_start' && fnName !== 'subagent_continue') return;
+    const callAgent = String(argsObj?.agent_type || resObj?.agent_type || '').trim().toLowerCase();
+    if (!callAgent) return;
+    if (callAgent !== target) {
+      if (!otherAgents.includes(callAgent)) otherAgents.push(callAgent);
+      return;
+    }
+    sameAgentAttempted = true;
+    const sid = String(resObj?.session_id || (fnName === 'subagent_continue' ? argsObj?.session_id : '') || '').trim();
+    if (!sid || !SESSION_ID_RE.test(sid)) return;
+    const devId = String(
+      resObj?.device_id || resObj?.executor_device_id || argsObj?.device_id ||
+      (prevMeta && String(prevMeta.agent_type || '').toLowerCase() === target ? prevMeta.device_id : '') || '',
+    ).trim();
+    if (!devId) return;
+    const cwd = String(resObj?.cwd || argsObj?.cwd || (prevMeta && String(prevMeta.device_id || '') === devId ? prevMeta.cwd : '') || '').trim();
+    const devName = String(resObj?.device_name || resObj?.executor_device_name || (prevMeta && String(prevMeta.device_id || '') === devId ? prevMeta.device_name_snapshot : '') || '').trim() || null;
+    const title = String(resObj?.title || argsObj?.update_title || argsObj?.title || (prevMeta && String(prevMeta.session_id || '') === sid ? prevMeta.session_title_snapshot : '') || '').trim() || null;
+    const key = `${devId}\0${sid}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { device_id: devId, session_id: sid, cwd, device_name_snapshot: devName, session_title_snapshot: title });
+    }
+  };
+
+  for (const m of turnMsgs) {
+    if (m.role !== 'assistant') continue;
+    const tcs = Array.isArray(m.tool_calls) ? (m.tool_calls as Array<Record<string, unknown>>) : [];
+    for (const tc of tcs) {
+      const fn = tc?.function as Record<string, unknown> | undefined;
+      if (!fn) continue;
+      const tcid = String(tc.id || '').trim();
+      ingest(String(fn.name || ''), parseJsonObj(fn.arguments), tcid ? toolResultsById.get(tcid) || null : null);
+    }
+    const blocks = (Array.isArray(m.callSourceBlocks) ? m.callSourceBlocks : Array.isArray(m.blocks) ? m.blocks : []) as Array<Record<string, unknown>>;
+    for (const b of blocks) {
+      if (b?.type !== 'tool') continue;
+      ingest(String(b.tool_name || b.name || ''), parseJsonObj(b.arguments ?? b.args), parseJsonObj(b.result));
+    }
+  }
+
+  if (byKey.size === 1) {
+    return { ok: true, ...byKey.values().next().value! };
+  }
+  if (byKey.size > 1) {
+    return { ok: false, code: 'previous_turn_ambiguous', reason: `上一轮同时调用了多个 ${target} 会话，请选择目标 @设备 与 @会话。` };
+  }
+  if (sameAgentAttempted) {
+    return { ok: false, code: 'previous_turn_no_session_id', reason: `上一轮调用 ${target} 未产生可续接会话，请选择目标 @设备 与 @会话/@new。` };
+  }
+  if (otherAgents.length > 0) {
+    return { ok: false, code: 'previous_turn_wrong_agent', reason: `上一轮调用的是 ${otherAgents.join('、')} 而非 ${target}，请选择目标 @设备 与 @会话/@new。` };
+  }
+  return { ok: false, code: 'no_previous_turn_session', reason: `上一轮未调用 ${target}，请选择目标 @设备 与 @会话/@new。` };
 }
 
 export function isDirectSubagentQueueItem(item: { metadata?: Record<string, unknown> } | null | undefined): boolean {
@@ -365,10 +528,14 @@ export function formatDirectSubagentDisplay(directMeta: Record<string, unknown> 
       : sessionId
         ? `@${sessionId.length > 14 ? `${sessionId.slice(0, 12)}…` : sessionId}`
         : '@会话';
+  const background = Boolean(
+    directMeta.background === true || String(directMeta.execution_mode || '').toLowerCase() === 'background',
+  );
   return {
     command,
     deviceLabel: deviceLabel ? `@${deviceLabel}` : '',
     sessionLabel,
+    background,
     prompt: typeof directMeta.prompt === 'string' ? directMeta.prompt : null,
   };
 }

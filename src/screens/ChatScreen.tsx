@@ -303,9 +303,11 @@ import {
   buildDirectSessionOptions,
   buildDirectSubagentSubmission,
   detectDirectSubagentCommand,
+  extractPreviousTurnDirectSubagentTarget,
   filterAndSortDirectDevices,
   isDirectSubagentQueueItem,
   matchDirectSubagentCommands,
+  parseDirectSubagentAutoResumeShortcut,
   type DirectDeviceOption,
   type DirectSessionOption,
   type DirectSubagentCommandSpec,
@@ -991,10 +993,11 @@ export function ChatScreen({
     [pendingAutoOpenPackages],
   );
 
-  /* 直调 Coding Agent (/codex /cc /cursor /agy)：三阶段触摸选择 + 原话直发（零主模型调用） */
+  /* 直调 Coding Agent (/codex /cc /cursor /agy)：统一 / 即时触发 + 上一轮同类自动续接 + 前台默认 / --background 后台 */
   const [directCmd, setDirectCmd] = useState<DirectSubagentCommandSpec | null>(null);
   const [directDev, setDirectDev] = useState<DirectDeviceOption | null>(null);
   const [directSess, setDirectSess] = useState<DirectSessionOption | null>(null);
+  const [directBg, setDirectBg] = useState(false);
   const [directDevices, setDirectDevices] = useState<Array<Record<string, unknown>>>([]);
   const [directDevicesLoading, setDirectDevicesLoading] = useState(false);
   const [directSessionsResp, setDirectSessionsResp] = useState<Record<string, unknown> | null>(null);
@@ -1008,7 +1011,7 @@ export function ChatScreen({
   const directSlashQuery = useMemo(() => {
     if (directCmd) return null;
     if (composerPlainText.includes('\n')) return null;
-    const m = composerPlainText.match(/^\/([^\s]+)$/);
+    const m = composerPlainText.match(/^\/([^\s]*)$/);
     return m ? m[1] : null;
   }, [directCmd, composerPlainText]);
   const directMatchedCmds = useMemo(
@@ -1038,9 +1041,103 @@ export function ChatScreen({
     setDirectCmd(null);
     setDirectDev(null);
     setDirectSess(null);
+    setDirectBg(false);
     setDirectSessionsResp(null);
     setDirectError('');
   }, []);
+
+  const prepareMobileDirectSubagent = useCallback(
+    async (rawCombined: string, hasAttachments: boolean) => {
+      if (directCmd) {
+        return buildDirectSubagentSubmission({
+          command: directCmd,
+          device: directDev,
+          session: directSess,
+          rawPrompt: rawCombined,
+          background: directBg,
+          hasAttachments,
+        });
+      }
+      const shortcut = parseDirectSubagentAutoResumeShortcut(rawCombined);
+      if (!shortcut) {
+        return buildDirectSubagentSubmission({
+          command: null,
+          device: null,
+          session: null,
+          rawPrompt: rawCombined,
+          hasAttachments,
+        });
+      }
+      if (hasAttachments) {
+        return { ok: false as const, error: '直调 Coding Agent 暂不支持附带图片或文件附件，请移除附件后发送。' };
+      }
+      const prevTarget = extractPreviousTurnDirectSubagentTarget(
+        messagesRef.current as unknown as Array<Record<string, unknown>>,
+        shortcut.command.agent_type,
+      );
+      if (!prevTarget.ok) {
+        // Recover into picker preserving prompt & attachments!
+        setDirectCmd(shortcut.command);
+        setDirectDev(null);
+        setDirectSess(null);
+        setDirectBg(shortcut.background);
+        setDirectError(prevTarget.reason);
+        if (session) {
+          setDirectDevicesLoading(true);
+          void getLocalExecutorDevices(session)
+            .then((res) => setDirectDevices(Array.isArray(res?.devices) ? res.devices : []))
+            .finally(() => setDirectDevicesLoading(false));
+        }
+        return { ok: false as const, error: prevTarget.reason };
+      }
+      let liveDevices = directDevices;
+      if (session) {
+        try {
+          const res = await getLocalExecutorDevices(session);
+          liveDevices = Array.isArray(res?.devices) ? res.devices : [];
+          setDirectDevices(liveDevices);
+        } catch {
+          /* fall back to cached devices */
+        }
+      }
+      const ranked = filterAndSortDirectDevices(liveDevices, shortcut.command.agent_type, '');
+      const matchedDev = ranked.find((d) => d.device_id === prevTarget.device_id);
+      if (!matchedDev || !matchedDev.selectable) {
+        const reason = !matchedDev
+          ? `无权访问上一轮设备（${prevTarget.device_name_snapshot || prevTarget.device_id}），请选择其他在线 @设备 与 @会话/@new。`
+          : `上一轮设备 @${matchedDev.device_name} 当前不可用（${matchedDev.disabledReason || '离线'}），请选择其他在线 @设备 与 @会话/@new。`;
+        setDirectCmd(shortcut.command);
+        setDirectDev(null);
+        setDirectSess(null);
+        setDirectBg(shortcut.background);
+        setDirectError(reason);
+        return { ok: false as const, error: reason };
+      }
+      const built = buildDirectSubagentSubmission({
+        command: shortcut.command,
+        device: matchedDev,
+        session: {
+          key: prevTarget.session_id,
+          isNew: false,
+          session_id: prevTarget.session_id,
+          title: prevTarget.session_title_snapshot,
+          primaryLabel: prevTarget.session_title_snapshot ? `@${prevTarget.session_title_snapshot}` : `@${prevTarget.session_id}`,
+          secondaryLabel: '',
+          cwd: prevTarget.cwd,
+          selectable: true,
+          running: false,
+          source: 'previous_turn',
+          updated_at: '',
+        },
+        rawPrompt: shortcut.rawPrompt,
+        background: shortcut.background,
+        hasAttachments,
+      });
+      if (built.ok) built.direct_subagent.auto_resumed = true;
+      return built;
+    },
+    [directCmd, directDev, directSess, directBg, directDevices, session],
+  );
 
   const handleSelectDirectCmd = useCallback(
     (cmd: DirectSubagentCommandSpec) => {
@@ -4019,13 +4116,7 @@ export function ChatScreen({
       ((retry as unknown as { metadata?: { direct_subagent?: Record<string, unknown> } } | undefined)?.metadata?.direct_subagent);
     let outboundMsg: InputRecord['message'] = retry?.message || buildOutboundChatMessage(text, ready);
     if (!isOverride && (directCmd || detectDirectSubagentCommand(rawCombined))) {
-      const built = buildDirectSubagentSubmission({
-        command: directCmd,
-        device: directDev,
-        session: directSess,
-        rawPrompt: rawCombined,
-        hasAttachments: pendingAttachmentsRef.current.length > 0,
-      });
+      const built = await prepareMobileDirectSubagent(rawCombined, pendingAttachmentsRef.current.length > 0);
       if (!built.ok) {
         setDirectError(built.error);
         setError(built.error);
@@ -4308,13 +4399,7 @@ export function ChatScreen({
       ((retry as unknown as { metadata?: { direct_subagent?: Record<string, unknown> } } | undefined)?.metadata?.direct_subagent);
     let outboundMessage: InputRecord['message'] = retry?.message || buildOutboundChatMessage(nextMessage, readyAtts);
     if (!isOverride && (directCmd || detectDirectSubagentCommand(rawCombined))) {
-      const built = buildDirectSubagentSubmission({
-        command: directCmd,
-        device: directDev,
-        session: directSess,
-        rawPrompt: rawCombined,
-        hasAttachments: pendingAttachmentsRef.current.length > 0,
-      });
+      const built = await prepareMobileDirectSubagent(rawCombined, pendingAttachmentsRef.current.length > 0);
       if (!built.ok) {
         setDirectError(built.error);
         setError(built.error);
@@ -7849,6 +7934,11 @@ export function ChatScreen({
                           <Text style={{ fontSize: 12, color: colors.textSecondary }}>选 @会话/@new…</Text>
                         )
                       ) : null}
+                      <TouchableOpacity onPress={() => setDirectBg((b) => !b)} style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, backgroundColor: directBg ? colors.accentPurple + '22' : colors.surfaceMuted }}>
+                        <Text style={{ fontSize: 11, fontWeight: '600', color: directBg ? colors.accentPurple : colors.textSecondary }}>
+                          {directBg ? '--background 后台' : '前台执行'}
+                        </Text>
+                      </TouchableOpacity>
                       <TouchableOpacity onPress={resetDirectSubagent} style={{ marginLeft: 'auto' }}>
                         <Text style={{ fontSize: 12, color: colors.textSecondary }}>取消</Text>
                       </TouchableOpacity>
