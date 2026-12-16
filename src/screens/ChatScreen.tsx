@@ -3699,15 +3699,38 @@ export function ChatScreen({
             setLiveInjections((p) => reconcileInjections(p, [ev]));
           }
           if ((event as { type?: string }).type === 'task_event') {
-            // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
-            const ev = event as { content?: string; task_event?: TaskEventPayload; arrival?: string };
-            localBlocks.push({
-              type: 'task_event',
-              task_event: ev.task_event ?? null,
-              content: typeof ev.content === 'string' ? ev.content : '',
-              arrival: ev.arrival === 'trigger' ? 'trigger' : 'injection',
-            });
-            syncBlocks();
+            // 后台任务事件：trigger 作为独立 role='task_event' 气泡并去重，injection 内联进当前工作块
+            const ev = event as { _msg_id?: string; content?: string; task_event?: TaskEventPayload; arrival?: string };
+            if (ev.arrival === 'trigger' && ev.task_event) {
+              const notifId = (ev.task_event as unknown as Record<string, unknown>)?.notification_id;
+              const stableId =
+                ev._msg_id ||
+                (typeof notifId === 'string' && notifId ? `task-event-${notifId}` : undefined);
+              const localCard: ChatMessage = {
+                role: 'task_event',
+                _msg_id: stableId,
+                content: typeof ev.content === 'string' ? ev.content : '',
+                task_event: ev.task_event,
+                arrival: 'trigger',
+              };
+              setMessages((prev) => {
+                const idx = stableId
+                  ? prev.findIndex((m) => m.role === 'task_event' && m._msg_id === stableId)
+                  : -1;
+                if (idx >= 0) {
+                  return prev.map((m, i) => (i === idx ? { ...m, ...localCard } : m));
+                }
+                return [...prev, localCard];
+              });
+            } else {
+              localBlocks.push({
+                type: 'task_event',
+                task_event: ev.task_event ?? null,
+                content: typeof ev.content === 'string' ? ev.content : '',
+                arrival: 'injection',
+              });
+              syncBlocks();
+            }
           }
           if ((event as { type?: string }).type === 'send_queue_trigger') {
             // P2：流式中途消费待发队首作为 trigger 用户回合 → 定格当前 assistant 回合 + 加 user 气泡

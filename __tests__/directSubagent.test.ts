@@ -424,6 +424,70 @@ describe('FlopsMobile directSubagent helpers', () => {
     );
     expect(doneMultiBatch.ok).toBe(false);
 
+    // c093ed75 regressions: encrypted title extraction, failed/unknown refusal, mid-turn injection ambiguity, wake=false boundary
+    const encDoneTitle = extractPreviousTurnDirectSubagentTarget(
+      [
+        {
+          role: 'task_event',
+          arrival: 'trigger',
+          content: '【子 agent 完成】\n- 标题: Mobile 加密标题\n\n【它的结论】\n完成',
+          task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-enc-m1', device_id: 'dev-1', status: 'done', agent_ok: true, encrypted_content_only: true },
+        },
+      ],
+      'agy',
+    );
+    expect(encDoneTitle.ok).toBe(true);
+    if (encDoneTitle.ok) expect(encDoneTitle.session_title_snapshot).toBe('Mobile 加密标题');
+
+    const encFailedRefused = extractPreviousTurnDirectSubagentTarget(
+      [
+        {
+          role: 'task_event',
+          arrival: 'trigger',
+          task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-enc-bad', device_id: 'dev-1', status: 'failed', agent_ok: false, encrypted_content_only: true },
+        },
+      ],
+      'agy',
+    );
+    expect(encFailedRefused.ok).toBe(false);
+
+    const deliveryUnknownRefused = extractPreviousTurnDirectSubagentTarget(
+      [
+        {
+          role: 'task_event',
+          arrival: 'trigger',
+          task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-unk', device_id: 'dev-1', status: 'done', agent_ok: true, delivery: { status: 'unknown' } },
+        },
+      ],
+      'agy',
+    );
+    expect(deliveryUnknownRefused.ok).toBe(false);
+
+    const midTurnInjectAmbiguous = extractPreviousTurnDirectSubagentTarget(
+      [
+        { role: 'task_event', arrival: 'trigger', task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-f1', device_id: 'dev-1', status: 'done', agent_ok: true } },
+        {
+          role: 'assistant',
+          blocks: [
+            { type: 'task_event', arrival: 'injection', task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-f2', device_id: 'dev-1', status: 'done', agent_ok: true } },
+          ],
+        },
+      ],
+      'agy',
+    );
+    expect(midTurnInjectAmbiguous.ok).toBe(false);
+    if (!midTurnInjectAmbiguous.ok) expect(midTurnInjectAmbiguous.code).toBe('previous_turn_ambiguous');
+
+    const wakeBoundaryMsgs = [
+      { role: 'task_event', arrival: 'trigger', task_event: { kind: 'subagent_done', subagent_kind: 'codex', session_id: 'codex-q1', device_id: 'dev-1', status: 'done', agent_ok: true, wake: false } },
+      { role: 'task_event', arrival: 'trigger', task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-w2', device_id: 'dev-1', status: 'done', agent_ok: true } },
+      { role: 'assistant', content: 'done' },
+    ];
+    expect(extractPreviousTurnDirectSubagentTarget(wakeBoundaryMsgs, 'codex').ok).toBe(false);
+    const wakeAgyRes = extractPreviousTurnDirectSubagentTarget(wakeBoundaryMsgs, 'agy');
+    expect(wakeAgyRes.ok).toBe(true);
+    if (wakeAgyRes.ok) expect(wakeAgyRes.session_id).toBe('agy-w2');
+
     const undeliveredContinue = extractPreviousTurnDirectSubagentTarget(
       [
         { role: 'user', content: '/codex @MyMac @bad-sid retry' },

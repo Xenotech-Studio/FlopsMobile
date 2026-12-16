@@ -463,15 +463,77 @@ export function isDirectSubagentTurnBoundary(msg: Record<string, unknown> | null
   return false;
 }
 
-function isSubagentDoneTriggerBoundary(msg: Record<string, unknown> | null | undefined): boolean {
+function isSubagentDoneEventMsg(msg: Record<string, unknown> | null | undefined): boolean {
   if (!msg || typeof msg !== 'object') return false;
-  if (msg.arrival === 'injection') return false;
   if (!(msg.role === 'task_event' || (msg.role === 'user' && msg.kind === 'task_event'))) {
     return false;
   }
   const te = msg.task_event as Record<string, unknown> | null | undefined;
   if (!te || typeof te !== 'object') return false;
   return String(te.kind || '').trim().toLowerCase() === 'subagent_done';
+}
+
+function isSubagentDoneTriggerBoundary(msg: Record<string, unknown> | null | undefined): boolean {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.arrival === 'injection') return false;
+  return isSubagentDoneEventMsg(msg);
+}
+
+function subagentDoneWakePolarity(msg: Record<string, unknown> | null | undefined): boolean {
+  const te = msg?.task_event as Record<string, unknown> | null | undefined;
+  if (!te || typeof te !== 'object') return true;
+  return te.wake !== false;
+}
+
+function isSubagentDoneFailedOrUnconfirmed(te: Record<string, unknown> | null | undefined): boolean {
+  if (!te || typeof te !== 'object') return true;
+  const doneStatus = String(te.status || '').trim().toLowerCase();
+  if (
+    te.agent_ok === false ||
+    te.ok === false ||
+    doneStatus === 'failed' ||
+    doneStatus === 'error' ||
+    doneStatus === 'errored' ||
+    doneStatus === 'cancelled' ||
+    doneStatus === 'canceled' ||
+    doneStatus === 'aborted' ||
+    doneStatus === 'interrupted' ||
+    doneStatus === 'partial'
+  ) {
+    return true;
+  }
+  const delivery = te.delivery as Record<string, unknown> | undefined;
+  const deliveryStatus = String(delivery?.status || '').trim().toLowerCase();
+  if (
+    deliveryStatus === 'not_delivered' ||
+    deliveryStatus === 'unknown' ||
+    deliveryStatus === 'failed' ||
+    deliveryStatus === 'rejected'
+  ) {
+    return true;
+  }
+  const termErr = te.terminal_error as Record<string, unknown> | undefined;
+  const errCode = String(te.error_code || termErr?.code || '').trim().toLowerCase();
+  if (
+    errCode &&
+    (errCode === 'session_not_found' ||
+      errCode.endsWith('_session_not_found') ||
+      te.agent_ok !== true)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function parseEncryptedSubagentDoneTitle(rawContent: unknown): string {
+  const text = typeof rawContent === 'string' ? rawContent.trim() : '';
+  if (!text || text === '[加密消息]' || text === '[已加密]' || /^\[encrypted\b/i.test(text)) {
+    return '';
+  }
+  const footerIdx = text.lastIndexOf('\n\n要看完整过程/结果：');
+  const body = (footerIdx >= 0 ? text.slice(0, footerIdx) : text).trim();
+  const titleMatch = body.match(/^- 标题:\s*(.+)$/m);
+  return titleMatch ? titleMatch[1].trim() : '';
 }
 
 export function extractPreviousTurnDirectSubagentTarget(
@@ -494,7 +556,12 @@ export function extractPreviousTurnDirectSubagentTarget(
     return { ok: false, code: 'no_previous_turn_session', reason: '当前对话尚无上一轮记录，请选择目标 @设备 与 @会话/@new。' };
   }
   if (isSubagentDoneTriggerBoundary(list[lastTurnIdx])) {
-    while (lastTurnIdx > 0 && isSubagentDoneTriggerBoundary(list[lastTurnIdx - 1])) {
+    const latestWake = subagentDoneWakePolarity(list[lastTurnIdx]);
+    while (
+      lastTurnIdx > 0 &&
+      isSubagentDoneTriggerBoundary(list[lastTurnIdx - 1]) &&
+      subagentDoneWakePolarity(list[lastTurnIdx - 1]) === latestWake
+    ) {
       lastTurnIdx -= 1;
     }
   }
@@ -515,32 +582,31 @@ export function extractPreviousTurnDirectSubagentTarget(
   const incompleteDoneSids: string[] = [];
   const byKey = new Map<string, { device_id: string; session_id: string; cwd: string; device_name_snapshot: string | null; session_title_snapshot: string | null }>();
 
-  for (const m of turnMsgs) {
-    if (!isSubagentDoneTriggerBoundary(m)) break;
-    const te = m.task_event as Record<string, unknown>;
+  const ingestSubagentDone = (te: Record<string, unknown> | null | undefined, rawContent: unknown) => {
+    if (!te || typeof te !== 'object') return;
+    if (String(te.kind || '').trim().toLowerCase() !== 'subagent_done') return;
     const doneAgent = String(te.subagent_kind || '').trim().toLowerCase();
-    if (!doneAgent) continue;
+    if (!doneAgent) return;
     if (doneAgent !== target) {
       if (!otherAgents.includes(doneAgent)) otherAgents.push(doneAgent);
-      continue;
+      return;
     }
     sameAgentAttempted = true;
-    const doneFailed = te.agent_ok === false || String(te.status || '').trim().toLowerCase() === 'failed';
-    const delivery = te.delivery as Record<string, unknown> | undefined;
-    const deliveryStatus = String(delivery?.status || '').trim().toLowerCase();
-    const termErr = te.terminal_error as Record<string, unknown> | undefined;
-    const errCode = String(te.error_code || termErr?.code || '').trim().toLowerCase();
-    if (doneFailed && (deliveryStatus === 'not_delivered' || errCode === 'session_not_found')) {
-      continue;
+    if (isSubagentDoneFailedOrUnconfirmed(te)) {
+      return;
     }
     const sid = String(te.session_id || '').trim();
     const devId = String(te.device_id || '').trim();
     if (!sid || !SESSION_ID_RE.test(sid) || !devId) {
       incompleteDoneSids.push(sid);
-      continue;
+      return;
     }
     const devName = String(te.device_name || '').trim() || null;
-    const title = String(te.title || '').trim() || null;
+    let title = String(te.title || '').trim() || null;
+    if (!title && te.encrypted_content_only) {
+      const encTitle = parseEncryptedSubagentDoneTitle(rawContent);
+      if (encTitle) title = encTitle;
+    }
     const key = `${devId}\0${sid}`;
     const existing = byKey.get(key);
     if (!existing) {
@@ -549,6 +615,11 @@ export function extractPreviousTurnDirectSubagentTarget(
       if (devName && !existing.device_name_snapshot) existing.device_name_snapshot = devName;
       if (title && !existing.session_title_snapshot) existing.session_title_snapshot = title;
     }
+  };
+
+  for (const m of turnMsgs) {
+    if (!isSubagentDoneEventMsg(m)) continue;
+    ingestSubagentDone(m.task_event as Record<string, unknown>, m.content);
   }
 
   const ingest = (fnName: string, argsObj: Record<string, unknown> | null, resObj: Record<string, unknown> | null) => {
@@ -605,7 +676,12 @@ export function extractPreviousTurnDirectSubagentTarget(
     }
     const blocks = (Array.isArray(m.callSourceBlocks) ? m.callSourceBlocks : Array.isArray(m.blocks) ? m.blocks : []) as Array<Record<string, unknown>>;
     for (const b of blocks) {
-      if (b?.type !== 'tool') continue;
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'task_event' && b.task_event && typeof b.task_event === 'object') {
+        ingestSubagentDone(b.task_event as Record<string, unknown>, b.content);
+        continue;
+      }
+      if (b.type !== 'tool') continue;
       ingest(String(b.tool_name || b.name || ''), parseJsonObj(b.arguments ?? b.args), parseJsonObj(b.result));
     }
   }
