@@ -6,6 +6,32 @@
 
 export const DIRECT_SUBAGENT_SOURCE = 'direct_subagent_slash';
 export const DIRECT_SUBAGENT_CALL_ID_SUFFIX = '_flops_direct_subagent';
+export const MAX_DIRECT_SUBAGENT_TITLE_LEN = 200;
+
+export function validateDirectSubagentTitle(
+  rawTitle: unknown,
+): { ok: true; title: string } | { ok: false; error: string } {
+  if (typeof rawTitle !== 'string') {
+    return { ok: false, error: '新建会话必须填写预期标题（格式：@new:预期标题）。' };
+  }
+  for (let i = 0; i < rawTitle.length; i += 1) {
+    const code = rawTitle.charCodeAt(i);
+    if (code < 32 || code === 127) {
+      return { ok: false, error: '新建会话标题不能包含换行或控制字符。' };
+    }
+  }
+  const cleaned = rawTitle.trim();
+  if (!cleaned) {
+    return { ok: false, error: '新建会话必须填写预期标题（格式：@new:预期标题）。' };
+  }
+  if (cleaned.length > MAX_DIRECT_SUBAGENT_TITLE_LEN) {
+    return {
+      ok: false,
+      error: `新建会话标题过长（最多 ${MAX_DIRECT_SUBAGENT_TITLE_LEN} 字符），请精简后重试。`,
+    };
+  }
+  return { ok: true, title: cleaned };
+}
 
 export type DirectSubagentAgentType = 'codex' | 'claude' | 'cursor' | 'agy';
 
@@ -24,6 +50,7 @@ export type DirectSubagentPayload = {
   device_id?: string;
   device_name_snapshot?: string;
   mode: 'start' | 'continue' | 'auto_resume';
+  title?: string;
   session_id?: string;
   session_title_snapshot?: string;
   cwd?: string;
@@ -215,14 +242,14 @@ export function buildDirectSessionOptions(
     : [];
 
   const options: DirectSessionOption[] = [];
-  if (!q || 'new'.includes(q) || '新建'.includes(q)) {
+  if (!q || 'new'.includes(q) || 'new:'.includes(q) || q.startsWith('new:') || '新建'.includes(q)) {
     options.push({
       key: '__new__',
       isNew: true,
       session_id: '',
       title: null,
-      primaryLabel: '@new',
-      secondaryLabel: defaultCwd ? `新建会话 · ${compactCwdLabel(defaultCwd)}` : '新建会话',
+      primaryLabel: '@new:预期标题',
+      secondaryLabel: defaultCwd ? `新建会话（需填写标题） · ${compactCwdLabel(defaultCwd)}` : '新建会话（需填写标题）',
       cwd: defaultCwd,
       running: false,
       source: 'new',
@@ -306,13 +333,21 @@ export function buildDirectSubagentSubmission(input: {
     };
   }
   if (!session.isNew && (!session.session_id || !SESSION_ID_RE.test(session.session_id))) {
-    return { ok: false, error: '所选会话 ID 非法，请重新选择已有会话或 @new。' };
+    return { ok: false, error: '所选会话 ID 非法，请重新选择已有会话或 @new:预期标题。' };
   }
   if (!session.isNew && (session.cwd_unknown || session.selectable === false)) {
     return {
       ok: false,
-      error: session.disabledReason || '该外部会话未记录原始工作目录（cwd_unknown），为避免在错误仓库执行，暂不支持直接续聊；请使用 @new 新建。',
+      error: session.disabledReason || '该外部会话未记录原始工作目录（cwd_unknown），为避免在错误仓库执行，暂不支持直接续聊；请使用 @new:预期标题 新建。',
     };
+  }
+  let startTitle = '';
+  if (session.isNew) {
+    const titleCheck = validateDirectSubagentTitle(session.title);
+    if (!titleCheck.ok) {
+      return { ok: false, error: titleCheck.error };
+    }
+    startTitle = titleCheck.title;
   }
   const promptStr = typeof rawPrompt === 'string' ? rawPrompt : '';
   if (!promptStr.trim()) {
@@ -333,6 +368,9 @@ export function buildDirectSubagentSubmission(input: {
     execution_mode: isBg ? 'background' : 'foreground',
     prompt: promptStr,
   };
+  if (mode === 'start') {
+    direct_subagent.title = startTitle;
+  }
   if (mode === 'continue') {
     direct_subagent.session_id = session.session_id;
     if (session.title && session.title.trim()) {
@@ -343,7 +381,7 @@ export function buildDirectSubagentSubmission(input: {
     direct_subagent.cwd = session.cwd.trim();
   }
 
-  const sessionToken = session.isNew ? 'new' : (session.title && session.title.trim()) || session.session_id;
+  const sessionToken = session.isNew ? `new:${startTitle}` : (session.title && session.title.trim()) || session.session_id;
   const bgFlag = isBg ? ' --background' : '';
   const displayMessage = `${command.command}${bgFlag} @${deviceNameSnap} @${sessionToken}\n${promptStr}`;
   return { ok: true, direct_subagent, displayMessage };
@@ -741,9 +779,10 @@ export function formatDirectSubagentDisplay(directMeta: Record<string, unknown> 
   const deviceLabel = String(directMeta.device_name_snapshot || directMeta.device_id || '').trim();
   const isNew = directMeta.mode === 'start';
   const sessionId = String(directMeta.session_id || '').trim();
+  const newTitle = isNew ? String(directMeta.title || '').trim() : '';
   const sessionTitle = String(directMeta.session_title_snapshot || '').trim();
   const sessionLabel = isNew
-    ? '@new'
+    ? (newTitle ? `@new:${newTitle}` : '@new')
     : sessionTitle
       ? `@${sessionTitle}`
       : sessionId

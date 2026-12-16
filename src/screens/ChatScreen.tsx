@@ -66,6 +66,7 @@ import {
   Alert,
   ActionSheetIOS,
   Keyboard,
+  TextInput,
   Dimensions,
   type StyleProp,
   type ViewStyle,
@@ -1005,6 +1006,7 @@ export function ChatScreen({
   const [directCmd, setDirectCmd] = useState<DirectSubagentCommandSpec | null>(null);
   const [directDev, setDirectDev] = useState<DirectDeviceOption | null>(null);
   const [directSess, setDirectSess] = useState<DirectSessionOption | null>(null);
+  const [directNewTitle, setDirectNewTitle] = useState('');
   const [directBg, setDirectBg] = useState(false);
   const [directRecoveredPrompt, setDirectRecoveredPrompt] = useState('');
   const directRecoveredPromptRef = useRef('');
@@ -1072,6 +1074,7 @@ export function ChatScreen({
     setDirectCmd(null);
     setDirectDev(null);
     setDirectSess(null);
+    setDirectNewTitle('');
     setDirectBg(false);
     directRecoveredPromptRef.current = '';
     setDirectRecoveredPrompt('');
@@ -1095,6 +1098,7 @@ export function ChatScreen({
     setDirectCmd(null);
     setDirectDev(null);
     setDirectSess(null);
+    setDirectNewTitle('');
     setDirectBg(false);
     setDirectDevicePickerOpen(false);
     setDirectSessionsResp(null);
@@ -1115,6 +1119,7 @@ export function ChatScreen({
       setDirectCmd(next.directCmd);
       setDirectDev(null);
       setDirectSess(null);
+      setDirectNewTitle('');
       setDirectBg(next.directBg);
       directRecoveredPromptRef.current = next.recoveredPrompt;
       setDirectRecoveredPrompt(next.recoveredPrompt);
@@ -1174,10 +1179,14 @@ export function ChatScreen({
     async (rawCombined: string, hasAttachments: boolean) => {
       // Explicit builder target already selected (`command + device + session`) -> structured dispatch
       if (directCmd && (directDev || directSess)) {
+        const effectiveDirectSess =
+          directSess && directSess.isNew
+            ? { ...directSess, title: directNewTitle }
+            : directSess;
         return buildDirectSubagentSubmission({
           command: directCmd,
           device: directDev,
-          session: directSess,
+          session: effectiveDirectSess,
           rawPrompt: rawCombined,
           background: directBg,
           hasAttachments,
@@ -1261,7 +1270,7 @@ export function ChatScreen({
         hasAttachments,
       });
     },
-    [directCmd, directDev, directSess, directBg, directDevices, session, enterMobileAutoResumeRecovery],
+    [directCmd, directDev, directSess, directNewTitle, directBg, directDevices, session, enterMobileAutoResumeRecovery],
   );
 
   const handleSelectDirectCmd = useCallback(
@@ -1353,6 +1362,7 @@ export function ChatScreen({
       directRecoveredPromptRef.current = next.recoveredPrompt;
       setDirectRecoveredPrompt(next.recoveredPrompt);
       setDirectSess(next.directSess);
+      if (!next.directSess?.isNew) setDirectNewTitle('');
       setDirectError('');
       setComposerPlainTextOnly(next.composerText);
     },
@@ -8144,9 +8154,13 @@ export function ChatScreen({
                       )}
                       {directDev ? (
                         directSess ? (
-                          <Text style={{ fontSize: 12, fontWeight: '600', color: colors.textBody }}>{directSess.primaryLabel}</Text>
+                          <Text style={{ fontSize: 12, fontWeight: '600', color: colors.textBody }}>
+                            {directSess.isNew
+                              ? (directNewTitle.trim() ? `@new:${directNewTitle.trim()}` : '@new:预期标题')
+                              : directSess.primaryLabel}
+                          </Text>
                         ) : (
-                          <Text style={{ fontSize: 12, color: colors.textSecondary }}>选 @会话/@new…</Text>
+                          <Text style={{ fontSize: 12, color: colors.textSecondary }}>选 @会话/@new:标题…</Text>
                         )
                       ) : null}
                       <TouchableOpacity onPress={() => setDirectBg((b) => !b)} style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, backgroundColor: directBg ? colors.accentPurple + '22' : colors.surfaceMuted }}>
@@ -8158,6 +8172,28 @@ export function ChatScreen({
                         <Text style={{ fontSize: 12, color: colors.textSecondary }}>取消</Text>
                       </TouchableOpacity>
                     </View>
+                  ) : null}
+                  {directCmd && directDev && directSess?.isNew ? (
+                    <TextInput
+                      value={directNewTitle}
+                      onChangeText={(t) => {
+                        setDirectNewTitle(t);
+                        if (directError) setDirectError('');
+                      }}
+                      placeholder="@new:输入新建会话的预期标题（必填）"
+                      placeholderTextColor={colors.textSecondary}
+                      style={{
+                        fontSize: 13,
+                        color: colors.textBody,
+                        borderWidth: 1,
+                        borderColor: colors.borderMuted,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        backgroundColor: colors.background,
+                      }}
+                      returnKeyType="done"
+                    />
                   ) : null}
                   {directCmd && directRecoveredPrompt ? (
                     <Text style={{ fontSize: 11, color: colors.textSecondary }} numberOfLines={1}>

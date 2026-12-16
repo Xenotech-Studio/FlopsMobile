@@ -28,6 +28,7 @@ import {
   openMobileDirectDevicePicker,
   parseDirectSubagentAutoResumeShortcut,
   shouldMobileRecoverDirectRejection,
+  validateDirectSubagentTitle,
 } from '../src/chat/directSubagent';
 
 const key = base64ToBytes(wire.key_base64);
@@ -73,7 +74,7 @@ describe('FlopsMobile directSubagent helpers', () => {
         { session_id: 'agy-2', title: 'Explicit Title', cwd: '/repo' },
       ],
     });
-    expect(opts[0]).toMatchObject({ isNew: true, primaryLabel: '@new', cwd: '/repo/ws' });
+    expect(opts[0]).toMatchObject({ isNew: true, primaryLabel: '@new:预期标题', cwd: '/repo/ws' });
     expect(opts[1]).toMatchObject({ isNew: false, session_id: 'agy-1', title: null, cwd_unknown: true, selectable: false });
     expect(opts[2]).toMatchObject({ isNew: false, session_id: 'agy-2', title: 'Explicit Title', cwd_unknown: false, selectable: true });
 
@@ -100,7 +101,8 @@ describe('FlopsMobile directSubagent helpers', () => {
     expect(blockedUnknown.ok).toBe(false);
 
     const exactPrompt = '  line 1 @foo /bar\n`code`\nline 3  ';
-    const submission = buildDirectSubagentSubmission({
+    // New session without explicit title MUST be blocked cleanly (never fabricates title from prompt!)
+    const blockedNoTitle = buildDirectSubagentSubmission({
       command: DIRECT_SUBAGENT_COMMANDS[3],
       device: {
         device_id: 'dev-1',
@@ -119,14 +121,49 @@ describe('FlopsMobile directSubagent helpers', () => {
       session: opts[0],
       rawPrompt: exactPrompt,
     });
+    expect(blockedNoTitle.ok).toBe(false);
+    expect(validateDirectSubagentTitle('  排查 OAuth 回调  ')).toEqual({ ok: true, title: '排查 OAuth 回调' });
+    expect(validateDirectSubagentTitle('   ').ok).toBe(false);
+    expect(validateDirectSubagentTitle('a\nb').ok).toBe(false);
+
+    const submission = buildDirectSubagentSubmission({
+      command: DIRECT_SUBAGENT_COMMANDS[3],
+      device: {
+        device_id: 'dev-1',
+        device_name: 'MyMac',
+        disambiguator: '',
+        display_label: 'MyMac',
+        online: true,
+        shared: false,
+        supported: true,
+        selectable: true,
+        isDefault: false,
+        workspace_root: '/repo/ws',
+        capabilities: ['executor.agy.agent'],
+        disabledReason: '',
+      },
+      session: { ...opts[0], title: '排查 OAuth 回调' },
+      rawPrompt: exactPrompt,
+    });
     expect(submission.ok).toBe(true);
     if (submission.ok) {
       expect(submission.direct_subagent.prompt).toBe(exactPrompt);
       expect(submission.direct_subagent.device_id).toBe('dev-1');
       expect(submission.direct_subagent.mode).toBe('start');
+      expect(submission.direct_subagent.title).toBe('排查 OAuth 回调');
       expect(submission.direct_subagent.background).toBe(false);
       expect(submission.direct_subagent.execution_mode).toBe('foreground');
+      expect(submission.displayMessage).toContain('@new:排查 OAuth 回调\n');
     }
+    expect(
+      formatDirectSubagentDisplay({
+        command: '/agy',
+        device_name_snapshot: 'MyMac',
+        mode: 'start',
+        title: '排查 OAuth 回调',
+        prompt: 'body',
+      }),
+    ).toMatchObject({ sessionLabel: '@new:排查 OAuth 回调' });
 
     // Bare `/` returns all 4 commands, auto-resume shortcut parses foreground vs --background without swallowing body flags
     expect(matchDirectSubagentCommands('').map((c) => c.command)).toEqual(['/codex', '/cc', '/cursor', '/agy']);
