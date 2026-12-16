@@ -143,6 +143,10 @@ export function acknowledgeInput(
   const name = prefix(scope) + id;
   return serialized(name, () => AsyncStorage.removeItem(name));
 }
+export function discardInput(scope: InputScope, id: string): Promise<void> {
+  const name = prefix(scope) + id;
+  return serialized(name, () => AsyncStorage.removeItem(name));
+}
 export function pendingInput(item: {
   state?: unknown;
   message_id?: unknown;

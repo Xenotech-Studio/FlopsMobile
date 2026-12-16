@@ -1,6 +1,12 @@
 import { nativeDecrypt, decryptNativeEnvelope } from '../test-support/flopsRefsTestSetup';
+import fs from 'node:fs';
+import path from 'node:path';
 import wire from '../test-support/flops-refs-wire.json';
 import { aesGcmEncrypt, base64ToBytes, bytesToBase64, decryptMessageLocal } from '../src/lib/srp';
+import { enqueueSendQueue, streamChatV2Loop, type Session } from '../src/api';
+import { getStoredKUser } from '../src/lib/kUserStorage';
+import { fetchWithDebugLog } from '../src/utils/httpDebugLog';
+import { discardInput, listInputs, retainInput } from '../src/utils/inputOutbox';
 import {
   DIRECT_SUBAGENT_COMMANDS,
   applyMobileDirectCancel,
@@ -12,13 +18,16 @@ import {
   buildDirectSubagentAutoResumeSubmission,
   buildDirectSubagentSubmission,
   detectDirectSubagentCommand,
+  extractMobileAutoResumeRecoveryContext,
   extractPreviousTurnDirectSubagentTarget,
   filterAndSortDirectDevices,
   formatDirectSubagentDisplay,
   isDirectSubagentQueueItem,
   isDirectSubagentTurnBoundary,
   matchDirectSubagentCommands,
+  openMobileDirectDevicePicker,
   parseDirectSubagentAutoResumeShortcut,
+  shouldMobileRecoverDirectRejection,
 } from '../src/chat/directSubagent';
 
 const key = base64ToBytes(wire.key_base64);
@@ -327,5 +336,165 @@ describe('FlopsMobile directSubagent helpers', () => {
       'codex',
     );
     expect(undeliveredContinue.ok).toBe(false);
+  });
+
+  test('Round 2 3A: tapping device picker after typing prompt preserves prompt and lists ALL devices', () => {
+    const rawDevices = [
+      { device_id: 'dev-1', device_name: 'MyMac', online: true, capabilities: ['executor.codex.agent'] },
+      { device_id: 'dev-2', device_name: 'LinuxBox', online: true, capabilities: ['executor.codex.agent'] },
+    ];
+    // User picked `/codex` chip, then typed a normal prompt `fix auth bug`
+    const initial = {
+      directCmd: DIRECT_SUBAGENT_COMMANDS[0],
+      directDev: null,
+      directSess: null,
+      directBg: false,
+      recoveredPrompt: '',
+      composerText: 'fix auth bug',
+      directError: '',
+    };
+    // Tapping "输入 @ 或点此选设备…" MUST move prompt into recoveredPrompt and clear composer filter
+    const opened = openMobileDirectDevicePicker(initial);
+    expect(opened.recoveredPrompt).toBe('fix auth bug');
+    expect(opened.composerText).toBe('');
+    const ranked = filterAndSortDirectDevices(rawDevices, opened.directCmd!.agent_type, opened.composerText);
+    expect(ranked.length).toBe(2);
+
+    // Selecting device + session restores exact verbatim prompt
+    const afterDev = applyMobileDirectDeviceSelect(opened, ranked[0]);
+    expect(afterDev.recoveredPrompt).toBe('fix auth bug');
+    const sessOpts = buildDirectSessionOptions({ default_cwd: '/repo', sessions: [] }, '');
+    const afterSess = applyMobileDirectSessionSelect(afterDev, sessOpts[0]);
+    expect(afterSess.composerText).toBe('fix auth bug');
+    expect(afterSess.recoveredPrompt).toBe('');
+
+    // Explicit `@mac` typed before tapping picker stays as filter text (not treated as prompt)
+    const openedWithAt = openMobileDirectDevicePicker({
+      ...initial,
+      composerText: '@My',
+    });
+    expect(openedWithAt.recoveredPrompt).toBe('');
+    expect(openedWithAt.composerText).toBe('@My');
+    expect(filterAndSortDirectDevices(rawDevices, 'codex', openedWithAt.composerText).map(d => d.device_id)).toEqual(['dev-1']);
+
+    // Already-recovered prompt is NOT clobbered if user taps picker again with filter text
+    const openedAgain = openMobileDirectDevicePicker({
+      ...initial,
+      recoveredPrompt: 'original prompt',
+      composerText: 'Linux',
+    });
+    expect(openedAgain.recoveredPrompt).toBe('original prompt');
+    expect(openedAgain.composerText).toBe('Linux');
+  });
+
+  test('Round 2 3B: API HTTP 400/403 errors preserve status+code, discardInput clears outbox, and rejection guard respects input_accepted', async () => {
+    const request = fetchWithDebugLog as jest.MockedFunction<typeof fetchWithDebugLog>;
+    request.mockReset();
+    (getStoredKUser as jest.Mock).mockResolvedValue(wire.user_key_base64);
+    const session = { user_id: 'u-mobile-r2', server_base_url: 'https://example.invalid/', access_token: 'tok' } as Session;
+    const autoSub = buildDirectSubagentAutoResumeSubmission({
+      command: DIRECT_SUBAGENT_COMMANDS[0],
+      rawPrompt: 'keep this prompt verbatim',
+      background: true,
+    });
+    expect(autoSub.ok).toBe(true);
+    if (!autoSub.ok) return;
+
+    const ctx = extractMobileAutoResumeRecoveryContext(autoSub.direct_subagent as unknown as Record<string, unknown>);
+    expect(ctx).not.toBeNull();
+    expect(ctx!.command.command).toBe('/codex');
+    expect(ctx!.background).toBe(true);
+    expect(ctx!.rawPrompt).toBe('keep this prompt verbatim');
+
+    // Guard decision matrix:
+    expect(shouldMobileRecoverDirectRejection({ recoveryContext: ctx, inputAccepted: false, isManualStop: false, isSilentBackgroundAbort: false, errorStatus: 400 })).toBe(true);
+    expect(shouldMobileRecoverDirectRejection({ recoveryContext: ctx, inputAccepted: false, isManualStop: false, isSilentBackgroundAbort: false, errorStatus: 403 })).toBe(true);
+    // NEVER recover after input_accepted or on network/500/manual stop/abort
+    expect(shouldMobileRecoverDirectRejection({ recoveryContext: ctx, inputAccepted: true, isManualStop: false, isSilentBackgroundAbort: false, errorStatus: 400 })).toBe(false);
+    expect(shouldMobileRecoverDirectRejection({ recoveryContext: ctx, inputAccepted: false, isManualStop: false, isSilentBackgroundAbort: false, errorStatus: 500 })).toBe(false);
+    expect(shouldMobileRecoverDirectRejection({ recoveryContext: ctx, inputAccepted: false, isManualStop: false, isSilentBackgroundAbort: false, errorStatus: undefined })).toBe(false);
+    expect(shouldMobileRecoverDirectRejection({ recoveryContext: ctx, inputAccepted: false, isManualStop: true, isSilentBackgroundAbort: false, errorStatus: 400 })).toBe(false);
+    expect(shouldMobileRecoverDirectRejection({ recoveryContext: ctx, inputAccepted: false, isManualStop: false, isSilentBackgroundAbort: false, errorStatus: 400, errorName: 'AbortError' })).toBe(false);
+
+    // Real enqueueSendQueue preserves HTTP 400 status & X-Flops-Direct-Subagent-Code header
+    request
+      // requireDurableProtocol -> GET /send_queue
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ protocol: 2, items: [] }) } as unknown as Response)
+      // fetchConversationMeta -> GET /meta
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'conv-r2', encrypted: false }) } as unknown as Response)
+      // POST /send_queue -> 400 active_run_blocks_auto_resume
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        headers: { get: (h: string) => (h.toLowerCase() === 'x-flops-direct-subagent-code' ? 'active_run_blocks_auto_resume' : null) },
+        json: async () => ({ detail: '当前对话有正在执行的任务，无法自动续接上一轮。' }),
+      } as unknown as Response);
+
+    const cmid = 'cmid-r2-queue-400';
+    let caughtQueueErr: (Error & { status?: number; directSubagentCode?: string }) | null = null;
+    try {
+      await enqueueSendQueue(session, 'conv-r2', autoSub.displayMessage, [], cmid, autoSub.direct_subagent as unknown as Record<string, unknown>);
+    } catch (e) {
+      caughtQueueErr = e as Error & { status?: number; directSubagentCode?: string };
+    }
+    expect(caughtQueueErr).not.toBeNull();
+    expect(caughtQueueErr!.status).toBe(400);
+    expect(caughtQueueErr!.directSubagentCode).toBe('active_run_blocks_auto_resume');
+
+    // Outbox record retained before POST is cleanly removed by discardInput
+    expect((await listInputs(session, 'conv-r2')).some((i) => i.id === cmid)).toBe(true);
+    await discardInput(session, cmid);
+    expect((await listInputs(session, 'conv-r2')).some((i) => i.id === cmid)).toBe(false);
+
+    // Real streamChatV2Loop preserves HTTP 403 status & header on admission rejection
+    await retainInput(session, {
+      id: 'cmid-r2-chat-403',
+      conversationId: 'conv-r2',
+      message: autoSub.displayMessage,
+      flops_refs: [],
+      direct_subagent: autoSub.direct_subagent as unknown as Record<string, unknown>,
+      direct_input: true,
+      createdAt: Date.now(),
+    });
+    request
+      // requireDurableProtocol -> GET /send_queue
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ protocol: 2, items: [] }) } as unknown as Response)
+      // POST /chat_v2 -> 403 device_forbidden
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+        headers: { get: (h: string) => (h.toLowerCase() === 'x-flops-direct-subagent-code' ? 'device_forbidden' : null) },
+        json: async () => ({ detail: '无权访问目标设备' }),
+      } as unknown as Response);
+    let caughtChatErr: (Error & { status?: number; directSubagentCode?: string }) | null = null;
+    try {
+      await streamChatV2Loop(
+        session,
+        'conv-r2',
+        {
+          tag: 'new_message',
+          client_msg_id: 'cmid-r2-chat-403',
+          message: autoSub.displayMessage,
+          direct_subagent: autoSub.direct_subagent as unknown as Record<string, unknown>,
+        },
+        () => {},
+      );
+    } catch (e) {
+      caughtChatErr = e as Error & { status?: number; directSubagentCode?: string };
+    }
+    expect(caughtChatErr).not.toBeNull();
+    expect(caughtChatErr!.status).toBe(403);
+    expect(caughtChatErr!.directSubagentCode).toBe('device_forbidden');
+    await discardInput(session, 'cmid-r2-chat-403');
+    expect((await listInputs(session, 'conv-r2')).some((i) => i.id === 'cmid-r2-chat-403')).toBe(false);
+
+    // Verify ChatScreen.tsx host wiring for both 3A and 3B
+    const chatScreenSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'screens', 'ChatScreen.tsx'), 'utf8');
+    expect(chatScreenSrc).toContain('onPress={handleOpenDirectDevicePicker}');
+    expect(chatScreenSrc).not.toContain('onPress={() => setDirectDevicePickerOpen(true)}');
+    expect(chatScreenSrc).toContain('openMobileDirectDevicePicker(');
+    expect(chatScreenSrc).toContain('acceptedInputIdsRef.current.add(');
+    expect((chatScreenSrc.match(/shouldMobileRecoverDirectRejection\(/g) || []).length).toBeGreaterThanOrEqual(2);
+    expect((chatScreenSrc.match(/discardInput\(/g) || []).length).toBeGreaterThanOrEqual(2);
   });
 });

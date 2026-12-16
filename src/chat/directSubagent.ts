@@ -611,6 +611,73 @@ export function beginMobileAutoResumeRecovery(input: {
   };
 }
 
+/**
+ * Explicit tap on "输入 @ 或点此选设备…" after selecting `/codex` and typing normal prompt text:
+ * stash any non-`@` prompt text into `recoveredPrompt` and clear `composerText` so the device
+ * picker lists ALL accessible devices instead of filtering by the prompt text (and does not wipe
+ * the prompt when a device is chosen).
+ */
+export function openMobileDirectDevicePicker(
+  state: MobileDirectRecoveryState,
+): MobileDirectRecoveryState {
+  if (!state.directCmd || state.directDev) {
+    return state;
+  }
+  const trimmedStart = state.composerText.replace(/^[ \t]+/, '');
+  if (!state.recoveredPrompt && state.composerText.trim() && !trimmedStart.startsWith('@')) {
+    return {
+      ...state,
+      recoveredPrompt: state.composerText,
+      composerText: '',
+      directError: '',
+    };
+  }
+  return {
+    ...state,
+    directError: '',
+  };
+}
+
+export type MobileAutoResumeRecoveryContext = {
+  command: DirectSubagentCommandSpec;
+  background: boolean;
+  rawPrompt: string;
+};
+
+export function extractMobileAutoResumeRecoveryContext(
+  payload: Record<string, unknown> | null | undefined,
+): MobileAutoResumeRecoveryContext | null {
+  if (!payload || typeof payload !== 'object') return null;
+  if (String(payload.mode || '').toLowerCase() !== 'auto_resume') return null;
+  const cmdStr = String(payload.command || '').trim().toLowerCase();
+  const agentStr = String(payload.agent_type || '').trim().toLowerCase();
+  const command =
+    DIRECT_SUBAGENT_COMMANDS.find((c) => c.command === cmdStr) ||
+    DIRECT_SUBAGENT_COMMANDS.find((c) => c.agent_type === agentStr) ||
+    null;
+  if (!command) return null;
+  const background = Boolean(
+    payload.background === true || String(payload.execution_mode || '').toLowerCase() === 'background',
+  );
+  const rawPrompt = typeof payload.prompt === 'string' ? payload.prompt : '';
+  return { command, background, rawPrompt };
+}
+
+export function shouldMobileRecoverDirectRejection(input: {
+  recoveryContext: MobileAutoResumeRecoveryContext | null;
+  inputAccepted: boolean;
+  isManualStop: boolean;
+  isSilentBackgroundAbort: boolean;
+  errorStatus?: number;
+  errorName?: string;
+}): boolean {
+  if (!input.recoveryContext) return false;
+  if (input.inputAccepted) return false;
+  if (input.isManualStop || input.isSilentBackgroundAbort) return false;
+  if (input.errorName === 'AbortError') return false;
+  return input.errorStatus === 400 || input.errorStatus === 403;
+}
+
 export function applyMobileDirectDeviceSelect(
   state: MobileDirectRecoveryState,
   dev: DirectDeviceOption,

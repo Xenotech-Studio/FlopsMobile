@@ -32,7 +32,7 @@ import {
   type MidGenerationSendMode,
 } from '../utils/midGenerationSendMode';
 import {createRegenerateSnapshot, confirmedRegenerate, resolveRegenerateAnchor, findRegenerateTarget, MISSING_REGENERATE_ANCHOR, type RegenerateAnchor, type RegenerateSnapshot} from '../utils/regenerateRequest';
-import {newInputId, retainInput, listInputs, cancellationOutcome, type InputRecord} from '../utils/inputOutbox';
+import {newInputId, retainInput, listInputs, discardInput, cancellationOutcome, type InputRecord} from '../utils/inputOutbox';
 import {startInputPresentation, projectInputs} from '../utils/inputPresentation';
 import {
   createThinkingHeartbeatController,
@@ -308,11 +308,14 @@ import {
   buildDirectSubagentAutoResumeSubmission,
   buildDirectSubagentSubmission,
   detectDirectSubagentCommand,
+  extractMobileAutoResumeRecoveryContext,
   extractPreviousTurnDirectSubagentTarget,
   filterAndSortDirectDevices,
   isDirectSubagentQueueItem,
   matchDirectSubagentCommands,
+  openMobileDirectDevicePicker,
   parseDirectSubagentAutoResumeShortcut,
+  shouldMobileRecoverDirectRejection,
   type DirectDeviceOption,
   type DirectSessionOption,
   type DirectSubagentCommandSpec,
@@ -1036,16 +1039,11 @@ export function ChatScreen({
   const directRankedDevices = useMemo(
     () =>
       showDirectDevicePicker && directCmd
-        ? filterAndSortDirectDevices(
-            directDevices,
-            directCmd.agent_type,
-            directDevicePickerOpen && !composerPlainText.replace(/^[ \t]+/, '').startsWith('@')
-              ? composerPlainText
-              : composerPlainText,
-          )
+        ? filterAndSortDirectDevices(directDevices, directCmd.agent_type, composerPlainText)
         : [],
-    [showDirectDevicePicker, directCmd, directDevices, directDevicePickerOpen, composerPlainText],
+    [showDirectDevicePicker, directCmd, directDevices, composerPlainText],
   );
+  const acceptedInputIdsRef = useRef<Set<string>>(new Set());
   const directSessionOptions = useMemo(
     () => (directCmd && directDev && !directSess ? buildDirectSessionOptions(directSessionsResp, composerPlainText) : []),
     [directCmd, directDev, directSess, directSessionsResp, composerPlainText],
@@ -1132,6 +1130,45 @@ export function ChatScreen({
     },
     [session, setComposerPlainTextOnly],
   );
+
+  const handleOpenDirectDevicePicker = useCallback(() => {
+    const next = openMobileDirectDevicePicker({
+      directCmd,
+      directDev,
+      directSess,
+      directBg,
+      recoveredPrompt: directRecoveredPromptRef.current,
+      composerText: composerPlainText,
+      directError,
+    });
+    if (next.recoveredPrompt !== directRecoveredPromptRef.current) {
+      directRecoveredPromptRef.current = next.recoveredPrompt;
+      setDirectRecoveredPrompt(next.recoveredPrompt);
+    }
+    if (next.composerText !== composerPlainText) {
+      setComposerPlainTextOnly(next.composerText);
+    }
+    setDirectError(next.directError);
+    setDirectDevicePickerOpen(true);
+    if (session && directDevices.length === 0 && !directDevicesLoading) {
+      setDirectDevicesLoading(true);
+      void getLocalExecutorDevices(session)
+        .then((res) => setDirectDevices(Array.isArray(res?.devices) ? res.devices : []))
+        .catch((e) => setDirectError(e instanceof Error ? e.message : '加载设备失败'))
+        .finally(() => setDirectDevicesLoading(false));
+    }
+  }, [
+    directCmd,
+    directDev,
+    directSess,
+    directBg,
+    composerPlainText,
+    directError,
+    session,
+    directDevices.length,
+    directDevicesLoading,
+    setComposerPlainTextOnly,
+  ]);
 
   const prepareMobileDirectSubagent = useCallback(
     async (rawCombined: string, hasAttachments: boolean) => {
@@ -3383,6 +3420,7 @@ export function ChatScreen({
       const onEvent = (event: ChatStreamEvent, meta?: ChatStreamFrameMeta) => {
         if ((event as {type?:string}).type === 'input_accepted') {
           const receipt = (event as unknown as {receipt:{client_msg_id:string}}).receipt;
+          if (receipt?.client_msg_id) acceptedInputIdsRef.current.add(receipt.client_msg_id);
           setDirectInputs(current => current.map(i => i.id === receipt.client_msg_id ? {...i,pending:false,local_pending:false} : i));
           return;
         }
@@ -4300,6 +4338,7 @@ export function ChatScreen({
         }]);
       }
     });
+    const autoResumeRecoveryCtx = extractMobileAutoResumeRecoveryContext(record.direct_subagent);
     try {
       await retainInput(session,record);
       await enqueueSendQueue(session,id,record.message,record.flops_refs,record.id,record.direct_subagent);
@@ -4315,6 +4354,31 @@ export function ChatScreen({
         setSendQueue(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:false} : i));
       }
     } catch (e) {
+      const errStatus = typeof (e as { status?: unknown })?.status === 'number' ? (e as { status: number }).status : undefined;
+      const errMsg = e instanceof Error ? e.message : String(e);
+      if (
+        autoResumeRecoveryCtx &&
+        shouldMobileRecoverDirectRejection({
+          recoveryContext: autoResumeRecoveryCtx,
+          inputAccepted: false,
+          isManualStop: false,
+          isSilentBackgroundAbort: false,
+          errorStatus: errStatus,
+          errorName: (e as { name?: string })?.name,
+        })
+      ) {
+        setLiveInjections(current => current.filter(i => i.id !== record.id));
+        setSendQueue(current => current.filter(i => i.id !== record.id));
+        void discardInput(session, record.id).catch(() => {});
+        enterMobileAutoResumeRecovery(
+          autoResumeRecoveryCtx.command,
+          autoResumeRecoveryCtx.background,
+          autoResumeRecoveryCtx.rawPrompt,
+          errMsg,
+        );
+        setError(errMsg);
+        return;
+      }
       if (effectiveInjectImmediately) {
         setLiveInjections(current => current.filter(i => i.id !== record.id));
         setSendQueue(current => [
@@ -4324,9 +4388,9 @@ export function ChatScreen({
       } else {
         setSendQueue(current => current.map(i => i.id === record.id ? {...i,pending:false,local_pending:true} : i));
       }
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg);
     } finally {queueSubmitPendingRef.current = false;}
-  },[session,composerDoc,cancelActiveDictation,_extractQueueText,updateComposerDraft,fetchSendQueue,directCmd,directDev,directSess,resetDirectSubagent]);
+  },[session,composerDoc,cancelActiveDictation,_extractQueueText,updateComposerDraft,fetchSendQueue,directCmd,directDev,directSess,resetDirectSubagent,enterMobileAutoResumeRecovery]);
   const deleteQueueItem = useCallback(async (itemId:string) => {
     const id = String(conversationIdRef.current || '').trim();
     if (!id || !session) return;
@@ -4609,6 +4673,9 @@ export function ChatScreen({
     }, STREAM_TIMEOUT_MS);
 
     let silentBackgroundAbort = false;
+    let recoveredDirectRejection = false;
+    const autoResumeRecoveryCtx = extractMobileAutoResumeRecoveryContext(record.direct_subagent);
+    acceptedInputIdsRef.current.delete(record.id);
 
     try {
       const { streamDone, finalText, localBlocks, lastConvId } = await runV2WithHandlers({
@@ -4666,12 +4733,15 @@ export function ChatScreen({
         }
       }
     } catch (e) {
-      setDirectInputs(current => current.map(i => i.id === record.id && i.pending ? {...i,pending:false,local_pending:true} : i));
       clearTimeout(timeout);
+      const errStatus = typeof (e as { status?: unknown })?.status === 'number' ? (e as { status: number }).status : undefined;
+      const inputAccepted = acceptedInputIdsRef.current.has(record.id);
       if (e && (e as { name?: string }).name === 'AbortError' && pausedByBackgroundRef.current) {
+        setDirectInputs(current => current.map(i => i.id === record.id && i.pending ? {...i,pending:false,local_pending:true} : i));
         pausedByBackgroundRef.current = false;
         silentBackgroundAbort = true;
       } else if (e && (e as { name?: string }).name === 'AbortError' && manualStopRef.current) {
+        setDirectInputs(current => current.map(i => i.id === record.id && i.pending ? {...i,pending:false,local_pending:true} : i));
         messageAreaRef.current?.armOnce();
         const stopNote = '[用户手动打断回复]';
         const cap = streamCaptureRef.current;
@@ -4685,7 +4755,30 @@ export function ChatScreen({
             blocks: bl.length ? [...bl, { type: 'text', content: stopNote }] : undefined,
           },
         ]);
+      } else if (
+        autoResumeRecoveryCtx &&
+        shouldMobileRecoverDirectRejection({
+          recoveryContext: autoResumeRecoveryCtx,
+          inputAccepted,
+          isManualStop: manualStopRef.current,
+          isSilentBackgroundAbort: silentBackgroundAbort,
+          errorStatus: errStatus,
+          errorName: (e as { name?: string })?.name,
+        })
+      ) {
+        recoveredDirectRejection = true;
+        const msg = e instanceof Error ? e.message : String(e);
+        setDirectInputs(current => current.filter(i => i.id !== record.id));
+        if (session) void discardInput(session, record.id).catch(() => {});
+        enterMobileAutoResumeRecovery(
+          autoResumeRecoveryCtx.command,
+          autoResumeRecoveryCtx.background,
+          autoResumeRecoveryCtx.rawPrompt,
+          msg,
+        );
+        setError(msg);
       } else if (!silentBackgroundAbort) {
+        setDirectInputs(current => current.map(i => i.id === record.id && i.pending ? {...i,pending:false,local_pending:true} : i));
         messageAreaRef.current?.armOnce();
         const msg =
           (e as { name?: string })?.name === 'AbortError'
@@ -4696,7 +4789,10 @@ export function ChatScreen({
         setMessages((prev) => [...prev, { role: 'error', content: msg }]);
       }
     } finally {
-      setDirectInputs(current => current.map(i => i.id === record.id && i.pending ? {...i,pending:false,local_pending:true} : i));
+      acceptedInputIdsRef.current.delete(record.id);
+      if (!recoveredDirectRejection) {
+        setDirectInputs(current => current.map(i => i.id === record.id && i.pending ? {...i,pending:false,local_pending:true} : i));
+      }
       streamInFlightRef.current = false;
       abortRef.current = null;
       manualStopRef.current = false;
@@ -4733,6 +4829,7 @@ export function ChatScreen({
     directDev,
     directSess,
     resetDirectSubagent,
+    enterMobileAutoResumeRecovery,
   ]);
   /** 发送键的 onPress 适配：吞掉 GestureResponderEvent，别让它落到 handleSendMessage 的 opts 上。 */
   const handleSendPress = useCallback(() => {
@@ -8041,7 +8138,7 @@ export function ChatScreen({
                       {directDev ? (
                         <Text style={{ fontSize: 12, fontWeight: '600', color: colors.textBody }}>@{directDev.display_label}</Text>
                       ) : (
-                        <TouchableOpacity onPress={() => setDirectDevicePickerOpen(true)}>
+                        <TouchableOpacity onPress={handleOpenDirectDevicePicker}>
                           <Text style={{ fontSize: 12, color: colors.textSecondary }}>输入 @ 或点此选设备…</Text>
                         </TouchableOpacity>
                       )}

@@ -2265,7 +2265,18 @@ export async function enqueueSendQueue(
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error((err as { detail?: { message?: string } }).detail?.message || (err as { detail?: string }).detail || `入队失败: ${res.status}`);
+    const detailObj = (err as { detail?: { message?: string; code?: string } | string }).detail;
+    const msg =
+      (typeof detailObj === 'object' && detailObj?.message) ||
+      (typeof detailObj === 'string' ? detailObj : '') ||
+      `入队失败: ${res.status}`;
+    const httpErr = new Error(msg) as Error & { status?: number; directSubagentCode?: string };
+    httpErr.status = res.status;
+    httpErr.directSubagentCode =
+      res.headers?.get?.('X-Flops-Direct-Subagent-Code') ||
+      (typeof detailObj === 'object' && typeof detailObj?.code === 'string' ? detailObj.code : '') ||
+      '';
+    throw httpErr;
   }
   const data = (await res.json()) as InputResponse;
   await acknowledgeInput(session, clientMsgId, data);
@@ -2789,8 +2800,16 @@ export async function streamChatV2Loop(
 ): Promise<void> {
   if (start.tag === 'new_message') {
     const original = await retainInput(session,{id:start.client_msg_id || newInputId(),conversationId,
-      message:start.message,flops_refs:start.flops_refs || [],direct_input:true,createdAt:Date.now()});
-    start = {...start,client_msg_id:original.id,message:original.message,flops_refs:original.flops_refs};
+      message:start.message,flops_refs:start.flops_refs || [],
+      ...(start.direct_subagent ? { direct_subagent: start.direct_subagent } : {}),
+      direct_input:true,createdAt:Date.now()});
+    start = {
+      ...start,
+      client_msg_id:original.id,
+      message:original.message,
+      flops_refs:original.flops_refs,
+      ...(original.direct_subagent ? { direct_subagent: original.direct_subagent } : {}),
+    };
     await requireDurableProtocol(session,conversationId);
   }
   if (start.tag === 'regenerate' && [start.regenerate_user_message_id,start.regenerate_reply_message_id,start.regenerate_after_message_id,start.regenerate_after_task_id,start.after_user_index != null].filter(Boolean).length !== 1) {
@@ -3095,13 +3114,25 @@ export async function streamChatV2Loop(
       }
       const detail =
         (typeof rawDetail === 'string' ? rawDetail : (rawDetail as { message?: string })?.message) || `请求失败: ${res.status}`;
+      const directCode =
+        res.headers?.get?.('X-Flops-Direct-Subagent-Code') ||
+        (rawDetail && typeof rawDetail === 'object' && typeof (rawDetail as { code?: string }).code === 'string'
+          ? (rawDetail as { code: string }).code
+          : '') ||
+        '';
+      const makeHttpError = (message: string) => {
+        const httpErr = new Error(message) as Error & { status?: number; directSubagentCode?: string };
+        httpErr.status = res.status;
+        if (directCode) httpErr.directSubagentCode = directCode;
+        return httpErr;
+      };
       if (res.status === 409 && !isReconnect && !(rawDetail as { code?: string; error?: string })?.code && !(rawDetail as { error?: string })?.error) {
-        throw new Error('该对话已有进行中的回复，请等待结束或稍后重试');
+        throw makeHttpError('该对话已有进行中的回复，请等待结束或稍后重试');
       }
       if (isReconnect) {
-        throw new Error(`流重连失败(${res.status}): ${detail}`);
+        throw makeHttpError(`流重连失败(${res.status}): ${detail}`);
       }
-      throw new Error(detail);
+      throw makeHttpError(detail);
     }
 
     const resAny = res as {
