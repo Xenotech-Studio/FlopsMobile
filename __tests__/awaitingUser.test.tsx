@@ -228,7 +228,7 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     mockReadPins.mockResolvedValue({ conversation_ids: [], collapsed_ids: [], seq: 0, initialized: true });
   });
 
-  it('InboxAwaitingUserIcon renders white icon with dark circular backing in light mode and transparent in dark mode', () => {
+  it('InboxAwaitingUserIcon renders white speech-bubble ellipsis icon with dark circular backing in light mode and transparent in dark mode', () => {
     (useAppTheme as jest.Mock).mockReturnValue({ isDark: false, colors: {} });
     let tree!: renderer.ReactTestRenderer;
     act(() => {
@@ -237,6 +237,10 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     const wrapLight = tree.root.findByProps({ testID: 'inbox-awaiting-user-icon' });
     const flatLight = Object.assign({}, ...(Array.isArray(wrapLight.props.style) ? wrapLight.props.style : [wrapLight.props.style]));
     expect(flatLight.backgroundColor).toBe('#52525b');
+    const iconLight = tree.root.findByProps({ testID: 'ionicon-chatbubble-ellipses-outline' });
+    expect(iconLight.props.color).toBe('#ffffff');
+    expect(iconLight.props.size).toBe(13);
+    expect(tree.root.findAllByProps({ testID: 'ionicon-help-circle-outline' }).length).toBe(0);
 
     (useAppTheme as jest.Mock).mockReturnValue({ isDark: true, colors: {} });
     act(() => {
@@ -245,6 +249,9 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     const wrapDark = tree.root.findByProps({ testID: 'inbox-awaiting-user-icon' });
     const flatDark = Object.assign({}, ...(Array.isArray(wrapDark.props.style) ? wrapDark.props.style : [wrapDark.props.style]));
     expect(flatDark.backgroundColor).toBe('transparent');
+    const iconDark = tree.root.findByProps({ testID: 'ionicon-chatbubble-ellipses-outline' });
+    expect(iconDark.props.color).toBe('#ffffff');
+    expect(iconDark.props.size).toBe(15);
   });
 
   it('ConversationRow prioritizes awaitingUser over running, bgRunning, and unread', () => {

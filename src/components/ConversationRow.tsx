@@ -106,7 +106,7 @@ export function ConversationRow({
             {title}
           </Text>
           {/* 优先级 等待用户回应 > agent 在跑 > 后台任务在跑 > 未读，与 Web/Desktop 一致。
-              四种状态四个图标：白色圆圈问号（等待用户回应）/ 转圈（agent 正在答）/
+              四种状态四个图标：白色说话气泡内三个点（等待用户回应）/ 转圈（agent 正在答）/
               时钟（agent 没跑但挂着后台任务）/ 对勾（未读）。 */}
           {hideTrailingIcons ? (
             hasIndicator ? (

@@ -64,7 +64,7 @@ export function InboxBgTaskIcon() {
 }
 
 /**
- * 「等待用户回应」指示器：白色圆圈问号。
+ * 「等待用户回应」指示器：白色说话气泡内三个点。
  * 浅色模式下用深中性圆形衬底（#52525b）保持白色图标清晰可见，暗色模式透明衬底纯白（#ffffff）。
  */
 export function InboxAwaitingUserIcon() {
@@ -79,7 +79,7 @@ export function InboxAwaitingUserIcon() {
       accessibilityLabel="等待你回应"
       accessibilityRole="image"
     >
-      <Ionicons name="help-circle-outline" size={16} color="#ffffff" />
+      <Ionicons name="chatbubble-ellipses-outline" size={isDark ? 15 : 13} color="#ffffff" />
     </View>
   );
 }
