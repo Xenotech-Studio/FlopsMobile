@@ -463,6 +463,17 @@ export function isDirectSubagentTurnBoundary(msg: Record<string, unknown> | null
   return false;
 }
 
+function isSubagentDoneTriggerBoundary(msg: Record<string, unknown> | null | undefined): boolean {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.arrival === 'injection') return false;
+  if (!(msg.role === 'task_event' || (msg.role === 'user' && msg.kind === 'task_event'))) {
+    return false;
+  }
+  const te = msg.task_event as Record<string, unknown> | null | undefined;
+  if (!te || typeof te !== 'object') return false;
+  return String(te.kind || '').trim().toLowerCase() === 'subagent_done';
+}
+
 export function extractPreviousTurnDirectSubagentTarget(
   messages: Array<Record<string, unknown>>,
   agentType: DirectSubagentAgentType,
@@ -482,6 +493,11 @@ export function extractPreviousTurnDirectSubagentTarget(
   if (lastTurnIdx < 0) {
     return { ok: false, code: 'no_previous_turn_session', reason: '当前对话尚无上一轮记录，请选择目标 @设备 与 @会话/@new。' };
   }
+  if (isSubagentDoneTriggerBoundary(list[lastTurnIdx])) {
+    while (lastTurnIdx > 0 && isSubagentDoneTriggerBoundary(list[lastTurnIdx - 1])) {
+      lastTurnIdx -= 1;
+    }
+  }
   const turnMsgs = list.slice(lastTurnIdx);
   const prevMeta = (turnMsgs[0]?.direct_subagent ||
     (turnMsgs[0]?.metadata as Record<string, unknown> | undefined)?.direct_subagent) as Record<string, unknown> | undefined;
@@ -496,7 +512,44 @@ export function extractPreviousTurnDirectSubagentTarget(
 
   const otherAgents: string[] = [];
   let sameAgentAttempted = false;
+  const incompleteDoneSids: string[] = [];
   const byKey = new Map<string, { device_id: string; session_id: string; cwd: string; device_name_snapshot: string | null; session_title_snapshot: string | null }>();
+
+  for (const m of turnMsgs) {
+    if (!isSubagentDoneTriggerBoundary(m)) break;
+    const te = m.task_event as Record<string, unknown>;
+    const doneAgent = String(te.subagent_kind || '').trim().toLowerCase();
+    if (!doneAgent) continue;
+    if (doneAgent !== target) {
+      if (!otherAgents.includes(doneAgent)) otherAgents.push(doneAgent);
+      continue;
+    }
+    sameAgentAttempted = true;
+    const doneFailed = te.agent_ok === false || String(te.status || '').trim().toLowerCase() === 'failed';
+    const delivery = te.delivery as Record<string, unknown> | undefined;
+    const deliveryStatus = String(delivery?.status || '').trim().toLowerCase();
+    const termErr = te.terminal_error as Record<string, unknown> | undefined;
+    const errCode = String(te.error_code || termErr?.code || '').trim().toLowerCase();
+    if (doneFailed && (deliveryStatus === 'not_delivered' || errCode === 'session_not_found')) {
+      continue;
+    }
+    const sid = String(te.session_id || '').trim();
+    const devId = String(te.device_id || '').trim();
+    if (!sid || !SESSION_ID_RE.test(sid) || !devId) {
+      incompleteDoneSids.push(sid);
+      continue;
+    }
+    const devName = String(te.device_name || '').trim() || null;
+    const title = String(te.title || '').trim() || null;
+    const key = `${devId}\0${sid}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { device_id: devId, session_id: sid, cwd: '', device_name_snapshot: devName, session_title_snapshot: title });
+    } else {
+      if (devName && !existing.device_name_snapshot) existing.device_name_snapshot = devName;
+      if (title && !existing.session_title_snapshot) existing.session_title_snapshot = title;
+    }
+  }
 
   const ingest = (fnName: string, argsObj: Record<string, unknown> | null, resObj: Record<string, unknown> | null) => {
     if (fnName !== 'subagent_start' && fnName !== 'subagent_continue') return;
@@ -557,11 +610,13 @@ export function extractPreviousTurnDirectSubagentTarget(
     }
   }
 
-  if (byKey.size === 1) {
+  const resolvedSids = new Set(Array.from(byKey.values()).map((c) => c.session_id));
+  const hasUnresolvedOtherDone = incompleteDoneSids.some((s) => !s || !resolvedSids.has(s));
+  if (byKey.size === 1 && !hasUnresolvedOtherDone) {
     return { ok: true, ...byKey.values().next().value! };
   }
-  if (byKey.size > 1) {
-    return { ok: false, code: 'previous_turn_ambiguous', reason: `上一轮同时调用了多个 ${target} 会话，请选择目标 @设备 与 @会话。` };
+  if (byKey.size > 1 || (byKey.size >= 1 && hasUnresolvedOtherDone)) {
+    return { ok: false, code: 'previous_turn_ambiguous', reason: `上一轮同时涉及多个 ${target} 会话，请选择目标 @设备 与 @会话。` };
   }
   if (sameAgentAttempted) {
     return { ok: false, code: 'previous_turn_no_session_id', reason: `上一轮调用 ${target} 未产生可续接会话，请选择目标 @设备 与 @会话/@new。` };

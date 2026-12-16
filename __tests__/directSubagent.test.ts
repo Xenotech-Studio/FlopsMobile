@@ -362,6 +362,68 @@ describe('FlopsMobile directSubagent helpers', () => {
     );
     expect(triggerBlocked.ok).toBe(false);
 
+    // 7. Same-agent subagent_done trigger with authoritative device_id + session_id IS resumable;
+    //    missing device_id, wrong agent, ordinary follow-up, and multi-target batch are strictly rejected!
+    const doneHit = extractPreviousTurnDirectSubagentTarget(
+      [
+        {
+          role: 'task_event',
+          arrival: 'trigger',
+          task_event: {
+            kind: 'subagent_done',
+            subagent_kind: 'agy',
+            session_id: 'agy-mobile-1',
+            device_id: 'dev-1',
+            device_name: 'MyMac',
+            title: '移动端排查',
+            status: 'done',
+            agent_ok: true,
+          },
+        },
+        { role: 'assistant', content: '已完成' },
+      ],
+      'agy',
+    );
+    expect(doneHit.ok).toBe(true);
+    if (doneHit.ok) {
+      expect(doneHit.device_id).toBe('dev-1');
+      expect(doneHit.session_id).toBe('agy-mobile-1');
+      expect(doneHit.session_title_snapshot).toBe('移动端排查');
+    }
+
+    const doneMissingDev = extractPreviousTurnDirectSubagentTarget(
+      [
+        {
+          role: 'task_event',
+          arrival: 'trigger',
+          task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-mobile-1', status: 'done', agent_ok: true },
+        },
+      ],
+      'agy',
+    );
+    expect(doneMissingDev.ok).toBe(false);
+
+    const doneWrongAgent = extractPreviousTurnDirectSubagentTarget(
+      [
+        {
+          role: 'task_event',
+          arrival: 'trigger',
+          task_event: { kind: 'subagent_done', subagent_kind: 'codex', session_id: 'codex-1', device_id: 'dev-1', status: 'done', agent_ok: true },
+        },
+      ],
+      'agy',
+    );
+    expect(doneWrongAgent.ok).toBe(false);
+
+    const doneMultiBatch = extractPreviousTurnDirectSubagentTarget(
+      [
+        { role: 'task_event', arrival: 'trigger', task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-1', device_id: 'dev-1', status: 'done', agent_ok: true } },
+        { role: 'task_event', arrival: 'trigger', task_event: { kind: 'subagent_done', subagent_kind: 'agy', session_id: 'agy-2', device_id: 'dev-1', status: 'done', agent_ok: true } },
+      ],
+      'agy',
+    );
+    expect(doneMultiBatch.ok).toBe(false);
+
     const undeliveredContinue = extractPreviousTurnDirectSubagentTarget(
       [
         { role: 'user', content: '/codex @MyMac @bad-sid retry' },
