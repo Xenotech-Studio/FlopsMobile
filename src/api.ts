@@ -3399,9 +3399,10 @@ export type ModelsConfigResponse = {
   model_price_reference?: Record<string, unknown>;
   model_thinking_strengths?: Record<string, unknown>;
   model_capabilities?: Record<string, unknown>;
+  model_provider_keys?: Record<string, string>;
   allowlist_ids?: string[];
   allowlist_provider_keys?: string[];
-  allowlist_provider_catalog?: { key: string; label: string }[];
+  allowlist_provider_catalog?: { key: string; label: string; purposes?: string[] }[];
   /** BYOK：每供应商是否已配 key + 末 4 位掩码 */
   provider_key_status?: ProviderKeyStatus;
   /** 官方精选套餐订阅状态 */
@@ -3432,25 +3433,82 @@ export function ownerOf(modelId: string): string {
   return '';
 }
 
+const KNOWN_MARKET_PROVIDERS = new Set([
+  'openrouter',
+  'openai',
+  'gemini',
+  'anthropic',
+  'minimax',
+  'dashscope',
+  'deepseek',
+  'boundlessai',
+  'aiprimetech',
+  'bailianplan',
+  'kimicode',
+  'zhipu-coding',
+  'zhipu',
+  'compshare-coding',
+  'compshare',
+  'suanli',
+  'suanli-guochan',
+  'codex',
+  'siwc',
+]);
+
+const NON_PREFIX_CATALOG_KEYS = new Set(['official', 'flops', 'other', 'xai']);
+
 /**
  * 与后端 `_get_allowlist_provider_key` / FlopsWeb `getAllowlistProviderKeyFromModelId` 一致：
- * 资源节点 flops/→flops；官方 owner→official；其余按 market 路由首段；兜底 other。
+ * 1. 优先消费服务端 `/api/models/config` 下发的权威 `model_provider_keys`；
+ * 2. 否则先判 `flops/` 与 `flops_official` owner，再按 market 路由首段对照服务端
+ *    `allowlist_provider_catalog` 或静态兜底前缀表；最终落 `other`。
  */
-export function getAllowlistProviderKeyFromModelId(modelId: string): string {
+export function getAllowlistProviderKeyFromModelId(
+  modelId: string,
+  configOrProviderMap?: ModelsConfigResponse | Record<string, string> | null,
+): string {
   if (!modelId || typeof modelId !== 'string') return 'other';
-  const owner = ownerOf(modelId);
-  const market = marketIdOf(modelId);
-  if (market.startsWith('flops/')) return 'flops';
+  const trimmed = modelId.trim();
+  if (!trimmed) return 'other';
+
+  if (configOrProviderMap && typeof configOrProviderMap === 'object') {
+    const asConfig = configOrProviderMap as ModelsConfigResponse;
+    const providerMap =
+      asConfig.model_provider_keys && typeof asConfig.model_provider_keys === 'object'
+        ? asConfig.model_provider_keys
+        : !('allowlist_provider_catalog' in asConfig || 'all_models' in asConfig || 'available_models' in asConfig)
+          ? (configOrProviderMap as Record<string, string>)
+          : null;
+    if (providerMap) {
+      const mapped = Object.prototype.hasOwnProperty.call(providerMap, trimmed)
+        ? providerMap[trimmed]
+        : Object.prototype.hasOwnProperty.call(providerMap, modelId)
+          ? providerMap[modelId]
+          : undefined;
+      if (typeof mapped === 'string' && mapped.trim()) {
+        return mapped.trim();
+      }
+    }
+  }
+
+  const owner = ownerOf(trimmed);
+  const market = marketIdOf(trimmed);
+  const slash = market.indexOf('/');
+  const prefix = slash > 0 ? market.slice(0, slash) : '';
+  if (prefix === 'flops') return 'flops';
   if (owner === OFFICIAL_OWNER) return 'official';
-  if (market.startsWith('openrouter/')) return 'openrouter';
-  if (market.startsWith('openai/')) return 'openai';
-  if (market.startsWith('minimax/')) return 'minimax';
-  if (market.startsWith('dashscope/')) return 'dashscope';
-  if (market.startsWith('deepseek/')) return 'deepseek';
-  if (market.startsWith('boundlessai/')) return 'boundlessai';
-  if (market.startsWith('aiprimetech/')) return 'aiprimetech';
-  if (market.startsWith('bailianplan/')) return 'bailianplan';
-  if (market.startsWith('zhipu/')) return 'zhipu';
+  if (prefix) {
+    const cat =
+      configOrProviderMap &&
+      typeof configOrProviderMap === 'object' &&
+      Array.isArray((configOrProviderMap as ModelsConfigResponse).allowlist_provider_catalog)
+        ? (configOrProviderMap as ModelsConfigResponse).allowlist_provider_catalog
+        : null;
+    if (cat && cat.some((e) => e && e.key === prefix && !NON_PREFIX_CATALOG_KEYS.has(prefix) && !(Array.isArray(e.purposes) && e.purposes.length > 0))) {
+      return prefix;
+    }
+    if (KNOWN_MARKET_PROVIDERS.has(prefix)) return prefix;
+  }
   return 'other';
 }
 

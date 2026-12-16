@@ -39,8 +39,21 @@ import {
   type ModelsConfigResponse,
 } from '../api';
 
-// 可 BYOK 配置 key 的供应商（official=官方套餐 / flops=资源节点 / other 不在此列）
-const BYOK_PROVIDER_KEYS = ['openrouter', 'openai', 'minimax', 'dashscope', 'deepseek', 'aiprimetech', 'bailianplan', 'zhipu'];
+// 可 BYOK 配置 key 的供应商（优先按服务端 allowlist_provider_catalog 动态推导，
+// 排除 official / flops / other / siwc / codex 及专项 purposes 供应商；老服务端缺 catalog 时用此兜底）
+const NON_BYOK_PROVIDERS = new Set(['official', 'flops', 'other', 'siwc', 'codex']);
+const FALLBACK_BYOK_PROVIDER_KEYS = [
+  'openrouter',
+  'openai',
+  'gemini',
+  'anthropic',
+  'minimax',
+  'dashscope',
+  'deepseek',
+  'aiprimetech',
+  'bailianplan',
+  'zhipu',
+];
 
 // 表单弹窗步骤：'' 关闭 / 'pick' 选供应商 / 'new' 新建 / 'manage' 管理
 type AddProviderStep = '' | 'pick' | 'new' | 'manage';
@@ -114,8 +127,20 @@ export function ModelProviderSettingsScreen() {
   const official = config?.official_subscription || {};
   const availableCount = Object.keys(config?.available_models || {}).length;
 
-  const configuredProviders = BYOK_PROVIDER_KEYS.filter((p) => !!providerKeyStatus[p]);
-  const addableProviders = BYOK_PROVIDER_KEYS.filter((p) => !configuredProviders.includes(p));
+  const catalogByokKeys = catalog
+    .filter(
+      (c) =>
+        c &&
+        typeof c.key === 'string' &&
+        c.key.trim() !== '' &&
+        !NON_BYOK_PROVIDERS.has(c.key) &&
+        !(Array.isArray(c.purposes) && c.purposes.length > 0),
+    )
+    .map((c) => c.key);
+  const byokProviderKeys = catalogByokKeys.length > 0 ? catalogByokKeys : FALLBACK_BYOK_PROVIDER_KEYS;
+
+  const configuredProviders = byokProviderKeys.filter((p) => !!providerKeyStatus[p]);
+  const addableProviders = byokProviderKeys.filter((p) => !configuredProviders.includes(p));
 
   // 按供应商分组全部模型（all_models 含全部市面模型，BYOK owner=自己），用于卡片内白名单勾选。
   const allModels = config?.all_models || {};
@@ -123,7 +148,7 @@ export function ModelProviderSettingsScreen() {
   const providerAllowKeys = config?.allowlist_provider_keys || [];
   const groups: Record<string, [string, string][]> = {};
   for (const [label, mid] of Object.entries(allModels)) {
-    const pk = getAllowlistProviderKeyFromModelId(mid);
+    const pk = getAllowlistProviderKeyFromModelId(mid, config);
     (groups[pk] || (groups[pk] = [])).push([label, mid]);
   }
   // 卡片顺序按 catalog；只展示 订阅(official) / 资源节点(flops) / 已配 key 的 BYOK 供应商。
@@ -392,7 +417,7 @@ export function ModelProviderSettingsScreen() {
             const entries = groups[pk] || [];
             if (entries.length === 0) return null;
             const isExpanded = expanded[pk] === true;
-            const isByok = BYOK_PROVIDER_KEYS.includes(pk);
+            const isByok = byokProviderKeys.includes(pk);
             const vendorChecked = providerAllowKeys.includes(pk);
             const vBusy = providerBusy === pk;
             return (
