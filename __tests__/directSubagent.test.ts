@@ -3,14 +3,20 @@ import wire from '../test-support/flops-refs-wire.json';
 import { aesGcmEncrypt, base64ToBytes, bytesToBase64, decryptMessageLocal } from '../src/lib/srp';
 import {
   DIRECT_SUBAGENT_COMMANDS,
+  applyMobileDirectCancel,
+  applyMobileDirectDeviceSelect,
+  applyMobileDirectSessionSelect,
+  beginMobileAutoResumeRecovery,
   buildDirectSessionOptions,
   buildDirectSubagentAutoResumeRecoveryText,
+  buildDirectSubagentAutoResumeSubmission,
   buildDirectSubagentSubmission,
   detectDirectSubagentCommand,
   extractPreviousTurnDirectSubagentTarget,
   filterAndSortDirectDevices,
   formatDirectSubagentDisplay,
   isDirectSubagentQueueItem,
+  isDirectSubagentTurnBoundary,
   matchDirectSubagentCommands,
   parseDirectSubagentAutoResumeShortcut,
 } from '../src/chat/directSubagent';
@@ -231,5 +237,95 @@ describe('FlopsMobile directSubagent helpers', () => {
 
     const missing = decryptMessageLocal(stored, null) as Record<string, unknown>;
     expect((missing.metadata as Record<string, unknown>).direct_subagent_decryption_error).toBe('missing_key');
+  });
+
+  test('mobile auto-resume recovery keeps device list non-empty, preserves prompt without /codex prefix, and aligns turn boundaries', () => {
+    const rawDevices = [
+      { device_id: 'dev-1', device_name: 'MyMac', online: true, capabilities: ['executor.codex.agent'] },
+      { device_id: 'dev-2', device_name: 'LinuxBox', online: true, capabilities: ['executor.codex.agent'] },
+    ];
+    const shortcut = parseDirectSubagentAutoResumeShortcut('/codex fix auth bug');
+    expect(shortcut).not.toBeNull();
+
+    // 1. Recovery MUST clear composer filter text so ALL accessible devices appear (NOT 0!)
+    const rec = beginMobileAutoResumeRecovery({
+      command: shortcut!.command,
+      background: shortcut!.background,
+      rawPrompt: shortcut!.rawPrompt,
+      errorMessage: '上一轮未调用 codex',
+    });
+    expect(rec.composerText).toBe('');
+    expect(rec.recoveredPrompt).toBe('fix auth bug');
+    const ranked = filterAndSortDirectDevices(rawDevices, rec.directCmd!.agent_type, rec.composerText);
+    expect(ranked.length).toBe(2);
+
+    // 2. Selecting device clears only search filter, keeping recoveredPrompt intact
+    const myMac = ranked.find((d) => d.device_id === 'dev-1')!;
+    const afterDev = applyMobileDirectDeviceSelect({ ...rec, composerText: 'My' }, myMac);
+    expect(afterDev.directDev?.device_id).toBe('dev-1');
+    expect(afterDev.composerText).toBe('');
+    expect(afterDev.recoveredPrompt).toBe('fix auth bug');
+
+    // 3. Selecting session restores verbatim prompt WITHOUT `/codex ` prefix!
+    const sessOpts = buildDirectSessionOptions({ default_cwd: '/repo', sessions: [] }, '');
+    const afterSess = applyMobileDirectSessionSelect(afterDev, sessOpts[0]);
+    expect(afterSess.directSess?.isNew).toBe(true);
+    expect(afterSess.composerText).toBe('fix auth bug');
+    expect(afterSess.recoveredPrompt).toBe('');
+
+    // 4. Cancelling during recovery restores full command + escaped prompt so nothing is lost
+    const recBg = beginMobileAutoResumeRecovery({
+      command: DIRECT_SUBAGENT_COMMANDS[0],
+      background: false,
+      rawPrompt: '--background keep_me',
+      errorMessage: 'offline',
+    });
+    const cancelled = applyMobileDirectCancel(recBg);
+    expect(cancelled.directCmd).toBeNull();
+    expect(cancelled.composerText).toBe('/codex -- --background keep_me');
+
+    // 5. Auto-resume submission ALWAYS sends authoritative `mode: 'auto_resume'`
+    const autoSub = buildDirectSubagentAutoResumeSubmission({
+      command: DIRECT_SUBAGENT_COMMANDS[0],
+      deviceNameSnapshot: 'MyMac',
+      sessionId: 'codex-1',
+      rawPrompt: 'continue work',
+    });
+    expect(autoSub.ok).toBe(true);
+    if (autoSub.ok) {
+      expect(autoSub.direct_subagent.mode).toBe('auto_resume');
+      expect(autoSub.direct_subagent.auto_resumed).toBe(true);
+      expect(autoSub.direct_subagent.device_id).toBeUndefined();
+      expect(autoSub.direct_subagent.session_id).toBeUndefined();
+    }
+
+    // 6. Trigger task_event is a turn boundary; injection stays in turn; undelivered continue is rejected
+    expect(isDirectSubagentTurnBoundary({ role: 'task_event', arrival: 'trigger' })).toBe(true);
+    expect(isDirectSubagentTurnBoundary({ role: 'user', arrival: 'injection' })).toBe(false);
+    const triggerBlocked = extractPreviousTurnDirectSubagentTarget(
+      [
+        { role: 'user', content: '/codex @MyMac @new run' },
+        {
+          role: 'assistant',
+          blocks: [{ type: 'tool', tool_name: 'subagent_start', arguments: JSON.stringify({ agent_type: 'codex', device_id: 'dev-1' }), result: { ok: true, agent_type: 'codex', device_id: 'dev-1', session_id: 'sid-1', cwd: '/repo' } }],
+        },
+        { role: 'task_event', arrival: 'trigger', content: 'done' },
+        { role: 'assistant', content: 'summary' },
+      ],
+      'codex',
+    );
+    expect(triggerBlocked.ok).toBe(false);
+
+    const undeliveredContinue = extractPreviousTurnDirectSubagentTarget(
+      [
+        { role: 'user', content: '/codex @MyMac @bad-sid retry' },
+        {
+          role: 'assistant',
+          blocks: [{ type: 'tool', tool_name: 'subagent_continue', arguments: JSON.stringify({ agent_type: 'codex', device_id: 'dev-1', session_id: 'bad-sid' }), result: { ok: false, success: false, agent_type: 'codex', device_id: 'dev-1', error: 'session_not_found', delivery: { status: 'not_delivered' } } }],
+        },
+      ],
+      'codex',
+    );
+    expect(undeliveredContinue.ok).toBe(false);
   });
 });

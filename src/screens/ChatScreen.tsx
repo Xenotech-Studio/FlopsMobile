@@ -300,7 +300,12 @@ import {
 } from '../chat/refAutoOpenPackages';
 import {
   DIRECT_SUBAGENT_SOURCE,
+  applyMobileDirectCancel,
+  applyMobileDirectDeviceSelect,
+  applyMobileDirectSessionSelect,
+  beginMobileAutoResumeRecovery,
   buildDirectSessionOptions,
+  buildDirectSubagentAutoResumeSubmission,
   buildDirectSubagentSubmission,
   detectDirectSubagentCommand,
   extractPreviousTurnDirectSubagentTarget,
@@ -998,6 +1003,9 @@ export function ChatScreen({
   const [directDev, setDirectDev] = useState<DirectDeviceOption | null>(null);
   const [directSess, setDirectSess] = useState<DirectSessionOption | null>(null);
   const [directBg, setDirectBg] = useState(false);
+  const [directRecoveredPrompt, setDirectRecoveredPrompt] = useState('');
+  const directRecoveredPromptRef = useRef('');
+  const [directDevicePickerOpen, setDirectDevicePickerOpen] = useState(false);
   const [directDevices, setDirectDevices] = useState<Array<Record<string, unknown>>>([]);
   const [directDevicesLoading, setDirectDevicesLoading] = useState(false);
   const [directSessionsResp, setDirectSessionsResp] = useState<Record<string, unknown> | null>(null);
@@ -1018,37 +1026,117 @@ export function ChatScreen({
     () => (directSlashQuery !== null ? matchDirectSubagentCommands(directSlashQuery) : []),
     [directSlashQuery],
   );
+  // Bare space or normal prompt text NEVER pops up the device list; only explicit `@`,
+  // tapping `@选设备`, or auto-resume recovery opens the device list.
+  const showDirectDevicePicker = Boolean(
+    directCmd &&
+      !directDev &&
+      (directDevicePickerOpen || composerPlainText.replace(/^[ \t]+/, '').startsWith('@')),
+  );
   const directRankedDevices = useMemo(
     () =>
-      directCmd && !directDev
-        ? filterAndSortDirectDevices(directDevices, directCmd.agent_type, composerPlainText)
+      showDirectDevicePicker && directCmd
+        ? filterAndSortDirectDevices(
+            directDevices,
+            directCmd.agent_type,
+            directDevicePickerOpen && !composerPlainText.replace(/^[ \t]+/, '').startsWith('@')
+              ? composerPlainText
+              : composerPlainText,
+          )
         : [],
-    [directCmd, directDev, directDevices, composerPlainText],
+    [showDirectDevicePicker, directCmd, directDevices, directDevicePickerOpen, composerPlainText],
   );
   const directSessionOptions = useMemo(
     () => (directCmd && directDev && !directSess ? buildDirectSessionOptions(directSessionsResp, composerPlainText) : []),
     [directCmd, directDev, directSess, directSessionsResp, composerPlainText],
   );
 
-  const clearComposerInputOnly = useCallback(() => {
-    const emptyDoc: SlateDocument = [{ type: 'paragraph', children: [{ text: '' }] }];
-    composerDocRef.current = emptyDoc;
-    setComposerDoc(emptyDoc);
-    composerAdapterRef.current?.clear();
+  const setComposerPlainTextOnly = useCallback((text: string) => {
+    const str = typeof text === 'string' ? text : '';
+    const nextDoc: SlateDocument = str.split('\n').map((line) => ({
+      type: 'paragraph' as const,
+      children: [{ text: line }],
+    }));
+    composerDocRef.current = nextDoc;
+    setComposerDoc(nextDoc);
+    if (!str) {
+      composerAdapterRef.current?.clear();
+    } else {
+      composerAdapterRef.current?.setContent(slateDocumentToContent(nextDoc));
+    }
   }, []);
+
+  const clearComposerInputOnly = useCallback(() => {
+    setComposerPlainTextOnly('');
+  }, [setComposerPlainTextOnly]);
 
   const resetDirectSubagent = useCallback(() => {
     setDirectCmd(null);
     setDirectDev(null);
     setDirectSess(null);
     setDirectBg(false);
+    directRecoveredPromptRef.current = '';
+    setDirectRecoveredPrompt('');
+    setDirectDevicePickerOpen(false);
     setDirectSessionsResp(null);
     setDirectError('');
   }, []);
 
+  const handleCancelDirectSubagent = useCallback(() => {
+    const next = applyMobileDirectCancel({
+      directCmd,
+      directDev,
+      directSess,
+      directBg,
+      recoveredPrompt: directRecoveredPromptRef.current,
+      composerText: composerPlainText,
+      directError,
+    });
+    directRecoveredPromptRef.current = '';
+    setDirectRecoveredPrompt('');
+    setDirectCmd(null);
+    setDirectDev(null);
+    setDirectSess(null);
+    setDirectBg(false);
+    setDirectDevicePickerOpen(false);
+    setDirectSessionsResp(null);
+    setDirectError('');
+    if (next.composerText !== composerPlainText) {
+      setComposerPlainTextOnly(next.composerText);
+    }
+  }, [directCmd, directDev, directSess, directBg, composerPlainText, directError, setComposerPlainTextOnly]);
+
+  const enterMobileAutoResumeRecovery = useCallback(
+    (cmd: DirectSubagentCommandSpec, bg: boolean, rawPrompt: string, reason: string) => {
+      const next = beginMobileAutoResumeRecovery({
+        command: cmd,
+        background: bg,
+        rawPrompt,
+        errorMessage: reason,
+      });
+      setDirectCmd(next.directCmd);
+      setDirectDev(null);
+      setDirectSess(null);
+      setDirectBg(next.directBg);
+      directRecoveredPromptRef.current = next.recoveredPrompt;
+      setDirectRecoveredPrompt(next.recoveredPrompt);
+      setDirectDevicePickerOpen(true);
+      setDirectError(next.directError);
+      setComposerPlainTextOnly(next.composerText);
+      if (session) {
+        setDirectDevicesLoading(true);
+        void getLocalExecutorDevices(session)
+          .then((res) => setDirectDevices(Array.isArray(res?.devices) ? res.devices : []))
+          .finally(() => setDirectDevicesLoading(false));
+      }
+    },
+    [session, setComposerPlainTextOnly],
+  );
+
   const prepareMobileDirectSubagent = useCallback(
     async (rawCombined: string, hasAttachments: boolean) => {
-      if (directCmd) {
+      // Explicit builder target already selected (`command + device + session`) -> structured dispatch
+      if (directCmd && (directDev || directSess)) {
         return buildDirectSubagentSubmission({
           command: directCmd,
           device: directDev,
@@ -1058,7 +1146,24 @@ export function ChatScreen({
           hasAttachments,
         });
       }
-      const shortcut = parseDirectSubagentAutoResumeShortcut(rawCombined);
+      // Either plain-text `/codex [--background] <prompt>` OR `directCmd` chip selected with normal prompt text
+      let shortcut: { command: DirectSubagentCommandSpec; background: boolean; rawPrompt: string } | null = null;
+      if (directCmd && !directDev && !directSess) {
+        const trimmedStart = rawCombined.replace(/^[ \t]+/, '');
+        if (!rawCombined.trim() || trimmedStart.startsWith('@')) {
+          return buildDirectSubagentSubmission({
+            command: directCmd,
+            device: null,
+            session: null,
+            rawPrompt: rawCombined,
+            background: directBg,
+            hasAttachments,
+          });
+        }
+        shortcut = { command: directCmd, background: directBg, rawPrompt: rawCombined };
+      } else {
+        shortcut = parseDirectSubagentAutoResumeShortcut(rawCombined);
+      }
       if (!shortcut) {
         return buildDirectSubagentSubmission({
           command: null,
@@ -1076,67 +1181,50 @@ export function ChatScreen({
         shortcut.command.agent_type,
       );
       if (!prevTarget.ok) {
-        // Recover into picker preserving prompt & attachments!
-        setDirectCmd(shortcut.command);
-        setDirectDev(null);
-        setDirectSess(null);
-        setDirectBg(shortcut.background);
-        setDirectError(prevTarget.reason);
-        if (session) {
-          setDirectDevicesLoading(true);
-          void getLocalExecutorDevices(session)
-            .then((res) => setDirectDevices(Array.isArray(res?.devices) ? res.devices : []))
-            .finally(() => setDirectDevicesLoading(false));
-        }
+        enterMobileAutoResumeRecovery(shortcut.command, shortcut.background, shortcut.rawPrompt, prevTarget.reason);
         return { ok: false as const, error: prevTarget.reason };
       }
-      let liveDevices = directDevices;
+      let liveDevices: Array<Record<string, unknown>> | null = directDevices;
       if (session) {
         try {
           const res = await getLocalExecutorDevices(session);
           liveDevices = Array.isArray(res?.devices) ? res.devices : [];
           setDirectDevices(liveDevices);
         } catch {
-          /* fall back to cached devices */
+          liveDevices = null;
         }
       }
-      const ranked = filterAndSortDirectDevices(liveDevices, shortcut.command.agent_type, '');
-      const matchedDev = ranked.find((d) => d.device_id === prevTarget.device_id);
-      if (!matchedDev || !matchedDev.selectable) {
-        const reason = !matchedDev
-          ? `无权访问上一轮设备（${prevTarget.device_name_snapshot || prevTarget.device_id}），请选择其他在线 @设备 与 @会话/@new。`
-          : `上一轮设备 @${matchedDev.device_name} 当前不可用（${matchedDev.disabledReason || '离线'}），请选择其他在线 @设备 与 @会话/@new。`;
-        setDirectCmd(shortcut.command);
-        setDirectDev(null);
-        setDirectSess(null);
-        setDirectBg(shortcut.background);
-        setDirectError(reason);
-        return { ok: false as const, error: reason };
+      if (Array.isArray(liveDevices)) {
+        const ranked = filterAndSortDirectDevices(liveDevices, shortcut.command.agent_type, '');
+        const matchedDev = ranked.find((d) => d.device_id === prevTarget.device_id);
+        if (!matchedDev || !matchedDev.selectable) {
+          const reason = !matchedDev
+            ? `无权访问上一轮设备（${prevTarget.device_name_snapshot || prevTarget.device_id}），请选择其他在线 @设备 与 @会话/@new。`
+            : `上一轮设备 @${matchedDev.device_name} 当前不可用（${matchedDev.disabledReason || '离线'}），请选择其他在线 @设备 与 @会话/@new。`;
+          enterMobileAutoResumeRecovery(shortcut.command, shortcut.background, shortcut.rawPrompt, reason);
+          return { ok: false as const, error: reason };
+        }
+        return buildDirectSubagentAutoResumeSubmission({
+          command: shortcut.command,
+          deviceNameSnapshot: matchedDev.device_name,
+          sessionTitleSnapshot: prevTarget.session_title_snapshot,
+          sessionId: prevTarget.session_id,
+          rawPrompt: shortcut.rawPrompt,
+          background: shortcut.background,
+          hasAttachments,
+        });
       }
-      const built = buildDirectSubagentSubmission({
+      return buildDirectSubagentAutoResumeSubmission({
         command: shortcut.command,
-        device: matchedDev,
-        session: {
-          key: prevTarget.session_id,
-          isNew: false,
-          session_id: prevTarget.session_id,
-          title: prevTarget.session_title_snapshot,
-          primaryLabel: prevTarget.session_title_snapshot ? `@${prevTarget.session_title_snapshot}` : `@${prevTarget.session_id}`,
-          secondaryLabel: '',
-          cwd: prevTarget.cwd,
-          selectable: true,
-          running: false,
-          source: 'previous_turn',
-          updated_at: '',
-        },
+        deviceNameSnapshot: prevTarget.device_name_snapshot,
+        sessionTitleSnapshot: prevTarget.session_title_snapshot,
+        sessionId: prevTarget.session_id,
         rawPrompt: shortcut.rawPrompt,
         background: shortcut.background,
         hasAttachments,
       });
-      if (built.ok) built.direct_subagent.auto_resumed = true;
-      return built;
     },
-    [directCmd, directDev, directSess, directBg, directDevices, session],
+    [directCmd, directDev, directSess, directBg, directDevices, session, enterMobileAutoResumeRecovery],
   );
 
   const handleSelectDirectCmd = useCallback(
@@ -1144,6 +1232,7 @@ export function ChatScreen({
       setDirectCmd(cmd);
       setDirectDev(null);
       setDirectSess(null);
+      setDirectDevicePickerOpen(false);
       setDirectSessionsResp(null);
       setDirectError('');
       clearComposerInputOnly();
@@ -1164,11 +1253,24 @@ export function ChatScreen({
         setDirectError(`设备 ${dev.device_name} 不可用：${dev.disabledReason || '离线或未安装 CLI'}`);
         return;
       }
-      setDirectDev(dev);
+      const next = applyMobileDirectDeviceSelect(
+        {
+          directCmd,
+          directDev,
+          directSess,
+          directBg,
+          recoveredPrompt: directRecoveredPromptRef.current,
+          composerText: composerPlainText,
+          directError,
+        },
+        dev,
+      );
+      setDirectDev(next.directDev);
       setDirectSess(null);
+      setDirectDevicePickerOpen(false);
       setDirectSessionsResp(null);
       setDirectError('');
-      clearComposerInputOnly();
+      setComposerPlainTextOnly(next.composerText);
       if (session && directCmd) {
         setDirectSessionsLoading(true);
         void getLocalExecutorCodingSessions(session, dev.device_id, directCmd.agent_type, {
@@ -1187,7 +1289,7 @@ export function ChatScreen({
           .finally(() => setDirectSessionsLoading(false));
       }
     },
-    [session, directCmd, clearComposerInputOnly],
+    [session, directCmd, directDev, directSess, directBg, composerPlainText, directError, setComposerPlainTextOnly],
   );
 
   const handleSelectDirectSess = useCallback(
@@ -1199,11 +1301,25 @@ export function ChatScreen({
         );
         return;
       }
-      setDirectSess(sess);
+      const next = applyMobileDirectSessionSelect(
+        {
+          directCmd,
+          directDev,
+          directSess,
+          directBg,
+          recoveredPrompt: directRecoveredPromptRef.current,
+          composerText: composerPlainText,
+          directError,
+        },
+        sess,
+      );
+      directRecoveredPromptRef.current = next.recoveredPrompt;
+      setDirectRecoveredPrompt(next.recoveredPrompt);
+      setDirectSess(next.directSess);
       setDirectError('');
-      clearComposerInputOnly();
+      setComposerPlainTextOnly(next.composerText);
     },
-    [clearComposerInputOnly],
+    [directCmd, directDev, directSess, directBg, composerPlainText, directError, setComposerPlainTextOnly],
   );
   /** 「发送文件」待发附件（上传中 / 就绪 / 失败）；发送时就绪项进 flops_attachment 数组消息。 */
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
@@ -7925,7 +8041,9 @@ export function ChatScreen({
                       {directDev ? (
                         <Text style={{ fontSize: 12, fontWeight: '600', color: colors.textBody }}>@{directDev.display_label}</Text>
                       ) : (
-                        <Text style={{ fontSize: 12, color: colors.textSecondary }}>选 @设备名…</Text>
+                        <TouchableOpacity onPress={() => setDirectDevicePickerOpen(true)}>
+                          <Text style={{ fontSize: 12, color: colors.textSecondary }}>输入 @ 或点此选设备…</Text>
+                        </TouchableOpacity>
                       )}
                       {directDev ? (
                         directSess ? (
@@ -7939,10 +8057,15 @@ export function ChatScreen({
                           {directBg ? '--background 后台' : '前台执行'}
                         </Text>
                       </TouchableOpacity>
-                      <TouchableOpacity onPress={resetDirectSubagent} style={{ marginLeft: 'auto' }}>
+                      <TouchableOpacity onPress={handleCancelDirectSubagent} style={{ marginLeft: 'auto' }}>
                         <Text style={{ fontSize: 12, color: colors.textSecondary }}>取消</Text>
                       </TouchableOpacity>
                     </View>
+                  ) : null}
+                  {directCmd && directRecoveredPrompt ? (
+                    <Text style={{ fontSize: 11, color: colors.textSecondary }} numberOfLines={1}>
+                      已保留正文（选完设备与会话自动恢复）：{directRecoveredPrompt}
+                    </Text>
                   ) : null}
                   {!directCmd && directMatchedCmds.length > 0 ? (
                     <View style={{ gap: 4 }}>
@@ -7954,7 +8077,7 @@ export function ChatScreen({
                       ))}
                     </View>
                   ) : null}
-                  {directCmd && !directDev ? (
+                  {showDirectDevicePicker ? (
                     <View style={{ gap: 4 }}>
                       {directDevicesLoading ? <Text style={{ fontSize: 12, color: colors.textSecondary }}>加载设备中…</Text> : null}
                       {directRankedDevices.slice(0, 6).map((d) => (

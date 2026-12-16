@@ -21,9 +21,9 @@ export type DirectSubagentPayload = {
   version: 1;
   command: '/codex' | '/cc' | '/cursor' | '/agy';
   agent_type: DirectSubagentAgentType;
-  device_id: string;
+  device_id?: string;
   device_name_snapshot?: string;
-  mode: 'start' | 'continue';
+  mode: 'start' | 'continue' | 'auto_resume';
   session_id?: string;
   session_title_snapshot?: string;
   cwd?: string;
@@ -413,6 +413,18 @@ function parseJsonObj(raw: unknown): Record<string, unknown> | null {
   return null;
 }
 
+export function isDirectSubagentTurnBoundary(msg: Record<string, unknown> | null | undefined): boolean {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.arrival === 'injection') return false;
+  if (msg.role === 'task_event' || (msg.role === 'user' && msg.kind === 'task_event')) {
+    return true;
+  }
+  if (msg.role === 'user' && !msg.isMeta) {
+    return true;
+  }
+  return false;
+}
+
 export function extractPreviousTurnDirectSubagentTarget(
   messages: Array<Record<string, unknown>>,
   agentType: DirectSubagentAgentType,
@@ -421,18 +433,18 @@ export function extractPreviousTurnDirectSubagentTarget(
   | { ok: false; code: string; reason: string } {
   const target = String(agentType || '').trim().toLowerCase();
   const list = Array.isArray(messages) ? messages : [];
-  let lastUserIdx = -1;
+  let lastTurnIdx = -1;
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const m = list[i];
-    if (m && m.role === 'user' && !m.isMeta && m.kind !== 'task_event') {
-      lastUserIdx = i;
+    if (isDirectSubagentTurnBoundary(m)) {
+      lastTurnIdx = i;
       break;
     }
   }
-  if (lastUserIdx < 0) {
+  if (lastTurnIdx < 0) {
     return { ok: false, code: 'no_previous_turn_session', reason: '当前对话尚无上一轮记录，请选择目标 @设备 与 @会话/@new。' };
   }
-  const turnMsgs = list.slice(lastUserIdx);
+  const turnMsgs = list.slice(lastTurnIdx);
   const prevMeta = (turnMsgs[0]?.direct_subagent ||
     (turnMsgs[0]?.metadata as Record<string, unknown> | undefined)?.direct_subagent) as Record<string, unknown> | undefined;
 
@@ -457,6 +469,24 @@ export function extractPreviousTurnDirectSubagentTarget(
       return;
     }
     sameAgentAttempted = true;
+    if (resObj) {
+      const resFailed = resObj.success === false || resObj.ok === false;
+      const delivery = resObj.delivery as Record<string, unknown> | undefined;
+      const deliveryStatus = String(delivery?.status || '').trim().toLowerCase();
+      const errCode = String(resObj.error_code || '').trim().toLowerCase();
+      const errText = String(resObj.error || '').trim().toLowerCase();
+      if (
+        resFailed &&
+        (deliveryStatus === 'not_delivered' ||
+          errCode === 'session_not_found' ||
+          errText === 'session_not_found')
+      ) {
+        return;
+      }
+      if (resFailed && fnName === 'subagent_start' && !String(resObj.session_id || '').trim()) {
+        return;
+      }
+    }
     const sid = String(resObj?.session_id || (fnName === 'subagent_continue' ? argsObj?.session_id : '') || '').trim();
     if (!sid || !SESSION_ID_RE.test(sid)) return;
     const devId = String(
@@ -504,6 +534,130 @@ export function extractPreviousTurnDirectSubagentTarget(
   return { ok: false, code: 'no_previous_turn_session', reason: `上一轮未调用 ${target}，请选择目标 @设备 与 @会话/@new。` };
 }
 
+export function needsDirectSubagentOptionEscape(rawPrompt = ''): boolean {
+  return /^[ \t]*(?:--background|--bg|--)(?=\s|$)/i.test(String(rawPrompt || ''));
+}
+
+export function buildDirectSubagentAutoResumeSubmission(input: {
+  command: DirectSubagentCommandSpec;
+  deviceNameSnapshot?: string | null;
+  sessionTitleSnapshot?: string | null;
+  sessionId?: string | null;
+  rawPrompt: string;
+  background?: boolean;
+  hasAttachments?: boolean;
+}): { ok: true; direct_subagent: DirectSubagentPayload; displayMessage: string } | { ok: false; error: string } {
+  if (input.hasAttachments) {
+    return { ok: false, error: '直调 Coding Agent 暂不支持附带图片或文件附件，请移除附件后发送。' };
+  }
+  const promptStr = typeof input.rawPrompt === 'string' ? input.rawPrompt : '';
+  if (!promptStr.trim()) {
+    return { ok: false, error: '正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。' };
+  }
+  const isBg = Boolean(input.background);
+  const bgFlag = isBg ? ' --background' : '';
+  const devSnap = String(input.deviceNameSnapshot || '').trim();
+  const sessSnap = String(input.sessionTitleSnapshot || '').trim();
+  const sessToken = sessSnap || String(input.sessionId || '').trim();
+  const direct_subagent: DirectSubagentPayload = {
+    version: 1,
+    command: input.command.command,
+    agent_type: input.command.agent_type,
+    mode: 'auto_resume',
+    auto_resumed: true,
+    background: isBg,
+    execution_mode: isBg ? 'background' : 'foreground',
+    prompt: promptStr,
+    ...(devSnap ? { device_name_snapshot: devSnap } : {}),
+    ...(sessSnap ? { session_title_snapshot: sessSnap } : {}),
+  };
+  const displayMessage =
+    devSnap && sessToken
+      ? `${input.command.command}${bgFlag} @${devSnap} @${sessToken}\n${promptStr}`
+      : `${input.command.command}${bgFlag}\n${promptStr}`;
+  return { ok: true, direct_subagent, displayMessage };
+}
+
+/**
+ * Pure state-transition helpers for Mobile auto-resume recovery so the composer filter text
+ * NEVER collides with the preserved verbatim prompt (and selecting device/session or cancelling
+ * NEVER wipes or leaves stale `/codex ` prefixes in the user's draft).
+ */
+export type MobileDirectRecoveryState = {
+  directCmd: DirectSubagentCommandSpec | null;
+  directDev: DirectDeviceOption | null;
+  directSess: DirectSessionOption | null;
+  directBg: boolean;
+  recoveredPrompt: string;
+  composerText: string;
+  directError: string;
+};
+
+export function beginMobileAutoResumeRecovery(input: {
+  command: DirectSubagentCommandSpec;
+  background: boolean;
+  rawPrompt: string;
+  errorMessage: string;
+}): MobileDirectRecoveryState {
+  return {
+    directCmd: input.command,
+    directDev: null,
+    directSess: null,
+    directBg: Boolean(input.background),
+    recoveredPrompt: typeof input.rawPrompt === 'string' ? input.rawPrompt : '',
+    // Clear composer input so device filter query starts empty and lists ALL accessible devices!
+    composerText: '',
+    directError: input.errorMessage,
+  };
+}
+
+export function applyMobileDirectDeviceSelect(
+  state: MobileDirectRecoveryState,
+  dev: DirectDeviceOption,
+): MobileDirectRecoveryState {
+  return {
+    ...state,
+    directDev: dev,
+    directSess: null,
+    composerText: '',
+    directError: '',
+  };
+}
+
+export function applyMobileDirectSessionSelect(
+  state: MobileDirectRecoveryState,
+  sess: DirectSessionOption,
+): MobileDirectRecoveryState {
+  return {
+    ...state,
+    directSess: sess,
+    // Restore preserved verbatim prompt (WITHOUT `/codex ` prefix) as soon as session is chosen!
+    composerText: state.recoveredPrompt || '',
+    recoveredPrompt: '',
+    directError: '',
+  };
+}
+
+export function applyMobileDirectCancel(state: MobileDirectRecoveryState): MobileDirectRecoveryState {
+  let restoredText = state.composerText;
+  if (state.recoveredPrompt && state.directCmd) {
+    const bgPart = state.directBg ? ' --background' : '';
+    const body = needsDirectSubagentOptionEscape(state.recoveredPrompt)
+      ? `-- ${state.recoveredPrompt}`
+      : state.recoveredPrompt;
+    restoredText = `${state.directCmd.command}${bgPart} ${body}`;
+  }
+  return {
+    directCmd: null,
+    directDev: null,
+    directSess: null,
+    directBg: false,
+    recoveredPrompt: '',
+    composerText: restoredText,
+    directError: '',
+  };
+}
+
 export function isDirectSubagentQueueItem(item: { metadata?: Record<string, unknown> } | null | undefined): boolean {
   const meta = item?.metadata;
   if (!meta || typeof meta !== 'object') return false;
@@ -527,7 +681,9 @@ export function formatDirectSubagentDisplay(directMeta: Record<string, unknown> 
       ? `@${sessionTitle}`
       : sessionId
         ? `@${sessionId.length > 14 ? `${sessionId.slice(0, 12)}…` : sessionId}`
-        : '@会话';
+        : directMeta.mode === 'auto_resume'
+          ? '@续接上一轮'
+          : '@会话';
   const background = Boolean(
     directMeta.background === true || String(directMeta.execution_mode || '').toLowerCase() === 'background',
   );
