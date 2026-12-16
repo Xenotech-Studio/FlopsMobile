@@ -63,6 +63,27 @@ export function InboxBgTaskIcon() {
   );
 }
 
+/**
+ * 「等待用户回应」指示器：白色圆圈问号。
+ * 浅色模式下用深中性圆形衬底（#52525b）保持白色图标清晰可见，暗色模式透明衬底纯白（#ffffff）。
+ */
+export function InboxAwaitingUserIcon() {
+  const { isDark } = useAppTheme();
+  return (
+    <View
+      testID="inbox-awaiting-user-icon"
+      style={[
+        styles.awaitingUserWrap,
+        isDark ? styles.awaitingUserWrapDark : styles.awaitingUserWrapLight,
+      ]}
+      accessibilityLabel="等待你回应"
+      accessibilityRole="image"
+    >
+      <Ionicons name="help-circle-outline" size={16} color="#ffffff" />
+    </View>
+  );
+}
+
 /** 与 FlopsWeb `.inbox-unread-check` 一致 */
 export function InboxUnreadCheck() {
   return (
@@ -88,6 +109,19 @@ const styles = StyleSheet.create({
     height: 18,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  awaitingUserWrap: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  awaitingUserWrapLight: {
+    backgroundColor: '#52525b',
+  },
+  awaitingUserWrapDark: {
+    backgroundColor: 'transparent',
   },
   unreadWrap: {
     width: 18,

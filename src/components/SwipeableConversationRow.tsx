@@ -53,7 +53,7 @@ import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 import { useAppTheme } from '../context/ThemeContext';
 import { LIST_ROW_TITLE_SIZE } from '../theme/typography';
 import { ConversationRow } from './ConversationRow';
-import { InboxBgTaskIcon, InboxRunSpinner, InboxUnreadCheck } from './InboxListIndicators';
+import { InboxAwaitingUserIcon, InboxBgTaskIcon, InboxRunSpinner, InboxUnreadCheck } from './InboxListIndicators';
 
 export type ConversationSwipeActionTone = 'neutral' | 'strong';
 
@@ -474,6 +474,7 @@ type SwipeableConversationRowProps = {
   rowId: string;
   title: string;
   timeLabel?: string | null;
+  awaitingUser?: boolean;
   running?: boolean;
   bgRunning?: boolean;
   unread?: boolean;
@@ -502,6 +503,7 @@ export const SwipeableConversationRow = React.memo(function SwipeableConversatio
   rowId,
   title,
   timeLabel,
+  awaitingUser,
   running,
   bgRunning,
   unread,
@@ -646,10 +648,10 @@ export const SwipeableConversationRow = React.memo(function SwipeableConversatio
   ]);
 
   const revealFeatherWidth = useMemo(() => computeRevealFeatherWidth(trayWidth), [trayWidth]);
-  const hasStatusIcon = Boolean(running || bgRunning || unread);
+  const hasStatusIcon = Boolean(awaitingUser || running || bgRunning || unread);
   const innerRightFadeLayout = useMemo(
-    () => computeInnerRightFadeLayout(hasStatusIcon, Boolean(running)),
-    [hasStatusIcon, running],
+    () => computeInnerRightFadeLayout(hasStatusIcon, Boolean(!awaitingUser && running)),
+    [hasStatusIcon, awaitingUser, running],
   );
   const outerRevealFadeStops = useMemo(
     () =>
@@ -881,6 +883,7 @@ export const SwipeableConversationRow = React.memo(function SwipeableConversatio
             <ConversationRow
               title={title}
               timeLabel={timeLabel}
+              awaitingUser={awaitingUser}
               running={running}
               bgRunning={bgRunning}
               unread={unread}
@@ -935,7 +938,9 @@ export const SwipeableConversationRow = React.memo(function SwipeableConversatio
                   >
                     {' '}
                   </Text>
-                  {running ? (
+                  {awaitingUser ? (
+                    <InboxAwaitingUserIcon />
+                  ) : running ? (
                     <InboxRunSpinner />
                   ) : bgRunning ? (
                     <InboxBgTaskIcon />

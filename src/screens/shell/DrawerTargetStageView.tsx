@@ -21,6 +21,7 @@ import { useSession } from '../../context/SessionContext';
 import { useTask } from '../../context/TaskContext';
 import { useTimeZone } from '../../context/TimeZoneContext';
 import {
+  useAwaitingUserConvMap,
   useBgTaskRunningConvMap,
   useConversationArchiveState,
   useConversations,
@@ -39,7 +40,7 @@ import {
 import { LIST_ROW_TITLE_SIZE, TASK_FONT_SIZE_TITLE } from '../../theme/typography';
 import { getBottomInsetSync, getScreenCornerRadiusSync, isSquareScreen } from '../../utils/screenInfo';
 import { civilDateParts, formatUserInstant, userInstantParts } from '../../utils/userTime';
-import { InboxBgTaskIcon, InboxRunSpinner, InboxUnreadCheck } from '../../components/InboxListIndicators';
+import { InboxAwaitingUserIcon, InboxBgTaskIcon, InboxRunSpinner, InboxUnreadCheck } from '../../components/InboxListIndicators';
 
 const MAX_STAGE_ROWS = 9;
 const MAX_TODAY_PIN_ROWS = 6;
@@ -100,11 +101,13 @@ function StageConversationRows({
   const unreadMap = useUnreadConvMap();
   const runningMap = useRunningConvMap();
   const bgRunningMap = useBgTaskRunningConvMap();
+  const awaitingUserMap = useAwaitingUserConvMap();
   return (
     <>
       {rows.map((item) => {
         const title = (item.title && item.title.trim()) || '新对话';
         const timeLabel = formatConvTime(item.updated_at, timeZone);
+        const awaitingUser = Boolean(awaitingUserMap[item.id]);
         const running = Boolean(runningMap[item.id]);
         const bgRunning = Boolean(bgRunningMap[item.id]);
         const unread = Boolean(unreadMap[item.id]);
@@ -124,7 +127,9 @@ function StageConversationRows({
                 >
                   {title}
                 </Text>
-                {running ? (
+                {awaitingUser ? (
+                  <InboxAwaitingUserIcon />
+                ) : running ? (
                   <InboxRunSpinner />
                 ) : bgRunning ? (
                   <InboxBgTaskIcon />

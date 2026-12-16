@@ -731,6 +731,8 @@ export type ConversationListItem = {
   chat_v2_unread?: boolean;
   /** 本条未读是否由用户显式手动标为未读（用于断线重连/列表回灌时保护当前活跃会话） */
   chat_v2_unread_manual?: boolean;
+  /** 会话是否正在等待用户结构化回应（确认/授权/选择题）；打开会话不清除 */
+  chat_v2_awaiting_user?: boolean;
   /** 关联的 Flowtask 项目 ID；null / 缺省 = 未挂到任何项目（"近期对话"段） */
   flowtask_project_id?: string | null;
   /** 关联的 Flowtask 项目内 folder ID；null / 缺省 = 项目直属，不在子文件夹里 */

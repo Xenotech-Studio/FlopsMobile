@@ -121,6 +121,7 @@ type ConversationContextValue = {
   convList: ConversationListItem[];
   runningMap: BoolMap;
   unreadMap: BoolMap;
+  awaitingUserMap: BoolMap;
   /** 会话是否有后台任务在跑（agent 未跑但任务还在跑的那种）。与 runningMap 独立，UI 取或。 */
   bgTaskRunningMap: BoolMap;
   loading: boolean;
@@ -180,8 +181,12 @@ const NOOP_ROW_TAP_GUARD: RowTapGuardValue = {
   isRowTapSuppressed: () => false,
 };
 
-/** 把列表项自带的 chat_v2_running / chat_v2_unread 合并进现有 map（保留 SSE 增量、不整表清空）。 */
-function mergeFlag(prev: BoolMap, rows: ConversationListItem[], key: 'chat_v2_running' | 'chat_v2_unread'): BoolMap {
+/** 把列表项自带的 chat_v2_running / chat_v2_unread / chat_v2_awaiting_user 合并进现有 map（保留 SSE 增量、不整表清空）。 */
+function mergeFlag(
+  prev: BoolMap,
+  rows: ConversationListItem[],
+  key: 'chat_v2_running' | 'chat_v2_unread' | 'chat_v2_awaiting_user',
+): BoolMap {
   const next = { ...prev };
   rows.forEach((c) => {
     if (Object.prototype.hasOwnProperty.call(c, key)) {
@@ -274,6 +279,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   }, []);
   const [runningMap, setRunningMap] = useState<BoolMap>({});
   const [unreadMap, setUnreadMap] = useState<BoolMap>({});
+  const [awaitingUserMap, setAwaitingUserMap] = useState<BoolMap>({});
   // 请求跟随当前账号，响应不能写入切换后的会话列表。
   const unreadAccount = JSON.stringify([session?.user_id, session?.server_base_url]);
   const unreadScopeRef = useRef({
@@ -452,6 +458,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         );
         setRunningMap((prev) => mergeFlag(prev, rows, 'chat_v2_running'));
         setUnreadMap((prev) => mergeFlag(prev, rows, 'chat_v2_unread'));
+        setAwaitingUserMap((prev) => mergeFlag(prev, rows, 'chat_v2_awaiting_user'));
         setError(null);
         /* 列表驱动自动 mint：把里面还停在 pre-mint 的加密子对话（显示成「子对话 · 待解锁」）
          * 就地升级成 direct，用户既不用翻列表也不用打开子对话。eager-mint 靠 SSE 触发，
@@ -505,6 +512,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         );
         setRunningMap((prev) => mergeFlag(prev, rows, 'chat_v2_running'));
         setUnreadMap((prev) => mergeFlag(prev, rows, 'chat_v2_unread'));
+        setAwaitingUserMap((prev) => mergeFlag(prev, rows, 'chat_v2_awaiting_user'));
       }
     } catch {
       // 静默失败：保留已加载的页，用户可再次上滑重试
@@ -532,6 +540,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         setProjectConvs((prev) => ({ ...prev, [projectId]: rows }));
         setRunningMap((prev) => mergeFlag(prev, rows, 'chat_v2_running'));
         setUnreadMap((prev) => mergeFlag(prev, rows, 'chat_v2_unread'));
+        setAwaitingUserMap((prev) => mergeFlag(prev, rows, 'chat_v2_awaiting_user'));
       } catch {
         // 静默失败：保留上次的项目会话（下拉刷新可重试）
       } finally {
@@ -584,6 +593,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         setConvList([]);
         setRunningMap({});
         setUnreadMap({});
+        setAwaitingUserMap({});
         manualUnreadHoldRef.current = {};
         abortAllBlurClears();
       }
@@ -597,6 +607,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       setConvList([]);
       setRunningMap({});
       setUnreadMap({});
+      setAwaitingUserMap({});
       manualUnreadHoldRef.current = {};
       abortAllBlurClears();
       setBgTaskIdsByConv({});
@@ -618,6 +629,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     // 换账号：新账号的首屏要重新走骨架，别继承上一个账号的「已加载过」
     setEverLoaded(false);
     // 后台任务集合是上个账号的，清掉等新账号的 inbox_snapshot 重新种
+    setAwaitingUserMap({});
     setBgTaskIdsByConv({});
     setProjectConvs({});
     setProjectConvsLoading({});
@@ -763,6 +775,14 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
           );
           setUnreadMap(nextUnread);
         }
+        // awaiting_user 为 null（不完整快照）或缺失（旧服务端）时保留原态，绝不误清
+        if (
+          msg.awaiting_user &&
+          typeof msg.awaiting_user === 'object' &&
+          !Array.isArray(msg.awaiting_user)
+        ) {
+          setAwaitingUserMap(snapshotToMap(msg.awaiting_user));
+        }
         // 后台任务运行集种子：msg.tasks = { cid: [taskId, ...] }。快照即权威 —— 服务端是对
         // 该用户**全部**对话做的全量扫描（server.py _inbox_snapshot_conv_pairs 传 only_conv_ids=None），
         // 所以整表替换、缺省即清空：断线期间跑完的任务靠重连这一帧收尾，不会残留 ⏳。
@@ -824,6 +844,20 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
             layout && typeof layout === 'object' && !Array.isArray(layout)
               ? (layout as Record<string, unknown>)
               : null,
+        });
+        return;
+      }
+      if (type === 'conversation_awaiting_user' && msg.conversation_id != null) {
+        const id = String(msg.conversation_id);
+        setAwaitingUserMap((prev) => {
+          if (msg.awaiting) {
+            if (prev[id] === true) return prev;
+            return { ...prev, [id]: true };
+          }
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
         });
         return;
       }
@@ -1141,6 +1175,12 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       delete next[id];
       return next;
     });
+    setAwaitingUserMap((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     setPinIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : prev));
     setCollapsedPinIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : prev));
     setPinRows((prev) => (prev.some((c) => c.id === id) ? prev.filter((c) => c.id !== id) : prev));
@@ -1323,6 +1363,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     convList,
     runningMap,
     unreadMap: displayedUnreadMap,
+    awaitingUserMap,
     bgTaskRunningMap,
     loading,
     error,
@@ -1425,6 +1466,11 @@ export function useRunningConvMap(): BoolMap {
 /** 「未读」状态 map（conversationId → true）。 */
 export function useUnreadConvMap(): BoolMap {
   return useConversationContext().unreadMap;
+}
+
+/** 「等待用户回应」状态 map（conversationId → true）；打开会话不清除。 */
+export function useAwaitingUserConvMap(): BoolMap {
+  return useConversationContext().awaitingUserMap;
 }
 
 /** 「有后台任务在跑」map（conversationId → true）。

@@ -64,7 +64,7 @@ import {
   triggerPinMenuHaptic,
   triggerPinSlotTickHaptic,
 } from '../utils/pinLiftHaptics';
-import { InboxBgTaskIcon, InboxRunSpinner, InboxUnreadCheck } from './InboxListIndicators';
+import { InboxAwaitingUserIcon, InboxBgTaskIcon, InboxRunSpinner, InboxUnreadCheck } from './InboxListIndicators';
 import { BouncyGlassCard } from './BouncyGlassCard';
 import {
   SwipeableConversationRow,
@@ -205,6 +205,7 @@ export type PinnedConversationItemData = {
   id: string;
   title: string;
   timeLabel?: string | null;
+  awaitingUser?: boolean;
   running?: boolean;
   bgRunning?: boolean;
   unread?: boolean;
@@ -1397,6 +1398,7 @@ const PinnedConversationRow = React.memo(function PinnedConversationRow({
             testID={`pin-row-${item.id}`}
             title={item.title}
             timeLabel={item.timeLabel}
+            awaitingUser={item.awaitingUser}
             running={item.running}
             bgRunning={item.bgRunning}
             unread={item.unread}
@@ -1606,6 +1608,7 @@ export const NormalConversationMenuRow = React.memo(function NormalConversationM
         testID={testID}
         title={item.title}
         timeLabel={item.timeLabel}
+        awaitingUser={item.awaitingUser}
         running={item.running}
         bgRunning={item.bgRunning}
         unread={item.unread}
@@ -3024,10 +3027,12 @@ export function PinnedConversationMenuHost({
                 ) : null}
               </Animated.View>
               <Animated.View style={[themed.previewTrailingGroup, previewTrailingAnimStyle]}>
-                {liveItem.running || liveItem.bgRunning || liveItem.unread ? (
+                {liveItem.awaitingUser || liveItem.running || liveItem.bgRunning || liveItem.unread ? (
                   <View style={themed.previewStatusColumn}>
                     <View style={themed.previewStatusTitleAlign}>
-                      {liveItem.running ? (
+                      {liveItem.awaitingUser ? (
+                        <InboxAwaitingUserIcon />
+                      ) : liveItem.running ? (
                         <InboxRunSpinner />
                       ) : liveItem.bgRunning ? (
                         <InboxBgTaskIcon />

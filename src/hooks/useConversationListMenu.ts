@@ -30,6 +30,7 @@ import {
 import type { PinnedConversationItemData } from '../components/PinnedConversationsSection';
 import type { ConversationSwipeController } from '../components/SwipeableConversationRow';
 import {
+  useAwaitingUserConvMap,
   useBgTaskRunningConvMap,
   useConversationActions,
   useConversationArchiveState,
@@ -75,6 +76,7 @@ export function useConversationListMenu({
   const runningMap = useRunningConvMap();
   const bgRunningMap = useBgTaskRunningConvMap();
   const unreadMap = useUnreadConvMap();
+  const awaitingUserMap = useAwaitingUserConvMap();
   const {
     pinnedConversations,
     allPinnedConversations,
@@ -508,6 +510,7 @@ export function useConversationListMenu({
         id: merged.id,
         title: (merged.title && merged.title.trim()) || '新对话',
         timeLabel: formatTimeLabel(merged.updated_at),
+        awaitingUser: awaitingUserMap[merged.id],
         running: runningMap[merged.id],
         bgRunning: bgRunningMap[merged.id],
         unread,
@@ -548,6 +551,7 @@ export function useConversationListMenu({
     [
       archiveConversation,
       archiveSupported,
+      awaitingUserMap,
       bgRunningMap,
       collapsePinnedConversation,
       collapsedPinIds,

@@ -17,12 +17,14 @@ import { useAppTheme } from '../context/ThemeContext';
 import { useRowTapGuard } from '../context/ConversationContext';
 import type { AppColors } from '../theme/appColors';
 import { LIST_ROW_TITLE_SIZE } from '../theme/typography';
-import { InboxBgTaskIcon, InboxRunSpinner, InboxUnreadCheck } from './InboxListIndicators';
+import { InboxAwaitingUserIcon, InboxBgTaskIcon, InboxRunSpinner, InboxUnreadCheck } from './InboxListIndicators';
 
 type Props = {
   title: string;
   /** 灰色时间标签，已格式化；不传 / 空则不显示 */
   timeLabel?: string | null;
+  /** 等待用户结构化回应（高风险确认/选择题/授权），最高优先级且打开会话不清除 */
+  awaitingUser?: boolean;
   /** chat_v2 agent 在跑 */
   running?: boolean;
   /** agent 没跑但会话名下还有后台任务在跑（数据源只有 inbox SSE，见 useBgTaskRunningConvMap） */
@@ -53,6 +55,7 @@ type Props = {
 export function ConversationRow({
   title,
   timeLabel,
+  awaitingUser,
   running,
   bgRunning,
   unread,
@@ -70,7 +73,7 @@ export function ConversationRow({
   const styles = useMemo(() => createStyles(colors), [colors]);
   const { isRowTapSuppressed } = useRowTapGuard();
   const [showPressedHighlight, setShowPressedHighlight] = useState(false);
-  const hasIndicator = Boolean(running || bgRunning || unread);
+  const hasIndicator = Boolean(awaitingUser || running || bgRunning || unread);
   return (
     <Pressable
       style={[styles.row, showPressedHighlight && styles.rowPressed]}
@@ -102,13 +105,21 @@ export function ConversationRow({
           <Text style={[styles.title, collapsed && styles.titleCollapsed]} numberOfLines={1}>
             {title}
           </Text>
-          {/* 优先级 agent 在跑 > 后台任务在跑 > 未读，与 Desktop 的 tab 一致。
-              三种状态三个图标：转圈（agent 正在答）/ 时钟（agent 没跑但挂着后台任务）/ 对勾（未读）。
-              后台任务不能也用转圈——那会让人以为 agent 在答。 */}
+          {/* 优先级 等待用户回应 > agent 在跑 > 后台任务在跑 > 未读，与 Web/Desktop 一致。
+              四种状态四个图标：白色圆圈问号（等待用户回应）/ 转圈（agent 正在答）/
+              时钟（agent 没跑但挂着后台任务）/ 对勾（未读）。 */}
           {hideTrailingIcons ? (
             hasIndicator ? (
-              <View style={running ? styles.spinnerPlaceholder : styles.indicatorPlaceholder} />
+              <View
+                style={
+                  !awaitingUser && running
+                    ? styles.spinnerPlaceholder
+                    : styles.indicatorPlaceholder
+                }
+              />
             ) : null
+          ) : awaitingUser ? (
+            <InboxAwaitingUserIcon />
           ) : running ? (
             <InboxRunSpinner />
           ) : bgRunning ? (
