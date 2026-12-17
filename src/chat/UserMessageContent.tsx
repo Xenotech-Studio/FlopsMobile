@@ -68,16 +68,69 @@ export function UserMessageContent({
     [content, flopsRefs, refsUnavailable],
   );
   if (directDisplay) {
+    const promptText = directDisplay.prompt !== null ? directDisplay.prompt : (content ?? '');
+    const promptSegments = splitContentByRefs(promptText, refsUnavailable ? [] : (flopsRefs ?? []));
+    const directAttachments = allAttachments?.filter((a) => !images?.some((image) => image.url === a.url.trim()));
+    const hasDirectAttachments = Array.isArray(directAttachments) && directAttachments.length > 0;
     return (
       <View style={styles.directWrap}>
         <View style={styles.directHeader}>
-          <Text style={[styles.directPill, textStyle]}>{directDisplay.command}</Text>
-          {directDisplay.deviceLabel ? <Text style={[styles.directPill, textStyle]}>{directDisplay.deviceLabel}</Text> : null}
-          <Text style={[styles.directPill, textStyle]}>{directDisplay.sessionLabel}</Text>
+          <View style={styles.directPill} testID="direct-subagent-sent-pill">
+            <Text style={[textStyle, styles.directPillText]}>
+              <Text style={styles.directPillCmd}>{directDisplay.command}</Text>
+              {directDisplay.deviceLabel ? (
+                <>
+                  <Text style={styles.directPillSep}>{' · '}</Text>
+                  <Text>{directDisplay.deviceLabel}</Text>
+                </>
+              ) : null}
+              {directDisplay.sessionLabel ? (
+                <>
+                  <Text style={styles.directPillSep}>{' · '}</Text>
+                  <Text style={styles.directPillSession}>{directDisplay.sessionLabel}</Text>
+                </>
+              ) : null}
+              {directDisplay.background ? (
+                <>
+                  <Text style={styles.directPillSep}>{' · '}</Text>
+                  <Text style={styles.directPillBg}>--background</Text>
+                </>
+              ) : null}
+            </Text>
+          </View>
         </View>
-        <Text style={textStyle} numberOfLines={numberOfLines} selectable={selectable}>
-          {directDisplay.prompt !== null ? directDisplay.prompt : content}
-        </Text>
+        {promptText !== '' ? (
+          <Text style={textStyle} numberOfLines={numberOfLines} selectable={selectable && !refsUnavailable}>
+            {promptSegments.map((seg, i) => {
+              if (seg.kind === 'text') return <Text key={`dt-${i}`}>{seg.text}</Text>;
+              if (isConversationRef(seg.ref)) return <ConversationReferencePill key={`dp-${i}-${seg.ref.key}`} refData={seg.ref} style={styles.pill} />;
+              const label =
+                (seg.ref.mention_text && seg.ref.mention_text.trim()) ||
+                `@${truncateMentionTitle(seg.ref.title || '')}`;
+              const url = browserRefUrl(seg.ref);
+              return (
+                <Text key={`dp-${i}-${seg.ref.key}`} style={styles.pill}
+                  accessibilityRole={url ? 'link' : undefined}
+                  onPress={url ? () => void Linking.openURL(url).catch(() => {}) : undefined}>
+                  {label}
+                </Text>
+              );
+            })}
+          </Text>
+        ) : null}
+        {refsUnavailable ? <Text accessibilityRole="alert" style={textStyle}>{FLOPS_REFS_UNAVAILABLE_TEXT}</Text> : null}
+        {hasDirectAttachments ? <View style={styles.attachments}>
+          {directAttachments!.map((a, i) => (
+            <FlowDocAttachment
+              key={`datt-${i}-${a.url}`}
+              url={a.url}
+              filename={a.filename}
+              mimeType={a.mime_type}
+              size={a.size}
+              display="inline"
+            />
+          ))}
+        </View> : null}
       </View>
     );
   }
@@ -158,16 +211,35 @@ function createStyles(_c: AppColors) {
     directHeader: {
       flexDirection: 'row',
       flexWrap: 'wrap',
-      gap: 4,
+      alignItems: 'center',
     },
     directPill: {
-      backgroundColor: 'rgba(255,255,255,0.18)',
-      borderRadius: 5,
-      paddingHorizontal: 5,
-      paddingVertical: 1,
+      backgroundColor: 'rgba(255,255,255,0.14)',
+      borderColor: 'rgba(255,255,255,0.18)',
+      borderWidth: StyleSheet.hairlineWidth,
+      borderRadius: 7,
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+      maxWidth: '100%',
+      alignSelf: 'flex-start',
+    },
+    directPillText: {
       fontSize: 12,
+      fontWeight: '500',
+      lineHeight: 17,
+    },
+    directPillCmd: {
+      fontWeight: '700',
+    },
+    directPillSep: {
+      opacity: 0.45,
+    },
+    directPillSession: {
+      opacity: 0.88,
+    },
+    directPillBg: {
       fontWeight: '600',
-      overflow: 'hidden',
+      color: '#fbbf24',
     },
   });
 }
