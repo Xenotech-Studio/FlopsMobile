@@ -191,7 +191,11 @@ export type ChatMessage = (
 
 function parseToolResult(msg: ConversationMessage): unknown {
   if (!msg || msg.role !== 'tool') return null;
-  const raw = typeof msg.content === 'string' ? msg.content : '';
+  const contentVal = (msg as { content?: unknown }).content;
+  if (contentVal && typeof contentVal === 'object' && !Array.isArray(contentVal)) {
+    return contentVal;
+  }
+  const raw = typeof contentVal === 'string' ? contentVal : '';
   if (!raw.trim()) return null;
   try {
     return JSON.parse(raw) as unknown;
@@ -209,6 +213,13 @@ export function coalesceAssistantTurn(messages: ConversationMessage[]): ChatMess
   // 服务端每个 run 幂等写全量 segments，但一轮可能含多个 run；累积以防漏段。
   const audioSegments: string[] = [];
   let audioMeta: { format?: string; sample_rate?: number; encrypted?: boolean } | null = null;
+  const toolByCallId = new Map<string, ConversationMessage>();
+  for (let k = 0; k < messages.length; k++) {
+    const m = messages[k];
+    if (m && m.role === 'tool' && m.tool_call_id != null && String(m.tool_call_id)) {
+      toolByCallId.set(String(m.tool_call_id), m);
+    }
+  }
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];
@@ -261,11 +272,16 @@ export function coalesceAssistantTurn(messages: ConversationMessage[]): ChatMess
             typeof fn.arguments === 'string'
               ? fn.arguments
               : JSON.stringify(fn.arguments != null ? fn.arguments : {});
-          const toolMsg = messages[i + 1 + j];
+          const tcId = tc && typeof tc === 'object' && tc.id != null ? String(tc.id) : '';
+          const posMsg = messages[i + 1 + j];
+          const toolMsg =
+            posMsg && posMsg.role === 'tool' && (!tcId || !posMsg.tool_call_id || String(posMsg.tool_call_id) === tcId)
+              ? posMsg
+              : (tcId ? toolByCallId.get(tcId) || null : posMsg);
           const result = toolMsg && toolMsg.role === 'tool' ? parseToolResult(toolMsg) : null;
           blocks.push({
             type: 'tool',
-            tool_call_id: tc && typeof tc === 'object' && tc.id != null ? String(tc.id) : undefined,
+            tool_call_id: tcId || undefined,
             tool_name: name,
             status: 'completed',
             arguments: args,

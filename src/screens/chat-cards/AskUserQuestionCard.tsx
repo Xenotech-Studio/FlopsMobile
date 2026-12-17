@@ -46,21 +46,105 @@ function normOptions(q: any): { label: string; description: string }[] {
   return out;
 }
 
+function resolveAnswerForQuestion(
+  answers: AnswerItem[] | null,
+  questions: any[],
+  qi: number,
+): string | null {
+  if (!Array.isArray(answers) || !answers.length) return null;
+  const q = questions[qi];
+  const qText = String(q?.question || '');
+  const qHeader = String(q?.header || '');
+  const byIdx = answers[qi];
+  if (
+    byIdx &&
+    typeof byIdx.answer === 'string' &&
+    (answers.length === questions.length ||
+      (!byIdx.question && !byIdx.header) ||
+      (String(byIdx.question || '') === qText &&
+        (!qHeader || !byIdx.header || String(byIdx.header) === qHeader)))
+  ) {
+    return byIdx.answer;
+  }
+  if (qText) {
+    const exact = answers.find(
+      (a) =>
+        a &&
+        typeof a.answer === 'string' &&
+        String(a.question || '') === qText &&
+        (!qHeader || !a.header || String(a.header) === qHeader),
+    );
+    if (exact) return exact.answer;
+    const byQ = answers.find(
+      (a) => a && typeof a.answer === 'string' && String(a.question || '') === qText,
+    );
+    if (byQ) return byQ.answer;
+  }
+  return null;
+}
+
+function parseAnsweredSelection(
+  answeredText: string | null,
+  opts: { label: string; description: string }[],
+  multi: boolean,
+): { selectedLabels: Set<string>; customText: string } {
+  const selectedLabels = new Set<string>();
+  if (typeof answeredText !== 'string') return { selectedLabels, customText: '' };
+  const trimmed = answeredText.trim();
+  if (!trimmed) return { selectedLabels, customText: '' };
+  const labels = opts.map((o) => o.label).filter(Boolean);
+  if (labels.includes(trimmed)) {
+    selectedLabels.add(trimmed);
+    return { selectedLabels, customText: '' };
+  }
+  if (!multi) {
+    return { selectedLabels, customText: trimmed };
+  }
+  const byLenDesc = [...labels].sort((a, b) => b.length - a.length);
+  let rest = trimmed;
+  while (rest) {
+    const hit = byLenDesc.find(
+      (lbl) => !selectedLabels.has(lbl) && (rest === lbl || rest.startsWith(`${lbl}、`)),
+    );
+    if (!hit) break;
+    selectedLabels.add(hit);
+    rest = rest === hit ? '' : rest.slice(hit.length + 1);
+  }
+  if (!rest) return { selectedLabels, customText: '' };
+  const labelSet = new Set(labels);
+  const customParts: string[] = [];
+  for (const seg of rest.split('、')) {
+    const part = seg.trim();
+    if (!part) continue;
+    if (labelSet.has(part) && !selectedLabels.has(part)) {
+      selectedLabels.add(part);
+    } else {
+      customParts.push(part);
+    }
+  }
+  return { selectedLabels, customText: customParts.join('、') };
+}
+
 function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onSubmit }: Props) {
   const questions = parseQuestions(block);
   const [sel, setSel] = useState<Record<number, string[]>>({});
   const [other, setOther] = useState<Record<number, string>>({});
   const [current, setCurrent] = useState(0);
   const [submitted, setSubmitted] = useState(false);
+  const [submittedAnswers, setSubmittedAnswers] = useState<AnswerItem[] | null>(null);
 
   const result = block.result as { status?: string; success?: boolean; answers?: AnswerItem[] } | null;
-  const resolvedAnswers =
-    result && Array.isArray(result.answers) ? result.answers : null;
   const resolvedFailed =
     result && result.success === false && ['timeout', 'cancelled', 'expired'].includes(String(result.status))
       ? String(result.status)
       : null;
-  const isDone = submitted || !!resolvedAnswers || !!resolvedFailed;
+  const resolvedAnswers =
+    !resolvedFailed && result && Array.isArray(result.answers) && result.answers.length > 0
+      ? result.answers
+      : null;
+  const resolvedAnsweredStatus = !resolvedFailed && !!result && result.status === 'answered';
+  const effectiveAnswers = resolvedAnswers || submittedAnswers;
+  const isDone = submitted || !!resolvedAnswers || resolvedAnsweredStatus || !!resolvedFailed;
 
   if (!questions.length) return null;
   const multiQ = questions.length > 1;
@@ -71,11 +155,13 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
     if (oth) labels.push(oth);
     return labels.join('、');
   };
-  const answeredTextResolved = (qi: number) =>
-    resolvedAnswers && resolvedAnswers[qi] && typeof resolvedAnswers[qi].answer === 'string'
-      ? resolvedAnswers[qi].answer
-      : null;
-  const isAnswered = (qi: number) => (resolvedAnswers ? true : answerOf(qi).trim().length > 0);
+  const answeredTextResolved = (qi: number) => resolveAnswerForQuestion(effectiveAnswers, questions, qi);
+  const isAnswered = (qi: number) =>
+    effectiveAnswers
+      ? answeredTextResolved(qi) != null
+      : resolvedAnsweredStatus
+        ? true
+        : answerOf(qi).trim().length > 0;
   const allAnswered = questions.every((_, qi) => isAnswered(qi));
 
   const buildAnswers = (overrideQi?: number, overrideLabel?: string): AnswerItem[] =>
@@ -92,7 +178,11 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
     const list = (answers || buildAnswers()).filter((a) => a.answer && a.answer.trim());
     if (!list.length) return;
     setSubmitted(true);
-    Promise.resolve(onSubmit(list)).catch(() => setSubmitted(false));
+    setSubmittedAnswers(list);
+    Promise.resolve(onSubmit(list)).catch(() => {
+      setSubmitted(false);
+      setSubmittedAnswers(null);
+    });
   };
 
   const nextUnanswered = (from: number) => {
@@ -149,7 +239,7 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
     ? resolvedFailed === 'timeout'
       ? '已超时'
       : '已取消'
-    : resolvedAnswers || submitted
+    : resolvedAnswers || resolvedAnsweredStatus || submitted
       ? '已回应'
       : null;
 
@@ -158,6 +248,8 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
   const opts = normOptions(cq);
   const multi = !!cq.multiSelect;
   const answeredText = answeredTextResolved(cqi);
+  const parsedAnswer = answeredText != null ? parseAnsweredSelection(answeredText, opts, multi) : null;
+  const answeredCustom = parsedAnswer ? parsedAnswer.customText : '';
   const showInlineSubmit = !multiQ && !multi;
   const canSubmitCurrentOther = String(other[cqi] || '').trim().length > 0;
 
@@ -204,8 +296,9 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
         </Text>
         <View>
           {opts.map((o, oi) => {
-            const selected =
-              answeredText != null ? answeredText.includes(o.label) : (sel[cqi] || []).includes(o.label);
+            const selected = parsedAnswer
+              ? parsedAnswer.selectedLabels.has(o.label)
+              : (sel[cqi] || []).includes(o.label);
             return (
               <TouchableOpacity
                 key={oi}
@@ -224,6 +317,16 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
               </TouchableOpacity>
             );
           })}
+          {isDone && answeredCustom ? (
+            <View
+              testID="auq-other-answered"
+              style={[styles.auqOption, styles.auqOptionSelected, styles.auqOtherAnswered]}
+            >
+              <Text style={[styles.auqOptLabel, styles.auqOptLabelSelected]}>其他</Text>
+              <Text style={styles.auqOtherAnswerText}>{answeredCustom}</Text>
+              <Text style={styles.auqOptCheck}>✓</Text>
+            </View>
+          ) : null}
         </View>
         {!isDone ? (
           showInlineSubmit ? (
