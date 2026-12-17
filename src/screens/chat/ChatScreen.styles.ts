@@ -1123,6 +1123,12 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   auqOptLabelSelected: { color: c.textPrimary },
   auqOptDesc: { flex: 1, fontSize: 12.5, color: c.textMuted },
   auqOptCheck: { fontSize: 13, fontWeight: '700', color: c.textPrimary },
+  auqOtherRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 8,
+  },
   auqOther: {
     marginTop: 8,
     paddingVertical: 6,
@@ -1131,6 +1137,20 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
     borderBottomColor: c.border,
     fontSize: 13,
     color: c.textPrimary,
+  },
+  auqOtherInline: {
+    marginTop: 0,
+    flex: 1,
+    minWidth: 0,
+  },
+  auqOtherSubmit: {
+    minWidth: 60,
+    paddingVertical: 6,
+    paddingHorizontal: 14,
+    borderRadius: 8,
+    backgroundColor: c.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   auqActions: { flexDirection: 'row', justifyContent: 'flex-end' },
   auqSubmit: {

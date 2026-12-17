@@ -64,8 +64,9 @@ export function InboxBgTaskIcon() {
 }
 
 /**
- * 「等待用户回应」指示器：白色说话气泡内三个点。
- * 浅色模式下用深中性圆形衬底（#52525b）保持白色图标清晰可见，暗色模式透明衬底纯白（#ffffff）。
+ * 「等待用户回应」指示器：说话气泡内三个点。
+ * 浅色模式下为白底深灰图标（#ffffff 圆形衬底配浅灰细边 + #404040 深灰图标），
+ * 暗色模式保持透明衬底纯白图标（#ffffff）。
  */
 export function InboxAwaitingUserIcon() {
   const { isDark } = useAppTheme();
@@ -79,7 +80,11 @@ export function InboxAwaitingUserIcon() {
       accessibilityLabel="等待你回应"
       accessibilityRole="image"
     >
-      <Ionicons name="chatbubble-ellipses-outline" size={isDark ? 15 : 13} color="#ffffff" />
+      <Ionicons
+        name="chatbubble-ellipses-outline"
+        size={isDark ? 15 : 13}
+        color={isDark ? '#ffffff' : '#404040'}
+      />
     </View>
   );
 }
@@ -118,7 +123,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   awaitingUserWrapLight: {
-    backgroundColor: '#52525b',
+    backgroundColor: '#ffffff',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: '#e5e7eb',
   },
   awaitingUserWrapDark: {
     backgroundColor: 'transparent',

@@ -228,7 +228,7 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     mockReadPins.mockResolvedValue({ conversation_ids: [], collapsed_ids: [], seq: 0, initialized: true });
   });
 
-  it('InboxAwaitingUserIcon renders white speech-bubble ellipsis icon with dark circular backing in light mode and transparent in dark mode', () => {
+  it('InboxAwaitingUserIcon renders dark-gray icon on white circular backing in light mode and preserves white transparent style in dark mode', () => {
     (useAppTheme as jest.Mock).mockReturnValue({ isDark: false, colors: {} });
     let tree!: renderer.ReactTestRenderer;
     act(() => {
@@ -236,9 +236,10 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     });
     const wrapLight = tree.root.findByProps({ testID: 'inbox-awaiting-user-icon' });
     const flatLight = Object.assign({}, ...(Array.isArray(wrapLight.props.style) ? wrapLight.props.style : [wrapLight.props.style]));
-    expect(flatLight.backgroundColor).toBe('#52525b');
+    expect(flatLight.backgroundColor).toBe('#ffffff');
+    expect(flatLight.borderColor).toBe('#e5e7eb');
     const iconLight = tree.root.findByProps({ testID: 'ionicon-chatbubble-ellipses-outline' });
-    expect(iconLight.props.color).toBe('#ffffff');
+    expect(iconLight.props.color).toBe('#404040');
     expect(iconLight.props.size).toBe(13);
     expect(tree.root.findAllByProps({ testID: 'ionicon-help-circle-outline' }).length).toBe(0);
 
@@ -249,9 +250,84 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     const wrapDark = tree.root.findByProps({ testID: 'inbox-awaiting-user-icon' });
     const flatDark = Object.assign({}, ...(Array.isArray(wrapDark.props.style) ? wrapDark.props.style : [wrapDark.props.style]));
     expect(flatDark.backgroundColor).toBe('transparent');
+    expect(flatDark.borderColor).toBeUndefined();
     const iconDark = tree.root.findByProps({ testID: 'ionicon-chatbubble-ellipses-outline' });
     expect(iconDark.props.color).toBe('#ffffff');
     expect(iconDark.props.size).toBe(15);
+  });
+
+  it('ConversationRow and SwipeableConversationRow reflect light/dark theme colors on InboxAwaitingUserIcon', () => {
+    const assertThemePalette = (root: renderer.ReactTestInstance, expectedBg: string, expectedColor: string) => {
+      const wraps = root.findAllByProps({ testID: 'inbox-awaiting-user-icon' });
+      expect(wraps.length).toBeGreaterThanOrEqual(1);
+      for (const w of wraps) {
+        const flat = Object.assign({}, ...(Array.isArray(w.props.style) ? w.props.style : [w.props.style]));
+        expect(flat.backgroundColor).toBe(expectedBg);
+      }
+      const icons = root.findAllByProps({ testID: 'ionicon-chatbubble-ellipses-outline' });
+      expect(icons.length).toBeGreaterThanOrEqual(1);
+      for (const ic of icons) {
+        expect(ic.props.color).toBe(expectedColor);
+      }
+    };
+
+    (useAppTheme as jest.Mock).mockReturnValue({
+      isDark: false,
+      colors: {
+        textPrimary: '#111827',
+        textMuted: '#6b7280',
+        placeholder: '#9ca3af',
+        surface: '#ffffff',
+        surfaceMuted: '#f3f4f6',
+        background: '#ffffff',
+        border: '#e5e7eb',
+        conversationListSeparator: '#f3f3f3',
+        chatScreenBackground: '#f9fafb',
+        danger: '#dc2626',
+      },
+    });
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <SwipeableConversationRow
+          rowId="c_theme_1"
+          title="Light Theme Waiting Conv"
+          awaitingUser
+          actions={[]}
+          onPress={() => {}}
+        />,
+      );
+    });
+    assertThemePalette(tree.root, '#ffffff', '#404040');
+
+    (useAppTheme as jest.Mock).mockReturnValue({
+      isDark: true,
+      colors: {
+        textPrimary: '#f3f4f6',
+        textMuted: '#9ca3af',
+        placeholder: '#6b7280',
+        surface: '#1c1c1e',
+        surfaceMuted: '#2c2c2e',
+        background: '#000000',
+        border: '#2c2c2e',
+        conversationListSeparator: '#1c1c1e',
+        chatScreenBackground: '#000000',
+        danger: '#ef4444',
+      },
+    });
+    act(() => {
+      tree.update(
+        <SwipeableConversationRow
+          rowId="c_theme_1"
+          title="Dark Theme Waiting Conv"
+          awaitingUser
+          actions={[]}
+          onPress={() => {}}
+        />,
+      );
+    });
+    assertThemePalette(tree.root, 'transparent', '#ffffff');
+    act(() => tree.unmount());
   });
 
   it('ConversationRow prioritizes awaitingUser over running, bgRunning, and unread', () => {

@@ -88,6 +88,7 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
       .filter((a) => a.answer && a.answer.trim());
 
   const doSubmit = (answers?: AnswerItem[]) => {
+    if (isDone) return;
     const list = (answers || buildAnswers()).filter((a) => a.answer && a.answer.trim());
     if (!list.length) return;
     setSubmitted(true);
@@ -112,6 +113,7 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
       return;
     }
     setSel((prev) => ({ ...prev, [qi]: [label] }));
+    setOther((prev) => (prev[qi] ? { ...prev, [qi]: '' } : prev));
     if (!multiQ) {
       doSubmit([{ header: questions[0].header || '', question: questions[0].question || '', answer: label }]);
       return;
@@ -120,6 +122,25 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
     if (willAllAnswered) doSubmit(buildAnswers(qi, label));
     else {
       const nxt = nextUnanswered(qi);
+      if (nxt >= 0) setCurrent(nxt);
+    }
+  };
+
+  const onOtherChange = (idx: number, value: string, isMulti: boolean) => {
+    setOther((prev) => ({ ...prev, [idx]: value }));
+    if (!isMulti && value.trim()) {
+      setSel((prev) => (prev[idx]?.length ? { ...prev, [idx]: [] } : prev));
+    }
+  };
+
+  const handleAdvanceOrSubmit = (idx: number) => {
+    if (isDone) return;
+    if (allAnswered) {
+      doSubmit();
+      return;
+    }
+    if (multiQ && isAnswered(idx)) {
+      const nxt = nextUnanswered(idx);
       if (nxt >= 0) setCurrent(nxt);
     }
   };
@@ -137,6 +158,8 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
   const opts = normOptions(cq);
   const multi = !!cq.multiSelect;
   const answeredText = answeredTextResolved(cqi);
+  const showInlineSubmit = !multiQ && !multi;
+  const canSubmitCurrentOther = String(other[cqi] || '').trim().length > 0;
 
   return (
     <View key={cardKey} style={styles.auqCard}>
@@ -203,13 +226,48 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
           })}
         </View>
         {!isDone ? (
-          <TextInput
-            style={styles.auqOther}
-            placeholder="其他（可自定义）…"
-            placeholderTextColor={placeholderColor}
-            value={other[cqi] || ''}
-            onChangeText={(t) => setOther((prev) => ({ ...prev, [cqi]: t }))}
-          />
+          showInlineSubmit ? (
+            <View style={styles.auqOtherRow}>
+              <TextInput
+                style={[styles.auqOther, styles.auqOtherInline]}
+                placeholder="其他（可自定义）…"
+                placeholderTextColor={placeholderColor}
+                value={other[cqi] || ''}
+                onChangeText={(t) => onOtherChange(cqi, t, multi)}
+                returnKeyType="send"
+                onSubmitEditing={() => handleAdvanceOrSubmit(cqi)}
+              />
+              <TouchableOpacity
+                testID="auq-other-submit"
+                style={[
+                  styles.auqOtherSubmit,
+                  !canSubmitCurrentOther && styles.auqSubmitDisabled,
+                ]}
+                disabled={!canSubmitCurrentOther}
+                onPress={() => handleAdvanceOrSubmit(cqi)}
+                activeOpacity={0.8}
+              >
+                <Text
+                  style={[
+                    styles.auqSubmitText,
+                    !canSubmitCurrentOther && styles.auqSubmitTextDisabled,
+                  ]}
+                >
+                  提交
+                </Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <TextInput
+              style={styles.auqOther}
+              placeholder="其他（可自定义）…"
+              placeholderTextColor={placeholderColor}
+              value={other[cqi] || ''}
+              onChangeText={(t) => onOtherChange(cqi, t, multi)}
+              returnKeyType={allAnswered ? 'send' : 'next'}
+              onSubmitEditing={() => handleAdvanceOrSubmit(cqi)}
+            />
+          )
         ) : null}
       </View>
 
@@ -239,7 +297,7 @@ function AskUserQuestionCardImpl({ block, cardKey, styles, placeholderColor, onS
                 !(allAnswered || isAnswered(cqi)) && styles.auqSubmitTextDisabled,
               ]}
             >
-              {allAnswered ? '提交' : '下一题'}
+              {allAnswered || !multiQ ? '提交' : '下一题'}
             </Text>
           </TouchableOpacity>
         </View>
