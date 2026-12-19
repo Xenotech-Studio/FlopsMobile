@@ -4,8 +4,10 @@ import {
   type ASTNode,
 } from 'react-native-markdown-display';
 import type React from 'react';
+import { flopsCodeRefMarkdownPlugin } from '../chat/assistantCodeRefs';
 
 const markdown = new MarkdownIt({ typographer: true });
+markdown.use(flopsCodeRefMarkdownPlugin);
 
 /** The library generates new keys for every parse, remounting images on every stream chunk.
  * Keep structural identity through appended text; image URL changes reset their own state. */

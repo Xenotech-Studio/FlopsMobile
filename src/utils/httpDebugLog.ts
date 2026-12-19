@@ -87,8 +87,12 @@ function logResponse(
   lines.forEach((l) => { logLine(level, l); pushInAppLog(l); });
 }
 
-/** 可选：将预期内的 4xx（如登录失败、密码错误）按普通 log 输出，不在 debugger 里当报错 */
-export type FetchDebugOptions = { log4xxAsInfo?: boolean; omitResponseBody?: boolean };
+/** 可选：将预期内的 4xx 按普通 log 输出；omitResponseBody / omitRequestBody 避免调试日志泄露代码正文或敏感路径 */
+export type FetchDebugOptions = {
+  log4xxAsInfo?: boolean;
+  omitResponseBody?: boolean;
+  omitRequestBody?: boolean;
+};
 
 /**
  * 带完整调试日志的 fetch：打印请求 URL/方法/头/体，以及响应状态/头/体（流式响应仅标 [streaming]）。
@@ -149,7 +153,7 @@ export async function fetchWithDebugLog(
   }
 
   if (ENABLE_HTTP_DEBUG) {
-    logRequest(method, url, reqHeaders, reqBody);
+    logRequest(method, url, reqHeaders, options?.omitRequestBody ? '[不打印请求体]' : reqBody);
   }
 
   try {

@@ -28,10 +28,18 @@ import { useAppTheme } from '../../context/ThemeContext';
 import type { AppColors } from '../../theme/appColors';
 import {
   classifyCodeRefReadError,
+  classifyLocalFileKind,
+  clipDisplayCodeLine,
+  codeRefBasename,
   codeRefLanguageFromPath,
+  formatByteSize,
   formatCodeRefLabel,
   formatCodeRefRange,
   formatCodeRefReadErrorMessage,
+  isLikelyBinaryContent,
+  MAX_DISPLAY_LINE_CHARS,
+  MAX_VIEWER_LINES,
+  MAX_VIEWER_TOTAL_CHARS,
   stripLocalReadNavTail,
   tokenizeCodeLine,
   validateLocalFileLinesRef,
@@ -49,7 +57,7 @@ const MONO_FONT = Platform.select({ ios: 'Menlo', android: 'monospace', default:
 const CONTEXT_BEFORE = 15;
 const CONTEXT_AFTER = 25;
 const EXPAND_STEP = 40;
-const MAX_FETCH_LIMIT = 400;
+const MAX_COPY_CHARS = 100_000;
 
 export type CodeRefDeviceInfo = {
   deviceId: string;
@@ -76,8 +84,10 @@ type LoadState =
       limit: number;
       lines: string[];
       totalLines: number | null;
+      totalBytes: number | null;
       truncated: boolean;
-      outOfRangeMessage: string | null;
+      reachedHeadLimit: boolean;
+      warningMessage: string | null;
     }
   | {
       status: 'error';
@@ -85,12 +95,49 @@ type LoadState =
       message: string;
     };
 
+function buildSessionIdentity(session: Session | null): string {
+  if (!session) return '';
+  return `${session.user_id}\0${session.server_base_url}\0${session.access_token}`;
+}
+
 function computeInitialWindow(ref: LocalFileLinesRef): { offset: number; limit: number } {
-  const offset = Math.max(1, ref.lineStart - CONTEXT_BEFORE);
   const targetSpan = ref.lineEnd - ref.lineStart + 1;
+  if (targetSpan >= MAX_VIEWER_LINES) {
+    // 超大引用区间：从目标起始行起展示最多 MAX_VIEWER_LINES 行，避免卡死移动端
+    return { offset: ref.lineStart, limit: MAX_VIEWER_LINES };
+  }
+  const offset = Math.max(1, ref.lineStart - CONTEXT_BEFORE);
   const rawLimit = ref.lineEnd - offset + 1 + CONTEXT_AFTER;
-  const limit = Math.min(MAX_FETCH_LIMIT, Math.max(targetSpan, rawLimit));
+  const limit = Math.min(MAX_VIEWER_LINES, Math.max(targetSpan, rawLimit));
   return { offset, limit };
+}
+
+/** 限制总渲染行数与总字符预算，防止超长单行/大响应冻结主线程。 */
+function applyViewerRenderBudget(rawLines: string[]): {
+  lines: string[];
+  budgetClipped: boolean;
+  hasClippedLine: boolean;
+} {
+  const out: string[] = [];
+  let charBudget = 0;
+  let budgetClipped = false;
+  let hasClippedLine = false;
+  const maxRows = Math.min(rawLines.length, MAX_VIEWER_LINES);
+  if (rawLines.length > MAX_VIEWER_LINES) budgetClipped = true;
+
+  for (let i = 0; i < maxRows; i += 1) {
+    const line = rawLines[i];
+    const effectiveLen = Math.min(line.length, MAX_DISPLAY_LINE_CHARS);
+    if (line.length > MAX_DISPLAY_LINE_CHARS) hasClippedLine = true;
+    if (out.length > 0 && charBudget + effectiveLen > MAX_VIEWER_TOTAL_CHARS) {
+      budgetClipped = true;
+      break;
+    }
+    out.push(line);
+    charBudget += effectiveLen + 1;
+  }
+
+  return { lines: out, budgetClipped, hasClippedLine };
 }
 
 export type LocalCodeRefViewerProviderProps = {
@@ -111,6 +158,7 @@ export function LocalCodeRefViewerProvider({
 }: LocalCodeRefViewerProviderProps) {
   const sessionCtx = useOptionalSession();
   const activeSession = sessionOverride !== undefined ? sessionOverride : (sessionCtx?.session ?? null);
+  const sessionIdentity = buildSessionIdentity(activeSession);
 
   const [activeRef, setActiveRef] = useState<LocalFileLinesRef | null>(null);
   const [loadState, setLoadState] = useState<LoadState>({ status: 'idle' });
@@ -120,6 +168,9 @@ export function LocalCodeRefViewerProvider({
   const reqNonceRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeSessionIdentityRef = useRef(sessionIdentity);
+  const prevSessionIdentityRef = useRef(sessionIdentity);
+  activeSessionIdentityRef.current = sessionIdentity;
 
   const cancelInFlight = useCallback(() => {
     reqNonceRef.current += 1;
@@ -133,6 +184,26 @@ export function LocalCodeRefViewerProvider({
     }
   }, []);
 
+  const resetViewerState = useCallback(() => {
+    cancelInFlight();
+    setActiveRef(null);
+    setLoadState({ status: 'idle' });
+    setDeviceInfo(null);
+    setCopiedTarget(null);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, [cancelInFlight]);
+
+  // 登出或切换账号/凭证时立即中止在途请求并清空已显示代码，防止旧账号数据泄漏到新账号或登出态。
+  useEffect(() => {
+    if (prevSessionIdentityRef.current !== sessionIdentity) {
+      prevSessionIdentityRef.current = sessionIdentity;
+      resetViewerState();
+    }
+  }, [resetViewerState, sessionIdentity]);
+
   useEffect(() => {
     return () => {
       cancelInFlight();
@@ -144,6 +215,18 @@ export function LocalCodeRefViewerProvider({
     (ref: LocalFileLinesRef, offset: number, limit: number) => {
       cancelInFlight();
       const nonce = reqNonceRef.current;
+      const capturedSessionIdentity = activeSessionIdentityRef.current;
+
+      // 读前按扩展名拦截明确媒体/二进制（与 Web cocoderFileKind.js 同口径，避免执行端无谓读取并按 UTF-8 乱码解码）
+      const fileKind = classifyLocalFileKind(ref.path);
+      if (fileKind !== 'text') {
+        setLoadState({
+          status: 'error',
+          reason: 'unsupported-kind',
+          message: formatCodeRefReadErrorMessage(ref.path, 'unsupported-kind'),
+        });
+        return;
+      }
 
       const effectiveReadFile: CodeRefReadFileFn | null = readFile
         ? readFile
@@ -160,20 +243,26 @@ export function LocalCodeRefViewerProvider({
         return;
       }
 
+      const safeLimit = Math.max(1, Math.min(MAX_VIEWER_LINES, Math.floor(limit)));
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       abortRef.current = controller;
-      setLoadState({ status: 'loading', windowStart: offset, limit });
+      setLoadState({ status: 'loading', windowStart: offset, limit: safeLimit });
 
       effectiveReadFile({
         deviceId: ref.deviceId,
         path: ref.path,
         offset,
-        limit,
+        limit: safeLimit,
         signal: controller?.signal,
       })
         .then((res) => {
-          if (reqNonceRef.current !== nonce) return;
-          if (res.kind === 'image') {
+          if (
+            reqNonceRef.current !== nonce ||
+            activeSessionIdentityRef.current !== capturedSessionIdentity
+          ) {
+            return;
+          }
+          if (res.kind === 'image' || res.kind === 'binary') {
             setLoadState({
               status: 'error',
               reason: 'unsupported-kind',
@@ -181,28 +270,103 @@ export function LocalCodeRefViewerProvider({
             });
             return;
           }
+
           const stripped = stripLocalReadNavTail(res.content);
-          const normalized = stripped.replace(/\r\n/g, '\n').replace(/\n$/, '');
-          const lines = normalized.length > 0 ? normalized.split('\n') : [];
-          let outOfRangeMessage: string | null = null;
-          if (res.totalLines !== null && ref.lineStart > res.totalLines) {
-            outOfRangeMessage = `目标行号（第 ${ref.lineStart} 行）超出文件总行数（共 ${res.totalLines} 行）`;
-          } else if (lines.length === 0) {
-            outOfRangeMessage = '目标行区间暂无内容或文件为空';
+          if (isLikelyBinaryContent(stripped)) {
+            setLoadState({
+              status: 'error',
+              reason: 'unsupported-kind',
+              message: formatCodeRefReadErrorMessage(ref.path, 'unsupported-kind'),
+            });
+            return;
           }
+
+          const actualStart =
+            typeof res.startLine === 'number' && res.startLine >= 1 ? res.startLine : offset;
+          const normalized = stripped.replace(/\r\n/g, '\n').replace(/\n$/, '');
+          const rawLines = normalized.length > 0 ? normalized.split('\n') : [];
+          const fileName = codeRefBasename(ref.path) || '该文件';
+
+          // 1. 目标行号明确超出文件总行数
+          if (res.totalLines !== null && ref.lineStart > res.totalLines) {
+            setLoadState({
+              status: 'error',
+              reason: 'out-of-range',
+              message: `无法定位「${fileName}」第 ${ref.lineStart} 行：超出文件总行数（共 ${res.totalLines} 行）`,
+            });
+            return;
+          }
+
+          const lastFetchedLine = rawLines.length > 0 ? actualStart + rawLines.length - 1 : actualStart - 1;
+
+          // 2. 真实执行端 local_read_file 仅读取前 max_bytes（默认 200KB）：若大文件截断导致目标行根本不可达，必须诚实报错
+          if (res.truncated && (rawLines.length === 0 || lastFetchedLine < ref.lineStart)) {
+            const sizePart = formatByteSize(res.totalBytes);
+            const totalPart = res.totalLines !== null ? `共 ${res.totalLines} 行` : '';
+            const metaDesc = [sizePart, totalPart].filter(Boolean).join('，');
+            setLoadState({
+              status: 'error',
+              reason: 'file-too-large-unreachable',
+              message: metaDesc
+                ? `无法定位「${fileName}」第 ${ref.lineStart} 行：文件过大（${metaDesc}），超出远端单次读取字节上限`
+                : `无法定位「${fileName}」第 ${ref.lineStart} 行：文件过大，超出远端单次读取字节上限`,
+            });
+            return;
+          }
+
+          // 3. 非截断但返回空内容
+          if (rawLines.length === 0) {
+            setLoadState({
+              status: 'error',
+              reason: 'out-of-range',
+              message: `「${fileName}」目标行区间暂无内容或文件为空`,
+            });
+            return;
+          }
+
+          const { lines, budgetClipped, hasClippedLine } = applyViewerRenderBudget(rawLines);
+          const lastDisplayedLine = actualStart + lines.length - 1;
+          const reachedHeadLimit = Boolean(res.truncated && rawLines.length < safeLimit);
+
+          const warnings: string[] = [];
+          if (res.truncated && lastFetchedLine < ref.lineEnd) {
+            warnings.push(
+              `文件过大，第 ${lastFetchedLine + 1}-${ref.lineEnd} 行超出远端读取字节上限，仅展示已读到的部分`,
+            );
+          } else if (ref.lineEnd - ref.lineStart + 1 > MAX_VIEWER_LINES || budgetClipped) {
+            warnings.push(
+              `为保证流畅，当前同屏最多展示 ${MAX_VIEWER_LINES} 行 / ${Math.round(MAX_VIEWER_TOTAL_CHARS / 1000)}K 字符（当前第 ${actualStart}-${lastDisplayedLine} 行）`,
+            );
+          }
+          if (hasClippedLine) {
+            warnings.push(`部分超长行已按 ${MAX_DISPLAY_LINE_CHARS} 字符截断显示`);
+          }
+
           setLoadState({
             status: 'loaded',
-            windowStart: offset,
-            limit,
+            windowStart: actualStart,
+            limit: safeLimit,
             lines,
             totalLines: res.totalLines,
+            totalBytes: res.totalBytes,
             truncated: res.truncated,
-            outOfRangeMessage,
+            reachedHeadLimit,
+            warningMessage: warnings.length > 0 ? warnings.join('；') : null,
           });
         })
         .catch((err: unknown) => {
-          if (reqNonceRef.current !== nonce) return;
-          if (err && typeof err === 'object' && 'name' in err && (err as { name?: unknown }).name === 'AbortError') {
+          if (
+            reqNonceRef.current !== nonce ||
+            activeSessionIdentityRef.current !== capturedSessionIdentity
+          ) {
+            return;
+          }
+          if (
+            err &&
+            typeof err === 'object' &&
+            'name' in err &&
+            (err as { name?: unknown }).name === 'AbortError'
+          ) {
             return;
           }
           const reason = classifyCodeRefReadError(err);
@@ -217,7 +381,7 @@ export function LocalCodeRefViewerProvider({
   );
 
   const fetchDeviceMeta = useCallback(
-    (deviceId: string, nonce: number) => {
+    (deviceId: string, nonce: number, capturedSessionIdentity: string) => {
       const loader: CodeRefListDevicesFn | null = listDevices
         ? listDevices
         : activeSession
@@ -234,7 +398,12 @@ export function LocalCodeRefViewerProvider({
       if (!loader) return;
       loader()
         .then((devices) => {
-          if (reqNonceRef.current !== nonce) return;
+          if (
+            reqNonceRef.current !== nonce ||
+            activeSessionIdentityRef.current !== capturedSessionIdentity
+          ) {
+            return;
+          }
           const hit = devices.find((d) => d.deviceId === deviceId);
           if (hit) setDeviceInfo(hit);
         })
@@ -254,22 +423,18 @@ export function LocalCodeRefViewerProvider({
       setCopiedTarget(null);
       const { offset, limit } = computeInitialWindow(validated);
       fetchWindow(validated, offset, limit);
-      fetchDeviceMeta(validated.deviceId, reqNonceRef.current);
+      fetchDeviceMeta(validated.deviceId, reqNonceRef.current, activeSessionIdentityRef.current);
     },
     [fetchDeviceMeta, fetchWindow],
   );
 
   const closeCodeRef = useCallback(() => {
-    cancelInFlight();
-    setActiveRef(null);
-    setLoadState({ status: 'idle' });
-    setDeviceInfo(null);
-    setCopiedTarget(null);
-  }, [cancelInFlight]);
+    resetViewerState();
+  }, [resetViewerState]);
 
   const handleCopy = useCallback((kind: 'path' | 'code', text: string) => {
     if (!text) return;
-    Clipboard.setString(text);
+    Clipboard.setString(text.length > MAX_COPY_CHARS ? text.slice(0, MAX_COPY_CHARS) : text);
     setCopiedTarget(kind);
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => setCopiedTarget(null), 1500);
@@ -299,12 +464,12 @@ export function LocalCodeRefViewerProvider({
           const nextStart = Math.max(1, loadState.windowStart - EXPAND_STEP);
           const added = loadState.windowStart - nextStart;
           if (added <= 0) return;
-          const nextLimit = Math.min(MAX_FETCH_LIMIT, loadState.limit + added);
+          const nextLimit = Math.min(MAX_VIEWER_LINES, loadState.limit + added);
           fetchWindow(activeRef, nextStart, nextLimit);
         }}
         onExpandAfter={() => {
           if (!activeRef || loadState.status !== 'loaded') return;
-          const nextLimit = Math.min(MAX_FETCH_LIMIT, loadState.limit + EXPAND_STEP);
+          const nextLimit = Math.min(MAX_VIEWER_LINES, loadState.limit + EXPAND_STEP);
           if (nextLimit === loadState.limit) return;
           fetchWindow(activeRef, loadState.windowStart, nextLimit);
         }}
@@ -366,17 +531,25 @@ function LocalCodeRefViewerModal({
     return '';
   })();
 
-  const canExpandBefore = loadState.status === 'loaded' && loadState.windowStart > 1;
+  const canExpandBefore =
+    loadState.status === 'loaded' &&
+    loadState.windowStart > 1 &&
+    loadState.limit < MAX_VIEWER_LINES;
   const canExpandAfter =
     loadState.status === 'loaded' &&
-    loadState.limit < MAX_FETCH_LIMIT &&
+    !loadState.reachedHeadLimit &&
+    loadState.limit < MAX_VIEWER_LINES &&
     (loadState.totalLines !== null
       ? loadState.windowStart + loadState.lines.length - 1 < loadState.totalLines
       : loadState.lines.length >= loadState.limit);
 
   const snapshotLines =
     refData.excerpt && refData.excerpt.length > 0
-      ? refData.excerpt.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
+      ? refData.excerpt
+          .replace(/\r\n/g, '\n')
+          .replace(/\n$/, '')
+          .split('\n')
+          .slice(0, MAX_VIEWER_LINES)
       : null;
 
   return (
@@ -387,7 +560,6 @@ function LocalCodeRefViewerModal({
       onRequestClose={onClose}
     >
       <View style={styles.root} testID="local-code-ref-viewer">
-        {/* 顶栏 */}
         <View style={styles.header}>
           <View style={styles.headerTitleWrap}>
             <Ionicons name="code-slash-outline" size={16} color={colors.textSecondary} />
@@ -411,7 +583,6 @@ function LocalCodeRefViewerModal({
           </TouchableOpacity>
         </View>
 
-        {/* 元信息 + 快捷操作 */}
         <View style={styles.metaBar}>
           <ScrollView horizontal showsHorizontalScrollIndicator={false}>
             <Text style={styles.pathText} selectable>
@@ -469,7 +640,6 @@ function LocalCodeRefViewerModal({
           </View>
         </View>
 
-        {/* 正文区 */}
         <ScrollView style={styles.bodyScroll} contentContainerStyle={styles.bodyContent}>
           {loadState.status === 'loading' ? (
             <View style={styles.centerBox} testID="code-ref-loading">
@@ -484,18 +654,19 @@ function LocalCodeRefViewerModal({
                 <Ionicons name="alert-circle-outline" size={18} color={colors.danger} />
                 <Text style={styles.errorText}>{loadState.message}</Text>
               </View>
-              <TouchableOpacity
-                style={styles.retryBtn}
-                onPress={onRetry}
-                accessibilityRole="button"
-                accessibilityLabel="重新读取远端文件"
-                testID="code-ref-retry"
-              >
-                <Ionicons name="refresh" size={14} color={colors.textPrimary} />
-                <Text style={styles.retryBtnText}>重试</Text>
-              </TouchableOpacity>
+              {loadState.reason !== 'unsupported-kind' ? (
+                <TouchableOpacity
+                  style={styles.retryBtn}
+                  onPress={onRetry}
+                  accessibilityRole="button"
+                  accessibilityLabel="重新读取远端文件"
+                  testID="code-ref-retry"
+                >
+                  <Ionicons name="refresh" size={14} color={colors.textPrimary} />
+                  <Text style={styles.retryBtnText}>重试</Text>
+                </TouchableOpacity>
+              ) : null}
 
-              {/* 若 card 带有历史回读快照，明确标注为「历史快照（非实时）」，绝不伪装成实时读取成功 */}
               {snapshotLines ? (
                 <View style={styles.snapshotSection} testID="code-ref-cached-snapshot">
                   <Text style={styles.snapshotBannerText}>
@@ -517,10 +688,14 @@ function LocalCodeRefViewerModal({
 
           {loadState.status === 'loaded' ? (
             <View style={styles.loadedWrap} testID="code-ref-loaded">
-              {loadState.outOfRangeMessage ? (
-                <View style={styles.noticeBanner} accessibilityRole="alert">
+              {loadState.warningMessage ? (
+                <View
+                  style={styles.noticeBanner}
+                  accessibilityRole="alert"
+                  testID="code-ref-warning"
+                >
                   <Ionicons name="information-circle-outline" size={16} color={colors.textSecondary} />
-                  <Text style={styles.noticeText}>{loadState.outOfRangeMessage}</Text>
+                  <Text style={styles.noticeText}>{loadState.warningMessage}</Text>
                 </View>
               ) : null}
 
@@ -560,7 +735,7 @@ function LocalCodeRefViewerModal({
                 </TouchableOpacity>
               ) : null}
 
-              {loadState.truncated ? (
+              {loadState.truncated && !loadState.warningMessage ? (
                 <Text style={styles.truncatedHint}>文件内容较大，当前仅展示引用行附近片段</Text>
               ) : null}
             </View>
@@ -597,14 +772,21 @@ function CodeLinesTable({
         {lines.map((line, idx) => {
           const lineNo = startLine + idx;
           const isTarget = lineNo >= highlightStart && lineNo <= highlightEnd;
-          const tokens = tokenizeCodeLine(line, ext);
+          const clipped = clipDisplayCodeLine(line, MAX_DISPLAY_LINE_CHARS);
+          const tokens = tokenizeCodeLine(clipped.text, ext);
           return (
             <View
               key={lineNo}
               style={[styles.codeRow, isTarget && styles.codeRowHighlighted]}
               testID={isTarget ? `code-ref-line-highlighted-${lineNo}` : `code-ref-line-${lineNo}`}
             >
-              <Text style={[styles.gutterText, { width: gutterWidth }, isTarget && styles.gutterTextHighlighted]}>
+              <Text
+                style={[
+                  styles.gutterText,
+                  { width: gutterWidth },
+                  isTarget && styles.gutterTextHighlighted,
+                ]}
+              >
                 {lineNo}
               </Text>
               <Text style={styles.codeText} selectable>
@@ -620,6 +802,11 @@ function CodeLinesTable({
                     {tok.text}
                   </Text>
                 ))}
+                {clipped.clipped ? (
+                  <Text style={styles.clippedSuffix}>
+                    {` …（本行共 ${clipped.originalLength} 字符，已截断显示）`}
+                  </Text>
+                ) : null}
                 {line.length === 0 ? ' ' : null}
               </Text>
             </View>
@@ -895,6 +1082,10 @@ function createViewerStyles(isDark: boolean, c: AppColors) {
     },
     tokKw: {
       fontWeight: '600',
+    },
+    clippedSuffix: {
+      color: c.textMuted,
+      fontStyle: 'italic',
     },
   });
 }

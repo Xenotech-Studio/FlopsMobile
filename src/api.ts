@@ -2179,7 +2179,7 @@ async function requireDurableProtocol(session: Session, conversationId: string):
 export async function getLocalExecutorDevices(
   session: Session,
 ): Promise<{ devices: Array<Record<string, unknown>> }> {
-  const base = session.server_base_url;
+  const base = ensureSlash(session.server_base_url);
   const res = await fetchWithDebugLog(`${base}api/local_executor/devices`, {
     method: 'GET',
     headers: authHeaders(session.access_token),
@@ -2194,6 +2194,8 @@ export type CocoderReadFileResult = {
   truncated: boolean;
   totalBytes: number | null;
   totalLines: number | null;
+  startLine: number | null;
+  returnedLines: number | null;
   kind?: string;
 };
 
@@ -2241,7 +2243,7 @@ export async function readCocoderFile(
       body: JSON.stringify(body),
       ...(params.signal ? { signal: params.signal } : {}),
     },
-    { log4xxAsInfo: true },
+    { log4xxAsInfo: true, omitResponseBody: true, omitRequestBody: true },
   );
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { detail?: unknown; error?: unknown };
@@ -2281,6 +2283,14 @@ export async function readCocoderFile(
     totalLines:
       typeof data.total_lines === 'number' && Number.isFinite(data.total_lines)
         ? data.total_lines
+        : null,
+    startLine:
+      typeof data.start_line === 'number' && Number.isFinite(data.start_line)
+        ? data.start_line
+        : null,
+    returnedLines:
+      typeof data.returned_lines === 'number' && Number.isFinite(data.returned_lines)
+        ? data.returned_lines
         : null,
     kind,
   };

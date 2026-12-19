@@ -97,18 +97,20 @@ function AppContent() {
           style='auto': 跟随当前色彩主题（dark theme → 浅色 icon；light → 深色 icon）。 */}
       <SystemBars style={isDark ? 'light' : 'dark'} />
       {session ? (
-        <VersionWelcomeProvider>
-          <NavigationContainer ref={navigationRef} initialState={initialNavState} theme={navigationTheme}>
-            <BottomSheetModalProvider>
-              <TaskProvider>
-                <RootNavigator />
-                <DeepLinkRouter />
-                <AppletLinkRouter />
-              </TaskProvider>
-            </BottomSheetModalProvider>
-          </NavigationContainer>
-          <VersionWelcomeScreen />
-        </VersionWelcomeProvider>
+        <LocalCodeRefViewerProvider key={`${session.user_id}\0${session.server_base_url}`}>
+          <VersionWelcomeProvider>
+            <NavigationContainer ref={navigationRef} initialState={initialNavState} theme={navigationTheme}>
+              <BottomSheetModalProvider>
+                <TaskProvider>
+                  <RootNavigator />
+                  <DeepLinkRouter />
+                  <AppletLinkRouter />
+                </TaskProvider>
+              </BottomSheetModalProvider>
+            </NavigationContainer>
+            <VersionWelcomeScreen />
+          </VersionWelcomeProvider>
+        </LocalCodeRefViewerProvider>
       ) : (
         <LoginScreen />
       )}
@@ -142,9 +144,7 @@ export default function App() {
                       开它，避免每处各摆一个 Modal 长出 N 套缩放手势。放在 SessionProvider 下
                       （保存图片要 server_base_url 归一相对 url）、AppContent 外（Modal 要盖住导航栈）。 */}
                   <ImageViewerProvider>
-                    <LocalCodeRefViewerProvider>
-                      <AppContent />
-                    </LocalCodeRefViewerProvider>
+                    <AppContent />
                   </ImageViewerProvider>
                 </BroadcastInsetProvider>
                 <UpgradeRequiredOverlay />

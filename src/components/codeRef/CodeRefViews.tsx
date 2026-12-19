@@ -11,9 +11,12 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useAppTheme } from '../../context/ThemeContext';
 import type { AppColors } from '../../theme/appColors';
 import {
+  clipDisplayCodeLine,
   codeRefLanguageFromPath,
   formatCodeRefLabel,
   formatCodeRefRange,
+  MAX_CARD_LINE_CHARS,
+  MAX_CARD_LINES,
   tokenizeCodeLine,
   type InlineCodeRefPayload,
   type LocalFileLinesRef,
@@ -83,7 +86,9 @@ export function CodeClipCard({ refData }: { refData: LocalFileLinesRef }) {
   const fullTarget = `${refData.path}:${formatCodeRefRange(refData.lineStart, refData.lineEnd)}`;
   const { ext, lang } = codeRefLanguageFromPath(refData.path);
   const body = String(refData.excerpt ?? '').replace(/\r\n/g, '\n').replace(/\n$/, '');
-  const lines = body.split('\n');
+  const allLines = body.split('\n');
+  const linesTruncatedCount = Math.max(0, allLines.length - MAX_CARD_LINES);
+  const lines = linesTruncatedCount > 0 ? allLines.slice(0, MAX_CARD_LINES) : allLines;
   const startNo = Number.isFinite(refData.lineStart) ? refData.lineStart : 1;
   const maxLineNo = startNo + lines.length - 1;
   const gutterWidth = Math.max(30, String(maxLineNo).length * 8 + 12);
@@ -126,7 +131,8 @@ export function CodeClipCard({ refData }: { refData: LocalFileLinesRef }) {
         <View>
           {lines.map((line, idx) => {
             const lineNo = startNo + idx;
-            const tokens = tokenizeCodeLine(line, ext);
+            const clipped = clipDisplayCodeLine(line, MAX_CARD_LINE_CHARS);
+            const tokens = tokenizeCodeLine(clipped.text, ext);
             return (
               <View key={lineNo} style={styles.codeRow}>
                 <Text style={[styles.gutterText, { width: gutterWidth }]} accessible={false}>
@@ -145,11 +151,21 @@ export function CodeClipCard({ refData }: { refData: LocalFileLinesRef }) {
                       {tok.text}
                     </Text>
                   ))}
+                  {clipped.clipped ? (
+                    <Text style={styles.clippedSuffix}>
+                      {` …（本行共 ${clipped.originalLength} 字符，已截断）`}
+                    </Text>
+                  ) : null}
                   {line.length === 0 ? ' ' : null}
                 </Text>
               </View>
             );
           })}
+          {linesTruncatedCount > 0 ? (
+            <Text style={styles.cardMoreHint}>
+              {`… 另有 ${linesTruncatedCount} 行未展开，点击查看`}
+            </Text>
+          ) : null}
         </View>
       </ScrollView>
     </Pressable>
@@ -262,6 +278,16 @@ function createCardStyles(isDark: boolean, c: AppColors) {
     },
     tokKw: {
       fontWeight: '600',
+    },
+    clippedSuffix: {
+      color: c.textMuted,
+      fontStyle: 'italic',
+    },
+    cardMoreHint: {
+      paddingLeft: 10,
+      paddingTop: 4,
+      fontSize: 11,
+      color: c.textMuted,
     },
   });
 }
