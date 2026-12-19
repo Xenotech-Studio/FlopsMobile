@@ -67,10 +67,12 @@ export const MAX_CARD_LINE_CHARS = 400;
 export const MAX_HIGHLIGHT_LINE_CHARS = 500;
 export const MAX_VIEWER_TOTAL_CHARS = 60_000;
 
-/** 单标签与合法成对卡片有界扫描上限（服务端卡片硬限 10 行+1 截断提示行，客户端给 16 行 / 16KB 宽松余量，超限保守退化原文）。 */
+/** 单标签与合法成对卡片有界扫描上限（超过 8KB 的开标签不渲染为可点击卡片/pill；64KB 内仍做严格唯一属性校验以确认真实服务端闭合边界）。 */
 const MAX_OPEN_TAG_CHARS = 8_192;
+const MAX_OVERSIZED_OPEN_ATTR_VALIDATE_CHARS = 65_536;
 const MAX_CARD_EXCERPT_LINES = 16;
 const MAX_CARD_EXCERPT_CHARS = 16_384;
+const SERVER_ESCAPED_CLOSE_LITERAL = '<\u200b/flops_ref>';
 
 const MAX_PATH_LENGTH = 4096;
 const MAX_DEVICE_ID_LENGTH = 128;
@@ -593,6 +595,8 @@ export function parseRefMarkerBody(body: string): LocalFileLinesRef | null {
   });
 }
 
+type OpenTagTrust = 'valid' | 'oversized_valid' | 'untrusted';
+
 type FlopsRefTagScan =
   | {
       kind: 'self_closing';
@@ -603,6 +607,7 @@ type FlopsRefTagScan =
       kind: 'paired_open';
       end: number; // index after '>'
       parsed: ParsedAttrsMeta | null;
+      trust: OpenTagTrust;
     }
   | {
       kind: 'suspected_open';
@@ -675,32 +680,14 @@ function scanMalformedLiteralEnd(
   return i;
 }
 
-const PROSE_AFTER_SELF_CLOSE_PUNCT = new Set([
-  ',', '.', ';', ':', '!', '?', ')', ']', '}', '`',
-  '，', '。', '、', '；', '：', '！', '？', '）', '】', '》',
-]);
-
-function isProvenSelfCloseBoundaryChar(src: string, nextIdx: number, posMax: number): boolean {
-  if (nextIdx >= posMax) return true;
-  const ch = src[nextIdx];
-  return (
-    ch === ' ' ||
-    ch === '\t' ||
-    ch === '\n' ||
-    ch === '\r' ||
-    ch === '<' ||
-    ch === '[' ||
-    PROSE_AFTER_SELF_CLOSE_PUNCT.has(ch)
-  );
-}
-
 /**
- * 无长度截断、单遍 O(N) 结构化扫描 `<flops_ref...`（仅在能可靠证明 `/>` 自闭合边界时放行后续独立引用）：
- *  1. 单行引号外明确 `/>` → `self_closing`（<= `MAX_OPEN_TAG_CHARS` 且严格属性校验通过时 `parsed` 非空，否则 `parsed: null` 降级原文且不误抑制后续独立引用）；
- *  2. 跨行属性（引号外换行，无 `<`、无非自闭合 `>`）但同段明确 `/>` → `self_closing(parsed: null)`（自身降级原文，保留后续独立引用）；
- *  3. 残缺引号但遇 `<`/`\n`/EOF 前无任何非自闭合 `>` 且存在明确 `/>`（紧随空白/标点/`<`/行尾边界）→ `self_closing(parsed: null)`（自身降级原文，保留后续独立引用）；
- *  4. 遇非自闭合 `>`（含超长 >8KB、属性换行、重复属性、非法实体）→ `paired_open`（不合法/超长/跨行时 `parsed: null`）；
- *  5. 其余无法可靠证明 `/>` 边界的残缺/流式截断前缀 → `suspected_open`，在 Stage 2 按不可信外层保守屏蔽至文末。
+ * 无长度截断、单遍 O(N) 结构化扫描 `<flops_ref...`（原则：未闭合引号内部永远不以 `/>` 作自闭合边界）：
+ *  1. 引号外明确 `/>`（含单行正常/超长自闭合与同段引号闭合的跨行属性 `/>`）→ `self_closing`（仅单行且 `<= 8KB` 且严格校验通过时可点，其余自身降级原文且不误抑制后续独立引用）；
+ *  2. 单行引号外明确非自闭合 `>`：
+ *     - `<= 8KB` 且严格唯一属性校验通过 → `paired_open(trust: 'valid', parsed)`；
+ *     - `8KB < len <= 64KB` 且严格唯一属性校验通过（如真实服务端 1876 字符转义路径 9407 字符卡片）→ `paired_open(trust: 'oversized_valid', parsed: null)`（自身降级原文且深度跟踪外层闭合后恢复后续独立引用）；
+ *     - 重复属性/非法实体/超 64KB/跨行 `>` → `paired_open(trust: 'untrusted', parsed: null)`（保守压制至文末）；
+ *  3. 未闭合引号（即便内含 `/>` 如 `title="XML example /> followed by code`）、遇 `<`/EOF 而未确定结束 → `suspected_open`（`trust: 'untrusted'`，保守压制至文末）。
  */
 function scanFlopsRefTag(
   src: string,
@@ -712,27 +699,14 @@ function scanFlopsRefTag(
   let i = tagNameEnd;
   let inQuote: '"' | "'" | null = null;
   let hasNewlineOutsideQuote = false;
-  let brokenQuoteSelfCloseEnd = -1;
-  let sawNonSelfCloseGtInUnclosedQuote = false;
 
   while (i < posMax) {
     const ch = src[i];
     if (inQuote) {
       if (ch === inQuote) {
         inQuote = null;
-        brokenQuoteSelfCloseEnd = -1;
-        sawNonSelfCloseGtInUnclosedQuote = false;
       } else if (ch === '\n' || ch === '\r' || ch === '<') {
         break;
-      } else if (ch === '>') {
-        const isSelfClose = i > tagNameEnd && src[i - 1] === '/';
-        if (isSelfClose && isProvenSelfCloseBoundaryChar(src, i + 1, posMax)) {
-          if (brokenQuoteSelfCloseEnd === -1) {
-            brokenQuoteSelfCloseEnd = i + 1;
-          }
-        } else {
-          sawNonSelfCloseGtInUnclosedQuote = true;
-        }
       }
     } else {
       if (ch === '"' || ch === "'") {
@@ -747,28 +721,40 @@ function scanFlopsRefTag(
         const isSelfClosing = i > tagNameEnd && src[i - 1] === '/';
         const tagLen = end - start;
         const attrEnd = isSelfClosing ? i - 1 : i;
-        const parsed =
-          !hasNewlineOutsideQuote && tagLen <= MAX_OPEN_TAG_CHARS
-            ? parseFlopsRefAttributesWithMeta(src.slice(tagNameEnd, attrEnd))
-            : null;
-        return isSelfClosing
-          ? { kind: 'self_closing', end, parsed }
-          : { kind: 'paired_open', end, parsed };
+        if (isSelfClosing) {
+          const parsed =
+            !hasNewlineOutsideQuote && tagLen <= MAX_OPEN_TAG_CHARS
+              ? parseFlopsRefAttributesWithMeta(src.slice(tagNameEnd, attrEnd))
+              : null;
+          return { kind: 'self_closing', end, parsed };
+        }
+        if (!hasNewlineOutsideQuote && tagLen <= MAX_OPEN_TAG_CHARS) {
+          const parsed = parseFlopsRefAttributesWithMeta(src.slice(tagNameEnd, attrEnd));
+          return {
+            kind: 'paired_open',
+            end,
+            parsed,
+            trust: parsed ? 'valid' : 'untrusted',
+          };
+        }
+        if (!hasNewlineOutsideQuote && tagLen <= MAX_OVERSIZED_OPEN_ATTR_VALIDATE_CHARS) {
+          const oversizedParsed = parseFlopsRefAttributesWithMeta(src.slice(tagNameEnd, attrEnd));
+          return {
+            kind: 'paired_open',
+            end,
+            parsed: null,
+            trust: oversizedParsed ? 'oversized_valid' : 'untrusted',
+          };
+        }
+        return {
+          kind: 'paired_open',
+          end,
+          parsed: null,
+          trust: 'untrusted',
+        };
       }
     }
     i += 1;
-  }
-
-  if (
-    inQuote !== null &&
-    brokenQuoteSelfCloseEnd !== -1 &&
-    !sawNonSelfCloseGtInUnclosedQuote
-  ) {
-    return {
-      kind: 'self_closing',
-      end: brokenQuoteSelfCloseEnd,
-      parsed: null,
-    };
   }
 
   return {
@@ -794,6 +780,7 @@ type CandOpenMeta = {
   start: number;
   end: number;
   parsed: ParsedAttrsMeta | null;
+  trust: OpenTagTrust;
 };
 
 type CandSelfMeta = {
@@ -910,9 +897,17 @@ type RefAstEvent =
       start: number;
       end: number;
       parsed: ParsedAttrsMeta | null;
+      trust: OpenTagTrust;
     }
   | {
       type: 'close';
+      tokenIdx: number;
+      childIdx: number;
+      start: number;
+      end: number;
+    }
+  | {
+      type: 'escaped_close';
       tokenIdx: number;
       childIdx: number;
       start: number;
@@ -1187,6 +1182,7 @@ function finalizeChildrenSlice(
     if (
       c.type === 'flops_ref_cand_open' ||
       c.type === 'flops_ref_cand_close' ||
+      c.type === 'flops_ref_cand_escaped_close' ||
       c.type === 'flops_ref_cand_malformed'
     ) {
       out.push(makeRawTextToken(state, c.content));
@@ -1280,28 +1276,49 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
 
       const scan = scanFlopsRefTag(state.src, pos, posMax, getInlineHasLinkParen(state));
       if (!silent) {
-        const tokType =
-          scan.kind === 'self_closing' ? 'flops_ref_cand_self' : 'flops_ref_cand_open';
-        const tok = state.push(tokType, '', 0);
-        tok.block = false;
-        tok.content = state.src.slice(pos, scan.end);
-        tok.meta = {
-          start: pos,
-          end: scan.end,
-          parsed: scan.kind === 'suspected_open' ? null : scan.parsed,
-        } satisfies CandOpenMeta;
+        if (scan.kind === 'self_closing') {
+          const tok = state.push('flops_ref_cand_self', '', 0);
+          tok.block = false;
+          tok.content = state.src.slice(pos, scan.end);
+          tok.meta = {
+            start: pos,
+            end: scan.end,
+            parsed: scan.parsed,
+          } satisfies CandSelfMeta;
+        } else {
+          const tok = state.push('flops_ref_cand_open', '', 0);
+          tok.block = false;
+          tok.content = state.src.slice(pos, scan.end);
+          tok.meta = {
+            start: pos,
+            end: scan.end,
+            parsed: scan.kind === 'paired_open' ? scan.parsed : null,
+            trust: scan.kind === 'paired_open' ? scan.trust : 'untrusted',
+          } satisfies CandOpenMeta;
+        }
       }
       state.pos = scan.end;
       return true;
     }
 
-    // Branch B: `</flops_ref>`
+    // Branch B: `</flops_ref>` 与服务端零宽转义闭标签 `<\u200b/flops_ref>`
     if (ch === 0x3c /* '<' */ && state.src.startsWith('</flops_ref>', pos)) {
       const end = pos + '</flops_ref>'.length;
       if (!silent) {
         const tok = state.push('flops_ref_cand_close', '', 0);
         tok.block = false;
         tok.content = '</flops_ref>';
+        tok.meta = { start: pos, end } satisfies CandCloseMeta;
+      }
+      state.pos = end;
+      return true;
+    }
+    if (ch === 0x3c /* '<' */ && state.src.startsWith(SERVER_ESCAPED_CLOSE_LITERAL, pos)) {
+      const end = pos + SERVER_ESCAPED_CLOSE_LITERAL.length;
+      if (!silent) {
+        const tok = state.push('flops_ref_cand_escaped_close', '', 0);
+        tok.block = false;
+        tok.content = SERVER_ESCAPED_CLOSE_LITERAL;
         tok.meta = { start: pos, end } satisfies CandCloseMeta;
       }
       state.pos = end;
@@ -1368,6 +1385,7 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
       if (
         !tok.content.includes('<flops_ref') &&
         !tok.content.includes('</flops_ref>') &&
+        !tok.content.includes(SERVER_ESCAPED_CLOSE_LITERAL) &&
         !tok.content.includes('[[ref:')
       ) {
         continue;
@@ -1400,11 +1418,21 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
             start: meta.start,
             end: meta.end,
             parsed: meta.parsed,
+            trust: meta.trust,
           });
         } else if (c.type === 'flops_ref_cand_close') {
           const meta = c.meta as CandCloseMeta;
           events.push({
             type: 'close',
+            tokenIdx: ti,
+            childIdx: ci,
+            start: meta.start,
+            end: meta.end,
+          });
+        } else if (c.type === 'flops_ref_cand_escaped_close') {
+          const meta = c.meta as CandCloseMeta;
+          events.push({
+            type: 'escaped_close',
             tokenIdx: ti,
             childIdx: ci,
             start: meta.start,
@@ -1431,32 +1459,60 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
       return res;
     };
 
+    // 预计算严格未转义深度匹配表（O(N) 单栈遍历，完全忽略零宽转义 `<\u200b/flops_ref>`）：
+    // 若外层存在真正的未转义闭标签匹配（如对抗嵌套 `[open, open, escaped_close?, close#1, close#2]`），
+    // 必优先选外层真正闭标签，防止内层未转义 `</flops_ref>` 提前解除外层抑制。
+    const strictCloseForOpen = new Int32Array(events.length);
+    strictCloseForOpen.fill(-1);
+    const openStack: number[] = [];
+    for (let idx = 0; idx < events.length; idx += 1) {
+      const e = events[idx];
+      if (e.type === 'open') {
+        openStack.push(idx);
+      } else if (e.type === 'close' && openStack.length > 0) {
+        strictCloseForOpen[openStack.pop()!] = idx;
+      }
+    }
+
     const spans: ResolvedDocSpan[] = [];
 
     let eIdx = 0;
     while (eIdx < events.length) {
       const ev = events[eIdx];
-      if (ev.type === 'close') {
+      if (ev.type !== 'open') {
         eIdx += 1;
         continue;
       }
 
-      // 安全优先作用域配对（O(N)）：
-      //  1. 不可信外层（`ev.parsed === null`：重复属性、非法实体、超长 >8KB、属性换行 `>`、残缺无 `/>` 前缀）：
-      //     绝不信任后续任意 `</flops_ref>`，保守压制至文末，杜绝内层闭标签或正文 `</flops_ref>` 字面提前解除抑制；
-      //  2. 属性合法的成对开标签（`ev.parsed !== null`）：按嵌套深度跟踪（遇嵌套 `open` 深度 +1，遇 `close` 深度 -1），
-      //     仅在深度归 0 时确认外层真正闭合；深度未归 0 则保守压制至文末，绝不因内层闭标签提前放行外层残余摘录。
+      // 安全优先作用域配对（严格 O(N)）：
+      //  1. 不可信外层（`ev.trust === 'untrusted'`：重复属性/非法实体/跨行 `>`/未闭合引号含 `/>`/超 64KB）：
+      //     保守压制至文末，绝不信任后续任意闭标签；
+      //  2. 属性合法的真实服务端外层（`ev.trust === 'valid' | 'oversized_valid'`）：
+      //     - 若 `strictCloseForOpen[eIdx] !== -1`（存在严格未转义深度归 0 的闭标签，涵盖常规卡片、9407 字符超长卡片与对抗嵌套未转义内层闭合）→ 直接使用该外层闭标签；
+      //     - 否则按服务端仅转义摘录闭标签为 `<\u200b/flops_ref>` 的实际语义做深度跟踪：`<\u200b/flops_ref>` 永不作为外层结构闭合（`depth < 2` 时完全忽略），
+      //       仅抵消内层嵌套字面 `open` 计数；待遇到真正未转义的外层 `</flops_ref>` 使深度归 0 后结束本卡抑制并恢复后续独立引用；
+      //       若始终未归 0（如流式未闭合或无 `<\u200b/flops_ref>` 的裸字面开标签固有歧义）→ 保守压制至文末。
       let closeEventIdx = -1;
-      if (ev.parsed !== null) {
-        let depth = 1;
-        for (let f = eIdx + 1; f < events.length; f += 1) {
-          if (events[f].type === 'open') {
-            depth += 1;
-          } else {
-            depth -= 1;
-            if (depth === 0) {
-              closeEventIdx = f;
-              break;
+      if (ev.trust !== 'untrusted') {
+        const strictMatch = strictCloseForOpen[eIdx];
+        if (strictMatch !== -1) {
+          closeEventIdx = strictMatch;
+        } else {
+          let escAwareDepth = 1;
+          for (let f = eIdx + 1; f < events.length; f += 1) {
+            const fe = events[f];
+            if (fe.type === 'open') {
+              escAwareDepth += 1;
+            } else if (fe.type === 'escaped_close') {
+              if (escAwareDepth >= 2) {
+                escAwareDepth -= 1;
+              }
+            } else {
+              escAwareDepth -= 1;
+              if (escAwareDepth === 0) {
+                closeEventIdx = f;
+                break;
+              }
             }
           }
         }
@@ -1501,7 +1557,13 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
       }
 
       const closeEv = events[closeEventIdx] as Extract<RefAstEvent, { type: 'close' }>;
-      const hasNestedOpenEvent = closeEventIdx > eIdx + 1;
+      let hasNestedOpenEvent = false;
+      for (let k = eIdx + 1; k < closeEventIdx; k += 1) {
+        if (events[k].type === 'open' || events[k].type === 'close') {
+          hasNestedOpenEvent = true;
+          break;
+        }
+      }
 
       if (ev.tokenIdx === closeEv.tokenIdx) {
         // 同一个 inline token 内的成对标签：直接按 Stage 1 精确偏移切片，零二次查找
