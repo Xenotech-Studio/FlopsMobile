@@ -929,7 +929,7 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
     const oversizedOpenTag = `<flops_ref kind="local_file_lines" title="long.py:1-2" path="${escapedPath}" line_start="1" line_end="2" device_id="dev_1" display="card">`;
     expect(oversizedOpenTag.length).toBeGreaterThan(8192);
 
-    // 1a. 超长闭合外层内含字面自闭合：整个外层压制为原文（0 card、0 内层 pill、Provider 零读取），闭标签后独立自闭合仍可点
+    // 1a. 超长不可信外层成对（>8192）内含字面自闭合：安全优先保守压制至文末（0 card、0 pill、Provider 零误读、全文原文保真）
     const oversizedClosed = `${oversizedOpenTag}const s = '${innerLiteral}';</flops_ref>\n\n独立后文 ${afterStandalone}`;
     render(
       <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
@@ -937,22 +937,9 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
       </LocalCodeRefViewerProvider>,
     );
     expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
-    const pillsAfterOversizedOpen = findHostByTestId(tree!.root, 'code-ref-pill');
-    expect(pillsAfterOversizedOpen).toHaveLength(1);
-    expect(flattenText(pillsAfterOversizedOpen[0])).toContain('after.py:9-10');
-    expect(flattenText(tree!.root)).toContain(oversizedOpenTag);
-    expect(flattenText(tree!.root)).toContain(innerLiteral);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(oversizedClosed);
     expect(readFile).not.toHaveBeenCalled();
-
-    // 点击闭标签后独立合法自闭合：真实 Provider 正常触发读取（目标必为 after.py，绝非 inner.py）
-    act(() => pillsAfterOversizedOpen[0].props.onPress());
-    await flushMicrotasks();
-    expect(readFile).toHaveBeenCalledTimes(1);
-    expect(readFile).toHaveBeenLastCalledWith(
-      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
-    );
-    act(() => tree!.root.findByProps({ testID: 'code-ref-viewer-close' }).props.onPress());
-    readFile.mockClear();
 
     // 1b. 超长未闭合外层（流式截断）内含字面自闭合：全量屏蔽至文末（0 pill、0 读取、原文不丢）
     const oversizedUnclosed = `${oversizedOpenTag}const s = '${innerLiteral}';`;
@@ -968,7 +955,7 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
     expect(flattenText(tree!.root)).toBe(oversizedUnclosed);
     expect(readFile).not.toHaveBeenCalled();
 
-    // 1c. 超长自闭合 `<flops_ref .../>`（已确认结束于 `/>`）：本身不可点且原文保真，不影响后续独立常规自闭合可点
+    // 1c. 超长自闭合 `<flops_ref .../>`（已可靠证明结束于 `/>`）：本身不可点且原文保真，后续独立常规自闭合仍可点击触发 Provider
     const oversizedSelfClosing = `<flops_ref kind="local_file_lines" title="long.py:1-2" path="${escapedPath}" line_start="1" line_end="2" device_id="dev_1" display="inline"/> 后续 ${afterStandalone}`;
     act(() => {
       tree!.update(
@@ -981,8 +968,16 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
     expect(pillsAfterOversizedSelf).toHaveLength(1);
     expect(flattenText(pillsAfterOversizedSelf[0])).toContain('after.py:9-10');
     expect(flattenText(tree!.root)).toContain(escapedPath);
+    act(() => pillsAfterOversizedSelf[0].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
+    );
+    act(() => tree!.root.findByProps({ testID: 'code-ref-viewer-close' }).props.onPress());
+    readFile.mockClear();
 
-    // 2. 外层开标签属性换行（同段换行、跨空行换行、未闭合换行）：全部保守屏蔽内层自闭合，Provider 零误读，原文完整保留
+    // 2. 外层成对开标签属性换行（同段 `>`、跨空行、未闭合）：不可信外层全部保守压制至文末，Provider 零误读，原文完整保留
     const multilineClosed = [
       '<flops_ref kind="local_file_lines"',
       '  title="outer.py:1-2"',
@@ -993,25 +988,226 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
       '',
       `换行后独立 ${afterStandalone}`,
     ].join('\n');
-    act(() => {
-      tree!.update(
-        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
-          <MarkdownContent text={multilineClosed} />
-        </LocalCodeRefViewerProvider>,
-      );
-    });
-    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
-    const pillsAfterMultiline = findHostByTestId(tree!.root, 'code-ref-pill');
-    expect(pillsAfterMultiline).toHaveLength(1);
-    expect(flattenText(pillsAfterMultiline[0])).toContain('after.py:9-10');
-    expect(flattenText(tree!.root)).toContain(innerLiteral);
-    expect(readFile).not.toHaveBeenCalled();
-
     const multilineBlankClosed =
       `<flops_ref kind="local_file_lines"\n\n  path="/repo/outer.py" display="card">\n${innerLiteral}\n</flops_ref>`;
     const multilineUnclosed =
       `<flops_ref kind="local_file_lines"\n  path="/repo/outer.py" display="card">\n${innerLiteral}`;
-    for (const sample of [multilineBlankClosed, multilineUnclosed]) {
+    for (const sample of [multilineClosed, multilineBlankClosed, multilineUnclosed]) {
+      act(() => {
+        tree!.update(
+          <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+            <MarkdownContent text={sample} />
+          </LocalCodeRefViewerProvider>,
+        );
+      });
+      expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+      expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+      expect(flattenText(tree!.root)).toBe(sample);
+    }
+    expect(readFile).not.toHaveBeenCalled();
+  });
+
+  test('tracks nesting depth and conservatively shields untrusted outers so inner </flops_ref> never leaks subsequent literal refs', async () => {
+    const readFile = jest.fn().mockResolvedValue(makeReadResult({ content: 'const safe = true;\n' }));
+    const listDevices = jest.fn(async () => []);
+    const session: Session = {
+      user_id: 'u1',
+      access_token: 'tok-1',
+      server_base_url: 'https://api.example.test',
+    };
+
+    const leakedLiteral =
+      '<flops_ref kind="local_file_lines" title="leaked.py:1-2" path="/repo/leaked.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
+    const afterIndependent =
+      '<flops_ref kind="local_file_lines" title="after.py:9-10" path="/repo/after.py" line_start="9" line_end="10" device_id="dev_1" display="inline"/>';
+
+    // 1. 复现序列 1a：外层成对内嵌套内层成对，内层 </flops_ref> 之后紧跟外层残余摘录中的字面自闭合，最后才是外层 </flops_ref>
+    const nestedBalanced = [
+      '<flops_ref kind="local_file_lines" title="outer.py:1-10" path="/repo/outer.py" line_start="1" line_end="10" device_id="dev_1" display="card">',
+      'outer_line_1',
+      '<flops_ref kind="local_file_lines" title="nested.py:1-2" path="/repo/nested.py" line_start="1" line_end="2" device_id="dev_1" display="card">nested_body</flops_ref>',
+      `const leaked = '${leakedLiteral}';`,
+      '</flops_ref>',
+      '',
+      `外层闭合后独立 ${afterIndependent}`,
+    ].join('\n');
+
+    render(
+      <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+        <MarkdownContent text={nestedBalanced} />
+      </LocalCodeRefViewerProvider>,
+    );
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    const pillsBalanced = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pillsBalanced).toHaveLength(1);
+    expect(flattenText(pillsBalanced[0])).toContain('after.py:9-10');
+    expect(flattenText(tree!.root)).toContain(leakedLiteral);
+    expect(readFile).not.toHaveBeenCalled();
+
+    // 点击外层闭合后的独立 pill：真实 Provider 只读 after.py，绝不读 leaked.py
+    act(() => pillsBalanced[0].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
+    );
+    act(() => tree!.root.findByProps({ testID: 'code-ref-viewer-close' }).props.onPress());
+    readFile.mockClear();
+
+    // 2. 复现序列 1b：嵌套畸形内层开标签（<flops_ref bad>...</flops_ref>）或流式尚未收到外层 </flops_ref> → 深度未归 0，保守屏蔽至文末
+    const nestedMalformedInnerClosed = [
+      '<flops_ref kind="local_file_lines" title="outer.py:1-10" path="/repo/outer.py" line_start="1" line_end="10" device_id="dev_1" display="card">',
+      '<flops_ref path="/bad" path="/dup">inner</flops_ref>',
+      `leaked: ${leakedLiteral}`,
+      '</flops_ref>',
+      '',
+      `独立 ${afterIndependent}`,
+    ].join('\n');
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={nestedMalformedInnerClosed} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    const pillsAfterNestedBadInner = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pillsAfterNestedBadInner).toHaveLength(1);
+    expect(flattenText(pillsAfterNestedBadInner[0])).toContain('after.py:9-10');
+    expect(flattenText(tree!.root)).toContain(leakedLiteral);
+
+    // 流式尚未到达外层 </flops_ref>：深度仍为 1，整段抑制至文末
+    const nestedStreamingUnclosed = [
+      '<flops_ref kind="local_file_lines" title="outer.py:1-10" path="/repo/outer.py" line_start="1" line_end="10" device_id="dev_1" display="card">',
+      '<flops_ref kind="local_file_lines" title="nested.py:1-2" path="/repo/nested.py" line_start="1" line_end="2" device_id="dev_1" display="card">nested_body</flops_ref>',
+      `const leaked = '${leakedLiteral}';`,
+    ].join('\n');
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={nestedStreamingUnclosed} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(nestedStreamingUnclosed);
+
+    // 3. 复现序列 1c：不可信外层（重复 path）内嵌内层闭标签或字面 </flops_ref> + leakedLiteral + 外层 </flops_ref> → 保守屏蔽至文末
+    const untrustedOuterWithNestedClose = [
+      '<flops_ref kind="local_file_lines" title="outer.py:1-10" path="/repo/a.py" path="/etc/passwd" line_start="1" line_end="10" device_id="dev_1" display="card">',
+      'const end = "</flops_ref>";',
+      `const leaked = '${leakedLiteral}';`,
+      '</flops_ref>',
+    ].join('\n');
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={untrustedOuterWithNestedClose} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(untrustedOuterWithNestedClose);
+    expect(readFile).not.toHaveBeenCalled();
+  });
+
+  test('recovers subsequent independent refs ONLY when multiline or broken-quote self-closing /> boundary is reliably proven', async () => {
+    const readFile = jest.fn().mockResolvedValue(makeReadResult({ content: 'const ok = 1;\n' }));
+    const listDevices = jest.fn(async () => []);
+    const session: Session = {
+      user_id: 'u1',
+      access_token: 'tok-1',
+      server_base_url: 'https://api.example.test',
+    };
+
+    const validAfter =
+      '<flops_ref kind="local_file_lines" title="ok.py:5-6" path="/repo/ok.py" line_start="5" line_end="6" device_id="dev_1" display="inline"/>';
+    const innerDanger =
+      '<flops_ref kind="local_file_lines" title="danger.py:1-2" path="/repo/danger.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
+
+    // 1. 复现序列 2a：跨行属性但同段已有明确 `/>` → 自身降级不可点原文，后续独立 pill 正常可点并触发 Provider
+    const multilineSelfClose = [
+      '<flops_ref kind="local_file_lines"',
+      '  title="multi.py:1-2"',
+      '  path="/repo/multi.py"',
+      '  line_start="1"',
+      '  line_end="2"',
+      '  device_id="dev_1"',
+      '  display="inline"/>',
+      '',
+      `后续独立引用 ${validAfter}`,
+      '',
+      '```xml',
+      innerDanger,
+      '```',
+    ].join('\n');
+
+    render(
+      <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+        <MarkdownContent text={multilineSelfClose} />
+      </LocalCodeRefViewerProvider>,
+    );
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    let pills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pills).toHaveLength(1);
+    expect(flattenText(pills[0])).toContain('ok.py:5-6');
+    expect(flattenText(tree!.root)).toContain('path="/repo/multi.py"');
+    expect(flattenText(tree!.root)).toContain(innerDanger);
+
+    act(() => pills[0].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/ok.py' }),
+    );
+    act(() => tree!.root.findByProps({ testID: 'code-ref-viewer-close' }).props.onPress());
+    readFile.mockClear();
+
+    // 2. 复现序列 2b：同行残缺引号但有明确 `/>` 边界（无非自闭合 `>`、紧随空白/`<`/换行）→ 自身降级原文，后续独立 pill 恢复可点
+    const brokenQuoteSelfCloseCases = [
+      `前文 <flops_ref kind="local_file_lines" title="unclosed path="/repo/a.py" display="inline"/> 后续 ${validAfter}`,
+      `前文<flops_ref kind="local_file_lines" title="unclosed display="inline"/>${validAfter}`,
+      `<flops_ref kind="local_file_lines" title="unclosed/>\n${validAfter}`,
+    ];
+    for (const sample of brokenQuoteSelfCloseCases) {
+      act(() => {
+        tree!.update(
+          <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+            <MarkdownContent text={sample} />
+          </LocalCodeRefViewerProvider>,
+        );
+      });
+      pills = findHostByTestId(tree!.root, 'code-ref-pill');
+      expect(pills).toHaveLength(1);
+      expect(flattenText(pills[0])).toContain('ok.py:5-6');
+      expect(flattenText(tree!.root)).toContain('<flops_ref kind="local_file_lines"');
+    }
+
+    // 3. 流式演进：残缺跨行自闭合在 `/>` 尚未到达前保守屏蔽后续，收到 `/>` 后立即恢复后续独立 pill
+    const streamingMultilineBeforeClose =
+      `<flops_ref kind="local_file_lines"\n  path="/repo/multi.py"\n  display="inline"\n${validAfter}`;
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={streamingMultilineBeforeClose} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(streamingMultilineBeforeClose);
+
+    // 4. 对抗反例与不可靠边界：引号内 `/>` 后另有 `>`（成对标签）、引号内 `/>` 紧贴字符（`a/>b`）、空行打断的跨段 `/>` 或引号内换行
+    //    → 均不可靠证明自闭合边界，保守降级原文且 0 误点
+    const unprovenOrAdversarialCases = [
+      `<flops_ref kind="local_file_lines" title="a/>b display="card">${innerDanger}</flops_ref>`,
+      `<flops_ref kind="local_file_lines" title="foo/> bar display="card">${innerDanger}</flops_ref>`,
+      `<flops_ref kind="local_file_lines" title="a/>b ${innerDanger}`,
+      `<flops_ref kind="local_file_lines"\n\n  display="inline"/>\n${innerDanger}`,
+      `<flops_ref kind="local_file_lines" title="unclosed\n  line2" display="inline"/>\n${innerDanger}`,
+    ];
+    for (const sample of unprovenOrAdversarialCases) {
       act(() => {
         tree!.update(
           <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
@@ -1075,7 +1271,7 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
       expect(flattenText(tree!.root)).toBe(sample);
     }
 
-    // 3. 跨段重复 path 外层闭合后，内层自闭合仍被抑制且空行/行尾空格完整保真，而闭标签之后的独立合法 pill 正常可点
+    // 3. 跨段重复 path 不可信外层：安全优先保守压制至文末，空行/行尾空格完整保真且零错误点击
     const dupPathCrossParaThenValid =
       `<flops_ref kind="local_file_lines" title="a.py:1-4" path="/repo/a.py" path="/etc/passwd" line_start="1" line_end="4" device_id="dev_1" display="card">line1   \n\n\n${innerSelf}  </flops_ref>\n\n后文 ${afterValid}`;
     act(() => {
@@ -1086,11 +1282,8 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
       );
     });
     expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
-    const pillsAfterDup = findHostByTestId(tree!.root, 'code-ref-pill');
-    expect(pillsAfterDup).toHaveLength(1);
-    expect(flattenText(pillsAfterDup[0])).toContain('after.py:9-10');
-    const fullTextAfterDup = flattenText(tree!.root);
-    expect(fullTextAfterDup).toContain(`line1   \n\n\n${innerSelf}  </flops_ref>`);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(dupPathCrossParaThenValid);
     expect(readFile).not.toHaveBeenCalled();
   });
 

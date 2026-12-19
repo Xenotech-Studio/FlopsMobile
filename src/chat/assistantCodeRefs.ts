@@ -675,11 +675,32 @@ function scanMalformedLiteralEnd(
   return i;
 }
 
+const PROSE_AFTER_SELF_CLOSE_PUNCT = new Set([
+  ',', '.', ';', ':', '!', '?', ')', ']', '}', '`',
+  '，', '。', '、', '；', '：', '！', '？', '）', '】', '》',
+]);
+
+function isProvenSelfCloseBoundaryChar(src: string, nextIdx: number, posMax: number): boolean {
+  if (nextIdx >= posMax) return true;
+  const ch = src[nextIdx];
+  return (
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\n' ||
+    ch === '\r' ||
+    ch === '<' ||
+    ch === '[' ||
+    PROSE_AFTER_SELF_CLOSE_PUNCT.has(ch)
+  );
+}
+
 /**
- * 无长度截断、单遍 O(N) 结构化扫描 `<flops_ref...`：
- *  - 若在同行引号外遇 `/>` → `self_closing`（仅长度 <= `MAX_OPEN_TAG_CHARS` 且严格属性校验通过时 `parsed` 非空，超限则 `parsed: null` 降级原文且不误抑制后续独立引用）；
- *  - 若在同行引号外遇非自闭合 `>` → `paired_open`（超限 > `MAX_OPEN_TAG_CHARS` 或重复属性/非法实体时仍为 `paired_open` 且 `parsed: null`，整段作用域必受抑制，绝不因超限失去保护）；
- *  - 若遇换行（外层属性换行）、`<`、EOF 或未闭合引号而未确定结束 → `suspected_open`，在 Stage 2 按未确定外层开标签保守屏蔽至匹配 `</flops_ref>` 或文末，绝不放出后续潜在嵌套点击。
+ * 无长度截断、单遍 O(N) 结构化扫描 `<flops_ref...`（仅在能可靠证明 `/>` 自闭合边界时放行后续独立引用）：
+ *  1. 单行引号外明确 `/>` → `self_closing`（<= `MAX_OPEN_TAG_CHARS` 且严格属性校验通过时 `parsed` 非空，否则 `parsed: null` 降级原文且不误抑制后续独立引用）；
+ *  2. 跨行属性（引号外换行，无 `<`、无非自闭合 `>`）但同段明确 `/>` → `self_closing(parsed: null)`（自身降级原文，保留后续独立引用）；
+ *  3. 残缺引号但遇 `<`/`\n`/EOF 前无任何非自闭合 `>` 且存在明确 `/>`（紧随空白/标点/`<`/行尾边界）→ `self_closing(parsed: null)`（自身降级原文，保留后续独立引用）；
+ *  4. 遇非自闭合 `>`（含超长 >8KB、属性换行、重复属性、非法实体）→ `paired_open`（不合法/超长/跨行时 `parsed: null`）；
+ *  5. 其余无法可靠证明 `/>` 边界的残缺/流式截断前缀 → `suspected_open`，在 Stage 2 按不可信外层保守屏蔽至文末。
  */
 function scanFlopsRefTag(
   src: string,
@@ -690,19 +711,36 @@ function scanFlopsRefTag(
   const tagNameEnd = start + '<flops_ref'.length;
   let i = tagNameEnd;
   let inQuote: '"' | "'" | null = null;
+  let hasNewlineOutsideQuote = false;
+  let brokenQuoteSelfCloseEnd = -1;
+  let sawNonSelfCloseGtInUnclosedQuote = false;
 
   while (i < posMax) {
     const ch = src[i];
     if (inQuote) {
       if (ch === inQuote) {
         inQuote = null;
+        brokenQuoteSelfCloseEnd = -1;
+        sawNonSelfCloseGtInUnclosedQuote = false;
       } else if (ch === '\n' || ch === '\r' || ch === '<') {
         break;
+      } else if (ch === '>') {
+        const isSelfClose = i > tagNameEnd && src[i - 1] === '/';
+        if (isSelfClose && isProvenSelfCloseBoundaryChar(src, i + 1, posMax)) {
+          if (brokenQuoteSelfCloseEnd === -1) {
+            brokenQuoteSelfCloseEnd = i + 1;
+          }
+        } else {
+          sawNonSelfCloseGtInUnclosedQuote = true;
+        }
       }
     } else {
       if (ch === '"' || ch === "'") {
         inQuote = ch;
-      } else if (ch === '\n' || ch === '\r' || ch === '<') {
+      } else if (ch === '\n' || ch === '\r') {
+        // 引号外换行允许继续检查跨行属性是否以明确 `/>` 或 `>` 结束；只要遇到 `<` 立即停止防止越界吞入内层标签
+        hasNewlineOutsideQuote = true;
+      } else if (ch === '<') {
         break;
       } else if (ch === '>') {
         const end = i + 1;
@@ -710,7 +748,7 @@ function scanFlopsRefTag(
         const tagLen = end - start;
         const attrEnd = isSelfClosing ? i - 1 : i;
         const parsed =
-          tagLen <= MAX_OPEN_TAG_CHARS
+          !hasNewlineOutsideQuote && tagLen <= MAX_OPEN_TAG_CHARS
             ? parseFlopsRefAttributesWithMeta(src.slice(tagNameEnd, attrEnd))
             : null;
         return isSelfClosing
@@ -719,6 +757,18 @@ function scanFlopsRefTag(
       }
     }
     i += 1;
+  }
+
+  if (
+    inQuote !== null &&
+    brokenQuoteSelfCloseEnd !== -1 &&
+    !sawNonSelfCloseGtInUnclosedQuote
+  ) {
+    return {
+      kind: 'self_closing',
+      end: brokenQuoteSelfCloseEnd,
+      parsed: null,
+    };
   }
 
   return {
@@ -1391,12 +1441,24 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         continue;
       }
 
-      // 在整消息 post-inline 事件流中线性查找首个顶层 close 事件（每个事件至多访问一次，总复杂度 O(N)）
+      // 安全优先作用域配对（O(N)）：
+      //  1. 不可信外层（`ev.parsed === null`：重复属性、非法实体、超长 >8KB、属性换行 `>`、残缺无 `/>` 前缀）：
+      //     绝不信任后续任意 `</flops_ref>`，保守压制至文末，杜绝内层闭标签或正文 `</flops_ref>` 字面提前解除抑制；
+      //  2. 属性合法的成对开标签（`ev.parsed !== null`）：按嵌套深度跟踪（遇嵌套 `open` 深度 +1，遇 `close` 深度 -1），
+      //     仅在深度归 0 时确认外层真正闭合；深度未归 0 则保守压制至文末，绝不因内层闭标签提前放行外层残余摘录。
       let closeEventIdx = -1;
-      for (let f = eIdx + 1; f < events.length; f += 1) {
-        if (events[f].type === 'close') {
-          closeEventIdx = f;
-          break;
+      if (ev.parsed !== null) {
+        let depth = 1;
+        for (let f = eIdx + 1; f < events.length; f += 1) {
+          if (events[f].type === 'open') {
+            depth += 1;
+          } else {
+            depth -= 1;
+            if (depth === 0) {
+              closeEventIdx = f;
+              break;
+            }
+          }
         }
       }
 
