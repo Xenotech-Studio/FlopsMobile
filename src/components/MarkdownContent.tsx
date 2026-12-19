@@ -183,6 +183,17 @@ const MD_RENDER_RULES = {
     if (!meta?.payload) return null;
     return <CodeRefInlinePill key={node.key} payload={meta.payload} />;
   },
+  flops_raw_text: (
+    node: MdNode & { key: string },
+    _children: React.ReactNode,
+    _parent: unknown,
+    styles: Record<string, unknown>,
+    inheritedStyles: Record<string, unknown> = {},
+  ) => (
+    <Text key={node.key} style={[inheritedStyles as TextStyle, (styles as { text?: TextStyle }).text]}>
+      {String(node.content ?? '')}
+    </Text>
+  ),
   flops_code_card: (node: MdNode & { key: string }) => {
     const meta = node.sourceMeta as { ref?: LocalFileLinesRef } | undefined;
     if (!meta?.ref) return null;

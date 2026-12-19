@@ -274,7 +274,7 @@ export function LocalCodeRefViewerProvider({
             return;
           }
 
-          const parsed = parseLocalReadResult(res, offset);
+          const parsed = parseLocalReadResult(res, offset, safeLimit);
           if (isLikelyBinaryContent(parsed.strippedContent)) {
             setLoadState({
               status: 'error',
@@ -364,7 +364,8 @@ export function LocalCodeRefViewerProvider({
             warnings.push(
               `文件过大，第 ${lastFetchedLine + 1}-${ref.lineEnd} 行超出远端读取字节上限，仅展示已读到的部分`,
             );
-          } else if (ref.lineEnd - ref.lineStart + 1 > MAX_VIEWER_LINES || budgetClipped) {
+          }
+          if (ref.lineEnd - ref.lineStart + 1 > MAX_VIEWER_LINES || budgetClipped) {
             warnings.push(
               `为保证流畅，当前同屏最多展示 ${MAX_VIEWER_LINES} 行 / ${Math.round(MAX_VIEWER_TOTAL_CHARS / 1000)}K 字符（当前第 ${actualStart}-${lastDisplayedLine} 行）`,
             );
