@@ -1,19 +1,19 @@
 /**
- * Assistant Markdown 本地代码行引用解析、校验、Markdown-It 插件与轻量高亮工具。
+ * Assistant Markdown 本地代码行引用解析、校验、Markdown-It 插件与轻量高亮工具（方案 A）。
  *
- * 与服务端（backend/agent/conversation_system/message_normalize.py）、
- * 执行端（FlopsDesktop/python_core/shared/service/runtime_service.py）及
- * Web/Desktop（flops-chat-ui/AssistantMarkdownWithRefs.jsx + cocoderFileKind.js）对齐核心协议，
- * 并采用严格保守、可验证的客户端解析不变量（绝不为识别率牺牲正文保真与引用目标正确性）：
- *  - **明确支持的点击引用**：仅通过原生 Markdown-It inline 插件（位于 `escape` 与 `backticks` 之后）解析无歧义的
- *    自闭合 `<flops_ref kind="local_file_lines" .../>` 与严格服务端口径 `[[ref:path:start-end:device[:mode]]]`；
- *    不注册自定义 block 规则，所有围栏代码块（```` ``` ````/`~~~`/列表嵌套围栏/blockquote 围栏）、
- *    4 空格缩进代码块、反斜杠转义、行内反引号与跨段空行 100% 沿用 Markdown-It 原生语法，绝不误解析代码字面；
- *  - **明确的功能退化边界（不改服务端协议）**：现行服务端卡片摘录不转义字面 `<flops_ref` 开标签或缩进/空行/围栏，
- *    客户端无法在不猜测的前提下可靠区分“合法成对卡片”与“未闭合外层借用后续/围栏/缩进/转义闭标签”；
- *    因此移动端**全量成对 `<flops_ref ...>...</flops_ref>` 引用（含 card / 历史 begin）一律按原文保真显示、不渲染可点卡片**；
- *  - **保真原则**：任何未知 `kind`、字段非法、残缺未闭合标签或流式尾片一律原样以不可点纯文本（`flops_raw_text`）
- *    逐字符保留（包括空行、`__init__` 下划线、`&amp;` 实体与直引号），绝不吞删正文、绝不构建错误点击目标；
+ * 严格遵循既有服务端协议（backend/agent/conversation_system/message_normalize.py）、
+ * 执行端协议（FlopsDesktop/python_core/shared/service/runtime_service.py）与
+ * Web/Desktop 语义（AssistantMarkdownWithRefs.jsx + CodeClipCard.jsx + cocoderFileKind.js）：
+ *  - 属性解析强制唯一键（拒绝重复 path / device_id / executor_id / begin 等）与严格 XML 实体校验
+ *    （仅放行 `&amp;` / `&lt;` / `&gt;` / `&quot;` / `&apos;`，拒绝裸 `&` 或残缺实体）；
+ *  - 通过 Markdown-It `core`（`block` 之后、`inline` 之前）在**整条消息范围**跟踪成对 `<flops_ref ...>` 上下文：
+ *    1) 原生 Markdown-It 块解析优先保护所有围栏代码块（```` ``` ````/`~~~`/嵌套列表围栏/blockquote 围栏）与 4 空格缩进代码块，
+ *       整消息扫描仅在非代码 `inline` token 内识别标签，并跳过 `\` 转义与 CommonMark 行内反引号跨度；
+ *    2) 干净无歧义的合法 `display="card"`（含单行/多行/跨段空行，<= 16 行且 <= 16KB，摘录不含 `<flops_ref` 且不跨代码块）
+ *       完整渲染可点击 `CodeClipCard`；合法历史 `begin` 与空卡片退化为可点击行内 pill；
+ *    3) 任何歧义（摘录含字面 `<flops_ref` / 自闭合 / 转义配对）、未知 `kind`、字段非法、超限（>16 行或 >16KB）
+ *       或流式/永久未闭合成对标签，将整个受影响作用域（含跨段与流式尾段）标记为不可点击原子纯文本 `flops_raw_text`：
+ *       保留全部原文、跨段空行、`__init__` 下划线与 `&amp;` 实体，彻底禁止摘录内自闭合字面被误点；
  *  - 提供与 Web `cocoderFileKind.js` 同口径的二进制/媒体文件判定及长行/大文件渲染限幅。
  */
 
@@ -64,9 +64,10 @@ export const MAX_CARD_LINE_CHARS = 400;
 export const MAX_HIGHLIGHT_LINE_CHARS = 500;
 export const MAX_VIEWER_TOTAL_CHARS = 60_000;
 
-/** 单标签与同段成对原文保真扫描上限（防超大输入 DoS）。 */
+/** 单标签与合法成对卡片有界扫描上限（服务端卡片硬限 10 行+1 截断提示行，客户端给 16 行 / 16KB 宽松余量，超限保守退化原文）。 */
 const MAX_OPEN_TAG_CHARS = 8_192;
-const MAX_PAIRED_RAW_CHARS = 32_768;
+const MAX_CARD_EXCERPT_LINES = 16;
+const MAX_CARD_EXCERPT_CHARS = 16_384;
 
 const MAX_PATH_LENGTH = 4096;
 const MAX_DEVICE_ID_LENGTH = 128;
@@ -327,6 +328,43 @@ export function formatByteSize(bytes: number | null | undefined): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+/** XML 属性值严格反转义：仅允许服务端 `_flops_ref_attr_escape` 产出的 5 种合法实体，拒绝裸 `&` 与残缺/未知实体。 */
+export function decodeXmlAttrValueStrict(v: string): string | null {
+  if (typeof v !== 'string') return null;
+  if (v.indexOf('&') === -1) return v;
+  let out = '';
+  let i = 0;
+  const len = v.length;
+  while (i < len) {
+    const amp = v.indexOf('&', i);
+    if (amp === -1) {
+      out += v.slice(i);
+      break;
+    }
+    out += v.slice(i, amp);
+    if (v.startsWith('&amp;', amp)) {
+      out += '&';
+      i = amp + 5;
+    } else if (v.startsWith('&lt;', amp)) {
+      out += '<';
+      i = amp + 4;
+    } else if (v.startsWith('&gt;', amp)) {
+      out += '>';
+      i = amp + 4;
+    } else if (v.startsWith('&quot;', amp)) {
+      out += '"';
+      i = amp + 6;
+    } else if (v.startsWith('&apos;', amp)) {
+      out += "'";
+      i = amp + 6;
+    } else {
+      // 裸 `&` 或残缺实体（如 `&amp`、`&lt`、`&foo;`）：严格拒绝
+      return null;
+    }
+  }
+  return out;
+}
+
 /** XML 属性值反转义（与 server `_flops_ref_attr_escape` 对偶；`&amp;` 最后还原防二次解码）。 */
 export function decodeXmlAttrValue(v: string): string {
   if (typeof v !== 'string' || v.indexOf('&') === -1) return v;
@@ -436,9 +474,15 @@ export function validateLocalFileLinesRef(input: {
   };
 }
 
-/** 严格解析 `<flops_ref ...>` 属性串：仅允许标准 `name="val"` / `name='val'` 与历史 bareword `begin`。 */
-export function parseFlopsRefAttributes(attrStr: string): Record<string, string> | null {
+type ParsedAttrsMeta = {
+  attrs: Record<string, string>;
+  hasBegin: boolean;
+};
+
+function parseFlopsRefAttributesWithMeta(attrStr: string): ParsedAttrsMeta | null {
   const attrs: Record<string, string> = {};
+  const seen = new Set<string>();
+  let hasBegin = false;
   let i = 0;
   const len = attrStr.length;
   while (i < len) {
@@ -449,13 +493,16 @@ export function parseFlopsRefAttributes(attrStr: string): Record<string, string>
     while (i < len && /[A-Za-z0-9_-]/.test(attrStr[i])) i += 1;
     const name = attrStr.slice(nameStart, i);
     if (!name || !/^[A-Za-z_][\w-]*$/.test(name)) return null;
+    if (seen.has(name)) return null;
 
     let j = i;
     while (j < len && /\s/.test(attrStr[j])) j += 1;
 
-    // 历史成对块尾部的 bareword `begin`
+    // 历史成对块尾部的 bareword `begin`（不允许重复出现，也不污染 attrs 键空间）
     if (j >= len || attrStr[j] !== '=') {
       if (name === 'begin') {
+        seen.add('begin');
+        hasBegin = true;
         i = j;
         continue;
       }
@@ -475,11 +522,29 @@ export function parseFlopsRefAttributes(attrStr: string): Record<string, string>
     const rawVal = attrStr.slice(valStart, closeIdx);
     if (rawVal.includes('\n') || rawVal.includes('\r')) return null;
 
-    attrs[name] = decodeXmlAttrValue(rawVal);
+    const decoded = decodeXmlAttrValueStrict(rawVal);
+    if (decoded === null) return null;
+
+    seen.add(name);
+    attrs[name] = decoded;
     i = closeIdx + 1;
     if (i < len && !/\s/.test(attrStr[i])) return null;
   }
-  return attrs;
+
+  if (seen.has('device_id') && seen.has('executor_id')) return null;
+  if (seen.has('display') && attrs.display !== 'inline' && attrs.display !== 'card') return null;
+  return { attrs, hasBegin };
+}
+
+/**
+ * 严格解析 `<flops_ref ...>` 属性串：
+ *  - 仅允许标准 `name="val"` / `name='val'` 与历史 bareword `begin`；
+ *  - 严格拒绝重复属性名（含重复 `path` / `device_id` / `begin` 以及 `device_id` 与 `executor_id` 并存）；
+ *  - 严格校验属性值 XML 实体（拒绝裸 `&` 与残缺实体）；
+ *  - 若出现 `display` 属性，仅允许 `'inline'` 或 `'card'`。
+ */
+export function parseFlopsRefAttributes(attrStr: string): Record<string, string> | null {
+  return parseFlopsRefAttributesWithMeta(attrStr)?.attrs ?? null;
 }
 
 /**
@@ -530,6 +595,7 @@ type StrictOpenTagScan = {
   isSelfClosing: boolean;
   attrStr: string;
   attrs: Record<string, string>;
+  hasBegin: boolean;
 };
 
 function hasFlopsRefNameBoundary(src: string, pos: number, posMax: number): boolean {
@@ -600,13 +666,14 @@ function scanStrictOpeningFlopsRefTag(
         const isSelfClosing = i > tagNameEnd && src[i - 1] === '/';
         const attrEnd = isSelfClosing ? i - 1 : i;
         const attrStr = src.slice(tagNameEnd, attrEnd);
-        const attrs = parseFlopsRefAttributes(attrStr);
-        if (attrs === null) return null;
+        const parsed = parseFlopsRefAttributesWithMeta(attrStr);
+        if (parsed === null) return null;
         return {
           openEnd: i,
           isSelfClosing,
           attrStr,
-          attrs,
+          attrs: parsed.attrs,
+          hasBegin: parsed.hasBegin,
         };
       }
     }
@@ -618,14 +685,52 @@ function scanStrictOpeningFlopsRefTag(
 
 /** Markdown-It 最小类型面，避免耦合特定版本内部声明。 */
 type MdToken = {
+  type: string;
+  tag: string;
+  nesting: number;
   block: boolean;
+  level: number;
   content: string;
   meta: unknown;
+  map?: [number, number] | null;
+  children?: MdToken[] | null;
+};
+
+type SuppressedRange = { start: number; end: number };
+
+type VerifiedInlinePaired = {
+  end: number;
+  kind: 'card' | 'inline';
+  ref: LocalFileLinesRef;
+};
+
+type InlineTokenPlan = {
+  suppressed: SuppressedRange[];
+  verifiedPaired: Map<number, VerifiedInlinePaired>;
+};
+
+type FlopsRefEnv = {
+  __flopsRefActivePlan?: InlineTokenPlan | null;
+};
+
+type MdCoreState = {
+  src: string;
+  env: FlopsRefEnv;
+  tokens: MdToken[];
+  Token: new (type: string, tag: string, nesting: number) => MdToken;
+  md: {
+    inline: {
+      parse: (
+        src: string,
+        md: unknown,
+        env: FlopsRefEnv,
+        outTokens: MdToken[],
+      ) => void;
+    };
+  };
 };
 
 type InlineScanCursorCache = {
-  closeSearchedFrom: number;
-  closeIdx: number;
   markerCloseSearchedFrom: number;
   markerCloseIdx: number;
   nlSearchedFrom: number;
@@ -636,15 +741,16 @@ type MdInlineState = {
   src: string;
   pos: number;
   posMax: number;
+  env: FlopsRefEnv;
   push: (type: string, tag: string, nesting: number) => MdToken;
   __flopsRefCursor?: InlineScanCursorCache;
+  __flopsRefPlan?: InlineTokenPlan | null;
+  __flopsRefSuppressIdx?: number;
 };
 
 function getInlineCursor(state: MdInlineState): InlineScanCursorCache {
   if (!state.__flopsRefCursor) {
     state.__flopsRefCursor = {
-      closeSearchedFrom: Number.POSITIVE_INFINITY,
-      closeIdx: -1,
       markerCloseSearchedFrom: Number.POSITIVE_INFINITY,
       markerCloseIdx: -1,
       nlSearchedFrom: Number.POSITIVE_INFINITY,
@@ -652,6 +758,21 @@ function getInlineCursor(state: MdInlineState): InlineScanCursorCache {
     };
   }
   return state.__flopsRefCursor;
+}
+
+function getInlinePlan(state: MdInlineState): InlineTokenPlan | null {
+  if (state.__flopsRefPlan !== undefined) {
+    return state.__flopsRefPlan;
+  }
+  const env = state.env;
+  const plan = env && env.__flopsRefActivePlan ? env.__flopsRefActivePlan : null;
+  // 立即消费并清空 env.__flopsRefActivePlan，防止 image alt 递归调用 inline.parse 误复用外层段落偏移计划
+  if (env && env.__flopsRefActivePlan) {
+    env.__flopsRefActivePlan = null;
+  }
+  state.__flopsRefPlan = plan;
+  state.__flopsRefSuppressIdx = 0;
+  return plan;
 }
 
 function findCachedMarkerClose(state: MdInlineState, from: number): number {
@@ -677,6 +798,193 @@ function findCachedNewline(state: MdInlineState, from: number): number {
   return cache.nlIdx;
 }
 
+type RefDocEvent =
+  | {
+      type: 'open';
+      tokenIdx: number;
+      start: number;
+      openEnd: number;
+      attrs: Record<string, string>;
+      hasBegin: boolean;
+    }
+  | {
+      type: 'close';
+      tokenIdx: number;
+      start: number;
+      end: number;
+    };
+
+/**
+ * 线性 O(N) 扫描单个 `inline` token 正文中的成对 `<flops_ref ...>` 开标签与 `</flops_ref>` 闭标签：
+ *  - 跳过 CommonMark 反斜杠转义（`\<flops_ref`、`\</flops_ref>`、`\\`）；
+ *  - 跳过 CommonMark 行内反引号代码跨度（用 `unmatchedBacktickLens` 保证无闭合反引号时 O(N) 不退化）；
+ *  - 自闭合 `<flops_ref .../>` 与残缺开标签不产生成对事件（留给 `flops_ref_inline` 或外层抑制区处理）。
+ */
+function collectInlinePairedEvents(
+  content: string,
+  tokenIdx: number,
+  out: RefDocEvent[],
+): void {
+  const len = content.length;
+  const unmatchedBacktickLens = new Set<number>();
+  let pos = 0;
+
+  while (pos < len) {
+    const ch = content.charCodeAt(pos);
+
+    // 1. 反斜杠转义：跳过下一个 ASCII 标点字符（对齐 CommonMark escape 规则）
+    if (ch === 0x5c /* '\\' */) {
+      if (pos + 1 < len) {
+        const next = content.charCodeAt(pos + 1);
+        const isAsciiPunct =
+          (next >= 0x21 && next <= 0x2f) ||
+          (next >= 0x3a && next <= 0x40) ||
+          (next >= 0x5b && next <= 0x60) ||
+          (next >= 0x7b && next <= 0x7e);
+        if (isAsciiPunct) {
+          pos += 2;
+          continue;
+        }
+      }
+      pos += 1;
+      continue;
+    }
+
+    // 2. 行内反引号代码跨度：对齐 CommonMark backticks 规则，遇未匹配游程长度缓存以避免 O(N^2)
+    if (ch === 0x60 /* '`' */) {
+      let runEnd = pos + 1;
+      while (runEnd < len && content.charCodeAt(runEnd) === 0x60) runEnd += 1;
+      const runLen = runEnd - pos;
+
+      if (!unmatchedBacktickLens.has(runLen)) {
+        let scan = runEnd;
+        let matchedEnd = -1;
+        while (scan < len) {
+          const idx = content.indexOf('`', scan);
+          if (idx === -1) break;
+          let closeEnd = idx + 1;
+          while (closeEnd < len && content.charCodeAt(closeEnd) === 0x60) closeEnd += 1;
+          if (closeEnd - idx === runLen) {
+            matchedEnd = closeEnd;
+            break;
+          }
+          scan = closeEnd;
+        }
+        if (matchedEnd !== -1) {
+          pos = matchedEnd;
+          continue;
+        }
+        unmatchedBacktickLens.add(runLen);
+      }
+      pos = runEnd;
+      continue;
+    }
+
+    // 3. `<flops_ref ...` 或 `</flops_ref>`
+    if (ch === 0x3c /* '<' */) {
+      if (content.startsWith('</flops_ref>', pos)) {
+        out.push({
+          type: 'close',
+          tokenIdx,
+          start: pos,
+          end: pos + '</flops_ref>'.length,
+        });
+        pos += '</flops_ref>'.length;
+        continue;
+      }
+      if (content.startsWith('<flops_ref', pos) && hasFlopsRefNameBoundary(content, pos, len)) {
+        const openScan = scanStrictOpeningFlopsRefTag(content, pos, len);
+        if (openScan !== null) {
+          if (!openScan.isSelfClosing) {
+            out.push({
+              type: 'open',
+              tokenIdx,
+              start: pos,
+              openEnd: openScan.openEnd,
+              attrs: openScan.attrs,
+              hasBegin: openScan.hasBegin,
+            });
+          }
+          pos = openScan.openEnd + 1;
+          continue;
+        }
+        pos = scanMalformedLiteralEnd(content, pos, len, '<flops_ref'.length);
+        continue;
+      }
+    }
+
+    pos += 1;
+  }
+}
+
+function buildLineStartOffsets(src: string): number[] {
+  const starts: number[] = [0];
+  for (let i = 0; i < src.length; i += 1) {
+    if (src.charCodeAt(i) === 0x0a /* '\n' */) {
+      starts.push(i + 1);
+    }
+  }
+  starts.push(src.length);
+  return starts;
+}
+
+function countLinesInExcerpt(excerpt: string): number {
+  let lines = 1;
+  for (let i = 0; i < excerpt.length; i += 1) {
+    if (excerpt.charCodeAt(i) === 0x0a /* '\n' */) lines += 1;
+  }
+  return lines;
+}
+
+function addSuppressedRange(
+  map: Map<number, SuppressedRange[]>,
+  tokenIdx: number,
+  start: number,
+  end: number,
+): void {
+  if (end <= start) return;
+  let arr = map.get(tokenIdx);
+  if (!arr) {
+    arr = [];
+    map.set(tokenIdx, arr);
+  }
+  if (arr.length > 0 && arr[arr.length - 1].end >= start) {
+    arr[arr.length - 1].end = Math.max(arr[arr.length - 1].end, end);
+  } else {
+    arr.push({ start, end });
+  }
+}
+
+function validatePairedRefFromAttrs(
+  attrs: Record<string, string>,
+  hasBegin: boolean,
+  excerpt: string,
+): { kind: 'card' | 'inline'; ref: LocalFileLinesRef } | null {
+  if ((attrs.kind || '').trim() !== 'local_file_lines') return null;
+  const isCardDisplay = attrs.display === 'card';
+  // 合法成对标签仅限服务端 `display="card"` 或 Web 历史成对 `begin`（或无 display 兼容成对）
+  if (attrs.display === 'inline') return null;
+
+  const validated = validateLocalFileLinesRef({
+    kind: 'local_file_lines',
+    deviceId: attrs.device_id || attrs.executor_id,
+    path: attrs.path,
+    lineStart: attrs.line_start,
+    lineEnd: attrs.line_end,
+    title: attrs.title || String(attrs.mention || '').replace(/^@/, ''),
+    display: isCardDisplay && !hasBegin ? 'card' : 'inline',
+    excerpt: isCardDisplay && !hasBegin ? excerpt : null,
+  });
+  if (!validated) return null;
+  if (validated.display === 'card' && validated.excerpt) {
+    return { kind: 'card', ref: validated };
+  }
+  return {
+    kind: 'inline',
+    ref: { ...validated, display: 'inline', excerpt: null },
+  };
+}
+
 function isEscapedByBackslash(src: string, idx: number): boolean {
   let count = 0;
   let k = idx - 1;
@@ -687,53 +995,33 @@ function isEscapedByBackslash(src: string, idx: number): boolean {
   return count % 2 === 1;
 }
 
-/** 单调游标查找同段下一个未被 `\` 转义的 `</flops_ref>`，总扫描严格 O(N)。 */
-function findCachedUnescapedCloseTag(state: MdInlineState, from: number): number {
-  const cache = getInlineCursor(state);
-  if (from >= cache.closeSearchedFrom && (cache.closeIdx === -1 || from <= cache.closeIdx)) {
-    return cache.closeIdx;
-  }
+function findUnescapedCloseInRange(src: string, from: number, to: number): number {
   let cursor = from;
-  let found = -1;
-  while (cursor < state.posMax) {
-    const idx = state.src.indexOf('</flops_ref>', cursor);
-    if (idx === -1 || idx + '</flops_ref>'.length > state.posMax) break;
-    if (!isEscapedByBackslash(state.src, idx)) {
-      found = idx;
-      break;
-    }
+  while (cursor < to) {
+    const idx = src.indexOf('</flops_ref>', cursor);
+    if (idx === -1 || idx + '</flops_ref>'.length > to) return -1;
+    if (!isEscapedByBackslash(src, idx)) return idx;
     cursor = idx + '</flops_ref>'.length;
   }
-  cache.closeSearchedFrom = from;
-  cache.closeIdx = found;
-  return found;
-}
-
-/** 按 CommonMark 反引号游程规则判断 `end` 处是否位于未闭合行内反引号代码跨度内。 */
-function hasUnclosedBacktickBefore(src: string, from: number, end: number): boolean {
-  let openRunLen = 0;
-  let i = from;
-  while (i < end) {
-    if (src.charCodeAt(i) === 0x60 /* '`' */) {
-      let runEnd = i + 1;
-      while (runEnd < end && src.charCodeAt(runEnd) === 0x60) runEnd += 1;
-      const runLen = runEnd - i;
-      if (openRunLen === 0) {
-        openRunLen = runLen;
-      } else if (openRunLen === runLen) {
-        openRunLen = 0;
-      }
-      i = runEnd;
-    } else {
-      i += 1;
-    }
-  }
-  return openRunLen !== 0;
+  return -1;
 }
 
 type MdLike = {
+  core: {
+    ruler: {
+      at: (
+        ruleName: string,
+        fn: (state: MdCoreState) => void,
+      ) => void;
+    };
+  };
   inline: {
     ruler: {
+      before: (
+        beforeName: string,
+        ruleName: string,
+        fn: (state: MdInlineState, silent: boolean) => boolean,
+      ) => void;
       after: (
         afterName: string,
         ruleName: string,
@@ -744,22 +1032,360 @@ type MdLike = {
 };
 
 /**
- * 原生 Markdown-It 插件（最保守、零块级启发式、严格 O(N)）：
- *  - 不注册自定义 block rule：围栏代码块（```` ``` ````/`~~~`/列表嵌套/blockquote 围栏）、
- *    4 空格缩进代码块与跨段空行 100% 沿用 Markdown-It 原生块解析；
- *  - inline rule 位于 `escape` 与 `backticks` 之后，天然尊重 `\<flops_ref` 转义与行内反引号代码；
- *  - 仅对无歧义且字段全部合法的自闭合 `<flops_ref kind="local_file_lines" .../>` 与严格 `[[ref:...]]`
- *    渲染可点击 pill；
- *  - 所有成对 `<flops_ref ...>...</flops_ref>`（明确功能退化，不渲染卡片）、未知 `kind`、
- *    字段非法与残缺未闭合标签一律作为原子纯文本 `flops_raw_text` 逐字符保真展示，绝不构建错误点击目标。
+ * 原生 Markdown-It 插件（方案 A · 整消息 Markdown 感知 + 严格属性/实体校验 + 零启发式安全退化）：
+ *  1. `core` 规则 `flops_ref_whole_doc`（位于 `block` 之后、`inline` 之前）：
+ *     - 原生 Markdown-It 已完成全部 `fence`（含列表嵌套/blockquote 围栏）与 4 空格 `code_block` 划分；
+ *     - 仅在非代码 `inline` token 中线性扫描成对 `<flops_ref ...>` 与 `</flops_ref>`（跳过 `\` 转义与行内反引号）；
+ *     - 无歧义合法 `display="card"`（<= 16 行且 <= 16KB、不含 `<flops_ref`、不跨代码块）渲染完整 `CodeClipCard`；
+ *     - 任何歧义（含字面 `<flops_ref`）、未知 `kind`、字段非法、跨代码块、超限或流式未闭合的成对作用域，
+ *       整段写入 `suppressedRanges`（含跨段空行保留与未闭合至文末抑制），彻底禁止摘录内自闭合字面误点。
+ *  2. `inline` 规则 `flops_ref_suppress`（位于 `text` 之前）：
+ *     - 对 `suppressedRanges` 覆盖区间 O(1) 原样输出原子 `flops_raw_text`，保护原文、`__init__` 与 `&amp;`。
+ *  3. `inline` 规则 `flops_ref_inline`（位于 `backticks` 之后）：
+ *     - 处理验证通过的同段卡片、合法自闭合 `<flops_ref .../>` 与严格 `[[ref:...]]`，
+ *       其余残缺/非法/未知标签一律逐字符保真输出 `flops_raw_text`。
  */
 export function flopsCodeRefMarkdownPlugin(md: unknown): void {
   const m = md as MdLike;
 
+  // 1. Core rule (`at('inline')`): 整消息范围 O(N) 成对上下文配对、安全抑制计划构建，并逐 token 绑定计划后执行原生 inline 解析
+  m.core.ruler.at('inline', (state) => {
+    const tokens = state.tokens;
+    const events: RefDocEvent[] = [];
+    const inlineTokenIndices: number[] = [];
+    const tokenIdxToInlinePos = new Map<number, number>();
+
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok.type === 'inline' && tok.content.length > 0) {
+        tokenIdxToInlinePos.set(i, inlineTokenIndices.length);
+        inlineTokenIndices.push(i);
+        if (tok.content.includes('<flops_ref') || tok.content.includes('</flops_ref>')) {
+          collectInlinePairedEvents(tok.content, i, events);
+        }
+      }
+    }
+
+    const suppressedByToken = new Map<number, SuppressedRange[]>();
+    const verifiedInlineByToken = new Map<number, Map<number, VerifiedInlinePaired>>();
+    type CrossParaReplacement = {
+      startTokIdx: number; // paragraph_open of open token
+      endTokIdx: number; // paragraph_close of close token
+      prefix: string;
+      suffix: string;
+      match: { kind: 'card' | 'inline'; ref: LocalFileLinesRef };
+      map: [number, number] | null;
+    };
+    const crossParaReplacements: CrossParaReplacement[] = [];
+    const claimedCrossParaTokens = new Set<number>();
+
+    let lineStartsCache: number[] | null = null;
+    const getLineStarts = (): number[] => {
+      if (!lineStartsCache) lineStartsCache = buildLineStartOffsets(state.src);
+      return lineStartsCache;
+    };
+
+    const suppressSpanAcrossTokens = (
+      openTokIdx: number,
+      openStart: number,
+      closeTokIdx: number | null,
+      closeEnd: number | null,
+    ) => {
+      const startPos = tokenIdxToInlinePos.get(openTokIdx);
+      if (startPos === undefined) return;
+      for (let idx = startPos; idx < inlineTokenIndices.length; idx += 1) {
+        const ti = inlineTokenIndices[idx];
+        if (closeTokIdx !== null && ti > closeTokIdx) break;
+        const contentLen = tokens[ti].content.length;
+        const s = ti === openTokIdx ? openStart : 0;
+        const e = closeTokIdx !== null && ti === closeTokIdx ? closeEnd! : contentLen;
+        addSuppressedRange(suppressedByToken, ti, s, e);
+      }
+    };
+
+    let eIdx = 0;
+    while (eIdx < events.length) {
+      const ev = events[eIdx];
+      if (ev.type === 'close') {
+        eIdx += 1;
+        continue;
+      }
+
+      // 寻找本 open 之后整条消息内的首个非代码、未转义 close 事件
+      let closeEventIdx = -1;
+      for (let f = eIdx + 1; f < events.length; f += 1) {
+        if (events[f].type === 'close') {
+          closeEventIdx = f;
+          break;
+        }
+      }
+
+      if (closeEventIdx === -1) {
+        // 流式未闭合或永久未闭合：从 open.start 至消息末尾全部进入安全抑制态（保留原文/空行/代码块，禁止摘录内误点）
+        suppressSpanAcrossTokens(ev.tokenIdx, ev.start, null, null);
+        break;
+      }
+
+      const closeEv = events[closeEventIdx] as Extract<RefDocEvent, { type: 'close' }>;
+      const hasNestedOpenEvent = closeEventIdx > eIdx + 1;
+
+      if (ev.tokenIdx === closeEv.tokenIdx) {
+        // 同一个 inline token 内的成对标签
+        const content = tokens[ev.tokenIdx].content;
+        const excerptStart = ev.openEnd + 1;
+        const excerpt = content.slice(excerptStart, closeEv.start);
+        const withinLimits =
+          excerpt.length <= MAX_CARD_EXCERPT_CHARS &&
+          countLinesInExcerpt(excerpt) <= MAX_CARD_EXCERPT_LINES;
+        const cleanExcerpt = !hasNestedOpenEvent && withinLimits && !excerpt.includes('<flops_ref');
+        const validated = cleanExcerpt ? validatePairedRefFromAttrs(ev.attrs, ev.hasBegin, excerpt) : null;
+
+        if (validated) {
+          let map = verifiedInlineByToken.get(ev.tokenIdx);
+          if (!map) {
+            map = new Map();
+            verifiedInlineByToken.set(ev.tokenIdx, map);
+          }
+          map.set(ev.start, { end: closeEv.end, kind: validated.kind, ref: validated.ref });
+        } else {
+          // 歧义 / 含字面 `<flops_ref` / 未知 kind / 非法字段 / 超限 → 整段不可点原文保真
+          addSuppressedRange(suppressedByToken, ev.tokenIdx, ev.start, closeEv.end);
+        }
+        eIdx = closeEventIdx + 1;
+        continue;
+      }
+
+      // 跨段成对标签（open.tokenIdx < close.tokenIdx）
+      let canBuildCrossParaCard = false;
+      if (
+        !hasNestedOpenEvent &&
+        !claimedCrossParaTokens.has(ev.tokenIdx) &&
+        !claimedCrossParaTokens.has(closeEv.tokenIdx) &&
+        !suppressedByToken.has(ev.tokenIdx) &&
+        !verifiedInlineByToken.has(ev.tokenIdx)
+      ) {
+        const openTok = tokens[ev.tokenIdx];
+        const closeTok = tokens[closeEv.tokenIdx];
+        const openPrev = tokens[ev.tokenIdx - 1];
+        const closeNext = tokens[closeEv.tokenIdx + 1];
+        const areTopLevelParas =
+          openTok.level === 1 &&
+          closeTok.level === 1 &&
+          openPrev?.type === 'paragraph_open' &&
+          closeNext?.type === 'paragraph_close' &&
+          openPrev.level === 0 &&
+          closeNext.level === 0;
+
+        let onlyPlainParagraphsBetween = areTopLevelParas;
+        if (onlyPlainParagraphsBetween) {
+          for (let ti = ev.tokenIdx + 1; ti < closeEv.tokenIdx; ti += 1) {
+            const t = tokens[ti];
+            if (
+              t.type !== 'paragraph_close' &&
+              t.type !== 'paragraph_open' &&
+              t.type !== 'inline'
+            ) {
+              onlyPlainParagraphsBetween = false;
+              break;
+            }
+          }
+        }
+
+        const nextEv = events[closeEventIdx + 1];
+        const closeTokenHasTrailingEvent = nextEv !== undefined && nextEv.tokenIdx === closeEv.tokenIdx;
+
+        if (
+          onlyPlainParagraphsBetween &&
+          !closeTokenHasTrailingEvent &&
+          openTok.map &&
+          closeTok.map
+        ) {
+          const lineStarts = getLineStarts();
+          const openRangeStart = lineStarts[openTok.map[0]] ?? 0;
+          const openRangeEnd = lineStarts[openTok.map[1]] ?? state.src.length;
+          const closeRangeStart = lineStarts[closeTok.map[0]] ?? 0;
+          const closeRangeEnd = lineStarts[closeTok.map[1]] ?? state.src.length;
+
+          const openTagLiteral = openTok.content.slice(ev.start, ev.openEnd + 1);
+          const srcOpenIdx = state.src.indexOf(openTagLiteral, openRangeStart);
+          const srcCloseIdx = findUnescapedCloseInRange(state.src, closeRangeStart, closeRangeEnd);
+
+          if (
+            srcOpenIdx !== -1 &&
+            srcOpenIdx + openTagLiteral.length <= openRangeEnd &&
+            srcCloseIdx !== -1 &&
+            srcCloseIdx >= srcOpenIdx + openTagLiteral.length
+          ) {
+            const rawExcerpt = state.src.slice(srcOpenIdx + openTagLiteral.length, srcCloseIdx);
+            const withinLimits =
+              rawExcerpt.length <= MAX_CARD_EXCERPT_CHARS &&
+              countLinesInExcerpt(rawExcerpt) <= MAX_CARD_EXCERPT_LINES;
+            if (withinLimits && !rawExcerpt.includes('<flops_ref')) {
+              const validated = validatePairedRefFromAttrs(ev.attrs, ev.hasBegin, rawExcerpt);
+              if (validated) {
+                canBuildCrossParaCard = true;
+                for (let ti = ev.tokenIdx; ti <= closeEv.tokenIdx; ti += 1) {
+                  claimedCrossParaTokens.add(ti);
+                }
+                crossParaReplacements.push({
+                  startTokIdx: ev.tokenIdx - 1,
+                  endTokIdx: closeEv.tokenIdx + 1,
+                  prefix: openTok.content.slice(0, ev.start),
+                  suffix: closeTok.content.slice(closeEv.end),
+                  match: validated,
+                  map: [openTok.map[0], closeTok.map[1]],
+                });
+              }
+            }
+          }
+        }
+      }
+
+      if (!canBuildCrossParaCard) {
+        suppressSpanAcrossTokens(ev.tokenIdx, ev.start, closeEv.tokenIdx, closeEv.end);
+      }
+
+      eIdx = closeEventIdx + 1;
+    }
+
+    // 构建最终 token 序列与每个 inline token 的独立计划映射，然后逐个执行原生 inline 解析
+    let finalTokens = tokens;
+    const planByFinalIdx = new Map<number, InlineTokenPlan>();
+
+    if (crossParaReplacements.length > 0) {
+      const repByStart = new Map<number, CrossParaReplacement>();
+      for (const rep of crossParaReplacements) {
+        repByStart.set(rep.startTokIdx, rep);
+      }
+
+      const nextTokens: MdToken[] = [];
+      const pushParagraphWithInline = (text: string, map: [number, number] | null) => {
+        const trimmed = text.trim();
+        if (!trimmed) return;
+        const pOpen = new state.Token('paragraph_open', 'p', 1);
+        pOpen.block = true;
+        pOpen.map = map;
+        const inlineTok = new state.Token('inline', '', 0);
+        inlineTok.content = trimmed;
+        inlineTok.map = map;
+        inlineTok.children = [];
+        const pClose = new state.Token('paragraph_close', 'p', -1);
+        pClose.block = true;
+        nextTokens.push(pOpen, inlineTok, pClose);
+      };
+
+      let i = 0;
+      while (i < tokens.length) {
+        const rep = repByStart.get(i);
+        if (rep) {
+          if (rep.prefix.trim().length > 0) {
+            pushParagraphWithInline(rep.prefix, rep.map);
+          }
+          if (rep.match.kind === 'card') {
+            const cardTok = new state.Token('flops_code_card', '', 0);
+            cardTok.block = true;
+            cardTok.map = rep.map;
+            cardTok.meta = { ref: rep.match.ref };
+            nextTokens.push(cardTok);
+          } else {
+            const pOpen = new state.Token('paragraph_open', 'p', 1);
+            pOpen.block = true;
+            pOpen.map = rep.map;
+            const refTok = new state.Token('flops_code_ref', '', 0);
+            refTok.block = false;
+            refTok.meta = {
+              payload: {
+                status: 'valid',
+                ref: rep.match.ref,
+              } satisfies InlineCodeRefPayload,
+            };
+            const pClose = new state.Token('paragraph_close', 'p', -1);
+            pClose.block = true;
+            nextTokens.push(pOpen, refTok, pClose);
+          }
+          if (rep.suffix.trim().length > 0) {
+            pushParagraphWithInline(rep.suffix, rep.map);
+          }
+          i = rep.endTokIdx + 1;
+          continue;
+        }
+        const tok = tokens[i];
+        const newIdx = nextTokens.length;
+        nextTokens.push(tok);
+        const sup = suppressedByToken.get(i);
+        const ver = verifiedInlineByToken.get(i);
+        if (sup || ver) {
+          planByFinalIdx.set(newIdx, {
+            suppressed: sup ?? [],
+            verifiedPaired: ver ?? new Map(),
+          });
+        }
+        i += 1;
+      }
+
+      state.tokens = nextTokens;
+      finalTokens = nextTokens;
+    } else {
+      for (const ti of inlineTokenIndices) {
+        const sup = suppressedByToken.get(ti);
+        const ver = verifiedInlineByToken.get(ti);
+        if (sup || ver) {
+          planByFinalIdx.set(ti, {
+            suppressed: sup ?? [],
+            verifiedPaired: ver ?? new Map(),
+          });
+        }
+      }
+    }
+
+    // 执行 Markdown-It 原生 inline 解析（与 rules_core/inline 等价，仅在对应 token 期间透传精确 plan）
+    for (let i = 0; i < finalTokens.length; i += 1) {
+      const tok = finalTokens[i];
+      if (tok.type === 'inline') {
+        const plan = planByFinalIdx.get(i) ?? null;
+        const prevPlan = state.env.__flopsRefActivePlan;
+        state.env.__flopsRefActivePlan = plan;
+        try {
+          state.md.inline.parse(tok.content, state.md, state.env, tok.children || (tok.children = []));
+        } finally {
+          state.env.__flopsRefActivePlan = prevPlan;
+        }
+      }
+    }
+  });
+
+  // 2. Inline rule (before 'text'): 整段抑制区间 O(1) 原样输出不可点击原子纯文本
+  m.inline.ruler.before('text', 'flops_ref_suppress', (state, silent) => {
+    const plan = getInlinePlan(state);
+    if (!plan || plan.suppressed.length === 0) return false;
+
+    let idx = state.__flopsRefSuppressIdx ?? 0;
+    const ranges = plan.suppressed;
+    while (idx < ranges.length && ranges[idx].end <= state.pos) {
+      idx += 1;
+    }
+    state.__flopsRefSuppressIdx = idx;
+
+    if (idx >= ranges.length) return false;
+    const active = ranges[idx];
+    if (state.pos < active.start || state.pos >= active.end) return false;
+
+    const end = Math.min(active.end, state.posMax);
+    if (!silent) {
+      const tok = state.push('flops_raw_text', '', 0);
+      tok.block = false;
+      tok.content = state.src.slice(state.pos, end);
+    }
+    state.pos = end;
+    return true;
+  });
+
+  // 3. Inline rule (after 'backticks'): 合法同段成对卡片、合法自闭合 `<flops_ref .../>` 与严格 `[[ref:...]]`
   m.inline.ruler.after('backticks', 'flops_ref_inline', (state, silent) => {
     const pos = state.pos;
     const posMax = state.posMax;
     const ch = state.src.charCodeAt(pos);
+    const plan = getInlinePlan(state);
 
     const emitLiteralRaw = (rawText: string): boolean => {
       if (!silent) {
@@ -775,10 +1401,33 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
     if (ch === 0x3c /* '<' */ && state.src.startsWith('<flops_ref', pos)) {
       if (!hasFlopsRefNameBoundary(state.src, pos, posMax)) return false;
 
+      // 1) 若命中 core 阶段已验证无歧义的同段成对卡片/引用 → 直接发射
+      const verifiedPaired = plan?.verifiedPaired.get(pos);
+      if (verifiedPaired && verifiedPaired.end <= posMax) {
+        if (!silent) {
+          if (verifiedPaired.kind === 'card') {
+            const tok = state.push('flops_code_card', '', 0);
+            tok.block = true;
+            tok.meta = { ref: verifiedPaired.ref };
+          } else {
+            const tok = state.push('flops_code_ref', '', 0);
+            tok.block = false;
+            tok.meta = {
+              payload: {
+                status: 'valid',
+                ref: verifiedPaired.ref,
+              } satisfies InlineCodeRefPayload,
+            };
+          }
+        }
+        state.pos = verifiedPaired.end;
+        return true;
+      }
+
+      // 2) 严格扫描开始标签（唯一属性 + 合法 XML 实体）
       const openScan = scanStrictOpeningFlopsRefTag(state.src, pos, posMax);
       if (openScan === null) {
-        // 残缺/未闭合开始标签：逐字符原样输出直至下一个 `<` / `` ` `` / `\n` / `[[ref:`，
-        // 完整保留 `__init__`、`&amp;`、直引号及后续正文，不被 Markdown 二次解析
+        // 残缺/重复属性/非法实体/未闭合标签：逐字符原样保真（保留 `__init__`、`&amp;`、直引号）
         const rawEnd = scanMalformedLiteralEnd(state.src, pos, posMax, '<flops_ref'.length);
         return emitLiteralRaw(state.src.slice(pos, rawEnd));
       }
@@ -787,7 +1436,7 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         const attrs = openScan.attrs;
         const kind = (attrs.kind || '').trim();
         const validated =
-          kind === 'local_file_lines'
+          kind === 'local_file_lines' && !openScan.hasBegin
             ? validateLocalFileLinesRef({
                 kind: 'local_file_lines',
                 deviceId: attrs.device_id || attrs.executor_id,
@@ -801,7 +1450,6 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
             : null;
 
         if (!validated) {
-          // 未知 kind 或字段非法：完整保真原文，绝不构建点击目标、绝不吞删原文字段
           return emitLiteralRaw(state.src.slice(pos, openScan.openEnd + 1));
         }
 
@@ -819,25 +1467,11 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         return true;
       }
 
-      // 成对 `<flops_ref ...>`（明确功能退化：全量按原文保真显示、不渲染卡片）：
-      // 若同段内有未转义且不在行内反引号内的 `</flops_ref>` 且长度 <= MAX_PAIRED_RAW_CHARS，
-      // 整段按原子纯文本原样保留（同时防止摘录内字面 `<flops_ref .../>` 被误点）；
-      // 否则仅原样输出开始标签本身，绝不跨段或借用围栏/缩进/转义闭标签。
-      const closeToken = '</flops_ref>';
-      const excerptStart = openScan.openEnd + 1;
-      const closeIdx = findCachedUnescapedCloseTag(state, excerptStart);
-      if (
-        closeIdx !== -1 &&
-        closeIdx + closeToken.length <= posMax &&
-        closeIdx - excerptStart <= MAX_PAIRED_RAW_CHARS &&
-        !hasUnclosedBacktickBefore(state.src, excerptStart, closeIdx)
-      ) {
-        return emitLiteralRaw(state.src.slice(pos, closeIdx + closeToken.length));
-      }
+      // 未通过整消息配对验证的成对开标签兜底（正常情况下已在 core 阶段写入 suppressedRanges）
       return emitLiteralRaw(state.src.slice(pos, openScan.openEnd + 1));
     }
 
-    // Branch B: 孤立 `</flops_ref>` 闭标签（例如跨段成对原文退化的尾段）→ 原子纯文本保真
+    // Branch B: 孤立 `</flops_ref>` 闭标签 → 原子纯文本保真
     if (ch === 0x3c /* '<' */ && state.src.startsWith('</flops_ref>', pos)) {
       return emitLiteralRaw('</flops_ref>');
     }
@@ -858,7 +1492,6 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         const body = state.src.slice(bodyStart, closeIdx);
         const validated = parseRefMarkerBody(body);
         if (!validated) {
-          // 裸 marker 语法非法：整段原样保真（保护其中的 `__init__` / `&amp;`）
           return emitLiteralRaw(state.src.slice(pos, closeIdx + 2));
         }
         if (!silent) {
@@ -875,7 +1508,6 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         return true;
       }
 
-      // 未闭合 `[[ref:...`（含流式尾片与同行后续正文）：逐字符保真输出直至边界，绝不部分吞删或二次解析
       const rawEnd = scanMalformedLiteralEnd(state.src, pos, posMax, '[[ref:'.length);
       return emitLiteralRaw(state.src.slice(pos, rawEnd));
     }
