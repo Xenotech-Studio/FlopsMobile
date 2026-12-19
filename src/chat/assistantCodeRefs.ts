@@ -6,14 +6,17 @@
  * Web/Desktop 语义（AssistantMarkdownWithRefs.jsx + CodeClipCard.jsx + cocoderFileKind.js）：
  *  - 属性解析强制唯一键（拒绝重复 path / device_id / executor_id / begin 等）与严格 XML 实体校验
  *    （仅放行 `&amp;` / `&lt;` / `&gt;` / `&quot;` / `&apos;`，拒绝裸 `&` 或残缺实体）；
- *  - 通过 Markdown-It `core`（`block` 之后、`inline` 之前）在**整条消息范围**跟踪成对 `<flops_ref ...>` 上下文：
- *    1) 原生 Markdown-It 块解析优先保护所有围栏代码块（```` ``` ````/`~~~`/嵌套列表围栏/blockquote 围栏）与 4 空格缩进代码块，
- *       整消息扫描仅在非代码 `inline` token 内识别标签，并跳过 `\` 转义与 CommonMark 行内反引号跨度；
+ *  - 通过 Markdown-It 两阶段单遍 AST 插件（Stage 1 `inline.ruler.after('backticks')` 中性分词 +
+ *    Stage 2 `core.ruler.after('inline')` 整消息一次配对与重建，零二次搜索）：
+ *    1) 原生 Markdown-It 优先保护全部围栏代码块（```` ``` ````/`~~~`/嵌套列表围栏/blockquote 围栏）、
+ *       4 空格缩进代码块、反斜杠转义、行内反引号跨度及链接/图片目的地（`[文字](</flops_ref>)` 等）；
  *    2) 干净无歧义的合法 `display="card"`（含单行/多行/跨段空行，<= 16 行且 <= 16KB，摘录不含 `<flops_ref` 且不跨代码块）
  *       完整渲染可点击 `CodeClipCard`；合法历史 `begin` 与空卡片退化为可点击行内 pill；
- *    3) 任何歧义（摘录含字面 `<flops_ref` / 自闭合 / 转义配对）、未知 `kind`、字段非法、超限（>16 行或 >16KB）
- *       或流式/永久未闭合成对标签，将整个受影响作用域（含跨段与流式尾段）标记为不可点击原子纯文本 `flops_raw_text`：
- *       保留全部原文、跨段空行、`__init__` 下划线与 `&amp;` 实体，彻底禁止摘录内自闭合字面被误点；
+ *    3) 任何开标签疑似前缀（不论超长 >8KB、属性换行、残缺引号、重复属性、非法实体还是流式截断）在未确定结束前，
+ *       以及任何歧义/未知 `kind`/超限/未闭合成对作用域，一律将整个受影响范围作为不可点击原子纯文本 `flops_raw_text`
+ *       原样保真（保留空行、行尾空格、`__init__` 与 `&amp;`），彻底禁止内层字面自闭合被误点；
+ *    4) 空行后紧跟 4 空格缩进行结尾的 Python card 与 CommonMark 缩进代码块结构同构，属当前协议固有歧义，
+ *       保守退化且明确记录边界，不引入脆弱启发式。
  *  - 提供与 Web `cocoderFileKind.js` 同口径的二进制/媒体文件判定及长行/大文件渲染限幅。
  */
 
@@ -590,11 +593,21 @@ export function parseRefMarkerBody(body: string): LocalFileLinesRef | null {
   });
 }
 
-type OpenTagStructureScan = {
-  openEnd: number; // index of '>'
-  isSelfClosing: boolean;
-  parsed: ParsedAttrsMeta | null;
-};
+type FlopsRefTagScan =
+  | {
+      kind: 'self_closing';
+      end: number; // index after '>'
+      parsed: ParsedAttrsMeta | null;
+    }
+  | {
+      kind: 'paired_open';
+      end: number; // index after '>'
+      parsed: ParsedAttrsMeta | null;
+    }
+  | {
+      kind: 'suspected_open';
+      end: number; // safe literal slice end before next `<` / `` ` `` / `\n` / link / `[[ref:`
+    };
 
 function hasFlopsRefNameBoundary(src: string, pos: number, posMax: number): boolean {
   const after = pos + '<flops_ref'.length;
@@ -614,12 +627,11 @@ function isEscapedByBackslash(src: string, idx: number): boolean {
 }
 
 /**
- * 扫描残缺/未闭合 `<flops_ref...` 或 `[[ref:...` 的原文保真止点：
+ * 扫描残缺/未闭合 `<flops_ref...` 或 `[[ref:...` 的原文保真止点（无长度截断，每字符至多访问一次，总复杂度严格 O(N)）：
  *  - 在遇到下一个 `<`、行内反引号 `` ` ``、换行 `\n`/`\r`、下一个 `[[ref:`（以及同行存在 Markdown 链接语法 `](` 时的 `[` / `![`）
- *    或长度上限前逐字符推进；
+ *    前逐字符推进；
  *  - 若止点字符前紧贴奇数个反斜杠 `\`（CommonMark 转义，如 `\<flops_ref`、`\[[ref:`），
  *    止点回退到反斜杠之前，保证原生 `escape` 规则继续接管转义而不把转义字面误变为可点击引用。
- *  - 每字符至多访问一次，总复杂度严格 O(N)。
  */
 function scanMalformedLiteralEnd(
   src: string,
@@ -628,11 +640,10 @@ function scanMalformedLiteralEnd(
   prefixLen: number,
   stopForLinks: boolean,
 ): number {
-  const limit = Math.min(posMax, start + MAX_OPEN_TAG_CHARS);
   let i = start + prefixLen;
   let brokeOnEscapable = false;
 
-  while (i < limit) {
+  while (i < posMax) {
     const ch = src.charCodeAt(i);
     if (ch === 0x0a /* '\n' */ || ch === 0x0d /* '\r' */) {
       break;
@@ -650,7 +661,7 @@ function scanMalformedLiteralEnd(
         brokeOnEscapable = true;
         break;
       }
-      if (ch === 0x21 /* '!' */ && i + 1 < limit && src.charCodeAt(i + 1) === 0x5b /* '[' */) {
+      if (ch === 0x21 /* '!' */ && i + 1 < posMax && src.charCodeAt(i + 1) === 0x5b /* '[' */) {
         brokeOnEscapable = true;
         break;
       }
@@ -665,33 +676,28 @@ function scanMalformedLiteralEnd(
 }
 
 /**
- * 结构化扫描 `<flops_ref ...>` / `<flops_ref .../>` 开始标签（分离“标签结构闭合”与“严格属性校验”）：
- *  - 即使属性校验失败（如重复 `path`、非法 XML 实体、无引号属性或引号未闭合但同行以 `>` 收尾），
- *    只要结构上形成非自闭合 `<flops_ref ...>`，仍返回 `{ openEnd, isSelfClosing: false, parsed: null }`，
- *    使整消息作用域阶段将该非法外层的完整可能作用域纳入抑制，绝不放出内层点击；
- *  - 若同行遇 `<` / `\n` / `\r` / EOF 前未见任何 `>`（如流式半截标签或同行无 `>` 残缺引号），返回 `null`。
+ * 无长度截断、单遍 O(N) 结构化扫描 `<flops_ref...`：
+ *  - 若在同行引号外遇 `/>` → `self_closing`（仅长度 <= `MAX_OPEN_TAG_CHARS` 且严格属性校验通过时 `parsed` 非空，超限则 `parsed: null` 降级原文且不误抑制后续独立引用）；
+ *  - 若在同行引号外遇非自闭合 `>` → `paired_open`（超限 > `MAX_OPEN_TAG_CHARS` 或重复属性/非法实体时仍为 `paired_open` 且 `parsed: null`，整段作用域必受抑制，绝不因超限失去保护）；
+ *  - 若遇换行（外层属性换行）、`<`、EOF 或未闭合引号而未确定结束 → `suspected_open`，在 Stage 2 按未确定外层开标签保守屏蔽至匹配 `</flops_ref>` 或文末，绝不放出后续潜在嵌套点击。
  */
-function scanFlopsRefOpeningTagStructure(
+function scanFlopsRefTag(
   src: string,
   start: number,
   posMax: number,
-): OpenTagStructureScan | null {
+  stopForLinks: boolean,
+): FlopsRefTagScan {
   const tagNameEnd = start + '<flops_ref'.length;
-  const limit = Math.min(posMax, start + MAX_OPEN_TAG_CHARS);
   let i = tagNameEnd;
   let inQuote: '"' | "'" | null = null;
-  let firstGtInUnclosedQuote = -1;
 
-  while (i < limit) {
+  while (i < posMax) {
     const ch = src[i];
     if (inQuote) {
       if (ch === inQuote) {
         inQuote = null;
-        firstGtInUnclosedQuote = -1;
       } else if (ch === '\n' || ch === '\r' || ch === '<') {
         break;
-      } else if (ch === '>' && firstGtInUnclosedQuote === -1) {
-        firstGtInUnclosedQuote = i;
       }
     } else {
       if (ch === '"' || ch === "'") {
@@ -699,31 +705,26 @@ function scanFlopsRefOpeningTagStructure(
       } else if (ch === '\n' || ch === '\r' || ch === '<') {
         break;
       } else if (ch === '>') {
+        const end = i + 1;
         const isSelfClosing = i > tagNameEnd && src[i - 1] === '/';
+        const tagLen = end - start;
         const attrEnd = isSelfClosing ? i - 1 : i;
-        const attrStr = src.slice(tagNameEnd, attrEnd);
-        const parsed = parseFlopsRefAttributesWithMeta(attrStr);
-        return {
-          openEnd: i,
-          isSelfClosing,
-          parsed,
-        };
+        const parsed =
+          tagLen <= MAX_OPEN_TAG_CHARS
+            ? parseFlopsRefAttributesWithMeta(src.slice(tagNameEnd, attrEnd))
+            : null;
+        return isSelfClosing
+          ? { kind: 'self_closing', end, parsed }
+          : { kind: 'paired_open', end, parsed };
       }
     }
     i += 1;
   }
 
-  if (inQuote !== null && firstGtInUnclosedQuote !== -1) {
-    const isSelfClosing =
-      firstGtInUnclosedQuote > tagNameEnd && src[firstGtInUnclosedQuote - 1] === '/';
-    return {
-      openEnd: firstGtInUnclosedQuote,
-      isSelfClosing,
-      parsed: null,
-    };
-  }
-
-  return null;
+  return {
+    kind: 'suspected_open',
+    end: scanMalformedLiteralEnd(src, start, posMax, '<flops_ref'.length, stopForLinks),
+  };
 }
 
 /** Markdown-It 最小类型面，避免耦合特定版本内部声明。 */
@@ -927,9 +928,10 @@ function getTopLevelParagraphSrcBounds(
   if (rawStart === undefined || rawEnd === undefined || rawEnd < rawStart) {
     return null;
   }
-  const rawPara = src.slice(rawStart, rawEnd);
-  const trimmedStart = rawPara.trimStart();
-  const contentBase = rawStart + (rawPara.length - trimmedStart.length);
+  let contentBase = rawStart;
+  while (contentBase < rawEnd && /\s/.test(src[contentBase])) {
+    contentBase += 1;
+  }
   if (
     contentBase + tok.content.length > rawEnd ||
     src.slice(contentBase, contentBase + tok.content.length) !== tok.content
@@ -1093,12 +1095,9 @@ function finalizeChildrenSlice(
   state: MdCoreState,
   out: MdToken[],
 ): void {
+  // 所有调用起点 `from` 均为 0 或顶层 `sp.closeChildIdx + 1`（Stage 2 仅在 `linkDepth === 0` 处采集事件），
+  // 因此起点恒满足 `linkDepth === 0`，无需从 0 重复扫描前缀，保证同段大量卡片严格 O(N)。
   let linkDepth = 0;
-  for (let i = 0; i < from; i += 1) {
-    const t = children[i].type;
-    if (t === 'link_open') linkDepth += 1;
-    else if (t === 'link_close') linkDepth = Math.max(0, linkDepth - 1);
-  }
   for (let i = from; i < to; i += 1) {
     const c = children[i];
     if (c.type === 'link_open') {
@@ -1229,41 +1228,20 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
     if (ch === 0x3c /* '<' */ && state.src.startsWith('<flops_ref', pos)) {
       if (!hasFlopsRefNameBoundary(state.src, pos, posMax)) return false;
 
-      const scan = scanFlopsRefOpeningTagStructure(state.src, pos, posMax);
-      if (scan !== null) {
-        const end = scan.openEnd + 1;
-        if (!silent) {
-          const tok = state.push(
-            scan.isSelfClosing ? 'flops_ref_cand_self' : 'flops_ref_cand_open',
-            '',
-            0,
-          );
-          tok.block = false;
-          tok.content = state.src.slice(pos, end);
-          tok.meta = {
-            start: pos,
-            end,
-            parsed: scan.parsed,
-          } satisfies CandOpenMeta;
-        }
-        state.pos = end;
-        return true;
-      }
-
-      const rawEnd = scanMalformedLiteralEnd(
-        state.src,
-        pos,
-        posMax,
-        '<flops_ref'.length,
-        getInlineHasLinkParen(state),
-      );
+      const scan = scanFlopsRefTag(state.src, pos, posMax, getInlineHasLinkParen(state));
       if (!silent) {
-        const tok = state.push('flops_ref_cand_malformed', '', 0);
+        const tokType =
+          scan.kind === 'self_closing' ? 'flops_ref_cand_self' : 'flops_ref_cand_open';
+        const tok = state.push(tokType, '', 0);
         tok.block = false;
-        tok.content = state.src.slice(pos, rawEnd);
-        tok.meta = { start: pos, end: rawEnd } satisfies CandMalformedMeta;
+        tok.content = state.src.slice(pos, scan.end);
+        tok.meta = {
+          start: pos,
+          end: scan.end,
+          parsed: scan.kind === 'suspected_open' ? null : scan.parsed,
+        } satisfies CandOpenMeta;
       }
-      state.pos = rawEnd;
+      state.pos = scan.end;
       return true;
     }
 
@@ -1393,6 +1371,15 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
       if (!lineBoundsCache) lineBoundsCache = buildLineBounds(state.src);
       return lineBoundsCache;
     };
+    const paraBoundsCache = new Map<number, TopLevelParaBounds | null>();
+    const getCachedParaBounds = (inlineTokIdx: number): TopLevelParaBounds | null => {
+      if (paraBoundsCache.has(inlineTokIdx)) {
+        return paraBoundsCache.get(inlineTokIdx) ?? null;
+      }
+      const res = getTopLevelParagraphSrcBounds(state.src, getLineBounds(), tokens, inlineTokIdx);
+      paraBoundsCache.set(inlineTokIdx, res);
+      return res;
+    };
 
     const spans: ResolvedDocSpan[] = [];
 
@@ -1422,9 +1409,8 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
           lastInlineIdx >= ev.tokenIdx &&
           areOnlyTopLevelPlainParagraphs(tokens, ev.tokenIdx, lastInlineIdx)
         ) {
-          const bounds = getLineBounds();
-          const openPara = getTopLevelParagraphSrcBounds(state.src, bounds, tokens, ev.tokenIdx);
-          const lastPara = getTopLevelParagraphSrcBounds(state.src, bounds, tokens, lastInlineIdx);
+          const openPara = getCachedParaBounds(ev.tokenIdx);
+          const lastPara = getCachedParaBounds(lastInlineIdx);
           if (openPara && lastPara) {
             const lastChildren = tokens[lastInlineIdx].children ?? [];
             spans.push({
@@ -1501,9 +1487,8 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
 
       // 跨 token 成对标签
       if (areOnlyTopLevelPlainParagraphs(tokens, ev.tokenIdx, closeEv.tokenIdx)) {
-        const bounds = getLineBounds();
-        const openPara = getTopLevelParagraphSrcBounds(state.src, bounds, tokens, ev.tokenIdx);
-        const closePara = getTopLevelParagraphSrcBounds(state.src, bounds, tokens, closeEv.tokenIdx);
+        const openPara = getCachedParaBounds(ev.tokenIdx);
+        const closePara = getCachedParaBounds(closeEv.tokenIdx);
 
         if (openPara && closePara) {
           const rawExcerpt = state.src.slice(
@@ -1626,9 +1611,8 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
             runLastInline = probe + 1;
             probe += 3;
           }
-          const bounds = getLineBounds();
-          const firstPara = getTopLevelParagraphSrcBounds(state.src, bounds, tokens, runFirstInline);
-          const lastPara = getTopLevelParagraphSrcBounds(state.src, bounds, tokens, runLastInline);
+          const firstPara = getCachedParaBounds(runFirstInline);
+          const lastPara = getCachedParaBounds(runLastInline);
           if (firstPara && lastPara) {
             const openMap = tokens[runFirstInline].map;
             const closeMap = tokens[runLastInline].map;
@@ -1708,8 +1692,7 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
 
         // sp.kind === 'multi_block_suppress'
         if (curIsTopLevel) {
-          const bounds = getLineBounds();
-          const openPara = getTopLevelParagraphSrcBounds(state.src, bounds, tokens, curInlineIdx);
+          const openPara = getCachedParaBounds(curInlineIdx);
           const openTailRaw = openPara
             ? state.src.slice(openPara.contentBase + sp.openStart, openPara.rawEnd)
             : curTok.content.slice(sp.openStart);
@@ -1732,8 +1715,7 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         const closeIsTopLevel = isTopLevelParaAtOpen(sp.closeTokIdx - 1);
         if (closeIsTopLevel) {
           emitSuppressedMiddleTokens(afterOpenIdx, sp.closeTokIdx - 1);
-          const bounds = getLineBounds();
-          const closePara = getTopLevelParagraphSrcBounds(state.src, bounds, tokens, sp.closeTokIdx);
+          const closePara = getCachedParaBounds(sp.closeTokIdx);
           const closeHeadRaw = closePara
             ? state.src.slice(closePara.rawStart, closePara.contentBase + sp.closeEnd)
             : tokens[sp.closeTokIdx].content.slice(0, sp.closeEnd);

@@ -542,14 +542,16 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
     expect(flattenText(closedPills[0])).toContain('util.ts:5');
   });
 
-  test('same-line unclosed/malformed tags preserve full raw text without swallowing prose or next valid ref in MarkdownContent', () => {
+  test('unclosed/malformed <flops_ref prefixes conservatively shield subsequent potential nested refs while preserving 100% raw text and keeping preceding/standalone refs clickable', () => {
     const readFile = jest.fn().mockResolvedValue(makeReadResult());
     const listDevices = jest.fn(async () => []);
+    const validPill =
+      '<flops_ref kind="local_file_lines" title="ok.py:1-2" path="/repo/ok.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
 
-    // Case 1: 同行未闭合引号 + 中间普通正文 + 下一个合法 <flops_ref .../> + 尾文
+    // Case 1: 同行未闭合引号前缀 + 中间普通正文 + 潜在嵌套 <flops_ref .../> + 尾文：
+    // 未确定结束前保守屏蔽后续潜在嵌套目标（0 误点），且全文逐字符保真不吞正文
     const sameLineWithProse =
-      '前文 <flops_ref kind="local_file_lines" path="/a/b.py 中间正文必须保留 ' +
-      '<flops_ref kind="local_file_lines" title="ok.py:1-2" path="/repo/ok.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/> 尾文';
+      `前文 <flops_ref kind="local_file_lines" path="/a/b.py 中间正文必须保留 ${validPill} 尾文`;
 
     render(
       <LocalCodeRefViewerProvider readFile={readFile} listDevices={listDevices}>
@@ -557,16 +559,11 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
       </LocalCodeRefViewerProvider>,
     );
 
-    const pills1 = findHostByTestId(tree!.root, 'code-ref-pill');
-    expect(pills1).toHaveLength(1);
-    expect(flattenText(pills1[0])).toContain('ok.py:1-2');
-    const rendered1 = flattenText(tree!.root);
-    expect(rendered1).toContain('前文');
-    expect(rendered1).toContain('<flops_ref');
-    expect(rendered1).toContain('中间正文必须保留');
-    expect(rendered1).toContain('尾文');
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(sameLineWithProse);
 
-    // Case 2: 同行未闭合引号紧贴下一个合法 <flops_ref .../>（无空格）
+    // Case 2: 同行未闭合引号紧贴潜在嵌套 <flops_ref .../>：同样保守屏蔽且原文逐字符保真
     const adjacentTags =
       '前缀<flops_ref kind="local_file_lines" path="/a/b.py' +
       '<flops_ref kind="local_file_lines" title="next.py:3-4" path="/repo/next.py" line_start="3" line_end="4" device_id="dev_1" display="inline"/>';
@@ -577,11 +574,10 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
         </LocalCodeRefViewerProvider>,
       );
     });
-    const pills2 = findHostByTestId(tree!.root, 'code-ref-pill');
-    expect(pills2).toHaveLength(1);
-    expect(flattenText(pills2[0])).toContain('next.py:3-4');
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(adjacentTags);
 
-    // Case 3: 同行未闭合引号 + 含引号正文 + 合法裸 [[ref:...]]
+    // Case 3: 同行未闭合引号 + 含引号正文 + 潜在嵌套 [[ref:...]]：保守屏蔽且保留全部原文
     const withQuotedProseAndMarker =
       '前 <flops_ref kind="local_file_lines" title="unclosed 说着"你好" [[ref:/repo/ok.py:5-6:dev_1]] 尾';
     act(() => {
@@ -591,13 +587,23 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
         </LocalCodeRefViewerProvider>,
       );
     });
-    const pills3 = findHostByTestId(tree!.root, 'code-ref-pill');
-    expect(pills3).toHaveLength(1);
-    expect(flattenText(pills3[0])).toContain('ok.py:5-6');
-    const rendered3 = flattenText(tree!.root);
-    expect(rendered3).toContain('说着');
-    expect(rendered3).toContain('你好');
-    expect(rendered3).toContain('尾');
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(withQuotedProseAndMarker);
+
+    // Case 4: 位于疑似未闭合前缀之前的常规自闭合引用仍正常可点，未闭合尾片保真不丢字
+    const validBeforeBrokenTail = `先看 ${validPill} 再看 <flops_ref kind="local_file_lines" path="/a/b.py 未闭合尾文`;
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={validBeforeBrokenTail} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    const pills4 = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pills4).toHaveLength(1);
+    expect(flattenText(pills4[0])).toContain('ok.py:1-2');
+    expect(flattenText(tree!.root)).toContain('<flops_ref kind="local_file_lines" path="/a/b.py 未闭合尾文');
+    expect(readFile).not.toHaveBeenCalled();
   });
 
   test('malformed/unclosed <flops_ref and [[ref: tags preserve 100% original text without partial swallowing, and streaming completes cleanly', async () => {
@@ -861,7 +867,7 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
     );
     act(() => tree!.root.findByProps({ testID: 'code-ref-viewer-close' }).props.onPress());
 
-    // 同一行坏标签后紧跟合法含 [[ref: 属性的引用：坏标签原样展示不吞正文，合法引用正常可点
+    // 同一行坏开标签前缀后紧跟潜在嵌套引用：保守屏蔽且全文原样保留不丢字
     const mixedLine = `前文 <flops_ref kind="local_file_lines" path="/broken/a.py 正文保留 ${serverInlineWithMarker} 尾文`;
     act(() => {
       tree!.update(
@@ -870,10 +876,8 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
         </LocalCodeRefViewerProvider>,
       );
     });
-    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(1);
-    expect(flattenText(tree!.root)).toContain('<flops_ref');
-    expect(flattenText(tree!.root)).toContain('正文保留');
-    expect(flattenText(tree!.root)).toContain('尾文');
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(mixedLine);
 
     // 流式尾片：含 [[ref: 属性且未闭合时保留完整原文不丢字
     const streamingWithClosedMarkerAttr =
@@ -886,10 +890,9 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
       );
     });
     expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
-    expect(flattenText(tree!.root)).toContain('[[ref:demo]]/app.py:1-2');
-    expect(flattenText(tree!.root)).toContain('line_st');
+    expect(flattenText(tree!.root)).toBe(streamingWithClosedMarkerAttr);
 
-    // 已闭合含 [[ref: 的 title 后跟未闭合 path + 正文 + 合法裸 [[ref:...]]
+    // 已闭合含 [[ref: 的 title 后跟未闭合 path + 正文 + 潜在嵌套 [[ref:...]]：保守屏蔽且不丢正文
     const closedMarkerThenBrokenQuote =
       '前 <flops_ref kind="local_file_lines" title="[[ref:demo]]/a.py:1-2" path="/broken/a.py 正常文字 [[ref:/repo/ok.py:5-6:dev_1]] 尾';
     act(() => {
@@ -899,11 +902,128 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
         </LocalCodeRefViewerProvider>,
       );
     });
-    const okPills = findHostByTestId(tree!.root, 'code-ref-pill');
-    expect(okPills).toHaveLength(1);
-    expect(flattenText(okPills[0])).toContain('ok.py:5-6');
-    expect(flattenText(tree!.root)).toContain('正常文字');
-    expect(flattenText(tree!.root)).toContain('尾');
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(closedMarkerThenBrokenQuote);
+  });
+
+  test('never loses inner-click protection on >8192-char server-serialized opening tags (e.g. 1876-char escaped path -> 9407 chars) or multiline outer attributes in real Provider', async () => {
+    const readFile = jest.fn().mockResolvedValue(makeReadResult({ content: 'const ok = 1;\n' }));
+    const listDevices = jest.fn(async () => []);
+    const session: Session = {
+      user_id: 'u1',
+      access_token: 'tok-1',
+      server_base_url: 'https://api.example.test',
+    };
+
+    const innerLiteral =
+      '<flops_ref kind="local_file_lines" title="inner.py:1-2" path="/repo/inner.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
+    const afterStandalone =
+      '<flops_ref kind="local_file_lines" title="after.py:9-10" path="/repo/after.py" line_start="9" line_end="10" device_id="dev_1" display="inline"/>';
+
+    // 1. 复现真实服务端 `_flops_ref_attr_escape` 序列化：1876 字符路径含引号/转义后开标签总长 ~9407 (>8192)
+    const rawLongPath = '/repo/' + '"&'.repeat(935); // 6 + 1870 = 1876 chars
+    expect(rawLongPath.length).toBe(1876);
+    const escapeAttr = (v: string) =>
+      v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const escapedPath = escapeAttr(rawLongPath);
+    const oversizedOpenTag = `<flops_ref kind="local_file_lines" title="long.py:1-2" path="${escapedPath}" line_start="1" line_end="2" device_id="dev_1" display="card">`;
+    expect(oversizedOpenTag.length).toBeGreaterThan(8192);
+
+    // 1a. 超长闭合外层内含字面自闭合：整个外层压制为原文（0 card、0 内层 pill、Provider 零读取），闭标签后独立自闭合仍可点
+    const oversizedClosed = `${oversizedOpenTag}const s = '${innerLiteral}';</flops_ref>\n\n独立后文 ${afterStandalone}`;
+    render(
+      <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+        <MarkdownContent text={oversizedClosed} />
+      </LocalCodeRefViewerProvider>,
+    );
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    const pillsAfterOversizedOpen = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pillsAfterOversizedOpen).toHaveLength(1);
+    expect(flattenText(pillsAfterOversizedOpen[0])).toContain('after.py:9-10');
+    expect(flattenText(tree!.root)).toContain(oversizedOpenTag);
+    expect(flattenText(tree!.root)).toContain(innerLiteral);
+    expect(readFile).not.toHaveBeenCalled();
+
+    // 点击闭标签后独立合法自闭合：真实 Provider 正常触发读取（目标必为 after.py，绝非 inner.py）
+    act(() => pillsAfterOversizedOpen[0].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
+    );
+    act(() => tree!.root.findByProps({ testID: 'code-ref-viewer-close' }).props.onPress());
+    readFile.mockClear();
+
+    // 1b. 超长未闭合外层（流式截断）内含字面自闭合：全量屏蔽至文末（0 pill、0 读取、原文不丢）
+    const oversizedUnclosed = `${oversizedOpenTag}const s = '${innerLiteral}';`;
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={oversizedUnclosed} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(oversizedUnclosed);
+    expect(readFile).not.toHaveBeenCalled();
+
+    // 1c. 超长自闭合 `<flops_ref .../>`（已确认结束于 `/>`）：本身不可点且原文保真，不影响后续独立常规自闭合可点
+    const oversizedSelfClosing = `<flops_ref kind="local_file_lines" title="long.py:1-2" path="${escapedPath}" line_start="1" line_end="2" device_id="dev_1" display="inline"/> 后续 ${afterStandalone}`;
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={oversizedSelfClosing} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    const pillsAfterOversizedSelf = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pillsAfterOversizedSelf).toHaveLength(1);
+    expect(flattenText(pillsAfterOversizedSelf[0])).toContain('after.py:9-10');
+    expect(flattenText(tree!.root)).toContain(escapedPath);
+
+    // 2. 外层开标签属性换行（同段换行、跨空行换行、未闭合换行）：全部保守屏蔽内层自闭合，Provider 零误读，原文完整保留
+    const multilineClosed = [
+      '<flops_ref kind="local_file_lines"',
+      '  title="outer.py:1-2"',
+      '  path="/repo/outer.py"',
+      '  line_start="1" line_end="2" device_id="dev_1" display="card">',
+      `const s = '${innerLiteral}';`,
+      '</flops_ref>',
+      '',
+      `换行后独立 ${afterStandalone}`,
+    ].join('\n');
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={multilineClosed} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    const pillsAfterMultiline = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pillsAfterMultiline).toHaveLength(1);
+    expect(flattenText(pillsAfterMultiline[0])).toContain('after.py:9-10');
+    expect(flattenText(tree!.root)).toContain(innerLiteral);
+    expect(readFile).not.toHaveBeenCalled();
+
+    const multilineBlankClosed =
+      `<flops_ref kind="local_file_lines"\n\n  path="/repo/outer.py" display="card">\n${innerLiteral}\n</flops_ref>`;
+    const multilineUnclosed =
+      `<flops_ref kind="local_file_lines"\n  path="/repo/outer.py" display="card">\n${innerLiteral}`;
+    for (const sample of [multilineBlankClosed, multilineUnclosed]) {
+      act(() => {
+        tree!.update(
+          <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+            <MarkdownContent text={sample} />
+          </LocalCodeRefViewerProvider>,
+        );
+      });
+      expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+      expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+      expect(flattenText(tree!.root)).toBe(sample);
+    }
+    expect(readFile).not.toHaveBeenCalled();
   });
 
   test('suppresses inner clicks inside malformed+escaped literals and invalid/duplicate-path paired outer scopes', () => {
@@ -1233,6 +1353,35 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
     expect(tCard2000 / Math.max(tCard500, 1)).toBeLessThan(9);
     expect(tInline1000).toBeGreaterThanOrEqual(0);
     expect(tCard1000).toBeGreaterThanOrEqual(0);
+  });
+
+  test('same-paragraph many valid paired cards rebuild scales linearly across 500/1000/2000/4000 without prefix rescanning', () => {
+    const measureMs = (doc: string): number => {
+      const start = performance.now();
+      stableMarkdownTree(doc);
+      return performance.now() - start;
+    };
+
+    const buildSameParaCards = (n: number) =>
+      Array.from(
+        { length: n },
+        (_, i) =>
+          `前${i} <flops_ref kind="local_file_lines" title="p${i}.py:${i + 1}-${i + 2}" path="/repo/p${i}.py" line_start="${i + 1}" line_end="${i + 2}" device_id="dev_1" display="card">x = ${i}</flops_ref>`,
+      ).join(' ');
+
+    // 预热 JIT
+    stableMarkdownTree(buildSameParaCards(50));
+
+    const t500 = measureMs(buildSameParaCards(500));
+    const t1000 = measureMs(buildSameParaCards(1000));
+    const t2000 = measureMs(buildSameParaCards(2000));
+    const t4000 = measureMs(buildSameParaCards(4000));
+
+    // O(N) 线性增长：4000 相对 500 理论约 8x，远低于 O(N^2) 的 64x，且总耗时有界
+    expect(t4000).toBeLessThan(2000);
+    expect(t4000 / Math.max(t500, 1)).toBeLessThan(18);
+    expect(t1000).toBeGreaterThanOrEqual(0);
+    expect(t2000).toBeGreaterThanOrEqual(0);
   });
 
   test('bare [[ref:...]] marker syntax strictly aligns with server _parse_ref_marker_body', () => {
