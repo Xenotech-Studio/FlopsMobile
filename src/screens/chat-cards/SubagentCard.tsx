@@ -266,6 +266,7 @@ function AgentToolBlocks({
   styles,
   getToolStatusLabel,
   collapseRunningTail,
+  isStreaming,
 }: {
   blocks: AnyBlock[];
   cardKey: string;
@@ -273,6 +274,7 @@ function AgentToolBlocks({
   getToolStatusLabel: (status: string) => string;
   /** 是否启用「只渲尾部若干步」（= 子 agent 还在跑）。 */
   collapseRunningTail: boolean;
+  isStreaming: boolean;
 }) {
   const [showAll, setShowAll] = useState(false);
   const hiddenCount =
@@ -306,7 +308,7 @@ function AgentToolBlocks({
         if (!t.trim()) return null;
         return (
           <View key={k} style={styles.subTextBlock}>
-            <MarkdownContent text={t} showCopyButton={false} />
+            <MarkdownContent text={t} showCopyButton={false} isStreaming={isStreaming} />
           </View>
         );
       })}
@@ -561,10 +563,11 @@ function SubagentCardImpl({
                   styles={styles}
                   getToolStatusLabel={getToolStatusLabel}
                   collapseRunningTail={isWorking}
+                  isStreaming={isWorking}
                 />
               ) : replyText ? (
                 <View style={styles.cursorAgentReplyBody}>
-                  <MarkdownContent text={replyText} showCopyButton />
+                  <MarkdownContent text={replyText} showCopyButton isStreaming={isWorking} />
                 </View>
               ) : isRunning ? (
                 <Text style={styles.cursorAgentReplyLoading}>{agentLabel} 正在分析并输出…</Text>
@@ -576,7 +579,7 @@ function SubagentCardImpl({
             <View style={styles.subPreviewZone}>
               <View style={[styles.subPreview, { maxHeight: previewMax }]}>
                 <View onLayout={(e) => setPreviewH(e.nativeEvent.layout.height)}>
-                  <MarkdownContent text={previewText} showCopyButton={false} />
+                  <MarkdownContent text={previewText} showCopyButton={false} isStreaming={isWorking} />
                 </View>
                 {previewClipped ? (
                   <LinearGradient

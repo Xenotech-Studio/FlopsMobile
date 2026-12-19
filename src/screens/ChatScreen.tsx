@@ -4761,6 +4761,7 @@ export function ChatScreen({
               role: 'assistant',
               content: finalText.trim() || '(empty response)',
               blocks: localBlocks.length ? localBlocks : undefined,
+              incompleteStream: !streamDone,
             },
           ]);
         }
@@ -4786,6 +4787,7 @@ export function ChatScreen({
             role: 'assistant',
             content: text ? `${text}\n\n${stopNote}` : stopNote,
             blocks: bl.length ? [...bl, { type: 'text', content: stopNote }] : undefined,
+            incompleteStream: true,
           },
         ]);
       } else if (
@@ -5062,6 +5064,7 @@ export function ChatScreen({
               role: 'assistant',
               content: finalText.trim() || '(empty response)',
               blocks: localBlocks.length ? localBlocks : undefined,
+              incompleteStream: !streamDone,
             },
           ]);
         }
@@ -5121,6 +5124,7 @@ export function ChatScreen({
             role: 'assistant',
             content: text ? `${text}\n\n${stopNote}` : stopNote,
             blocks: bl.length ? [...bl, { type: 'text', content: stopNote }] : undefined,
+            incompleteStream: true,
           },
         ]);
       } else if (!silentBackgroundAbort) {
@@ -5850,6 +5854,7 @@ export function ChatScreen({
                 role: 'assistant',
                 content: finalText.trim() || '(empty response)',
                 blocks: localBlocks.length ? localBlocks : undefined,
+                incompleteStream: !streamDone,
               },
             ]);
           }
@@ -7220,6 +7225,7 @@ export function ChatScreen({
                     >
                       <MarkdownContent
                         text={block.content}
+                        isStreaming={msg.role === 'assistant' && Boolean(msg.incompleteStream)}
                         // 回复结束操作栏（含右侧 token 用量）：挂起(awaiting/confirming 等 msgHasAwaitingTool)
                         // 或流式进行中(loading，含续起 run 流式恢复)都**整行隐藏**（左按钮 + 右 token 一起），
                         // 等流结束才显示——与 Desktop hideStreamToolbar 对齐。
@@ -7336,6 +7342,7 @@ export function ChatScreen({
                 ) : null}
                 <MarkdownContent
                   text={msg.content}
+                  isStreaming={msg.role === 'assistant' && Boolean(msg.incompleteStream)}
                   showCopyButton={isLastAssistant && !loading}
                   showRegenerateButton={!loading}
                   onRegenerate={regenerate}

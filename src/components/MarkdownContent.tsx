@@ -397,6 +397,8 @@ type Props = {
   compressAriaLabel?: string;
   /** 仅作用于正文区域（不含底部工具栏），如「未回复」提示与 Web .assistant-empty-reply-block 一致弱化 */
   contentWrapperStyle?: ViewStyle;
+  /** 消息仍处于流式生成/断线未权威落库态：成对 `<flops_ref ...>` 及其后文本保守不可点击直至流真实结束或历史权威回读。 */
+  isStreaming?: boolean;
 };
 
 function MarkdownContentImpl({
@@ -415,6 +417,7 @@ function MarkdownContentImpl({
   onCompressClick,
   compressAriaLabel,
   contentWrapperStyle,
+  isStreaming = false,
 }: Props) {
   const { colors } = useAppTheme();
   const markdownStyles = useMemo(() => buildMarkdownStyles(colors), [colors]);
@@ -431,7 +434,10 @@ function MarkdownContentImpl({
   }, []);
 
   const source = String(text ?? '').trim();
-  const markdownTree = useMemo(() => stableMarkdownTree(source), [source]);
+  const markdownTree = useMemo(
+    () => stableMarkdownTree(source, Boolean(isStreaming)),
+    [source, isStreaming],
+  );
   const hasUsage = typeof usageHint === 'string' && usageHint.trim().length > 0;
   const hasCompress = typeof compressHint === 'string' && compressHint.trim().length > 0;
   const detailText =
@@ -581,7 +587,8 @@ function markdownPropsEqual(a: Props, b: Props): boolean {
     a.usageDetail === b.usageDetail &&
     a.compressHint === b.compressHint &&
     a.compressAriaLabel === b.compressAriaLabel &&
-    a.contentWrapperStyle === b.contentWrapperStyle
+    a.contentWrapperStyle === b.contentWrapperStyle &&
+    Boolean(a.isStreaming) === Boolean(b.isStreaming)
   );
 }
 

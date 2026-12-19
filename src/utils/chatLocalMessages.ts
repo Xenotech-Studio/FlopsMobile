@@ -176,7 +176,7 @@ export function normalizeFlopsAttachments(raw: unknown): FlopsAttachment[] {
 
 export type ChatMessage = (
   | ({ role: 'user'; _msg_id?: string; content: string; attachments?: FlopsAttachment[]; images?: UserMessageImage[]; direct_subagent?: Record<string, unknown> } & FlopsRefsView)
-  | { role: 'assistant'; run_id?: string; content: string; blocks?: StreamBlock[]; audio?: MessageAudio }
+  | { role: 'assistant'; run_id?: string; content: string; blocks?: StreamBlock[]; audio?: MessageAudio; incompleteStream?: boolean }
   | { role: 'task_event'; _msg_id?: string; content: string; task_event: TaskEventPayload | null; arrival?: string }
   | { role: 'error'; content: string }
 ) & {

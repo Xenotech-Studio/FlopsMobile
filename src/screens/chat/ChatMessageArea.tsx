@@ -547,7 +547,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                               tightAfterThinking && styles.assistantTextBlockTightAfterThinking,
                             ]}
                           >
-                            <MarkdownContent text={block.content} />
+                            <MarkdownContent text={block.content} isStreaming />
                           </View>
                         ) : (
                           <React.Fragment key={`stream-tool-${bi}`}>
@@ -558,12 +558,12 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                     ) : null}
                     {currentAssistantBlocks.length === 0 && (streamingText || streamBubblePlaceholderText) ? (
                       <View style={styles.assistantTextBlock}>
-                        <MarkdownContent text={streamingText || streamBubblePlaceholderText} />
+                        <MarkdownContent text={streamingText || streamBubblePlaceholderText} isStreaming />
                       </View>
                     ) : null}
                     {trailingThinkingText ? (
                       <View style={styles.assistantTextBlock}>
-                        <MarkdownContent text={trailingThinkingText} />
+                        <MarkdownContent text={trailingThinkingText} isStreaming />
                       </View>
                     ) : null}
                     {liveInjections.length > 0

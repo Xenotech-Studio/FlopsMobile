@@ -1261,8 +1261,22 @@ type MdLike = {
  *     - 非法外层（含重复 `path` / 非法实体 / 未知 kind）与未闭合外层的整个可能作用域一律原样输出原子 `flops_raw_text`
  *       （保留跨段空行与行尾空格），绝不放出内层点击。
  */
-export function flopsCodeRefMarkdownPlugin(md: unknown): void {
+export type FlopsCodeRefPluginOptions = {
+  /**
+   * 为 `true` 时表示消息仍处于流式进行中或流中断未权威落库状态：
+   *  - 任何成对 `<flops_ref ...>` 开标签（及其后文本含自闭合字面）一律保守压制至文末不可点击，
+   *    防止歧义流式前缀（如内层 `<\u200b/flops_ref></flops_ref>` 尚未收到外层真正 `</flops_ref>`）短暂暴露错误点击；
+   *  - 无前置成对开标签的常规无歧义自闭合 `<flops_ref .../>` 与 `[[ref:...]]` 仍即时可点。
+   */
+  streaming?: boolean;
+};
+
+export function flopsCodeRefMarkdownPlugin(
+  md: unknown,
+  options?: FlopsCodeRefPluginOptions,
+): void {
   const m = md as MdLike;
+  const isStreaming = Boolean(options?.streaming);
 
   // Stage 1: 中性候选 token 分词（仅记录精确偏移与结构，不在此阶段放行任何点击）
   m.inline.ruler.after('backticks', 'flops_ref_tokenize', (state, silent) => {
@@ -1485,15 +1499,18 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
       }
 
       // 安全优先作用域配对（严格 O(N)）：
-      //  1. 不可信外层（`ev.trust === 'untrusted'`：重复属性/非法实体/跨行 `>`/未闭合引号含 `/>`/超 64KB）：
+      //  1. 流式进行中 / 未权威定稿（`isStreaming === true`）：
+      //     不能从字节同构流式前缀猜外层是否已结束（歧义前缀本身可能已含 `<\u200b/flops_ref></flops_ref>` 或正文 `</flops_ref>`），
+      //     任何成对开标签作用域及其后文本一律保守压制至文末不可点击，直至流真实结束（`done: true`）或历史权威回读；
+      //  2. 不可信外层（`ev.trust === 'untrusted'`：重复属性/非法实体/跨行 `>`/未闭合引号含 `/>`/超 64KB）：
       //     保守压制至文末，绝不信任后续任意闭标签；
-      //  2. 属性合法的真实服务端外层（`ev.trust === 'valid' | 'oversized_valid'`）：
+      //  3. 已定稿且属性合法的真实服务端外层（`!isStreaming && ev.trust !== 'untrusted'`）：
       //     - 若 `strictCloseForOpen[eIdx] !== -1`（存在严格未转义深度归 0 的闭标签，涵盖常规卡片、9407 字符超长卡片与对抗嵌套未转义内层闭合）→ 直接使用该外层闭标签；
       //     - 否则按服务端仅转义摘录闭标签为 `<\u200b/flops_ref>` 的实际语义做深度跟踪：`<\u200b/flops_ref>` 永不作为外层结构闭合（`depth < 2` 时完全忽略），
       //       仅抵消内层嵌套字面 `open` 计数；待遇到真正未转义的外层 `</flops_ref>` 使深度归 0 后结束本卡抑制并恢复后续独立引用；
-      //       若始终未归 0（如流式未闭合或无 `<\u200b/flops_ref>` 的裸字面开标签固有歧义）→ 保守压制至文末。
+      //       若始终未归 0（如流结束后仍未闭合或无 `<\u200b/flops_ref>` 的裸字面开标签固有歧义）→ 保守压制至文末。
       let closeEventIdx = -1;
-      if (ev.trust !== 'untrusted') {
+      if (!isStreaming && ev.trust !== 'untrusted') {
         const strictMatch = strictCloseForOpen[eIdx];
         if (strictMatch !== -1) {
           closeEventIdx = strictMatch;

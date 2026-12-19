@@ -6,12 +6,15 @@ import {
 import type React from 'react';
 import { flopsCodeRefMarkdownPlugin } from '../chat/assistantCodeRefs';
 
-const markdown = new MarkdownIt({ typographer: true });
-markdown.use(flopsCodeRefMarkdownPlugin);
+const markdownFinal = new MarkdownIt({ typographer: true });
+markdownFinal.use(flopsCodeRefMarkdownPlugin, { streaming: false });
+
+const markdownStreaming = new MarkdownIt({ typographer: true });
+markdownStreaming.use(flopsCodeRefMarkdownPlugin, { streaming: true });
 
 /** The library generates new keys for every parse, remounting images on every stream chunk.
  * Keep structural identity through appended text; image URL changes reset their own state. */
-export function stableMarkdownTree(source: string): React.ReactNode {
+export function stableMarkdownTree(source: string, isStreaming = false): React.ReactNode {
   return parser(
     source,
     ((nodes: ASTNode[]) => {
@@ -24,6 +27,6 @@ export function stableMarkdownTree(source: string): React.ReactNode {
       return nodes;
       // Library supports AST children at runtime but its declarations only describe text.
     }) as never,
-    markdown,
+    isStreaming ? markdownStreaming : markdownFinal,
   ) as React.ReactNode;
 }
