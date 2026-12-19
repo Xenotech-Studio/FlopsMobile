@@ -2277,19 +2277,27 @@ export async function readCocoderFile(
     content,
     truncated: Boolean(data.truncated),
     totalBytes:
-      typeof data.total_bytes === 'number' && Number.isFinite(data.total_bytes)
+      typeof data.total_bytes === 'number' &&
+      Number.isSafeInteger(data.total_bytes) &&
+      data.total_bytes >= 0
         ? data.total_bytes
         : null,
     totalLines:
-      typeof data.total_lines === 'number' && Number.isFinite(data.total_lines)
+      typeof data.total_lines === 'number' &&
+      Number.isSafeInteger(data.total_lines) &&
+      data.total_lines >= 0
         ? data.total_lines
         : null,
     startLine:
-      typeof data.start_line === 'number' && Number.isFinite(data.start_line)
+      typeof data.start_line === 'number' &&
+      Number.isSafeInteger(data.start_line) &&
+      data.start_line >= 1
         ? data.start_line
         : null,
     returnedLines:
-      typeof data.returned_lines === 'number' && Number.isFinite(data.returned_lines)
+      typeof data.returned_lines === 'number' &&
+      Number.isSafeInteger(data.returned_lines) &&
+      data.returned_lines >= 0
         ? data.returned_lines
         : null,
     kind,

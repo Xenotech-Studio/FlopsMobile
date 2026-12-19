@@ -553,8 +553,8 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
     );
   });
 
-  test('server card excerpt containing single literal open tag, 17+ escaped paired tags, or self-closing tag preserves outer card; oversized excerpts degrade to raw text', async () => {
-    const readFile = jest.fn().mockResolvedValue(makeReadResult({ content: 'const inlineTag =\n  "<flops_ref .../>"' }));
+  test('conservative paired-tag invariant: safely degrades ambiguous nested/borrowed spans and never borrows fence or inline-code closing tags', async () => {
+    const readFile = jest.fn().mockResolvedValue(makeReadResult({ content: 'const ok = 1;\nconst two = 2;' }));
     const listDevices = jest.fn(async () => []);
     const session: Session = {
       user_id: 'u1',
@@ -562,37 +562,137 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
       server_base_url: 'https://api.example.test',
     };
 
-    // 1. 真实服务端 card 摘录含单个未闭合字面开标签 `<flops_ref ...>`（块级与句中均必须保留外层卡片！）
-    const blockCardWithLiteralOpen =
-      '<flops_ref kind="local_file_lines" title="parser.ts:10-12" path="/repo/parser.ts" line_start="10" line_end="12" device_id="dev_mac" display="card">const openLiteral = \'<flops_ref kind="local_file_lines" title="inner.py:1-2" path="/repo/inner.py" line_start="1" line_end="2" device_id="dev_1" display="card">\';\nreturn openLiteral;</flops_ref>';
+    const cleanCard =
+      '<flops_ref kind="local_file_lines" title="clean.ts:1-2" path="/repo/clean.ts" line_start="1" line_end="2" device_id="dev_mac" display="card">const s = `hello ${name}`;\nreturn s;</flops_ref>';
+    const cleanInline =
+      '<flops_ref kind="local_file_lines" title="ok.py:5-6" path="/repo/ok.py" line_start="5" line_end="6" device_id="dev_mac" display="inline"/>';
 
+    // 1. 干净卡片（含 JS 模板字符串平衡反引号、无 `<flops_ref`、无围栏）正常渲染可点击卡片
     render(
       <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
-        <MarkdownContent text={blockCardWithLiteralOpen} />
+        <MarkdownContent text={cleanCard} />
       </LocalCodeRefViewerProvider>,
     );
-    let cards = findHostByTestId(tree!.root, 'code-clip-card');
-    expect(cards).toHaveLength(1);
-    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
-    expect(flattenText(cards[0])).toContain('parser.ts:10-12');
-    expect(flattenText(cards[0])).toContain('openLiteral');
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(1);
+    expect(flattenText(findHostByTestId(tree!.root, 'code-clip-card')[0])).toContain('clean.ts:1-2');
 
-    const inlineCardWithLiteralOpen =
-      '说明：<flops_ref kind="local_file_lines" title="inlineOpen.ts:1-1" path="/repo/inlineOpen.ts" line_start="1" line_end="1" device_id="dev_mac" display="card">const s = \'<flops_ref kind="local_file_lines" title="x.py:1-1" path="/repo/x.py" line_start="1" line_end="1" device_id="dev_1" display="card">\';</flops_ref> 尾文';
+    // 2. 行内未闭合外层借用后续卡片闭标签 → 整段安全退化为不可点原文（不指错 outer.py，也不吞中间正文），后续正常 pill 不受影响
+    const inlineBorrowedClose =
+      '前文 <flops_ref kind="local_file_lines" title="wrong_outer.py:1-2" path="/repo/wrong_outer.py" line_start="1" line_end="2" device_id="dev_mac" display="card">残缺中间正文 ' +
+      '<flops_ref kind="local_file_lines" title="second.py:3-4" path="/repo/second.py" line_start="3" line_end="4" device_id="dev_mac" display="card">real_code</flops_ref> ' +
+      `尾文 ${cleanInline}`;
     act(() => {
       tree!.update(
         <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
-          <MarkdownContent text={inlineCardWithLiteralOpen} />
+          <MarkdownContent text={inlineBorrowedClose} />
         </LocalCodeRefViewerProvider>,
       );
     });
-    cards = findHostByTestId(tree!.root, 'code-clip-card');
-    expect(cards).toHaveLength(1);
-    expect(flattenText(cards[0])).toContain('inlineOpen.ts:1');
-    expect(flattenText(tree!.root)).toContain('说明');
-    expect(flattenText(tree!.root)).toContain('尾文');
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    const pillsAfterInline = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pillsAfterInline).toHaveLength(1);
+    expect(flattenText(pillsAfterInline[0])).toContain('ok.py:5-6');
+    const txtInline = flattenText(tree!.root);
+    expect(txtInline).toContain('前文');
+    expect(txtInline).toContain('残缺中间正文');
+    expect(txtInline).toContain('real_code');
+    expect(txtInline).toContain('尾文');
 
-    // 2. 真实服务端 card 摘录同一行含 17 个已转义配对标签 `<flops_ref ...>x<\u200b/flops_ref>`：外层卡片完整保留！
+    // 3. 跨段行首未闭合外层借用后续卡片闭标签 → 整段退化为不可点原文（绝不吞中间段落，绝不建立指错文件的卡片）
+    const crossParaBorrowed = [
+      '<flops_ref kind="local_file_lines" title="wrong_outer.py:1-2" path="/repo/wrong_outer.py" line_start="1" line_end="2" device_id="dev_mac" display="card">残缺外层',
+      '跨段普通正文必须完整可见',
+      '<flops_ref kind="local_file_lines" title="second.py:3-4" path="/repo/second.py" line_start="3" line_end="4" device_id="dev_mac" display="card">def ok():\n    return 1</flops_ref>',
+      `后续独立正文 ${cleanInline}`,
+    ].join('\n\n');
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={crossParaBorrowed} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(1);
+    expect(flattenText(tree!.root)).toContain('跨段普通正文必须完整可见');
+    expect(flattenText(tree!.root)).toContain('return 1');
+
+    // 4. 未知 kind 未闭合外层尝试借用后续卡片闭标签 → 同样整段退化为不可点原文，不吞正文、不生成错误 pill/card
+    const unknownKindBorrowed = [
+      '<flops_ref kind="git_commit" title="abc1234" sha="abc1234">未闭合未知类型说明',
+      '中间正文不能被未知kind吞掉',
+      cleanCard,
+    ].join('\n\n');
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={unknownKindBorrowed} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill-degraded-unknown_kind')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toContain('中间正文不能被未知kind吞掉');
+
+    // 5. 未闭合外层后紧跟 Markdown 围栏代码块（``` 与 ~~~）内含 `</flops_ref>` → 绝不借用围栏闭标签，围栏保持代码块，后续 pill 正常
+    const fenceBorrowedBacktick = [
+      '<flops_ref kind="local_file_lines" title="wrong_outer.py:1-2" path="/repo/wrong_outer.py" line_start="1" line_end="2" device_id="dev_mac" display="card">未闭合外层',
+      '```xml',
+      '<flops_ref kind="local_file_lines" title="demo.py:1-2" path="/repo/demo.py" line_start="1" line_end="2" device_id="dev_mac" display="card">demo</flops_ref>',
+      '```',
+      `围栏后正文 ${cleanInline}`,
+    ].join('\n\n');
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={fenceBorrowedBacktick} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(1);
+    expect(flattenText(tree!.root)).toContain('未闭合外层');
+    expect(flattenText(tree!.root)).toContain('围栏后正文');
+
+    const fenceBorrowedTilde = [
+      '<flops_ref kind="local_file_lines" title="wrong_outer.py:1-2" path="/repo/wrong_outer.py" line_start="1" line_end="2" device_id="dev_mac" display="card">未闭合外层',
+      '~~~xml',
+      '</flops_ref>',
+      '~~~',
+      `波浪围栏后 ${cleanInline}`,
+    ].join('\n');
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={fenceBorrowedTilde} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(1);
+    expect(flattenText(tree!.root)).toContain('波浪围栏后');
+
+    // 6. 未闭合外层后同行出现行内反引号 `` `</flops_ref>` `` → 绝不借用行内代码闭标签
+    const inlineBacktickClose =
+      '前文 <flops_ref kind="local_file_lines" title="wrong_outer.py:1-2" path="/repo/wrong_outer.py" line_start="1" line_end="2" device_id="dev_mac" display="card">说明写法是 `</flops_ref>` 后续正文';
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={inlineBacktickClose} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toContain('说明写法是');
+    expect(flattenText(tree!.root)).toContain('</flops_ref>');
+    expect(flattenText(tree!.root)).toContain('后续正文');
+
+    // 7. 合法 card 摘录含字面开标签 / 自闭合标签 / 服务端转义配对标签（17 枚）→ 客户端无法可靠区分，统一安全退化为不可点原文（零错误链接、零丢字）
+    const cardWithLiteralOpen =
+      '<flops_ref kind="local_file_lines" title="parser.ts:10-12" path="/repo/parser.ts" line_start="10" line_end="12" device_id="dev_mac" display="card">const openLiteral = \'<flops_ref kind="local_file_lines" title="inner.py:1-2" path="/repo/inner.py" line_start="1" line_end="2" device_id="dev_1" display="card">\';\nreturn openLiteral;</flops_ref>';
+    const cardWithSelfClosing =
+      '<flops_ref kind="local_file_lines" title="sampleRefCode.tsx:1-2" path="/repo/sampleRefCode.tsx" line_start="1" line_end="2" device_id="dev_mac" display="card">const inlineTag =\n  \'<flops_ref kind="local_file_lines" title="inner.py:1-2" path="/repo/inner.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>\';</flops_ref>';
     const seventeenEscaped = Array.from(
       { length: 17 },
       (_, i) =>
@@ -600,65 +700,33 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
     ).join(' ');
     const cardWith17Escaped =
       `<flops_ref kind="local_file_lines" title="many17.ts:1-1" path="/repo/many17.ts" line_start="1" line_end="1" device_id="dev_mac" display="card">${seventeenEscaped}</flops_ref>`;
-    act(() => {
-      tree!.update(
-        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
-          <MarkdownContent text={cardWith17Escaped} />
-        </LocalCodeRefViewerProvider>,
-      );
-    });
-    cards = findHostByTestId(tree!.root, 'code-clip-card');
-    expect(cards).toHaveLength(1);
-    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
-    expect(flattenText(cards[0])).toContain('many17.ts:1');
 
-    // 3. 真实服务端 _flops_ref_assistant_attrs + RuntimeService 回读生成的块级 card（摘录内含自闭合 <flops_ref .../> 代码字面）
-    const blockCardWithSelfClosing =
-      '<flops_ref kind="local_file_lines" title="sampleRefCode.tsx:1-2" path="/repo/sampleRefCode.tsx" line_start="1" line_end="2" device_id="dev_mac" display="card">const inlineTag =\n  \'<flops_ref kind="local_file_lines" title="inner.py:1-2" path="/repo/inner.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>\';</flops_ref>';
-    act(() => {
-      tree!.update(
-        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
-          <MarkdownContent text={blockCardWithSelfClosing} />
-        </LocalCodeRefViewerProvider>,
-      );
-    });
-    cards = findHostByTestId(tree!.root, 'code-clip-card');
-    expect(cards).toHaveLength(1);
-    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
-    expect(flattenText(cards[0])).toContain('sampleRefCode.tsx:1-2');
-    expect(flattenText(cards[0])).toContain('display="inline"/>');
+    for (const [sample, expectedFragment] of [
+      [cardWithLiteralOpen, 'return openLiteral;'],
+      [cardWithSelfClosing, 'display="inline"/>'],
+      [cardWith17Escaped, 'v16<\u200b/flops_ref>'],
+    ] as const) {
+      act(() => {
+        tree!.update(
+          <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+            <MarkdownContent text={`${sample}\n\n${cleanCard}`} />
+          </LocalCodeRefViewerProvider>,
+        );
+      });
+      // 歧义卡片安全退化为不可点原文（零错误链接指向 inner.py / t0.py），其后的干净卡片仍正常渲染
+      expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+      const renderedCards = findHostByTestId(tree!.root, 'code-clip-card');
+      expect(renderedCards).toHaveLength(1);
+      expect(flattenText(renderedCards[0])).toContain('clean.ts:1-2');
+      expect(flattenText(tree!.root)).toContain(expectedFragment);
+    }
 
-    act(() => tree!.root.findByProps({ testID: 'code-clip-card' }).props.onPress());
-    await flushMicrotasks();
-    expect(readFile).toHaveBeenCalledWith(
-      expect.objectContaining({ deviceId: 'dev_mac', path: '/repo/sampleRefCode.tsx' }),
-    );
-    act(() => tree!.root.findByProps({ testID: 'code-ref-viewer-close' }).props.onPress());
-
-    // 4. 围栏代码块里的 card 字面绝不误解析，紧随其后的真实 card 正常渲染
-    const fenceThenCard = [
-      '```xml',
-      blockCardWithSelfClosing,
-      '```',
-      '',
-      blockCardWithSelfClosing,
-    ].join('\n');
-    act(() => {
-      tree!.update(
-        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
-          <MarkdownContent text={fenceThenCard} />
-        </LocalCodeRefViewerProvider>,
-      );
-    });
-    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(1);
-    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
-
-    // 5. 超过摘录上限（> 64 行）时降级保留原文，绝不吞掉后续正文与合法卡片
+    // 8. 长正文超限（> 64 行）：不吞后续正文与后续干净卡片
     const tooManyLines = Array.from({ length: 70 }, (_, i) => `row_${i}`).join('\n');
     const oversizedDoc =
       `<flops_ref kind="local_file_lines" title="huge.ts:1-70" path="/repo/huge.ts" line_start="1" line_end="70" device_id="dev_mac" display="card">${tooManyLines}</flops_ref>\n\n` +
-      '后续正文必须保留\n\n' +
-      blockCardWithSelfClosing;
+      '长正文后独立说明\n\n' +
+      cleanCard;
     act(() => {
       tree!.update(
         <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
@@ -668,9 +736,10 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
     });
     expect(flattenText(tree!.root)).toContain('row_0');
     expect(flattenText(tree!.root)).toContain('row_69');
-    expect(flattenText(tree!.root)).toContain('后续正文必须保留');
+    expect(flattenText(tree!.root)).toContain('长正文后独立说明');
     expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(1);
-    expect(flattenText(findHostByTestId(tree!.root, 'code-clip-card')[0])).toContain('sampleRefCode.tsx:1-2');
+    expect(flattenText(findHostByTestId(tree!.root, 'code-clip-card')[0])).toContain('clean.ts:1-2');
+    expect(readFile).not.toHaveBeenCalled();
   });
 
   test('preserves valid server-serialized tags whose path or title contains literal [[ref:, while keeping same-line broken-quote protection', async () => {
@@ -1590,6 +1659,161 @@ describe('LocalCodeRefViewer session isolation, real binary/large-file limits & 
     expect(findHostByTestId(tree!.root, 'code-ref-expand-after')).toHaveLength(0);
     act(() => tree!.root.findByProps({ testID: 'code-ref-copy-code' }).props.onPress());
     expect(Clipboard.setString).toHaveBeenCalledWith('MUST_REMAIN_VISIBLE\n');
+  });
+
+  test('missing, invalid, or contradictory start_line (including via real readCocoderFile API) never backfills offset to strip suspected nav tail', async () => {
+    const twentyEightBody = Array.from({ length: 28 }, (_, i) => `row_${i + 1}`).join('\n');
+    const twentyEightWithTail = `${twentyEightBody}\n\n[本次到第 28 行；全文共 40 行，用 offset=29 继续读。]`;
+
+    // 1. start_line 缺失（null/undefined）即使 returned_lines===limit 且行数===limit+2，也绝不用 offset 补值来剥离尾注
+    expect(
+      parseLocalReadResult(
+        { content: twentyEightWithTail, truncated: false, startLine: null, returnedLines: 28, totalLines: 40 },
+        1,
+        28,
+      ),
+    ).toMatchObject({
+      metadataTrusted: false,
+      boundaryUnknown: true,
+      hasNavTail: false,
+      lines: [...Array.from({ length: 28 }, (_, i) => `row_${i + 1}`), '', '[本次到第 28 行；全文共 40 行，用 offset=29 继续读。]'],
+    });
+    expect(
+      parseLocalReadResult(
+        { content: 'a\n', truncated: false, startLine: undefined, returnedLines: 2, totalLines: 2 },
+        1,
+        28,
+      ),
+    ).toMatchObject({
+      metadataTrusted: false,
+      boundaryUnknown: true,
+      hasNavTail: false,
+      lines: ['a', ''],
+    });
+
+    // 2. start_line 无效（0 / 负数 / 浮点 / 与请求 offset 矛盾）→ 全部保守保留原文与空行，标注边界未知
+    for (const badStart of [0, -1, 1.5, Number.NaN, 5]) {
+      expect(
+        parseLocalReadResult(
+          { content: `${twentyEightWithTail}`, truncated: false, startLine: badStart, returnedLines: 28, totalLines: 40 },
+          1,
+          28,
+        ),
+      ).toMatchObject({
+        metadataTrusted: false,
+        boundaryUnknown: true,
+        hasNavTail: false,
+      });
+    }
+
+    // 3. total_lines 缺失/无效 → 同样不剥离、标注边界未知
+    expect(
+      parseLocalReadResult(
+        { content: twentyEightWithTail, truncated: false, startLine: 1, returnedLines: 28, totalLines: null },
+        1,
+        28,
+      ),
+    ).toMatchObject({
+      metadataTrusted: false,
+      boundaryUnknown: true,
+      hasNavTail: false,
+    });
+
+    // 4. 经真实 Mobile API `readCocoderFile` 端到端验证：服务端缺 `start_line` 或返回非法类型 `start_line: "1"` / `start_line: 0` 时，
+    //    `readCocoderFile` 拒绝伪造数值并透出 `startLine: null`，查看器绝不误剥疑似尾注且完整可见可复制
+    const originalFetch = global.fetch;
+    const listDevices = jest.fn(async () => []);
+    const makeJsonRes = (body: Record<string, unknown>) => ({
+      ok: true,
+      status: 200,
+      headers: { get: (k: string) => (k.toLowerCase() === 'content-type' ? 'application/json' : null) },
+      clone: () => ({ text: async () => JSON.stringify(body) }),
+      json: async () => body,
+    });
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      // Case 4a: API 响应省略 start_line
+      global.fetch = jest.fn().mockResolvedValueOnce(
+        makeJsonRes({
+          ok: true,
+          content: twentyEightWithTail,
+          truncated: false,
+          total_bytes: twentyEightWithTail.length,
+          total_lines: 40,
+          returned_lines: 28,
+        }),
+      ) as unknown as typeof fetch;
+
+      const apiResMissing = await readCocoderFile(sessionA, {
+        deviceId: 'dev_1',
+        path: '/repo/no_start.py',
+        offset: 1,
+        limit: 28,
+      });
+      expect(apiResMissing.startLine).toBeNull();
+
+      // Case 4b: API 响应返回非法类型 start_line="1"、小数 returned_lines=28.5、负数 total_lines=-1
+      global.fetch = jest.fn().mockResolvedValueOnce(
+        makeJsonRes({
+          ok: true,
+          content: twentyEightWithTail,
+          truncated: false,
+          total_bytes: -5,
+          total_lines: -1,
+          start_line: '1',
+          returned_lines: 28.5,
+        }),
+      ) as unknown as typeof fetch;
+
+      const apiResInvalid = await readCocoderFile(sessionA, {
+        deviceId: 'dev_1',
+        path: '/repo/bad_types.py',
+        offset: 1,
+        limit: 28,
+      });
+      expect(apiResInvalid.startLine).toBeNull();
+      expect(apiResInvalid.returnedLines).toBeNull();
+      expect(apiResInvalid.totalLines).toBeNull();
+      expect(apiResInvalid.totalBytes).toBeNull();
+
+      // Case 4c: 经真实 readCocoderFile 驱动 LocalCodeRefViewer（省略 start_line）→ 不剥离疑似尾注，告警边界未知，完整可复制
+      global.fetch = jest.fn().mockResolvedValueOnce(
+        makeJsonRes({
+          ok: true,
+          content: twentyEightWithTail,
+          truncated: false,
+          total_bytes: twentyEightWithTail.length,
+          total_lines: 40,
+          returned_lines: 28,
+        }),
+      ) as unknown as typeof fetch;
+
+      const msg =
+        '<flops_ref kind="local_file_lines" title="no_start.py:2-3" path="/repo/no_start.py" line_start="2" line_end="3" device_id="dev_1" display="inline"/>';
+      render(
+        <LocalCodeRefViewerProvider
+          sessionOverride={sessionA}
+          readFile={(p) => readCocoderFile(sessionA, p)}
+          listDevices={listDevices}
+        >
+          <MarkdownContent text={msg} />
+        </LocalCodeRefViewerProvider>,
+      );
+      act(() => findHostByTestId(tree!.root, 'code-ref-pill')[0].props.onPress());
+      await flushMicrotasks();
+
+      expect(findHostByTestId(tree!.root, 'code-ref-error')).toHaveLength(0);
+      expect(flattenText(tree!.root)).toContain('[本次到第 28 行；全文共 40 行，用 offset=29 继续读。]');
+      expect(flattenText(tree!.root.findByProps({ testID: 'code-ref-warning' }))).toContain('行号与截断边界未知');
+      act(() => tree!.root.findByProps({ testID: 'code-ref-copy-code' }).props.onPress());
+      expect(Clipboard.setString).toHaveBeenCalledWith(twentyEightWithTail);
+    } finally {
+      global.fetch = originalFetch;
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 
   test('honestly reports error when large file max_bytes truncation makes target line unreachable or partially cut off', async () => {

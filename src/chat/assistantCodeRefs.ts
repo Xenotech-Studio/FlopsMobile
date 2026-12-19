@@ -137,18 +137,20 @@ export type ParsedLocalReadPayload = {
 
 /**
  * 严格按执行端 `runtime_service.py::read_workspace_text` 真实语义 + 请求 `(offset, limit)` 约束还原行数组与截断边界：
- *  - 执行端使用 `start = offset - 1`, `end = start + limit`, `sliced = lines[start:end]`, `content = "\n".join(sliced)`；
+ *  - 执行端始终返回 `start_line`、`returned_lines`、`total_lines` 三个整数元信息；
+ *  - 绝不对缺失或无效的 `start_line` 用 `requestedOffset` 补值来假装元信息可信！
+ *    仅当 `start_line` 显式存在且等于 `requestedOffset`、`returned_lines` 与 `total_lines` 均为合法整数且与正文自洽时，
+ *    `metadataTrusted` 才为 `true`；
  *  - **仅当 `end < len(lines)` 时**执行端才会追加续读尾注，此时数学上必然同时满足：
- *      1) `requestedLimit` 为正整数且 `returned_lines === requestedLimit`（未读满 limit 时绝不可能有续读尾注）；
- *      2) `start_line === requestedOffset`；
- *      3) `total_lines > start_line + returned_lines - 1`；
+ *      1) `requestedLimit` 为正整数且 `returned_lines === requestedLimit`；
+ *      2) `start_line` 显式存在且 `start_line === requestedOffset`；
+ *      3) `total_lines` 显式存在且 `total_lines > start_line + returned_lines - 1`；
  *      4) 末尾精确匹配 `\n\n[本次到第 {end} 行；全文共 {total_lines} 行，用 offset={end + 1} 继续读。]`，
  *         且 `end === start_line + returned_lines - 1`、`total === total_lines`、`offset === end + 1`；
  *      5) `normalizedRaw.split('\n').length === returned_lines + 2`。
- *  - 保守原则（核心不丢正文）：凡缺少 `requestedLimit` / `returned_lines` / `total_lines`，或 `returned_lines !== requestedLimit`
- *    （例如请求 `limit=28` 却伪造 `returned_lines=1` 搭配第 3 行伪尾注），或任何元信息负数/为 0 却正文非空/与行数矛盾时，
- *    一律判定为不可证明/不可信（`hasNavTail = false`, `metadataTrusted = false`, `boundaryUnknown = true`），
- *    原样保留全部原始正文与所有空行，绝不移除疑似尾注、绝不丢弃任何内容。
+ *  - 保守原则（核心不丢正文）：凡 `start_line` / `returned_lines` / `total_lines` 任一缺失、类型无效、负数、
+ *    为 0 却正文非空、或与请求 `(offset, limit)` / 正文行数矛盾时，一律标记 `metadataTrusted = false`、
+ *    `boundaryUnknown = true`、`hasNavTail = false`，原样保留全部原始正文与所有空行，绝不剥离疑似尾注。
  */
 export function parseLocalReadResult(
   res: {
@@ -173,21 +175,18 @@ export function parseLocalReadResult(
     Number.isSafeInteger(requestedLimit) &&
     requestedLimit >= 1;
 
-  const startLineProvided = res.startLine !== undefined && res.startLine !== null;
+  // start_line 必须显式存在、为合法正整数且与请求 offset 一致；缺失或无效绝不靠 offset 补值放行尾注剥离
   const startLineValid =
     typeof res.startLine === 'number' &&
     Number.isSafeInteger(res.startLine) &&
     res.startLine >= 1;
-  const startLineInvalid =
-    startLineProvided && (!startLineValid || res.startLine !== safeReqOffset);
+  const startLineTrusted = startLineValid && res.startLine === safeReqOffset;
   const actualStartLine = startLineValid ? res.startLine! : safeReqOffset;
 
-  const totalLinesProvided = res.totalLines !== undefined && res.totalLines !== null;
   const totalLinesValid =
     typeof res.totalLines === 'number' &&
     Number.isSafeInteger(res.totalLines) &&
     res.totalLines >= 0;
-  const totalLinesInvalid = totalLinesProvided && !totalLinesValid;
   const totalLinesKnown = totalLinesValid ? res.totalLines! : null;
 
   const returnedLinesKnown =
@@ -200,21 +199,19 @@ export function parseLocalReadResult(
   let strippedContent = normalizedRaw;
   let lines: string[];
 
-  if (returnedLinesKnown && !startLineInvalid && !totalLinesInvalid) {
+  if (startLineTrusted && returnedLinesKnown && totalLinesValid) {
     const expectedLines = res.returnedLines!;
+    const totalLines = totalLinesKnown!;
     const exceedsReqLimit = reqLimitKnown && expectedLines > requestedLimit!;
 
     if (exceedsReqLimit) {
-      // 返回行数大于请求 limit → 与执行端 slice 语义矛盾，原样保留不剥离
       metadataTrusted = false;
       lines = normalizedRaw.length > 0 ? normalizedRaw.split('\n') : [];
     } else if (expectedLines === 0) {
       if (normalizedRaw.length === 0) {
-        // 真实空文件或越界 0 行响应
         metadataTrusted = true;
         lines = [];
       } else {
-        // 矛盾：returned_lines=0 但 content 非空 → 绝不删正文，标记不可信并原样保留
         metadataTrusted = false;
         lines = normalizedRaw.split('\n');
       }
@@ -222,17 +219,15 @@ export function parseLocalReadResult(
       const rawSplit = normalizedRaw.split('\n');
       const rawLineCount = rawSplit.length;
       const expectedEnd = actualStartLine + expectedLines - 1;
-      const totalLinesConsistent = totalLinesKnown === null || expectedEnd <= totalLinesKnown;
+      const totalLinesConsistent = expectedEnd <= totalLines;
       const navMatch = STRICT_EXECUTOR_NAV_TAIL_RE.exec(normalizedRaw);
 
-      // 仅当请求 limit 已知且读满整批（returned_lines === requestedLimit）、total_lines 明确大于 expectedEnd、
-      // 尾注三组数值与请求/响应严格一致且总行数恰为 returned_lines + 2 时，才视为可证明的真实执行端尾注。
+      // 仅当 start_line/returned_lines/total_lines 齐全自洽、读满请求 limit、且行数与尾注三数全匹配时才剥离真实尾注
       const canProveNavTail =
         Boolean(navMatch) &&
         reqLimitKnown &&
         expectedLines === requestedLimit! &&
-        totalLinesKnown !== null &&
-        totalLinesKnown > expectedEnd &&
+        totalLines > expectedEnd &&
         rawLineCount === expectedLines + 2;
 
       if (canProveNavTail && navMatch) {
@@ -242,7 +237,7 @@ export function parseLocalReadResult(
         if (
           navNextOffset === navEnd + 1 &&
           navEnd === expectedEnd &&
-          navTotal === totalLinesKnown
+          navTotal === totalLines
         ) {
           metadataTrusted = true;
           hasNavTail = true;
@@ -253,32 +248,28 @@ export function parseLocalReadResult(
           lines = rawSplit;
         }
       } else if (totalLinesConsistent && rawLineCount === expectedLines) {
-        // 无尾注路径：若非截断且未读满 limit，理论上应已读到文件尾（expectedEnd === totalLines）
         const shortReadWithoutEof =
           !res.truncated &&
           reqLimitKnown &&
           expectedLines < requestedLimit! &&
-          totalLinesKnown !== null &&
-          expectedEnd < totalLinesKnown;
+          expectedEnd < totalLines;
         if (shortReadWithoutEof) {
           metadataTrusted = false;
           hasNavTail = false;
           lines = rawSplit;
         } else {
-          // 精确命中无尾注行数不变量（包含单空行 content="" -> [""] 与末尾空行 "a\n" -> ["a", ""]）
           metadataTrusted = true;
           hasNavTail = false;
           lines = rawSplit;
         }
       } else {
-        // returned_lines / total_lines / limit 与实际行数矛盾（含伪造 returned_lines=1 搭配第 3 行伪尾注）→ 原样保留
         metadataTrusted = false;
         hasNavTail = false;
         lines = normalizedRaw.length > 0 ? rawSplit : [];
       }
     }
   } else {
-    // returned_lines 缺失/负数/非整数，或 start_line/total_lines 损坏 → 一律保留原始正文与空行，不移除疑似尾注
+    // start_line / returned_lines / total_lines 任一缺失、无效或与 offset 矛盾 → 保守保留全部原文与空行，不剥离疑似尾注
     metadataTrusted = false;
     hasNavTail = false;
     lines = normalizedRaw.length > 0 ? normalizedRaw.split('\n') : [];
@@ -849,14 +840,76 @@ type MdLike = {
   };
 };
 
+/** Markdown 围栏起止行（含可选 blockquote 前缀）：未闭合 `<flops_ref>` 绝不可跨越围栏借用代码块内的 `</flops_ref>`。 */
+const MARKDOWN_FENCE_LINE_RE = /^[ \t]{0,3}(?:>[ \t]?)*[ \t]{0,3}(?:`{3,}|~{3,})/;
+
+function isMarkdownFenceLine(line: string): boolean {
+  return MARKDOWN_FENCE_LINE_RE.test(line);
+}
+
+/** 按 CommonMark 反引号游程规则判断 `end` 处是否位于未闭合行内反引号代码跨度内（防止借用 `` `</flops_ref>` ``）。 */
+function hasUnclosedBacktickBefore(src: string, from: number, end: number): boolean {
+  let openRunLen = 0;
+  let i = from;
+  while (i < end) {
+    if (src.charCodeAt(i) === 0x60 /* '`' */) {
+      let runEnd = i + 1;
+      while (runEnd < end && src.charCodeAt(runEnd) === 0x60) runEnd += 1;
+      const runLen = runEnd - i;
+      if (openRunLen === 0) {
+        openRunLen = runLen;
+      } else if (openRunLen === runLen) {
+        openRunLen = 0;
+      }
+      i = runEnd;
+    } else {
+      i += 1;
+    }
+  }
+  return openRunLen !== 0;
+}
+
 /**
- * 原生 Markdown-It 插件：
- *  1. block rule（位于 `html_block` 之前、`fence`/`code` 之后）：
- *     处理行首起止的成对 `<flops_ref ...>...</flops_ref>`（支持多行/空行摘录卡片及 Web 旧成对 `begin` 标签），
- *     天然遵守围栏代码块、嵌套列表、blockquote 隐式闭合与 CRLF 规范化。
- *  2. inline rule（位于 `backticks` 之后、`emphasis` 之前）：
- *     处理句内自闭合 `<flops_ref .../>`、单段成对 `<flops_ref ...>...</flops_ref>`、
- *     严格服务端同口径 `[[ref:...]]` 与流式未闭合尾片，避免 `typographer` 弯引号与 `__init__` 粗体污染。
+ * 保守不变量：把跨行歧义块（例如外层未闭合与后续卡片冲突，或摘录中含字面 `<flops_ref` 无法可靠区分归属）
+ * 整段退化为不可点击纯文本段落，绝不吞正文、绝不建立可能指错文件的链接。
+ */
+function emitDegradedRawBlockParagraphs(
+  state: MdBlockState,
+  rawLines: string[],
+  startLine: number,
+  closeLine: number,
+): void {
+  let buf: string[] = [];
+  const flush = () => {
+    if (buf.length === 0) return;
+    const pOpen = state.push('paragraph_open', 'p', 1);
+    pOpen.map = [startLine, closeLine + 1];
+    const tok = state.push('flops_raw_text', '', 0);
+    tok.block = false;
+    tok.content = buf.join('\n');
+    state.push('paragraph_close', 'p', -1);
+    buf = [];
+  };
+  for (const ln of rawLines) {
+    if (ln.trim().length === 0) {
+      flush();
+    } else {
+      buf.push(ln);
+    }
+  }
+  flush();
+}
+
+/**
+ * 原生 Markdown-It 插件（保守、易审计不变量）：
+ *  1. 自闭合 `<flops_ref .../>` 与严格服务端口径 `[[ref:path:start-end:device]]` 语义无歧义，校验通过即渲染可点击 pill；
+ *     非法/未闭合形态一律以 `flops_raw_text` 原样展示完整原文（不可点击、绝不吞字）。
+ *  2. 成对 `<flops_ref ...>excerpt</flops_ref>` 仅在同时满足以下 4 条保守不变量时才解析为卡片/引用：
+ *     (a) 开始标签通过严格 XML 属性校验；
+ *     (b) 首个 `</flops_ref>` 在有界行数（64）与字符数（32KB）内；
+ *     (c) `excerpt` 不跨越 Markdown 围栏（```` ``` ````/`~~~`）且 `</flops_ref>` 不处于未闭合行内反引号内；
+ *     (d) `excerpt` 内不含任何 `<flops_ref`（客户端无法在不改服务端协议前提下可靠区分“未闭合外层借用后续闭标签”与
+ *         “合法摘录含字面 `<flops_ref`”，遇此歧义一律将整段退化为不可点击原文，绝不建立可能指错文件的链接）。
  */
 export function flopsCodeRefMarkdownPlugin(md: unknown): void {
   const m = md as MdLike;
@@ -914,10 +967,8 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         return false;
       }
 
-      // 第二步：严格依据服务端转义协议（`message_normalize.py` 仅将摘录内的 `</flops_ref>` 转义为 `<\u200b/flops_ref>`），
-      // 在有界行数（MAX_PAIRED_BLOCK_LINES）与字节预算（MAX_PAIRED_EXCERPT_CHARS）内寻找首个未转义 `</flops_ref>`；
-      // 摘录中无论含单个字面 `<flops_ref ...>` 开标签、自闭合 `<flops_ref .../>` 还是任意多个已转义配对标签，
-      // 均完整保留外层卡片；超出限制或无闭标签时一律退回原文展示（绝不吞后续正文）。
+      // 第二步：在有界行数（MAX_PAIRED_BLOCK_LINES）与字符预算（MAX_PAIRED_EXCERPT_CHARS）内寻找首个 `</flops_ref>`；
+      // 途中若遇 Markdown 围栏行（``` / ~~~），立刻放弃匹配交回原生 fence 规则，绝不借用代码块内的闭标签。
       const closeToken = '</flops_ref>';
       const scanEndLimit = Math.min(endLine, openEndLine + MAX_PAIRED_BLOCK_LINES);
       const openLineAfterTag = openBuf.slice(openScan.openEnd + 1);
@@ -929,7 +980,11 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
       const sameLineCloseIdx = openLineAfterTag.indexOf(closeToken);
       if (sameLineCloseIdx !== -1) {
         if (sameLineCloseIdx > MAX_PAIRED_EXCERPT_CHARS) return false;
-        excerptParts.push(openLineAfterTag.slice(0, sameLineCloseIdx));
+        const candidateExcerpt = openLineAfterTag.slice(0, sameLineCloseIdx);
+        if (hasUnclosedBacktickBefore(candidateExcerpt, 0, candidateExcerpt.length)) {
+          return false;
+        }
+        excerptParts.push(candidateExcerpt);
         closeLine = openEndLine;
         trailingText = openLineAfterTag.slice(sameLineCloseIdx + closeToken.length);
       } else {
@@ -939,10 +994,18 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
 
         for (let ln = openEndLine + 1; ln < scanEndLimit; ln += 1) {
           const lineText = getLineSlice(ln);
+          if (isMarkdownFenceLine(lineText)) {
+            // 遇到 Markdown 围栏行：绝不跨越围栏去借用代码块中的 `</flops_ref>`
+            return false;
+          }
           const idx = lineText.indexOf(closeToken);
           if (idx !== -1) {
             if (excerptChars + 1 + idx > MAX_PAIRED_EXCERPT_CHARS) return false;
-            excerptParts.push(lineText.slice(0, idx));
+            const beforeClose = lineText.slice(0, idx);
+            if (hasUnclosedBacktickBefore(beforeClose, 0, beforeClose.length)) {
+              return false;
+            }
+            excerptParts.push(beforeClose);
             closeLine = ln;
             trailingText = lineText.slice(idx + closeToken.length);
             break;
@@ -955,14 +1018,35 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
 
       if (closeLine === -1) return false;
 
-      // 单行成对且同行后有正文 → 交给 inline rule 保持句内自然混排
+      const excerpt = excerptParts.join('\n');
+      if (hasUnclosedBacktickBefore(excerpt, 0, excerpt.length)) {
+        return false;
+      }
+
+      // 单行成对且同行后有正文 → 交给 inline rule 保持句内自然混排（含歧义整段安全退化）
       if (closeLine === startLine && trailingText.trim().length > 0) {
         return false;
       }
 
       if (silent) return true;
 
-      const excerpt = excerptParts.join('\n');
+      // 保守不变量 (d)：摘录内出现任何 `<flops_ref` 时客户端无法可靠区分“未闭合外层借用后续闭标签”与
+      // “合法摘录含字面 `<flops_ref`”，整段退化为不可点击纯文本原文，绝不建立可能指错文件的链接。
+      if (excerpt.includes('<flops_ref')) {
+        const rawSpan = `${openBuf.slice(0, openScan.openEnd + 1)}${excerpt}${closeToken}`;
+        emitDegradedRawBlockParagraphs(state, rawSpan.split('\n'), startLine, closeLine);
+        if (trailingText.trim().length > 0) {
+          const pOpen = state.push('paragraph_open', 'p', 1);
+          pOpen.map = [closeLine, closeLine + 1];
+          const inlineTok = state.push('inline', '', 0);
+          inlineTok.content = trailingText.trim();
+          inlineTok.map = [closeLine, closeLine + 1];
+          state.push('paragraph_close', 'p', -1);
+        }
+        state.line = closeLine + 1;
+        return true;
+      }
+
       const evaluated = evaluateFlopsRefTag(openScan.attrs, excerpt);
 
       if (evaluated.type === 'card') {
@@ -1039,8 +1123,9 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         return true;
       }
 
-      // 成对开始标签 `<flops_ref ...>`：严格依据服务端转义协议匹配首个未转义 `</flops_ref>`（有界 O(N)）；
-      // 缺闭标签或摘录超过行数/字符安全上限时退回原文展示，绝不吞掉后续正文。
+      // 成对开始标签 `<flops_ref ...>`：应用与 block rule 一致的保守不变量：
+      //  - 缺闭标签、超过行数/字符上限、跨越围栏行或 `</flops_ref>` 位于未闭合反引号代码内 → 仅保留开始标签原文；
+      //  - 摘录内出现 `<flops_ref`（无法可靠区分未闭合借用与合法字面摘录）→ 整段 `[pos, closeEnd]` 安全退化为不可点击原文。
       const closeToken = '</flops_ref>';
       const excerptStart = openScan.openEnd + 1;
       const closeIdx = findCachedCloseTag(state, excerptStart);
@@ -1062,12 +1147,26 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         }
       }
 
+      if (hasBoundedClose) {
+        if (hasUnclosedBacktickBefore(state.src, excerptStart, closeIdx)) {
+          hasBoundedClose = false;
+        }
+      }
+
       if (!hasBoundedClose) {
-        // 完整保留已扫描的 `<flops_ref ...>` 原文作为原子纯文本（绝不吞后续正文，且避开 smartquotes 二次扫描）
+        // 无合法闭标签/超限/闭标签在行内代码内：保留开始标签原文，绝不吞后续正文或反引号代码
         return emitLiteralRaw(state.src.slice(pos, openScan.openEnd + 1));
       }
 
       const excerpt = state.src.slice(excerptStart, closeIdx);
+      if (
+        excerpt.includes('<flops_ref') ||
+        excerpt.split('\n').some((ln) => isMarkdownFenceLine(ln))
+      ) {
+        // 歧义跨度：整段退化为不可点击纯文本，绝不吞正文，也绝不建立可能指错文件的链接
+        return emitLiteralRaw(state.src.slice(pos, closeIdx + closeToken.length));
+      }
+
       const evaluated = evaluateFlopsRefTag(openScan.attrs, excerpt);
 
       if (!silent) {
