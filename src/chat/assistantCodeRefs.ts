@@ -1264,11 +1264,15 @@ type MdLike = {
 export type FlopsCodeRefPluginOptions = {
   /**
    * 为 `true` 时表示消息仍处于流式进行中或流中断未权威落库状态：
-   *  - 任何成对 `<flops_ref ...>` 开标签（及其后文本含自闭合字面）一律保守压制至文末不可点击，
-   *    防止歧义流式前缀（如内层 `<\u200b/flops_ref></flops_ref>` 尚未收到外层真正 `</flops_ref>`）短暂暴露错误点击；
+   *  - 任何成对 `<flops_ref ...>` 开标签（及其后文本含自闭合字面）一律保守压制至文末不可点击；
    *  - 无前置成对开标签的常规无歧义自闭合 `<flops_ref .../>` 与 `[[ref:...]]` 仍即时可点。
    */
   streaming?: boolean;
+  /**
+   * 为 `true` 时整块所有 `<flops_ref>` / `[[ref:...]]` 引用一律降级为不可点击原文
+   * （用于同一消息前置文本块留有未闭合/不可信/歧义成对作用域时，跨工具块保守传播至后续文本块）。
+   */
+  suppressAll?: boolean;
 };
 
 export function flopsCodeRefMarkdownPlugin(
@@ -1277,6 +1281,7 @@ export function flopsCodeRefMarkdownPlugin(
 ): void {
   const m = md as MdLike;
   const isStreaming = Boolean(options?.streaming);
+  const suppressAllRefs = Boolean(options?.suppressAll);
 
   // Stage 1: 中性候选 token 分词（仅记录精确偏移与结构，不在此阶段放行任何点击）
   m.inline.ruler.after('backticks', 'flops_ref_tokenize', (state, silent) => {
@@ -1456,7 +1461,23 @@ export function flopsCodeRefMarkdownPlugin(
       }
     }
 
-    if (!hasAnyCandidate) return;
+    if (!hasAnyCandidate) {
+      state.env.__flopsRefHasUnresolvedScope = false;
+      return;
+    }
+
+    // 跨块传播抑制模式：保留全部原生 Markdown 结构，仅将所有候选引用统一终结为不可点击原文
+    if (suppressAllRefs) {
+      state.env.__flopsRefHasUnresolvedScope = true;
+      for (let ti = 0; ti < tokens.length; ti += 1) {
+        const tok = tokens[ti];
+        if (tok.type !== 'inline' || !tok.children || tok.children.length === 0) continue;
+        const nextChildren: MdToken[] = [];
+        finalizeChildrenSlice(tok.children, 0, tok.children.length, true, state, nextChildren);
+        tok.children = nextChildren;
+      }
+      return;
+    }
 
     let lineBoundsCache: LineBounds | null = null;
     const getLineBounds = (): LineBounds => {
@@ -1473,9 +1494,9 @@ export function flopsCodeRefMarkdownPlugin(
       return res;
     };
 
-    // 预计算严格未转义深度匹配表（O(N) 单栈遍历，完全忽略零宽转义 `<\u200b/flops_ref>`）：
-    // 若外层存在真正的未转义闭标签匹配（如对抗嵌套 `[open, open, escaped_close?, close#1, close#2]`），
-    // 必优先选外层真正闭标签，防止内层未转义 `</flops_ref>` 提前解除外层抑制。
+    // 预计算严格未转义深度匹配表（O(N) 单栈遍历，永不把零宽转义 `<\u200b/flops_ref>` 当作结构闭合/配对）：
+    // 不再用流状态结束或 `<\u200b/flops_ref>` 猜测字节同构前缀是否闭合；
+    // 仅当严格未转义嵌套深度归 0 时确认外层闭合，否则不论流式/done/历史/子agent终态一律保守压制至文末。
     const strictCloseForOpen = new Int32Array(events.length);
     strictCloseForOpen.fill(-1);
     const openStack: number[] = [];
@@ -1489,6 +1510,7 @@ export function flopsCodeRefMarkdownPlugin(
     }
 
     const spans: ResolvedDocSpan[] = [];
+    let hasUnresolvedScope = false;
 
     let eIdx = 0;
     while (eIdx < events.length) {
@@ -1499,43 +1521,18 @@ export function flopsCodeRefMarkdownPlugin(
       }
 
       // 安全优先作用域配对（严格 O(N)）：
-      //  1. 流式进行中 / 未权威定稿（`isStreaming === true`）：
-      //     不能从字节同构流式前缀猜外层是否已结束（歧义前缀本身可能已含 `<\u200b/flops_ref></flops_ref>` 或正文 `</flops_ref>`），
-      //     任何成对开标签作用域及其后文本一律保守压制至文末不可点击，直至流真实结束（`done: true`）或历史权威回读；
-      //  2. 不可信外层（`ev.trust === 'untrusted'`：重复属性/非法实体/跨行 `>`/未闭合引号含 `/>`/超 64KB）：
-      //     保守压制至文末，绝不信任后续任意闭标签；
-      //  3. 已定稿且属性合法的真实服务端外层（`!isStreaming && ev.trust !== 'untrusted'`）：
-      //     - 若 `strictCloseForOpen[eIdx] !== -1`（存在严格未转义深度归 0 的闭标签，涵盖常规卡片、9407 字符超长卡片与对抗嵌套未转义内层闭合）→ 直接使用该外层闭标签；
-      //     - 否则按服务端仅转义摘录闭标签为 `<\u200b/flops_ref>` 的实际语义做深度跟踪：`<\u200b/flops_ref>` 永不作为外层结构闭合（`depth < 2` 时完全忽略），
-      //       仅抵消内层嵌套字面 `open` 计数；待遇到真正未转义的外层 `</flops_ref>` 使深度归 0 后结束本卡抑制并恢复后续独立引用；
-      //       若始终未归 0（如流结束后仍未闭合或无 `<\u200b/flops_ref>` 的裸字面开标签固有歧义）→ 保守压制至文末。
+      //  1. 流进行中 / 未权威落库（`isStreaming === true`）：任何成对开标签及其后文本保守压制至文末；
+      //  2. 不可信外层（`ev.trust === 'untrusted'`：重复属性/非法实体/跨行 `>`/未闭合引号含 `/>`/超 64KB）：保守压制至文末；
+      //  3. 已定稿且属性合法外层（`!isStreaming && ev.trust !== 'untrusted'`）：仅当 `strictCloseForOpen[eIdx] !== -1`
+      //     （严格未转义嵌套深度归 0）时确认闭合；若未归 0（含流结束后仍字节同构的 `<\u200b/flops_ref></flops_ref>` 歧义样本）
+      //     同样保守压制至文末并标记 `hasUnresolvedScope = true` 以跨工具块向后传播。
       let closeEventIdx = -1;
       if (!isStreaming && ev.trust !== 'untrusted') {
-        const strictMatch = strictCloseForOpen[eIdx];
-        if (strictMatch !== -1) {
-          closeEventIdx = strictMatch;
-        } else {
-          let escAwareDepth = 1;
-          for (let f = eIdx + 1; f < events.length; f += 1) {
-            const fe = events[f];
-            if (fe.type === 'open') {
-              escAwareDepth += 1;
-            } else if (fe.type === 'escaped_close') {
-              if (escAwareDepth >= 2) {
-                escAwareDepth -= 1;
-              }
-            } else {
-              escAwareDepth -= 1;
-              if (escAwareDepth === 0) {
-                closeEventIdx = f;
-                break;
-              }
-            }
-          }
-        }
+        closeEventIdx = strictCloseForOpen[eIdx];
       }
 
       if (closeEventIdx === -1) {
+        hasUnresolvedScope = true;
         // 未闭合外层（含流式未闭合与非法属性未闭合外层）：抑制从 open 至文末的全部可能作用域
         const lastTokIdx = tokens.length - 1;
         const lastInlineIdx =
@@ -1695,6 +1692,8 @@ export function flopsCodeRefMarkdownPlugin(
       });
       eIdx = closeEventIdx + 1;
     }
+
+    state.env.__flopsRefHasUnresolvedScope = hasUnresolvedScope;
 
     // 快捷路径：无成对 span，仅原地终结独立自闭合 / 裸 marker / 残缺 / 孤立闭标签
     if (spans.length === 0) {

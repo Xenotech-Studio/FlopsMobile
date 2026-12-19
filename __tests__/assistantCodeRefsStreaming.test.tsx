@@ -1,18 +1,17 @@
 /**
- * 真实 streamChatV2Loop SSE 分片 + React 状态机 + MarkdownContent + LocalCodeRefViewerProvider 集成回归：
- *  1. 复现阻断场景：流进行中收到歧义前缀（外层未闭合 + 内层零宽闭标签 `<\u200b/flops_ref>` + 内层未转义 `</flops_ref>` + 摘录内字面自闭合），
- *     逐帧断言绝不短暂暴露错误点击、Provider 零误读，断线重连（subscribe_only + replay_from）期间保持安全屏蔽，
- *     直至收到真实 `done: true` 或历史权威回读 `getConversation` 后才解锁独立合法 pill 与常规卡片；
- *  2. 正常无歧义自闭合流式引用（前置/独立 `<flops_ref ... display="inline"/>` 与 `[[ref:...]]`）在流进行中保持即时可点；
- *  3. 流中断/手动停止且未权威落库时（`incompleteStream: true`）绝不靠超时解锁，维持保守不可点击直至历史权威回读替换；
- *  4. 流结束后仍本质不可区分的输入（未闭合外层+内层已闭合）保持保守降级；
- *  5. 流式期间及定稿后切换账号/登出立即中止在途读取、清空查看器、丢弃过期响应。
+ * 真实全链路组件交互回归（不以 mock 的独立 MarkdownContent 冒充整链）：
+ *  - 真实 `ChatMessageArea`（多块含工具块 + 跨块引用作用域传播 + trailingThinkingText + 真实 `streamChatV2Loop` 断线重连/done/历史回读）
+ *  - 真实 `SubagentCard`（running / completed 终态、preview 预览态 / full 展开态、`RUNNING_STEP_WINDOW` 折叠隐藏前置块跨工具传播）
+ *  - 真实 `SubagentConversationMessages`（Flops 子会话多消息、消息内跨工具保守传播、消息间独立不串污）
+ *  - 真实 `handleStop` / `send_queue_trigger` 快照语义（`incompleteStream: true` + 多块 `computeMessageBlocksCodeRefSuppression`）
+ *  - 真实 `LocalCodeRefViewerProvider` 交互点击校验、权限/登出/账号切换即时中止与清空
  */
 import '../test-support/flopsRefsTestSetup';
 import React from 'react';
 import { createServer, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
+import { Text, View } from 'react-native';
 import ReactTestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import {
   getConversation,
@@ -21,7 +20,15 @@ import {
   type Session,
 } from '../src/api';
 import { fetchWithDebugLog } from '../src/utils/httpDebugLog';
+import { createBottomPinState } from '../src/utils/chatBottomPin';
+import type { ChatMessage, StreamBlock } from '../src/utils/chatLocalMessages';
+import { lightColors } from '../src/theme/appColors';
+import { createChatStyles } from '../src/screens/chat/ChatScreen.styles';
+import { ChatMessageArea } from '../src/screens/chat/ChatMessageArea';
+import { SubagentCard } from '../src/screens/chat-cards/SubagentCard';
+import { SubagentConversationMessages } from '../src/components/SubagentConversationMessages';
 import { MarkdownContent } from '../src/components/MarkdownContent';
+import { computeMessageBlocksCodeRefSuppression } from '../src/components/stableMarkdownTree';
 import {
   LocalCodeRefViewerProvider,
   type CodeRefReadFileFn,
@@ -33,17 +40,30 @@ jest.mock('@react-native-clipboard/clipboard', () => ({
 
 jest.mock('react-native-vector-icons/Ionicons', () => {
   const ReactLib = require('react');
-  const { Text } = require('react-native');
-  return (props: { name: string }) => ReactLib.createElement(Text, null, props.name);
+  const { Text: RnText } = require('react-native');
+  return (props: { name: string }) => ReactLib.createElement(RnText, null, props.name);
+});
+
+jest.mock('react-native-linear-gradient', () => {
+  const ReactLib = require('react');
+  const { View: RnView } = require('react-native');
+  return (props: Record<string, unknown>) => ReactLib.createElement(RnView, props);
+});
+
+jest.mock('react-native-svg', () => {
+  const ReactLib = require('react');
+  const { View: RnView } = require('react-native');
+  const Stub = (props: Record<string, unknown>) => ReactLib.createElement(RnView, props);
+  return { __esModule: true, default: Stub, Svg: Stub, Path: Stub };
 });
 
 jest.mock('../src/context/ThemeContext', () => {
-  const { lightColors } = require('../src/theme/appColors');
+  const { lightColors: lc } = require('../src/theme/appColors');
   return {
     useAppTheme: () => ({
       mode: 'light',
       isDark: false,
-      colors: lightColors,
+      colors: lc,
     }),
   };
 });
@@ -58,6 +78,27 @@ jest.mock('../src/components/AssistantMarkdownImage', () => ({
 
 jest.mock('../src/flowdoc-native-input/FlowDocBlocks', () => ({
   FlowDocAttachment: () => null,
+}));
+
+jest.mock('../src/context/FlowDocItemMetaContext', () => ({
+  FlowDocItemMetaProvider: ({ children }: { children: React.ReactNode }) => children,
+}));
+
+jest.mock('../src/components/ContextCompressDividerRow', () => ({
+  ContextCompressDividerRow: () => null,
+}));
+
+jest.mock('../src/screens/chat/HistoryLoadingOverlay', () => ({
+  HistoryLoadingOverlay: () => null,
+}));
+
+jest.mock('../src/screens/chat/TaskEventCardView', () => ({
+  TaskEventCardView: () => null,
+  UserInjectionInline: () => null,
+}));
+
+jest.mock('../src/screens/chat/ThinkingBlockView', () => ({
+  ThinkingBlockView: () => null,
 }));
 
 const flushMicrotasks = async () => {
@@ -141,6 +182,44 @@ function installHttpFetchMock(): void {
   );
 }
 
+const chatStyles = createChatStyles(lightColors);
+
+/** 镜像 ChatScreen.tsx 的历史/快照多块渲染逻辑（使用真实 computeMessageBlocksCodeRefSuppression + 真实 MarkdownContent） */
+function renderCommittedAssistantMessages(messages: ChatMessage[]) {
+  return messages.map((msg, idx) => {
+    if (msg.role !== 'assistant') return null;
+    const msgIsIncomplete = Boolean(msg.incompleteStream);
+    if (msg.blocks && msg.blocks.length > 0) {
+      const scope = computeMessageBlocksCodeRefSuppression(msg.blocks, msgIsIncomplete);
+      return (
+        <View key={`msg-${idx}`}>
+          {msg.blocks.map((blk, bi) =>
+            blk.type === 'text' ? (
+              <MarkdownContent
+                key={`b-${bi}`}
+                text={blk.content}
+                isStreaming={msgIsIncomplete}
+                suppressCodeRefs={scope.suppressByIndex[bi]}
+              />
+            ) : (
+              <View key={`tool-${bi}`} testID={`committed-tool-${bi}`}>
+                <Text>{blk.type}</Text>
+              </View>
+            ),
+          )}
+        </View>
+      );
+    }
+    return (
+      <MarkdownContent
+        key={`msg-${idx}`}
+        text={msg.content}
+        isStreaming={msgIsIncomplete}
+      />
+    );
+  });
+}
+
 let tree: ReactTestRenderer.ReactTestRenderer | null = null;
 const render = (el: React.ReactElement) => {
   act(() => {
@@ -161,26 +240,402 @@ afterEach(() => {
   jest.clearAllMocks();
 });
 
-describe('Real streamChatV2Loop + React state + Provider frame-by-frame code-ref safety', () => {
+describe('Full-chain ChatMessageArea, SubagentCard, SubagentConversationMessages, and real streamChatV2Loop code-ref safety', () => {
   const beforePill =
     '<flops_ref kind="local_file_lines" title="before.py:1-2" path="/repo/before.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
   const leakedLiteral =
     '<flops_ref kind="local_file_lines" title="leaked.py:1-2" path="/repo/leaked.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
+  const leakedTailLiteral =
+    '<flops_ref kind="local_file_lines" title="leaked_tail.py:1-2" path="/repo/leaked_tail.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
   const afterPill =
     '<flops_ref kind="local_file_lines" title="after.py:9-10" path="/repo/after.py" line_start="9" line_end="10" device_id="dev_1" display="inline"/>';
   const cleanCard =
     '<flops_ref kind="local_file_lines" title="final.py:1-2" path="/repo/final.py" line_start="1" line_end="2" device_id="dev_1" display="card">def done():\n    return 42</flops_ref>';
 
-  test('never exposes leaked inner literal during ambiguous streaming frames or disconnect/reconnect, keeps unambiguous streaming pill clickable, and unlocks final pills/cards only after real done', async () => {
+  const ambiguousEscapedPrefix = [
+    '<flops_ref kind="local_file_lines" title="outer.py:1-10" path="/repo/outer.py" line_start="1" line_end="10" device_id="dev_1" display="card">',
+    '<flops_ref kind="local_file_lines" title="nested.py:1-2" path="/repo/nested.py" line_start="1" line_end="2" device_id="dev_1" display="card"><\u200b/flops_ref></flops_ref>',
+  ].join('\n');
+
+  const sampleToolBlock: Extract<StreamBlock, { type: 'tool' }> = {
+    type: 'tool',
+    tool_call_id: 'tc-1',
+    tool_name: 'local_read_file',
+    status: 'completed',
+    arguments: '{"path":"/repo/x.py"}',
+  };
+
+  function renderRealChatMessageArea(opts: {
+    session: Session;
+    readFile: CodeRefReadFileFn;
+    loading: boolean;
+    bgPauseRecovering?: boolean;
+    currentAssistantBlocks: StreamBlock[];
+    streamingText?: string;
+    trailingThinkingText?: string | null;
+    messages?: ChatMessage[];
+  }) {
+    const msgs = opts.messages ?? [];
+    return render(
+      <LocalCodeRefViewerProvider
+        sessionOverride={opts.session}
+        readFile={opts.readFile}
+        listDevices={async () => []}
+      >
+        <ChatMessageArea
+          session={opts.session}
+          conversationId="conv-1"
+          messages={msgs}
+          serverRawMessages={[]}
+          currentAssistantBlocks={opts.currentAssistantBlocks}
+          streamingText={opts.streamingText ?? ''}
+          trailingThinkingText={opts.trailingThinkingText ?? null}
+          liveInjections={[]}
+          conversationAttachmentsMap={null}
+          contextCompressPlacement={null}
+          contextCompressAnchorRef={{ current: null }}
+          bottomPin={createBottomPinState()}
+          showEmpty={false}
+          loading={opts.loading}
+          bgPauseRecovering={Boolean(opts.bgPauseRecovering)}
+          conversationHistoryLoading={false}
+          reloadPending={false}
+          loadingOlder={false}
+          hasOlder={false}
+          composerAgentLabel="Flops"
+          streamStatusBracketLabel="生成中"
+          streamBubblePlaceholderText=""
+          renderedMessages={renderCommittedAssistantMessages(msgs)}
+          renderToolBlock={(blk, key) => (
+            <View key={key} testID={`live-tool-${key}`}>
+              <Text>{blk.tool_name}</Text>
+            </View>
+          )}
+          onRegenerate={jest.fn()}
+          onReachTop={jest.fn()}
+          onDismissComposer={jest.fn()}
+          styles={chatStyles}
+          colors={lightColors}
+          headerHeight={44}
+          scrollBottomPadding={20}
+          wideChat={false}
+          historyOverlayBottomOverflow={0}
+        />
+      </LocalCodeRefViewerProvider>,
+    );
+  }
+
+  test('real ChatMessageArea propagates unresolved/ambiguous code-ref scope across tool blocks (live, handleStop, send_queue_trigger, and done/history), while keeping clean multi-block refs clickable', async () => {
+    const session: Session = {
+      user_id: 'alice',
+      access_token: 'tok-alice',
+      server_base_url: 'https://api.example.test',
+    };
+    const readFile = jest.fn<ReturnType<CodeRefReadFileFn>, Parameters<CodeRefReadFileFn>>(
+      async ({ path }) => makeReadResult({ content: `ok:${path}\n` }),
+    );
+
+    // 1. 实时流式 ChatMessageArea：前置文本块未闭合/歧义 → 工具块 → 后置文本块含字面自闭合 + trailingThinkingText
+    renderRealChatMessageArea({
+      session,
+      readFile,
+      loading: true,
+      currentAssistantBlocks: [
+        { type: 'text', content: `前置 ${beforePill}\n\n${ambiguousEscapedPrefix}` },
+        sampleToolBlock,
+        { type: 'text', content: `工具后文本 ${leakedLiteral}` },
+      ],
+      trailingThinkingText: `尾思考 ${leakedTailLiteral}`,
+    });
+
+    let pills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pills).toHaveLength(1);
+    expect(flattenText(pills[0])).toContain('before.py:1-2');
+    expect(pills.some((p) => flattenText(p).includes('leaked'))).toBe(false);
+    expect(flattenText(tree!.root)).toContain(leakedLiteral);
+    expect(flattenText(tree!.root)).toContain(leakedTailLiteral);
+    expect(readFile).not.toHaveBeenCalled();
+
+    // 2. handleStop / send_queue_trigger 快照（incompleteStream: true，流结束后落入 messages）：
+    //    跨工具块后置文本仍禁止点击，不因 loading=false 解锁
+    const stoppedOrQueuedSnapshot: ChatMessage = {
+      role: 'assistant',
+      content: `前置 ${beforePill}\n\n${ambiguousEscapedPrefix}\n\n工具后文本 ${leakedLiteral}`,
+      blocks: [
+        { type: 'text', content: `前置 ${beforePill}\n\n${ambiguousEscapedPrefix}` },
+        sampleToolBlock,
+        { type: 'text', content: `工具后文本 ${leakedLiteral}` },
+        { type: 'text', content: '[用户手动打断回复]' },
+      ],
+      incompleteStream: true,
+    };
+    renderRealChatMessageArea({
+      session,
+      readFile,
+      loading: false,
+      currentAssistantBlocks: [],
+      messages: [stoppedOrQueuedSnapshot],
+    });
+    pills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pills).toHaveLength(1);
+    expect(flattenText(pills[0])).toContain('before.py:1-2');
+    expect(pills.some((p) => flattenText(p).includes('leaked.py'))).toBe(false);
+
+    // 3. 即使已到历史权威态（incompleteStream=false），对不可证明的字节同构歧义（<\u200b/flops_ref></flops_ref>）仍跨工具块禁止点击
+    const persistedStillAmbiguous: ChatMessage = {
+      role: 'assistant',
+      content: '',
+      blocks: [
+        { type: 'text', content: `前置 ${beforePill}\n\n${ambiguousEscapedPrefix}` },
+        sampleToolBlock,
+        { type: 'text', content: `工具后文本 ${leakedLiteral}` },
+      ],
+    };
+    renderRealChatMessageArea({
+      session,
+      readFile,
+      loading: false,
+      currentAssistantBlocks: [],
+      messages: [persistedStillAmbiguous],
+    });
+    pills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pills).toHaveLength(1);
+    expect(flattenText(pills[0])).toContain('before.py:1-2');
+    expect(pills.some((p) => flattenText(p).includes('leaked.py'))).toBe(false);
+    expect(readFile).not.toHaveBeenCalled();
+
+    // 4. 真实无歧义闭合多块消息（块 0 含干净卡片与代码围栏假开标签 → 工具块 → 块 2 含合法 pill）：历史态全部正常可用
+    const cleanMultiBlockHistory: ChatMessage = {
+      role: 'assistant',
+      content: '',
+      blocks: [
+        {
+          type: 'text',
+          content: `${cleanCard}\n\n\`\`\`xml\n<flops_ref kind="local_file_lines" title="in_fence.py:1-1" path="/repo/in_fence.py" line_start="1" line_end="1" device_id="dev_1" display="card">\n\`\`\``,
+        },
+        sampleToolBlock,
+        { type: 'text', content: `工具后合法 ${afterPill}` },
+      ],
+    };
+    renderRealChatMessageArea({
+      session,
+      readFile,
+      loading: false,
+      currentAssistantBlocks: [],
+      messages: [cleanMultiBlockHistory],
+    });
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(1);
+    pills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pills).toHaveLength(1);
+    expect(flattenText(pills[0])).toContain('after.py:9-10');
+    act(() => pills[0].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
+    );
+  });
+
+  test('real SubagentCard (running/completed, preview/full, >20 collapsed steps) and real SubagentConversationMessages propagate cross-tool code-ref suppression', async () => {
+    const session: Session = {
+      user_id: 'alice',
+      access_token: 'tok-alice',
+      server_base_url: 'https://api.example.test',
+    };
+    const readFile = jest.fn<ReturnType<CodeRefReadFileFn>, Parameters<CodeRefReadFileFn>>(
+      async ({ path }) => makeReadResult({ content: `sub:${path}\n` }),
+    );
+
+    // 1. SubagentCard completed 终态（默认 preview 视图 + 展开 full 视图）：块 0 含歧义未闭合 → 工具块 → 块 2 含 leaked.py
+    const ambiguousCompletedSubagentBlock: Extract<StreamBlock, { type: 'tool' }> = {
+      type: 'tool',
+      tool_name: 'subagent_run',
+      status: 'completed',
+      arguments: JSON.stringify({ prompt: 'inspect code', agent_type: 'flops' }),
+      result: {
+        success: true,
+        agent_blocks: [
+          { type: 'text', content: ambiguousEscapedPrefix },
+          { type: 'tool', tool_name: 'local_read_file', status: 'completed', arguments: '{}' },
+          { type: 'text', content: `子agent终态后块 ${leakedLiteral}` },
+        ],
+      },
+    };
+
+    // 1a. 默认 preview 态（只渲染最后一个 text 块作为 previewText）：仍须继承块 0 的未闭合抑制，0 误点
+    render(
+      <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={async () => []}>
+        <SubagentCard
+          key="sub-1"
+          block={ambiguousCompletedSubagentBlock}
+          cardKey="sub-1"
+          agentLabel="Flops"
+          styles={chatStyles}
+          colors={lightColors}
+          iconColor={lightColors.textSecondary}
+          getToolStatusLabel={(s) => s}
+          renderToolCardSafetyActions={() => null}
+          isSubmitting={false}
+        />
+      </LocalCodeRefViewerProvider>,
+    );
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toContain(leakedLiteral);
+
+    // 1b. 展开 full 态（defaultExpanded）：块 2 同样被跨工具块压制，0 误点
+    render(
+      <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={async () => []}>
+        <SubagentCard
+          key="sub-2"
+          block={ambiguousCompletedSubagentBlock}
+          cardKey="sub-2"
+          agentLabel="Flops"
+          styles={chatStyles}
+          colors={lightColors}
+          iconColor={lightColors.textSecondary}
+          getToolStatusLabel={(s) => s}
+          renderToolCardSafetyActions={() => null}
+          isSubmitting={false}
+          defaultExpanded
+        />
+      </LocalCodeRefViewerProvider>,
+    );
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toContain(leakedLiteral);
+
+    // 2. SubagentCard running 态超过 20 步折叠（块 0 被 RUNNING_STEP_WINDOW 隐藏，但未闭合作用域仍须传播到尾部可见块 22）
+    const manyStepsBlocks = [
+      { type: 'text', content: '<flops_ref kind="local_file_lines" title="o.py:1-2" path="/repo/o.py" line_start="1" line_end="2" device_id="dev_1" display="card">hidden_open' },
+      ...Array.from({ length: 21 }, (_, idx) => ({
+        type: 'tool',
+        tool_name: `step_${idx}`,
+        status: 'completed',
+        arguments: '{}',
+      })),
+      { type: 'text', content: `尾部可见块 ${leakedLiteral}` },
+    ];
+    const runningManyStepsBlock: Extract<StreamBlock, { type: 'tool' }> = {
+      type: 'tool',
+      tool_name: 'subagent_run',
+      status: 'running',
+      arguments: JSON.stringify({ prompt: 'long run', agent_type: 'flops' }),
+      result: { agent_blocks: manyStepsBlocks },
+    };
+    render(
+      <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={async () => []}>
+        <SubagentCard
+          key="sub-3"
+          block={runningManyStepsBlock}
+          cardKey="sub-3"
+          agentLabel="Flops"
+          styles={chatStyles}
+          colors={lightColors}
+          iconColor={lightColors.textSecondary}
+          getToolStatusLabel={(s) => s}
+          renderToolCardSafetyActions={() => null}
+          isSubmitting={false}
+        />
+      </LocalCodeRefViewerProvider>,
+    );
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toContain(leakedLiteral);
+    expect(readFile).not.toHaveBeenCalled();
+
+    // 3. SubagentCard completed 干净无歧义多块：块 0 干净卡片 → 工具块 → 块 2 合法 pill，点击正常触发 Provider
+    const cleanCompletedSubagentBlock: Extract<StreamBlock, { type: 'tool' }> = {
+      type: 'tool',
+      tool_name: 'subagent_run',
+      status: 'completed',
+      arguments: JSON.stringify({ prompt: 'clean', agent_type: 'flops' }),
+      result: {
+        success: true,
+        agent_blocks: [
+          { type: 'text', content: cleanCard },
+          { type: 'tool', tool_name: 'local_read_file', status: 'completed', arguments: '{}' },
+          { type: 'text', content: `完成引用 ${afterPill}` },
+        ],
+      },
+    };
+    render(
+      <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={async () => []}>
+        <SubagentCard
+          key="sub-4"
+          block={cleanCompletedSubagentBlock}
+          cardKey="sub-4"
+          agentLabel="Flops"
+          styles={chatStyles}
+          colors={lightColors}
+          iconColor={lightColors.textSecondary}
+          getToolStatusLabel={(s) => s}
+          renderToolCardSafetyActions={() => null}
+          isSubmitting={false}
+          defaultExpanded
+        />
+      </LocalCodeRefViewerProvider>,
+    );
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(1);
+    const subPills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(subPills).toHaveLength(1);
+    expect(flattenText(subPills[0])).toContain('after.py:9-10');
+    act(() => subPills[0].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
+    );
+    act(() => tree!.root.findByProps({ testID: 'code-ref-viewer-close' }).props.onPress());
+    readFile.mockClear();
+
+    // 4. 真实 Flops 子会话视图 SubagentConversationMessages：
+    //    消息 0 内跨工具块传播未闭合抑制（leaked.py 0 误点）；独立消息 1 不被上一条消息串污，卡片与 pill 均正常可点
+    render(
+      <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={async () => []}>
+        <SubagentConversationMessages
+          messages={[
+            {
+              role: 'assistant',
+              blocks: [
+                { type: 'text', content: ambiguousEscapedPrefix },
+                { type: 'tool', tool_name: 'local_read_file', status: 'completed', arguments: '{}' },
+                { type: 'text', content: `同消息工具后 ${leakedLiteral}` },
+              ],
+            },
+            {
+              role: 'assistant',
+              blocks: [
+                { type: 'text', content: cleanCard },
+                { type: 'tool', tool_name: 'local_read_file', status: 'completed', arguments: '{}' },
+                { type: 'text', content: `下一条消息 ${afterPill}` },
+              ],
+            },
+          ]}
+          styles={chatStyles}
+          colors={lightColors}
+          getToolStatusLabel={(s) => s}
+        />
+      </LocalCodeRefViewerProvider>,
+    );
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(1);
+    const convPills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(convPills).toHaveLength(1);
+    expect(flattenText(convPills[0])).toContain('after.py:9-10');
+    expect(flattenText(tree!.root)).toContain(leakedLiteral);
+    act(() => convPills[0].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
+    );
+  });
+
+  test('real streamChatV2Loop reconnect + done + authoritative getConversation + account switch keeps leaked literals non-clickable on every frame and unlocks only provably closed refs', async () => {
     installHttpFetchMock();
 
     const frame1 = `先看 ${beforePill}\n\n`;
-    const frame2 =
-      '<flops_ref kind="local_file_lines" title="outer.py:1-10" path="/repo/outer.py" line_start="1" line_end="10" device_id="dev_1" display="card">\n';
-    const frame3 =
-      '<flops_ref kind="local_file_lines" title="nested.py:1-2" path="/repo/nested.py" line_start="1" line_end="2" device_id="dev_1" display="card"><\u200b/flops_ref></flops_ref>\n';
-    const frame4 = `const leaked = '${leakedLiteral}';\n`;
-    const frame5 = `</flops_ref>\n\n最终独立 ${afterPill}\n\n${cleanCard}`;
+    const frame2 = `${ambiguousEscapedPrefix}\nconst leaked = '${leakedLiteral}';\n`;
+    const frame3 = `</flops_ref>\n\n最终独立 ${afterPill}\n\n${cleanCard}`;
 
     let chatV2Calls = 0;
     const serverBodies: Array<Record<string, unknown>> = [];
@@ -197,154 +652,33 @@ describe('Real streamChatV2Loop + React state + Provider frame-by-frame code-ref
           }
           res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           if (chatV2Calls === 1) {
-            // 首次流：发送前 4 帧（含歧义内层 `<\u200b/flops_ref></flops_ref>` + leakedLiteral），随后模拟网络断开触发重连
-            res.write(`data: ${JSON.stringify({ type: 'chat_v2_run', run_id: 'run-amb-1', _replay_from: 1 })}\n\n`);
+            res.write(`data: ${JSON.stringify({ type: 'chat_v2_run', run_id: 'run-full-1', _replay_from: 1 })}\n\n`);
             res.write(`data: ${JSON.stringify({ content: frame1, _replay_from: 2 })}\n\n`);
             res.write(`data: ${JSON.stringify({ content: frame2, _replay_from: 3 })}\n\n`);
-            res.write(`data: ${JSON.stringify({ content: frame3, _replay_from: 4 })}\n\n`);
-            res.write(`data: ${JSON.stringify({ content: frame4, _replay_from: 5 })}\n\n`);
-            res.end(); // 流断开，无 done: true，触发 streamChatV2Loop subscribe_only 重连
+            res.end(); // 断线，触发 subscribe_only 重连
           } else {
-            // 重连流（subscribe_only + replay_from: 5）：补发外层真正 `</flops_ref>`、最终独立 pill、常规卡片，并以 done: true 真正结束
-            res.write(`data: ${JSON.stringify({ content: frame5, _replay_from: 6 })}\n\n`);
-            res.write(`data: ${JSON.stringify({ done: true, _replay_from: 7 })}\n\n`);
+            res.write(`data: ${JSON.stringify({ content: frame3, _replay_from: 4 })}\n\n`);
+            res.write(`data: ${JSON.stringify({ done: true, _replay_from: 5 })}\n\n`);
             res.end();
           }
+          return;
+        }
+        if (req.url?.includes('/api/conversations/conv-full-1')) {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(
+            JSON.stringify({
+              id: 'conv-full-1',
+              messages: [
+                { role: 'user', _msg_id: 'u1', content: 'hi' },
+                { role: 'assistant', _msg_id: 'a1', content: `${frame1}${frame2}${frame3}` },
+              ],
+            }),
+          );
           return;
         }
         res.statusCode = 404;
         res.end();
       });
-    });
-
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-    const session: Session = {
-      user_id: 'alice',
-      access_token: 'tok-alice',
-      server_base_url: base,
-    };
-
-    const readFile = jest.fn<ReturnType<CodeRefReadFileFn>, Parameters<CodeRefReadFileFn>>(
-      async ({ path }) => makeReadResult({ content: `loaded:${path}\n` }),
-    );
-    const listDevices = jest.fn(async () => []);
-
-    try {
-      let acc = '';
-      let isStreaming = true;
-      let frameCount = 0;
-
-      const renderCurrent = () =>
-        render(
-          <LocalCodeRefViewerProvider
-            sessionOverride={session}
-            readFile={readFile}
-            listDevices={listDevices}
-          >
-            <MarkdownContent text={acc} isStreaming={isStreaming} />
-          </LocalCodeRefViewerProvider>,
-        );
-
-      await streamChatV2Loop(
-        session,
-        'conv-amb-1',
-        { tag: 'resume', run_id: 'run-amb-1' },
-        (event) => {
-          if ('content' in event && typeof event.content === 'string') {
-            acc += event.content;
-            frameCount += 1;
-            renderCurrent();
-
-            // 逐帧不变量：流进行中的每一帧，前置无歧义自闭合 before.py 始终可点，但 leaked.py 与 after.py 绝不暴露可点 pill，常规 card 亦等待流结束
-            const pills = findHostByTestId(tree!.root, 'code-ref-pill');
-            const labels = pills.map((p) => flattenText(p));
-            expect(labels).toEqual([expect.stringContaining('before.py:1-2')]);
-            expect(labels.some((l) => l.includes('leaked.py'))).toBe(false);
-            expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
-            expect(readFile).not.toHaveBeenCalled();
-
-            if (frameCount === 4) {
-              // 关键阻断帧（frame4）：内层 `<\u200b/flops_ref></flops_ref>` 后已出现 leakedLiteral，但原文保真且零误点
-              expect(flattenText(tree!.root)).toContain(leakedLiteral);
-            }
-          }
-          if ('done' in event && event.done === true) {
-            isStreaming = false;
-            renderCurrent();
-          }
-        },
-      );
-
-      // 确认真实走过断线重连（subscribe_only + replay_from）并收到 done: true
-      expect(chatV2Calls).toBe(2);
-      expect(serverBodies[1]).toMatchObject({ subscribe_only: true, replay_from: 5 });
-      expect(isStreaming).toBe(false);
-
-      // 流真正结束后：leaked.py 仍被外层严格匹配压制（0 误点），before.py 与 after.py 均可点，final.py 常规卡片正常渲染
-      const finalPills = findHostByTestId(tree!.root, 'code-ref-pill');
-      expect(finalPills).toHaveLength(2);
-      expect(flattenText(finalPills[0])).toContain('before.py:1-2');
-      expect(flattenText(finalPills[1])).toContain('after.py:9-10');
-      expect(finalPills.some((p) => flattenText(p).includes('leaked.py'))).toBe(false);
-
-      const finalCards = findHostByTestId(tree!.root, 'code-clip-card');
-      expect(finalCards).toHaveLength(1);
-      expect(flattenText(finalCards[0])).toContain('final.py:1-2');
-      expect(flattenText(finalCards[0])).toContain('def done():');
-
-      // 点击最终独立 pill：真实 Provider 仅读取 after.py
-      act(() => finalPills[1].props.onPress());
-      await flushMicrotasks();
-      expect(readFile).toHaveBeenCalledTimes(1);
-      expect(readFile).toHaveBeenLastCalledWith(
-        expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
-      );
-    } finally {
-      await new Promise<void>((resolve, reject) =>
-        server.close((err) => (err ? reject(err) : resolve())),
-      );
-    }
-  });
-
-  test('aborted/disconnected stream without done stays conservatively locked until authoritative getConversation history replaces it, and account switch aborts in-flight read', async () => {
-    installHttpFetchMock();
-
-    const partialAmbiguous = [
-      `前置 ${beforePill}`,
-      '',
-      '<flops_ref kind="local_file_lines" title="outer.py:1-10" path="/repo/outer.py" line_start="1" line_end="10" device_id="dev_1" display="card">',
-      '<flops_ref kind="local_file_lines" title="nested.py:1-2" path="/repo/nested.py" line_start="1" line_end="2" device_id="dev_1" display="card"><\u200b/flops_ref></flops_ref>',
-      `leaked: ${leakedLiteral}`,
-    ].join('\n');
-
-    const authoritativeFinal = `${partialAmbiguous}\n</flops_ref>\n\n历史定稿 ${afterPill}`;
-
-    const server = createServer((req, res) => {
-      if (req.url?.endsWith('/chat_v2')) {
-        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-        res.write(`data: ${JSON.stringify({ content: partialAmbiguous, _replay_from: 1 })}\n\n`);
-        // 故意不发 done 也不立即关闭，等待客户端 abort（模拟手动停止/流中断）
-        req.on('close', () => {
-          if (!res.writableEnded) res.end();
-        });
-        return;
-      }
-      if (req.url?.includes('/api/conversations/conv-abort-1')) {
-        res.setHeader('Content-Type', 'application/json');
-        res.end(
-          JSON.stringify({
-            id: 'conv-abort-1',
-            messages: [
-              { role: 'user', _msg_id: 'u1', content: 'check' },
-              { role: 'assistant', _msg_id: 'a1', content: authoritativeFinal },
-            ],
-          }),
-        );
-        return;
-      }
-      res.statusCode = 404;
-      res.end();
     });
 
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -365,110 +699,97 @@ describe('Real streamChatV2Loop + React state + Provider frame-by-frame code-ref
         return Promise.resolve(makeReadResult({ content: `ok:${path}\n` }));
       },
     );
-    const listDevices = jest.fn(async () => []);
 
     try {
-      const ac = new AbortController();
       let acc = '';
-      let streamDone = false;
+      let loading = true;
+      let frameIdx = 0;
 
       await streamChatV2Loop(
         sessionA,
-        'conv-abort-1',
-        { tag: 'resume', run_id: 'run-abort-1' },
+        'conv-full-1',
+        { tag: 'resume', run_id: 'run-full-1' },
         (event) => {
           if ('content' in event && typeof event.content === 'string') {
             acc += event.content;
-            // 收到歧义前缀后立刻 abort（模拟用户手动停止/流中断，无 done: true）
-            ac.abort();
+            frameIdx += 1;
+            const liveBlocks: StreamBlock[] =
+              frameIdx === 1
+                ? [{ type: 'text', content: acc }]
+                : [
+                    { type: 'text', content: acc },
+                    sampleToolBlock,
+                    { type: 'text', content: `工具后尾块 ${leakedTailLiteral}` },
+                  ];
+            renderRealChatMessageArea({
+              session: sessionA,
+              readFile,
+              loading,
+              currentAssistantBlocks: liveBlocks,
+            });
+            // 逐帧断言：流进行中 before.py 保持可点，frame2/frame3 出现歧义/成对标签后 leaked.py 与跨工具 leaked_tail.py 零误点
+            const livePills = findHostByTestId(tree!.root, 'code-ref-pill');
+            expect(livePills.map((p) => flattenText(p))).toEqual([
+              expect.stringContaining('before.py:1-2'),
+            ]);
+            expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
           }
           if ('done' in event && event.done === true) {
-            streamDone = true;
+            loading = false;
           }
         },
-        ac.signal,
       );
 
-      expect(streamDone).toBe(false);
+      expect(chatV2Calls).toBe(2);
+      expect(serverBodies[1]).toMatchObject({ subscribe_only: true, replay_from: 3 });
+      expect(loading).toBe(false);
 
-      // 1. 流中断后落到本地消息（incompleteStream: !streamDone === true）→ 不靠超时解锁，leaked.py 仍绝对不可点
-      render(
-        <LocalCodeRefViewerProvider
-          sessionOverride={sessionA}
-          readFile={readFile}
-          listDevices={listDevices}
-        >
-          <MarkdownContent text={acc} isStreaming={!streamDone} />
-        </LocalCodeRefViewerProvider>,
-      );
-      let pills = findHostByTestId(tree!.root, 'code-ref-pill');
-      expect(pills).toHaveLength(1);
-      expect(flattenText(pills[0])).toContain('before.py:1-2');
-      expect(flattenText(tree!.root)).toContain(leakedLiteral);
+      // 历史权威回读渲染进真实 ChatMessageArea：外层真正闭合后 after.py 与 final.py 卡片可用，leaked.py 仍 0 误点
+      const { conversation } = await getConversation(sessionA, 'conv-full-1', 40, false);
+      const historyMsg: ChatMessage = {
+        role: 'assistant',
+        content: String(conversation.messages?.[1]?.content || ''),
+      };
+      renderRealChatMessageArea({
+        session: sessionA,
+        readFile,
+        loading: false,
+        currentAssistantBlocks: [],
+        messages: [historyMsg],
+      });
 
-      // 2. 流式/中断态点击前置合法 before.py，随即切账号到 Bob → 立刻 abort 且清空查看器，过期响应不得写给 Bob
-      act(() => pills[0].props.onPress());
+      const finalPills = findHostByTestId(tree!.root, 'code-ref-pill');
+      expect(finalPills).toHaveLength(2);
+      expect(flattenText(finalPills[0])).toContain('before.py:1-2');
+      expect(flattenText(finalPills[1])).toContain('after.py:9-10');
+      expect(finalPills.some((p) => flattenText(p).includes('leaked'))).toBe(false);
+      expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(1);
+
+      // 点击 before.py 启动读取后切换账号 alice -> bob：立即 abort、清空查看器、过期响应不得回写
+      act(() => finalPills[0].props.onPress());
       expect(findHostByTestId(tree!.root, 'local-code-ref-viewer')).toHaveLength(1);
       expect(aliceSignal?.aborted).toBe(false);
 
-      render(
-        <LocalCodeRefViewerProvider
-          sessionOverride={sessionB}
-          readFile={readFile}
-          listDevices={listDevices}
-        >
-          <MarkdownContent text={acc} isStreaming={!streamDone} />
-        </LocalCodeRefViewerProvider>,
-      );
+      renderRealChatMessageArea({
+        session: sessionB,
+        readFile,
+        loading: false,
+        currentAssistantBlocks: [],
+        messages: [historyMsg],
+      });
       expect(aliceSignal?.aborted).toBe(true);
       expect(findHostByTestId(tree!.root, 'local-code-ref-viewer')).toHaveLength(0);
-      resolveAliceRead(makeReadResult({ content: 'ALICE_SECRET_LINE\n' }));
+      resolveAliceRead(makeReadResult({ content: 'ALICE_PRIVATE_SECRET\n' }));
       await flushMicrotasks();
-      expect(flattenText(tree!.root)).not.toContain('ALICE_SECRET_LINE');
+      expect(flattenText(tree!.root)).not.toContain('ALICE_PRIVATE_SECRET');
 
-      // 3. 历史权威回读（真实 getConversation）返回已定稿消息（isStreaming=false）→ leaked.py 仍被压制，after.py 恢复可点
-      const { conversation } = await getConversation(sessionB, 'conv-abort-1', 40, false);
-      const historyAssistantText = String(conversation.messages?.[1]?.content || '');
-      render(
-        <LocalCodeRefViewerProvider
-          sessionOverride={sessionB}
-          readFile={readFile}
-          listDevices={listDevices}
-        >
-          <MarkdownContent text={historyAssistantText} isStreaming={false} />
-        </LocalCodeRefViewerProvider>,
-      );
-      pills = findHostByTestId(tree!.root, 'code-ref-pill');
-      expect(pills).toHaveLength(2);
-      expect(flattenText(pills[0])).toContain('before.py:1-2');
-      expect(flattenText(pills[1])).toContain('after.py:9-10');
-      expect(pills.some((p) => flattenText(p).includes('leaked.py'))).toBe(false);
-
-      act(() => pills[1].props.onPress());
+      // Bob 点击最终独立 after.py 正常读取
+      const bobPills = findHostByTestId(tree!.root, 'code-ref-pill');
+      act(() => bobPills[1].props.onPress());
       await flushMicrotasks();
       expect(readFile).toHaveBeenLastCalledWith(
         expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
       );
-      act(() => tree!.root.findByProps({ testID: 'code-ref-viewer-close' }).props.onPress());
-
-      // 4. 流结束后仍本质不可区分（未闭合外层 + 仅内层未转义闭标签）→ 保守降级为原文，0 误点
-      const postStreamStillAmbiguous = [
-        '<flops_ref kind="local_file_lines" title="outer.py:1-10" path="/repo/outer.py" line_start="1" line_end="10" device_id="dev_1" display="card">',
-        '<flops_ref kind="local_file_lines" title="nested.py:1-2" path="/repo/nested.py" line_start="1" line_end="2" device_id="dev_1" display="card">inner</flops_ref>',
-        `leaked: ${leakedLiteral}`,
-      ].join('\n');
-      render(
-        <LocalCodeRefViewerProvider
-          sessionOverride={sessionB}
-          readFile={readFile}
-          listDevices={listDevices}
-        >
-          <MarkdownContent text={postStreamStillAmbiguous} isStreaming={false} />
-        </LocalCodeRefViewerProvider>,
-      );
-      expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
-      expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
-      expect(flattenText(tree!.root)).toBe(postStreamStillAmbiguous);
     } finally {
       await new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve())),

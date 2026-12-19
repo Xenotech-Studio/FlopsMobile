@@ -41,6 +41,7 @@ import { READING_MAX_WIDTH } from '../../hooks/useResponsive';
 import { ConversationAttachmentsContext } from '../../chat/ConversationAttachmentsContext';
 import { FlowDocItemMetaProvider } from '../../context/FlowDocItemMetaContext';
 import { MarkdownContent } from '../../components/MarkdownContent';
+import { computeMessageBlocksCodeRefSuppression } from '../../components/stableMarkdownTree';
 import { ContextCompressDividerRow } from '../../components/ContextCompressDividerRow';
 import { ThinkingBlockView } from './ThinkingBlockView';
 import { TaskEventCardView, UserInjectionInline } from './TaskEventCardView';
@@ -506,66 +507,99 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                         {composerAgentLabel} ({streamStatusBracketLabel})
                       </Text>
                     ) : null}
-                    {currentAssistantBlocks.length > 0 ? (
-                      withoutPersistedInjections(currentAssistantBlocks, messages).map((block, bi) => {
-                        const prevBlock = currentAssistantBlocks[bi - 1];
-                        const nextBlock = currentAssistantBlocks[bi + 1];
-                        const compactAbove = prevBlock != null && isToolPackageNavBlock(prevBlock);
-                        const tightAfterThinking = prevBlock != null && isClosedThinkingBlock(prevBlock);
-                        if (block.type === 'thinking') {
-                          return (
-                            <ThinkingBlockView
-                              block={block}
-                              key={`stream-think-${bi}`}
-                              prevIsToolPackage={prevBlock != null && isToolPackageNavBlock(prevBlock)}
-                              nextIsToolPackage={nextBlock != null && isToolPackageNavBlock(nextBlock)}
-                            />
-                          );
-                        }
-                        if (block.type === 'task_event') {
-                          return (
-                            <TaskEventCardView
-                              key={`stream-taskevent-${bi}`}
-                              taskEvent={block.task_event}
-                              content={block.content}
-                              conversationLocked={conversationLocked}
-                              variant="injection"
-                              onOpenSubagentView={onOpenSubagentView}
-                              onOpenConversation={onOpenConversation}
-                            />
-                          );
-                        }
-                        if (block.type === 'user_injection') {
-                          return <UserInjectionInline key={`stream-userinj-${bi}`} {...block} />;
-                        }
-                        return block.type === 'text' ? (
-                          <View
-                            key={bi}
-                            style={[
-                              styles.assistantTextBlock,
-                              compactAbove && styles.assistantTextBlockCompactAbove,
-                              tightAfterThinking && styles.assistantTextBlockTightAfterThinking,
-                            ]}
-                          >
-                            <MarkdownContent text={block.content} isStreaming />
-                          </View>
-                        ) : (
-                          <React.Fragment key={`stream-tool-${bi}`}>
-                            {renderToolBlock(block, `stream-tool-${bi}`)}
-                          </React.Fragment>
-                        );
-                      })
-                    ) : null}
-                    {currentAssistantBlocks.length === 0 && (streamingText || streamBubblePlaceholderText) ? (
-                      <View style={styles.assistantTextBlock}>
-                        <MarkdownContent text={streamingText || streamBubblePlaceholderText} isStreaming />
-                      </View>
-                    ) : null}
-                    {trailingThinkingText ? (
-                      <View style={styles.assistantTextBlock}>
-                        <MarkdownContent text={trailingThinkingText} isStreaming />
-                      </View>
-                    ) : null}
+                    {(() => {
+                      const visibleBlocks =
+                        currentAssistantBlocks.length > 0
+                          ? withoutPersistedInjections(currentAssistantBlocks, messages)
+                          : [];
+                      const streamRefScope = computeMessageBlocksCodeRefSuppression(
+                        visibleBlocks,
+                        true,
+                      );
+                      return (
+                        <>
+                          {visibleBlocks.length > 0
+                            ? visibleBlocks.map((block, bi) => {
+                                const prevBlock = currentAssistantBlocks[bi - 1];
+                                const nextBlock = currentAssistantBlocks[bi + 1];
+                                const compactAbove =
+                                  prevBlock != null && isToolPackageNavBlock(prevBlock);
+                                const tightAfterThinking =
+                                  prevBlock != null && isClosedThinkingBlock(prevBlock);
+                                if (block.type === 'thinking') {
+                                  return (
+                                    <ThinkingBlockView
+                                      block={block}
+                                      key={`stream-think-${bi}`}
+                                      prevIsToolPackage={
+                                        prevBlock != null && isToolPackageNavBlock(prevBlock)
+                                      }
+                                      nextIsToolPackage={
+                                        nextBlock != null && isToolPackageNavBlock(nextBlock)
+                                      }
+                                    />
+                                  );
+                                }
+                                if (block.type === 'task_event') {
+                                  return (
+                                    <TaskEventCardView
+                                      key={`stream-taskevent-${bi}`}
+                                      taskEvent={block.task_event}
+                                      content={block.content}
+                                      conversationLocked={conversationLocked}
+                                      variant="injection"
+                                      onOpenSubagentView={onOpenSubagentView}
+                                      onOpenConversation={onOpenConversation}
+                                    />
+                                  );
+                                }
+                                if (block.type === 'user_injection') {
+                                  return <UserInjectionInline key={`stream-userinj-${bi}`} {...block} />;
+                                }
+                                return block.type === 'text' ? (
+                                  <View
+                                    key={bi}
+                                    style={[
+                                      styles.assistantTextBlock,
+                                      compactAbove && styles.assistantTextBlockCompactAbove,
+                                      tightAfterThinking &&
+                                        styles.assistantTextBlockTightAfterThinking,
+                                    ]}
+                                  >
+                                    <MarkdownContent
+                                      text={block.content}
+                                      isStreaming
+                                      suppressCodeRefs={streamRefScope.suppressByIndex[bi]}
+                                    />
+                                  </View>
+                                ) : (
+                                  <React.Fragment key={`stream-tool-${bi}`}>
+                                    {renderToolBlock(block, `stream-tool-${bi}`)}
+                                  </React.Fragment>
+                                );
+                              })
+                            : null}
+                          {currentAssistantBlocks.length === 0 &&
+                          (streamingText || streamBubblePlaceholderText) ? (
+                            <View style={styles.assistantTextBlock}>
+                              <MarkdownContent
+                                text={streamingText || streamBubblePlaceholderText}
+                                isStreaming
+                              />
+                            </View>
+                          ) : null}
+                          {trailingThinkingText ? (
+                            <View style={styles.assistantTextBlock}>
+                              <MarkdownContent
+                                text={trailingThinkingText}
+                                isStreaming
+                                suppressCodeRefs={streamRefScope.tailUnresolved}
+                              />
+                            </View>
+                          ) : null}
+                        </>
+                      );
+                    })()}
                     {liveInjections.length > 0
                       ? reconcileInjections(liveInjections, [...injectionBlocks(messages), ...currentAssistantBlocks]).map((inj) => (
                           <UserInjectionInline

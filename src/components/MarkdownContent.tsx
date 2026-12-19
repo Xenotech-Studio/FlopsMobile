@@ -399,6 +399,8 @@ type Props = {
   contentWrapperStyle?: ViewStyle;
   /** 消息仍处于流式生成/断线未权威落库态：成对 `<flops_ref ...>` 及其后文本保守不可点击直至流真实结束或历史权威回读。 */
   isStreaming?: boolean;
+  /** 同一消息前置文本块遗留未闭合/歧义成对引用作用域时，由外层跨工具块传播的整块引用抑制标志。 */
+  suppressCodeRefs?: boolean;
 };
 
 function MarkdownContentImpl({
@@ -418,6 +420,7 @@ function MarkdownContentImpl({
   compressAriaLabel,
   contentWrapperStyle,
   isStreaming = false,
+  suppressCodeRefs = false,
 }: Props) {
   const { colors } = useAppTheme();
   const markdownStyles = useMemo(() => buildMarkdownStyles(colors), [colors]);
@@ -435,8 +438,8 @@ function MarkdownContentImpl({
 
   const source = String(text ?? '').trim();
   const markdownTree = useMemo(
-    () => stableMarkdownTree(source, Boolean(isStreaming)),
-    [source, isStreaming],
+    () => stableMarkdownTree(source, Boolean(isStreaming), Boolean(suppressCodeRefs)),
+    [source, isStreaming, suppressCodeRefs],
   );
   const hasUsage = typeof usageHint === 'string' && usageHint.trim().length > 0;
   const hasCompress = typeof compressHint === 'string' && compressHint.trim().length > 0;
@@ -588,7 +591,8 @@ function markdownPropsEqual(a: Props, b: Props): boolean {
     a.compressHint === b.compressHint &&
     a.compressAriaLabel === b.compressAriaLabel &&
     a.contentWrapperStyle === b.contentWrapperStyle &&
-    Boolean(a.isStreaming) === Boolean(b.isStreaming)
+    Boolean(a.isStreaming) === Boolean(b.isStreaming) &&
+    Boolean(a.suppressCodeRefs) === Boolean(b.suppressCodeRefs)
   );
 }
 

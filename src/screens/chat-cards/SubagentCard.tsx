@@ -4,6 +4,7 @@ import Svg, { Path } from 'react-native-svg';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import LinearGradient from 'react-native-linear-gradient';
 import { MarkdownContent } from '../../components/MarkdownContent';
+import { computeMessageBlocksCodeRefSuppression } from '../../components/stableMarkdownTree';
 import { ToolCardFrame } from './ToolCardFrame';
 import { toolCardPropsEqual } from './toolCardMemo';
 import type { StreamBlock } from '../../utils/chatLocalMessages';
@@ -277,6 +278,7 @@ function AgentToolBlocks({
   isStreaming: boolean;
 }) {
   const [showAll, setShowAll] = useState(false);
+  const blockRefScope = computeMessageBlocksCodeRefSuppression(blocks, isStreaming);
   const hiddenCount =
     collapseRunningTail && !showAll ? Math.max(0, blocks.length - RUNNING_STEP_WINDOW) : 0;
   const shown = hiddenCount > 0 ? blocks.slice(hiddenCount) : blocks;
@@ -308,7 +310,12 @@ function AgentToolBlocks({
         if (!t.trim()) return null;
         return (
           <View key={k} style={styles.subTextBlock}>
-            <MarkdownContent text={t} showCopyButton={false} isStreaming={isStreaming} />
+            <MarkdownContent
+              text={t}
+              showCopyButton={false}
+              isStreaming={isStreaming}
+              suppressCodeRefs={blockRefScope.suppressByIndex[i]}
+            />
           </View>
         );
       })}
@@ -438,15 +445,25 @@ function SubagentCardImpl({
   const hasError = Boolean(errorMsg || (res && res.success === false));
   const isRunning = block.status === 'running';
 
-  // 半展开预览：最后一条纯文本（无工具）消息
+  // 半展开预览：最后一条纯文本（无工具）消息；同步基于完整 agentBlocks 传播前置未闭合/歧义引用抑制态
   let lastText = '';
+  let lastTextIdx = -1;
   if (agentBlocks) {
-    for (const b of agentBlocks) {
-      if (b && b.type === 'text' && typeof b.content === 'string' && b.content.trim()) lastText = b.content;
+    for (let bi = 0; bi < agentBlocks.length; bi += 1) {
+      const b = agentBlocks[bi];
+      if (b && b.type === 'text' && typeof b.content === 'string' && b.content.trim()) {
+        lastText = b.content;
+        lastTextIdx = bi;
+      }
     }
   }
   if (!lastText && replyText) lastText = replyText;
   const previewText = String((hasError && errorMsg ? errorMsg : lastText) || '').trim();
+  const isWorking = ['running', 'pending', 'waiting'].includes(String(block.status || ''));
+  const previewSuppressCodeRefs =
+    !hasError && agentBlocks && lastTextIdx >= 0
+      ? computeMessageBlocksCodeRefSuppression(agentBlocks, isWorking).suppressByIndex[lastTextIdx]
+      : false;
 
   const stepCount = agentBlocks ? agentBlocks.filter((b) => b && b.type === 'tool').length : 0;
   const durationSec = res && typeof (res as any).duration_seconds === 'number' ? ((res as any).duration_seconds as number) : null;
@@ -461,7 +478,6 @@ function SubagentCardImpl({
             : String(block.status || '');
 
   // 三态：工作时 full、结束后自动 preview；点 header 折成单行（collapsed）
-  const isWorking = ['running', 'pending', 'waiting'].includes(String(block.status || ''));
   const view = viewOverride !== null ? viewOverride : isWorking ? 'full' : 'preview';
   const setView = (v: 'collapsed' | 'preview' | 'full') => {
     LayoutAnimation.configureNext(LayoutAnimation.create(200, LayoutAnimation.Types.easeInEaseOut, LayoutAnimation.Properties.opacity));
@@ -579,7 +595,12 @@ function SubagentCardImpl({
             <View style={styles.subPreviewZone}>
               <View style={[styles.subPreview, { maxHeight: previewMax }]}>
                 <View onLayout={(e) => setPreviewH(e.nativeEvent.layout.height)}>
-                  <MarkdownContent text={previewText} showCopyButton={false} isStreaming={isWorking} />
+                  <MarkdownContent
+                    text={previewText}
+                    showCopyButton={false}
+                    isStreaming={isWorking}
+                    suppressCodeRefs={previewSuppressCodeRefs}
+                  />
                 </View>
                 {previewClipped ? (
                   <LinearGradient

@@ -189,6 +189,7 @@ import {
 } from 'react-native-image-picker';
 import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 import { MarkdownContent } from '../components/MarkdownContent';
+import { computeMessageBlocksCodeRefSuppression } from '../components/stableMarkdownTree';
 import { BlurHeaderBackground } from '../components/BlurHeaderBackground';
 import { AnimatedBouncyGlassCard } from '../components/BouncyGlassCard';
 import { HEADER_CIRCLE_BTN_SIZE, bottomInsetTotal } from '../theme/layout';
@@ -3745,6 +3746,7 @@ export function ChatScreen({
                   role: 'assistant',
                   content: assistantText.trim() || '(empty response)',
                   blocks: assistantBlocks.length ? assistantBlocks : undefined,
+                  incompleteStream: true,
                 },
               ]);
             }
@@ -4901,6 +4903,7 @@ export function ChatScreen({
           role: 'assistant',
           content: text ? `${text}\n\n${stopNote}` : stopNote,
           blocks: [...snapshotBlocks, { type: 'text', content: stopNote }],
+          incompleteStream: true,
         },
       ]);
     }
@@ -7173,7 +7176,10 @@ export function ChatScreen({
           !msg.attachments?.some((a) => !messageImages.some((image) => image.url === a.url.trim()))) && (
         <View style={[styles.bubble, isUser ? styles.userBubble : styles.assistantBubble]}>
           {!isUser && <Text style={styles.bubbleRole}>{composerAgentLabel}</Text>}
-          {!isUser && msg.role === 'assistant' && assistantBlocks && assistantBlocks.length > 0 ? (
+          {!isUser && msg.role === 'assistant' && assistantBlocks && assistantBlocks.length > 0 ? (() => {
+            const msgIsIncomplete = Boolean(msg.incompleteStream);
+            const msgRefScope = computeMessageBlocksCodeRefSuppression(assistantBlocks, msgIsIncomplete);
+            return (
             <>
               {assistantBlocks.map((block, bi) => {
                 const blocks = assistantBlocks;
@@ -7225,7 +7231,8 @@ export function ChatScreen({
                     >
                       <MarkdownContent
                         text={block.content}
-                        isStreaming={msg.role === 'assistant' && Boolean(msg.incompleteStream)}
+                        isStreaming={msgIsIncomplete}
+                        suppressCodeRefs={msgRefScope.suppressByIndex[bi]}
                         // 回复结束操作栏（含右侧 token 用量）：挂起(awaiting/confirming 等 msgHasAwaitingTool)
                         // 或流式进行中(loading，含续起 run 流式恢复)都**整行隐藏**（左按钮 + 右 token 一起），
                         // 等流结束才显示——与 Desktop hideStreamToolbar 对齐。
@@ -7310,7 +7317,8 @@ export function ChatScreen({
                 </View>
               ) : null}
             </>
-          ) : (
+            );
+          })() : (
             isUser ? (
               <Pressable
                 onLongPress={() =>

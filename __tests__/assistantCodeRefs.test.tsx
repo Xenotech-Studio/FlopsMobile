@@ -1137,38 +1137,53 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
     expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
     expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
     expect(flattenText(tree!.root)).toBe(untrustedOuterWithNestedClose);
-    // 4. 真实服务端卡片（含字面开标签 + 服务端零宽转义闭标签 `<\u200b/flops_ref>`）：
-    //    - 仅在外层收到真正未转义 `</flops_ref>` 后恢复后续独立 pill 与后续合法 card；
-    //    - `<\u200b/flops_ref>` 永不作为外层结构闭合（未闭合流式态或单层出现时仍保守压制至文末）；
-    //    - 对抗场景同时含 `<\u200b/flops_ref>` 与内层未转义 `</flops_ref>` + 外层 `</flops_ref>` 时，strictCloseForOpen 优先选外层真正闭标签，绝不泄露中间字面
+    // 4. 协议固有歧义（字节同构样本）：
+    //    真实服务端卡片内含字面开标签 + 零宽转义闭标签 `<\u200b/flops_ref>` 再加外层 `</flops_ref>`，
+    //    与「未闭合外层 + 内层含 `<\u200b/flops_ref></flops_ref>` 闭合 + 摘录字面」字节级完全同构；
+    //    不再靠 `<\u200b/flops_ref>` 或 `done`/历史终态猜测外层结束：一律保守压制至文末（0 card、0 误点、原文完整保留）。
+    //    而摘录仅含独立 `<\u200b/flops_ref>`（无嵌套 `<flops_ref` 开标签）的干净卡片仍正常渲染可点 CodeClipCard。
     const serverEscapedCardBody = Array.from(
       { length: 3 },
       (_, i) =>
         `<flops_ref kind="local_file_lines" title="t${i}.py:1-1" path="/repo/t${i}.py" line_start="1" line_end="1" device_id="dev_1" display="card">v${i}<\u200b/flops_ref>`,
     ).join('\n');
-    const serverEscapedCardClosed = [
+    const serverEscapedCardByteAmbiguous = [
       `<flops_ref kind="local_file_lines" title="doc.ts:1-5" path="/repo/doc.ts" line_start="1" line_end="5" device_id="dev_1" display="card">${serverEscapedCardBody}</flops_ref>`,
       '',
       `卡片闭合后独立 ${afterIndependent}`,
-      '',
-      '<flops_ref kind="local_file_lines" title="next_card.py:1-2" path="/repo/next_card.py" line_start="1" line_end="2" device_id="dev_1" display="card">def ok():\n    return 1</flops_ref>',
     ].join('\n');
     act(() => {
       tree!.update(
         <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
-          <MarkdownContent text={serverEscapedCardClosed} />
+          <MarkdownContent text={serverEscapedCardByteAmbiguous} />
         </LocalCodeRefViewerProvider>,
       );
     });
-    const cardsAfterEscaped = findHostByTestId(tree!.root, 'code-clip-card');
-    expect(cardsAfterEscaped).toHaveLength(1);
-    expect(flattenText(cardsAfterEscaped[0])).toContain('next_card.py:1-2');
-    const pillsAfterEscaped = findHostByTestId(tree!.root, 'code-ref-pill');
-    expect(pillsAfterEscaped).toHaveLength(1);
-    expect(flattenText(pillsAfterEscaped[0])).toContain('after.py:9-10');
-    expect(flattenText(tree!.root)).toContain('t0.py:1-1');
+    expect(findHostByTestId(tree!.root, 'code-clip-card')).toHaveLength(0);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toBe(serverEscapedCardByteAmbiguous);
+    expect(readFile).not.toHaveBeenCalled();
 
-    act(() => pillsAfterEscaped[0].props.onPress());
+    // 4a. 干净卡片仅含独立 `<\u200b/flops_ref>`（无嵌套开标签，无歧义）：正常渲染可点 CodeClipCard 且后续独立 pill 可点
+    const cleanCardWithStandaloneEscapedClose = [
+      '<flops_ref kind="local_file_lines" title="parser.ts:1-2" path="/repo/parser.ts" line_start="1" line_end="2" device_id="dev_1" display="card">const closeTag = "<\u200b/flops_ref>";</flops_ref>',
+      '',
+      `后续独立 ${afterIndependent}`,
+    ].join('\n');
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={session} readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={cleanCardWithStandaloneEscapedClose} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    const cleanCardsEsc = findHostByTestId(tree!.root, 'code-clip-card');
+    expect(cleanCardsEsc).toHaveLength(1);
+    expect(flattenText(cleanCardsEsc[0])).toContain('parser.ts:1-2');
+    const pillsAfterCleanEsc = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pillsAfterCleanEsc).toHaveLength(1);
+    expect(flattenText(pillsAfterCleanEsc[0])).toContain('after.py:9-10');
+    act(() => pillsAfterCleanEsc[0].props.onPress());
     await flushMicrotasks();
     expect(readFile).toHaveBeenCalledTimes(1);
     expect(readFile).toHaveBeenLastCalledWith(
