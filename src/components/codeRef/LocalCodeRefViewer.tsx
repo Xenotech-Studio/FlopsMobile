@@ -40,7 +40,7 @@ import {
   MAX_DISPLAY_LINE_CHARS,
   MAX_VIEWER_LINES,
   MAX_VIEWER_TOTAL_CHARS,
-  stripLocalReadNavTail,
+  parseLocalReadResult,
   tokenizeCodeLine,
   validateLocalFileLinesRef,
   type CodeRefErrorReason,
@@ -87,6 +87,7 @@ type LoadState =
       totalBytes: number | null;
       truncated: boolean;
       reachedHeadLimit: boolean;
+      truncatedBoundaryLineNo: number | null;
       warningMessage: string | null;
     }
   | {
@@ -271,20 +272,18 @@ export function LocalCodeRefViewerProvider({
             return;
           }
 
-          const stripped = stripLocalReadNavTail(res.content);
-          if (isLikelyBinaryContent(stripped)) {
+          const parsed = parseLocalReadResult(res, offset);
+          if (isLikelyBinaryContent(parsed.strippedContent)) {
             setLoadState({
               status: 'error',
-              reason: 'unsupported-kind',
-              message: formatCodeRefReadErrorMessage(ref.path, 'unsupported-kind'),
+              reason: 'unsupported-kind-heuristic',
+              message: formatCodeRefReadErrorMessage(ref.path, 'unsupported-kind-heuristic'),
             });
             return;
           }
 
-          const actualStart =
-            typeof res.startLine === 'number' && res.startLine >= 1 ? res.startLine : offset;
-          const normalized = stripped.replace(/\r\n/g, '\n').replace(/\n$/, '');
-          const rawLines = normalized.length > 0 ? normalized.split('\n') : [];
+          const actualStart = parsed.actualStartLine;
+          const rawLines = parsed.lines;
           const fileName = codeRefBasename(ref.path) || '该文件';
 
           // 1. 目标行号明确超出文件总行数
@@ -297,9 +296,11 @@ export function LocalCodeRefViewerProvider({
             return;
           }
 
-          const lastFetchedLine = rawLines.length > 0 ? actualStart + rawLines.length - 1 : actualStart - 1;
+          const lastFetchedLine =
+            rawLines.length > 0 ? actualStart + rawLines.length - 1 : actualStart - 1;
 
-          // 2. 真实执行端 local_read_file 仅读取前 max_bytes（默认 200KB）：若大文件截断导致目标行根本不可达，必须诚实报错
+          // 2. 真实执行端 local_read_file 仅读取前 max_bytes（默认 200KB）：
+          //    若大文件截断导致目标行根本不可达，必须诚实报错
           if (res.truncated && (rawLines.length === 0 || lastFetchedLine < ref.lineStart)) {
             const sizePart = formatByteSize(res.totalBytes);
             const totalPart = res.totalLines !== null ? `共 ${res.totalLines} 行` : '';
@@ -314,22 +315,35 @@ export function LocalCodeRefViewerProvider({
             return;
           }
 
-          // 3. 非截断但返回空内容
+          // 3. 非截断且真实返回 0 行（注意：单空行 content="" 但 returned_lines=1 会保留为 [""]，绝不误判为空文件）
           if (rawLines.length === 0) {
             setLoadState({
               status: 'error',
               reason: 'out-of-range',
-              message: `「${fileName}」目标行区间暂无内容或文件为空`,
+              message: parsed.returnedLinesKnown
+                ? `「${fileName}」目标行区间无返回行（文件为空或超出范围）`
+                : `「${fileName}」目标行区间暂无内容（远端未返回行数元信息，无法进一步确认空行）`,
             });
             return;
           }
 
           const { lines, budgetClipped, hasClippedLine } = applyViewerRenderBudget(rawLines);
           const lastDisplayedLine = actualStart + lines.length - 1;
-          const reachedHeadLimit = Boolean(res.truncated && rawLines.length < safeLimit);
+          const reachedHeadLimit = parsed.hitByteCutBoundary;
+          const boundaryLineNo = parsed.truncatedBoundaryLineNo;
 
           const warnings: string[] = [];
-          if (res.truncated && lastFetchedLine < ref.lineEnd) {
+          if (boundaryLineNo !== null && boundaryLineNo >= ref.lineStart && boundaryLineNo <= ref.lineEnd) {
+            if (boundaryLineNo < ref.lineEnd) {
+              warnings.push(
+                `文件超出远端单次读取字节上限：第 ${boundaryLineNo} 行位于字节截断边界可能不完整，第 ${boundaryLineNo + 1}-${ref.lineEnd} 行无法读取`,
+              );
+            } else {
+              warnings.push(
+                `文件超出远端单次读取字节上限：第 ${boundaryLineNo} 行位于字节截断边界，可能仅为截断半行（内容不完整）`,
+              );
+            }
+          } else if (res.truncated && lastFetchedLine < ref.lineEnd) {
             warnings.push(
               `文件过大，第 ${lastFetchedLine + 1}-${ref.lineEnd} 行超出远端读取字节上限，仅展示已读到的部分`,
             );
@@ -351,6 +365,7 @@ export function LocalCodeRefViewerProvider({
             totalBytes: res.totalBytes,
             truncated: res.truncated,
             reachedHeadLimit,
+            truncatedBoundaryLineNo: boundaryLineNo,
             warningMessage: warnings.length > 0 ? warnings.join('；') : null,
           });
         })
@@ -654,7 +669,8 @@ function LocalCodeRefViewerModal({
                 <Ionicons name="alert-circle-outline" size={18} color={colors.danger} />
                 <Text style={styles.errorText}>{loadState.message}</Text>
               </View>
-              {loadState.reason !== 'unsupported-kind' ? (
+              {loadState.reason !== 'unsupported-kind' &&
+              loadState.reason !== 'unsupported-kind-heuristic' ? (
                 <TouchableOpacity
                   style={styles.retryBtn}
                   onPress={onRetry}
@@ -717,6 +733,7 @@ function LocalCodeRefViewerModal({
                   startLine={loadState.windowStart}
                   highlightStart={refData.lineStart}
                   highlightEnd={refData.lineEnd}
+                  truncatedBoundaryLineNo={loadState.truncatedBoundaryLineNo}
                   ext={ext}
                   tokenColors={tokenColors}
                   styles={styles}
@@ -751,6 +768,7 @@ function CodeLinesTable({
   startLine,
   highlightStart,
   highlightEnd,
+  truncatedBoundaryLineNo,
   ext,
   tokenColors,
   styles,
@@ -759,6 +777,7 @@ function CodeLinesTable({
   startLine: number;
   highlightStart: number;
   highlightEnd: number;
+  truncatedBoundaryLineNo?: number | null;
   ext: string;
   tokenColors: Record<HighlightTokenKind, string>;
   styles: ReturnType<typeof createViewerStyles>;
@@ -772,13 +791,24 @@ function CodeLinesTable({
         {lines.map((line, idx) => {
           const lineNo = startLine + idx;
           const isTarget = lineNo >= highlightStart && lineNo <= highlightEnd;
+          const isTruncatedBoundary = truncatedBoundaryLineNo === lineNo;
           const clipped = clipDisplayCodeLine(line, MAX_DISPLAY_LINE_CHARS);
           const tokens = tokenizeCodeLine(clipped.text, ext);
           return (
             <View
               key={lineNo}
-              style={[styles.codeRow, isTarget && styles.codeRowHighlighted]}
-              testID={isTarget ? `code-ref-line-highlighted-${lineNo}` : `code-ref-line-${lineNo}`}
+              style={[
+                styles.codeRow,
+                isTarget && styles.codeRowHighlighted,
+                isTruncatedBoundary && styles.codeRowTruncatedBoundary,
+              ]}
+              testID={
+                isTruncatedBoundary
+                  ? `code-ref-line-truncated-${lineNo}`
+                  : isTarget
+                    ? `code-ref-line-highlighted-${lineNo}`
+                    : `code-ref-line-${lineNo}`
+              }
             >
               <Text
                 style={[
@@ -805,6 +835,11 @@ function CodeLinesTable({
                 {clipped.clipped ? (
                   <Text style={styles.clippedSuffix}>
                     {` …（本行共 ${clipped.originalLength} 字符，已截断显示）`}
+                  </Text>
+                ) : null}
+                {isTruncatedBoundary ? (
+                  <Text style={styles.truncatedBoundarySuffix}>
+                    {' （处于远端字节截断边界，本行可能不完整）'}
                   </Text>
                 ) : null}
                 {line.length === 0 ? ' ' : null}
@@ -1057,6 +1092,9 @@ function createViewerStyles(isDark: boolean, c: AppColors) {
       backgroundColor: highlightBg,
       borderLeftColor: highlightBar,
     },
+    codeRowTruncatedBoundary: {
+      borderLeftColor: c.danger,
+    },
     gutterText: {
       fontFamily: MONO_FONT,
       fontSize: 12,
@@ -1085,6 +1123,10 @@ function createViewerStyles(isDark: boolean, c: AppColors) {
     },
     clippedSuffix: {
       color: c.textMuted,
+      fontStyle: 'italic',
+    },
+    truncatedBoundarySuffix: {
+      color: c.danger,
       fontStyle: 'italic',
     },
   });
