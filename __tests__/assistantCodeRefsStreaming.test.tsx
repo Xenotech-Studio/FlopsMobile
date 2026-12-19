@@ -28,6 +28,7 @@ import { ChatMessageArea } from '../src/screens/chat/ChatMessageArea';
 import { SubagentCard } from '../src/screens/chat-cards/SubagentCard';
 import { SubagentConversationMessages } from '../src/components/SubagentConversationMessages';
 import { MarkdownContent } from '../src/components/MarkdownContent';
+import { stripOuterBlankLines } from '../src/chat/assistantCodeRefs';
 import {
   computeMessageBlocksCodeRefSuppression,
   stableMarkdownTree,
@@ -1316,6 +1317,21 @@ describe('Full-chain ChatMessageArea, SubagentCard, SubagentConversationMessages
       ['bq>list nested', '> - ~~~xml\n>   code', `>   ${refIn}\n>   ~~~\n\n${refOut}`],
       ['list>bq nested', '- > ~~~xml\n  > code', `  > ${refIn}\n  > ~~~\n\n${refOut}`],
       ['ordered list(6) nested', '1000. item\n      ~~~xml\n      code', `      ${refIn}\n      ~~~\n\n${refOut}`],
+      ['bq+list tab > -\\t + > \\t', '> -\t~~~xml', `> \t${refIn}\n> \t~~~\n\n${refOut}`],
+      ['bq+list tab > -\\t + > 2sp', '> -\t~~~xml', `>   ${refIn}\n>   ~~~\n\n${refOut}`],
+      ['bq+list tab > -\\t + >\\t', '> -\t~~~xml', `>\t${refIn}\n>\t~~~\n\n${refOut}`],
+      ['bq+list tab >\\t-\\t + >\\t\\t', '>\t-\t~~~xml', `>\t\t${refIn}\n>\t\t~~~\n\n${refOut}`],
+      ['bq tab >\\t + >\\t', '>\t~~~xml', `>\t${refIn}\n>\t~~~\n\n${refOut}`],
+      ['list tab -\\t + \\t', '-\t~~~xml', `\t${refIn}\n\t~~~\n\n${refOut}`],
+      ['list tab -\\t + 4sp', '-\t~~~xml', `    ${refIn}\n    ~~~\n\n${refOut}`],
+      ['ordered list tab 1.\\t + \\t', '1.\t~~~xml', `\t${refIn}\n\t~~~\n\n${refOut}`],
+      ['indented list tab 2sp-\\t + \\t', '  -\t~~~xml', `\t${refIn}\n\t~~~\n\n${refOut}`],
+      ['list>bq tab -\\t>\\t + \\t>\\t', '-\t>\t~~~xml', `\t>\t${refIn}\n\t>\t~~~\n\n${refOut}`],
+      ['bq-no-sp+list tab >-\\t + >\\t 1sp', '>-\t~~~xml', `>\t ${refIn}\n>\t ~~~\n\n${refOut}`],
+      ['2sp-bq+list tab   > -\\t +   > \\t', '  > -\t~~~xml', `  > \t${refIn}\n  > \t~~~\n\n${refOut}`],
+      ['bq blank line + tab list cont', '> -\t~~~xml', `>\n> \t${refIn}\n> \t~~~\n\n${refOut}`],
+      ['tab code_block \\t~~~xml not fence', '\t~~~xml\n\tcode', `${refOut}`],
+      ['bq double-tab >\\t\\t~~~xml not fence', '>\t\t~~~xml\n>\t\tcode', `${refOut}`],
       ['4-space code_block not fence', '    ~~~xml\n    code', `${refOut}`],
       ['inline backtick ~~~ not fence', 'inline `~~~xml` text', `${refOut}`],
     ];
@@ -1393,5 +1409,172 @@ describe('Full-chain ChatMessageArea, SubagentCard, SubagentConversationMessages
     // 4000 块对抗与混合场景均应在合理线性时间内完成（< 2500ms）
     expect(normalTimes[normalTimes.length - 1]).toBeLessThan(2500);
     expect(advTimes[advTimes.length - 1]).toBeLessThan(2500);
+  });
+
+  test('ChatMessageArea: `> -\\t~~~xml` 等 Tab 制表位列宽跨工具块续接（流式/历史/假闭合/歧义保守降级 + 真实 Provider）', async () => {
+    const readFile = jest.fn<ReturnType<CodeRefReadFileFn>, Parameters<CodeRefReadFileFn>>(
+      async () => makeReadResult({ content: 'tab_ok()\n' }),
+    );
+    const tabLeak1 =
+      '<flops_ref kind="local_file_lines" title="tab_leak_1.py:1-2" path="/repo/tab_leak_1.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
+    const tabLeak2 =
+      '<flops_ref kind="local_file_lines" title="tab_leak_2.py:3-4" path="/repo/tab_leak_2.py" line_start="3" line_end="4" device_id="dev_1" display="inline"/>';
+    const tabAmbig =
+      '<flops_ref kind="local_file_lines" title="tab_ambig.py:5-6" path="/repo/tab_ambig.py" line_start="5" line_end="6" device_id="dev_1" display="inline"/>';
+
+    // 1. 精确复现 bb49386 实测流式逐帧：`> -\t~~~xml` + 工具块 + `> \t<flops_ref .../>`（未闭合 -> 闭合 -> 恢复独立引用）
+    const liveTabFrames: StreamBlock[][] = [
+      [
+        { type: 'text', content: '> -\t~~~xml' },
+        sampleToolBlock,
+        { type: 'text', content: `> \t${tabLeak1}` },
+      ],
+      [
+        { type: 'text', content: '> -\t~~~xml' },
+        sampleToolBlock,
+        { type: 'text', content: `> \t${tabLeak1}\n> \t~~~` },
+      ],
+      [
+        { type: 'text', content: '> -\t~~~xml' },
+        sampleToolBlock,
+        { type: 'text', content: `> \t${tabLeak1}\n> \t~~~\n\nTab 围栏闭合后：${afterPill}` },
+      ],
+    ];
+
+    for (const blocks of liveTabFrames.slice(0, 2)) {
+      renderRealChatMessageArea({
+        session: defaultSession,
+        readFile,
+        loading: true,
+        currentAssistantBlocks: blocks,
+      });
+      expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+      expect(flattenText(tree!.root)).toContain('tab_leak_1.py');
+    }
+    expect(readFile).not.toHaveBeenCalled();
+
+    renderRealChatMessageArea({
+      session: defaultSession,
+      readFile,
+      loading: true,
+      currentAssistantBlocks: liveTabFrames[2],
+    });
+    const livePills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(livePills.map((p) => flattenText(p))).toEqual([
+      expect.stringContaining('after.py:9-10'),
+    ]);
+    expect(flattenText(tree!.root)).toContain('tab_leak_1.py');
+
+    // 2. 历史消息覆盖 Tab 变体矩阵：长度闭合、4 列相对缩进伪闭合、深度嵌套、无法确认缩进保守不点击
+    const historyTabMessages: ChatMessage[] = [
+      // (a) 原复现样本：`> -\t~~~xml` -> tool -> `> \t<ref/>`（整块保持未闭合）
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '> -\t~~~xml' },
+          sampleToolBlock,
+          { type: 'text', content: `> \t${tabLeak1}` },
+        ],
+      },
+      // (b) 4 波浪 + 短 ~~~ + 4 空格相对缩进伪闭合 `> \t    ~~~~` 均不得闭合，直至合法 `> \t~~~~` 闭合恢复
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '> -\t~~~~xml' },
+          sampleToolBlock,
+          {
+            type: 'text',
+            content: `> \t${tabLeak1}\n> \t~~~\n> \t    ~~~~\n> \t${tabLeak2}\n> \t~~~~\n\n合法闭合恢复：${afterPill}`,
+          },
+        ],
+      },
+      // (c) `>\t-\t~~~xml`（blockquote 内 Tab 展开 2 列 + `-` + Tab -> blkIndent=6）跨工具 `>\t\t` 续接并闭合恢复
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '>\t-\t~~~xml' },
+          sampleToolBlock,
+          { type: 'text', content: `>\t\t${tabLeak1}\n>\t\t~~~\n\n深 Tab 闭合恢复：${beforePill}` },
+        ],
+      },
+      // (d) `-\t>\t~~~xml`（list 内嵌 blockquote Tab）跨工具 `\t>\t` 续接并闭合恢复
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '-\t>\t~~~xml' },
+          sampleToolBlock,
+          { type: 'text', content: `\t>\t${tabLeak1}\n\t>\t~~~\n\n列表内引用闭合：${afterPill}` },
+        ],
+      },
+      // (e) `> -\t~~~xml` 后接 `  >\t`（2 空格 + `>` + Tab 仅剩 1 列被可选空格吃光，列宽不足 2）：无法可靠确认，保守 0 点击
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '> -\t~~~xml' },
+          sampleToolBlock,
+          { type: 'text', content: `  >\t${tabAmbig}` },
+        ],
+      },
+    ];
+
+    renderRealChatMessageArea({
+      session: defaultSession,
+      readFile,
+      loading: false,
+      currentAssistantBlocks: [],
+      messages: historyTabMessages,
+    });
+
+    const historyPills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(historyPills.map((p) => flattenText(p))).toEqual([
+      expect.stringContaining('after.py:9-10'),
+      expect.stringContaining('before.py:1-2'),
+      expect.stringContaining('after.py:9-10'),
+    ]);
+    const textAll = flattenText(tree!.root);
+    expect(textAll).toContain('tab_leak_1.py');
+    expect(textAll).toContain('tab_leak_2.py');
+    expect(textAll).toContain('tab_ambig.py');
+    expect(readFile).not.toHaveBeenCalled();
+
+    // 真实点击闭合恢复后的合法引用 -> 触发 Provider.readFile
+    act(() => historyPills[0].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
+    );
+  });
+
+  test('stripOuterBlankLines: 8000/32000 内部换行严格 O(N) 性能且边界 100% 保真', () => {
+    // 边界保真回归
+    expect(stripOuterBlankLines('')).toBe('');
+    expect(stripOuterBlankLines('  \t \r\n \n ')).toBe('');
+    expect(stripOuterBlankLines('\n\n  hello  \n\n')).toBe('  hello  ');
+    expect(stripOuterBlankLines('\r\n \t \r\n\t~~~xml\r\n\tcode\r\n   \r\n')).toBe(
+      '\t~~~xml\r\n\tcode',
+    );
+    expect(stripOuterBlankLines('a\n\nb   ')).toBe('a\n\nb   ');
+    expect(stripOuterBlankLines('a\r\n   \r')).toBe('a\r\n   \r');
+
+    // 8000 与 32000 连续内部换行不得出现正则二次回溯（旧实现 8000 约 120ms，现应 < 20ms）
+    const payload8k = `head${'\n'.repeat(8000)}tail`;
+    const payload32k = `  \n\nhead${'\n'.repeat(32000)}tail  \n \t \n`;
+    const t0 = Date.now();
+    const out8k = stripOuterBlankLines(payload8k);
+    const ms8k = Date.now() - t0;
+    const t1 = Date.now();
+    const out32k = stripOuterBlankLines(payload32k);
+    const ms32k = Date.now() - t1;
+
+    expect(out8k).toBe(payload8k);
+    expect(out32k).toBe(`head${'\n'.repeat(32000)}tail  `);
+    expect(ms8k).toBeLessThan(20);
+    expect(ms32k).toBeLessThan(20);
   });
 });

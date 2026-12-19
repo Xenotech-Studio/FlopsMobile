@@ -836,94 +836,259 @@ export function openFenceStateEquals(
 /**
  * 仅裁剪首尾纯空白行，保留首条非空行的前导缩进空格/Tab：
  * 1. 保留 4 空格缩进代码块（避免 `.trim()` 把 `    ~~~xml` 误变成围栏）；
- * 2. 保留跨块列表围栏续行的前导缩进（如 `  ~~~` / `    ~~~`）；
- * 3. 保留顶层 4 空格伪闭围栏缩进（避免 `.trim()` 把 `    ~~~` 误当合法闭围栏）。
+ * 2. 保留跨块列表围栏续行的前导缩进（如 `  ~~~` / `    ~~~` / `\t~~~`）；
+ * 3. 保留顶层 4 空格伪闭围栏缩进（避免 `.trim()` 把 `    ~~~` 误当合法闭围栏）；
+ * 4. 纯首尾单次索引扫描（零正则回溯），对上万内部换行严格 O(N)。
  */
 export function stripOuterBlankLines(raw: string): string {
   const s = String(raw ?? '');
-  if (!s.trim()) return '';
-  return s.replace(/^(?:[ \t]*\r?\n)+/, '').replace(/(?:\r?\n[ \t]*)+$/, '');
+  const len = s.length;
+  if (len === 0 || !s.trim()) return '';
+
+  // 从前向后跳过前导纯空白行 `(?:[ \t]*\r?\n)+`，停在首个含非空白内容行的行首
+  let start = 0;
+  let pos = 0;
+  while (pos < len) {
+    const ch = s.charCodeAt(pos);
+    if (ch === 0x20 /* ' ' */ || ch === 0x09 /* '\t' */) {
+      pos += 1;
+      continue;
+    }
+    if (ch === 0x0a /* '\n' */) {
+      pos += 1;
+      start = pos;
+      continue;
+    }
+    if (ch === 0x0d /* '\r' */ && pos + 1 < len && s.charCodeAt(pos + 1) === 0x0a) {
+      pos += 2;
+      start = pos;
+      continue;
+    }
+    break;
+  }
+
+  // 从后向前跳过尾随纯空白行 `(?:\r?\n[ \t]*)+`，保留最后一个非空行行尾的空格/Tab
+  let end = len;
+  let scan = len;
+  while (scan > start) {
+    let p = scan;
+    while (p > start) {
+      const ch = s.charCodeAt(p - 1);
+      if (ch === 0x20 /* ' ' */ || ch === 0x09 /* '\t' */) {
+        p -= 1;
+      } else {
+        break;
+      }
+    }
+    if (p > start && s.charCodeAt(p - 1) === 0x0a /* '\n' */) {
+      p -= 1;
+      if (p > start && s.charCodeAt(p - 1) === 0x0d /* '\r' */) {
+        p -= 1;
+      }
+      end = p;
+      scan = p;
+      continue;
+    }
+    break;
+  }
+
+  return s.slice(start, end);
 }
 
-function advanceListItemIndent(line: string, startPos: number): number {
-  let pos = startPos;
-  let preSpaces = 0;
-  while (pos < line.length && line[pos] === ' ' && preSpaces < 3) {
-    pos += 1;
-    preSpaces += 1;
+/**
+ * CommonMark §2.2 精确 Tab 列宽游标：
+ * - `absCol` 为从行首（列 0）起算的真实显示列号，Tab 固定对齐 4 列制表位；
+ * - `virtualEnd` 记录当前被部分消费的 Tab 展开终止列（如 `>\t` 中 `>` 后的可选单空格消费 1 列，剩余 2 虚拟空格留在容器内），
+ *   与 `markdown-it` 的 `bsCount` / `sCount` / `adjustTab` 语义完全一致。
+ */
+type LineColumnCursor = {
+  line: string;
+  pos: number;
+  absCol: number;
+  virtualEnd: number;
+};
+
+function createLineColumnCursor(line: string): LineColumnCursor {
+  return { line, pos: 0, absCol: 0, virtualEnd: 0 };
+}
+
+function cloneLineColumnCursor(cur: LineColumnCursor): LineColumnCursor {
+  return {
+    line: cur.line,
+    pos: cur.pos,
+    absCol: cur.absCol,
+    virtualEnd: cur.virtualEnd,
+  };
+}
+
+function consumeOneSpaceColumn(cur: LineColumnCursor): boolean {
+  if (cur.absCol < cur.virtualEnd) {
+    cur.absCol += 1;
+    return true;
   }
-  if (pos >= line.length) return 2;
-  let markerLen = 0;
-  const ch = line[pos];
-  if (ch === '-' || ch === '*' || ch === '+') {
-    markerLen = 1;
-    pos += 1;
-  } else if (ch >= '0' && ch <= '9') {
-    const numStart = pos;
-    while (pos < line.length && line[pos] >= '0' && line[pos] <= '9' && pos - numStart < 9) {
-      pos += 1;
+  if (cur.pos >= cur.line.length) return false;
+  const ch = cur.line.charCodeAt(cur.pos);
+  if (ch === 0x20 /* ' ' */) {
+    cur.pos += 1;
+    cur.absCol += 1;
+    cur.virtualEnd = cur.absCol;
+    return true;
+  }
+  if (ch === 0x09 /* '\t' */) {
+    const tabEnd = cur.absCol + (4 - (cur.absCol % 4));
+    cur.pos += 1;
+    cur.absCol += 1;
+    cur.virtualEnd = tabEnd;
+    return true;
+  }
+  return false;
+}
+
+function isCursorAtLineEnd(cur: LineColumnCursor): boolean {
+  return cur.absCol === cur.virtualEnd && cur.pos >= cur.line.length;
+}
+
+function advanceListItemIndent(cur: LineColumnCursor): number {
+  const startCol = cur.absCol;
+  // CommonMark 列表标记前最多允许 3 列缩进（>=4 列为缩进代码块）
+  let leadCols = 0;
+  while (leadCols < 3) {
+    if (cur.absCol === cur.virtualEnd && cur.pos < cur.line.length) {
+      const ch = cur.line[cur.pos];
+      if (ch === '-' || ch === '*' || ch === '+' || (ch >= '0' && ch <= '9')) break;
     }
-    if (pos < line.length && (line[pos] === '.' || line[pos] === ')')) {
-      pos += 1;
-      markerLen = pos - numStart;
-    } else {
+    if (!consumeOneSpaceColumn(cur)) break;
+    leadCols += 1;
+  }
+  if (cur.absCol !== cur.virtualEnd || cur.pos >= cur.line.length) return 2;
+
+  const ch = cur.line[cur.pos];
+  if (ch === '-' || ch === '*' || ch === '+') {
+    cur.pos += 1;
+    cur.absCol += 1;
+    cur.virtualEnd = cur.absCol;
+  } else if (ch >= '0' && ch <= '9') {
+    const numStart = cur.pos;
+    while (
+      cur.pos < cur.line.length &&
+      cur.line[cur.pos] >= '0' &&
+      cur.line[cur.pos] <= '9' &&
+      cur.pos - numStart < 9
+    ) {
+      cur.pos += 1;
+    }
+    if (
+      cur.pos >= cur.line.length ||
+      (cur.line[cur.pos] !== '.' && cur.line[cur.pos] !== ')')
+    ) {
       return 2;
     }
+    cur.pos += 1;
+    cur.absCol += cur.pos - numStart;
+    cur.virtualEnd = cur.absCol;
   } else {
     return 2;
   }
-  let afterSpaces = 0;
-  let scan = pos;
-  while (scan < line.length && (line[scan] === ' ' || line[scan] === '\t')) {
-    afterSpaces += line[scan] === '\t' ? 4 - ((preSpaces + markerLen + afterSpaces) % 4) : 1;
-    scan += 1;
+
+  const afterMarkerCol = cur.absCol;
+  const probe = cloneLineColumnCursor(cur);
+  let afterSpaceCols = 0;
+  while (consumeOneSpaceColumn(probe)) {
+    afterSpaceCols += 1;
   }
-  // CommonMark §5.2: 空行或 >=5 空格缩进代码时，内容缩进按 marker 后 1 空格计
-  const effectiveAfter = scan >= line.length || afterSpaces >= 5 ? 1 : Math.max(1, afterSpaces);
-  return preSpaces + markerLen + effectiveAfter;
+  // CommonMark §5.2: 标记后为空行或 >=5 列缩进代码时，列表内容缩进按标记后 1 列计
+  const effectiveAfter =
+    isCursorAtLineEnd(probe) || afterSpaceCols >= 5 ? 1 : Math.max(1, afterSpaceCols);
+  return afterMarkerCol - startCol + effectiveAfter;
 }
 
-function consumeContainerPrefixOnLine(
-  line: string,
+function consumeContainerPrefixCursor(
+  cur: LineColumnCursor,
   containers: ReadonlyArray<OpenFenceContainer>,
-): number {
-  let pos = 0;
+): boolean {
   for (let i = 0; i < containers.length; i += 1) {
     const c = containers[i];
     if (c.kind === 'blockquote') {
       let sp = 0;
-      while (pos < line.length && line[pos] === ' ' && sp < 3) {
-        pos += 1;
-        sp += 1;
-      }
-      if (pos >= line.length || line[pos] !== '>') return -1;
-      pos += 1;
-      if (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) pos += 1;
-    } else {
-      const need = Math.max(2, c.indent);
-      let col = 0;
-      while (pos < line.length && col < need) {
-        if (line[pos] === ' ') {
-          col += 1;
-          pos += 1;
-        } else if (line[pos] === '\t') {
-          col += 4 - (col % 4);
-          pos += 1;
-        } else {
+      while (sp < 3) {
+        if (cur.absCol === cur.virtualEnd && cur.pos < cur.line.length && cur.line[cur.pos] === '>') {
           break;
         }
+        if (!consumeOneSpaceColumn(cur)) break;
+        sp += 1;
       }
-      if (col < need) return -1;
+      if (
+        cur.absCol !== cur.virtualEnd ||
+        cur.pos >= cur.line.length ||
+        cur.line[cur.pos] !== '>'
+      ) {
+        return false;
+      }
+      cur.pos += 1;
+      cur.absCol += 1;
+      cur.virtualEnd = cur.absCol;
+      // CommonMark §5.1: `>` 后最多消费 1 列可选空格（若为 Tab 则按真实列宽展开并保留剩余虚拟空格）
+      consumeOneSpaceColumn(cur);
+    } else {
+      const need = Math.max(2, c.indent);
+      for (let k = 0; k < need; k += 1) {
+        if (!consumeOneSpaceColumn(cur)) return false;
+      }
     }
   }
-  return pos;
+  return true;
 }
 
 export function lineMatchesOpenFenceContainers(
   line: string,
   containers: ReadonlyArray<OpenFenceContainer>,
 ): boolean {
-  return consumeContainerPrefixOnLine(line, containers) >= 0;
+  return consumeContainerPrefixCursor(createLineColumnCursor(line), containers);
+}
+
+/**
+ * 若首行是 blockquote 内空白续行（如 `>`），则需向后检查首个非空白内容行是否仍满足完整容器列宽；
+ * 若所有行均为 blockquote 空白行，则视为仍在同一 blockquote 围栏内。
+ */
+function sourceMatchesOpenFenceContainers(
+  normalized: string,
+  containers: ReadonlyArray<OpenFenceContainer>,
+): boolean {
+  let lineStart = 0;
+  while (lineStart <= normalized.length) {
+    let lineEnd = normalized.indexOf('\n', lineStart);
+    const hasNext = lineEnd !== -1;
+    if (!hasNext) lineEnd = normalized.length;
+    let rawEnd = lineEnd;
+    if (rawEnd > lineStart && normalized.charCodeAt(rawEnd - 1) === 0x0d /* '\r' */) {
+      rawEnd -= 1;
+    }
+    const line = normalized.slice(lineStart, rawEnd);
+    const cur = createLineColumnCursor(line);
+    if (consumeContainerPrefixCursor(cur, containers)) {
+      return true;
+    }
+    // 仅当该行已满足所有前导 blockquote 且剩余为空白时，跳过此空行继续检查下一行
+    let bqPrefixLen = 0;
+    while (bqPrefixLen < containers.length && containers[bqPrefixLen].kind === 'blockquote') {
+      bqPrefixLen += 1;
+    }
+    if (bqPrefixLen > 0 && bqPrefixLen < containers.length) {
+      const bqCur = createLineColumnCursor(line);
+      if (consumeContainerPrefixCursor(bqCur, containers.slice(0, bqPrefixLen))) {
+        while (consumeOneSpaceColumn(bqCur)) {
+          // skip trailing spaces/tabs inside blockquote
+        }
+        if (isCursorAtLineEnd(bqCur)) {
+          if (!hasNext) return true;
+          lineStart = lineEnd + 1;
+          continue;
+        }
+      }
+    }
+    return false;
+  }
+  return false;
 }
 
 function hasMatchingTopLevelClosingFenceLine(
@@ -1051,11 +1216,7 @@ export function prepareSourceWithOpenFence(
     };
   }
 
-  const firstNl = normalized.indexOf('\n');
-  let firstLine = firstNl === -1 ? normalized : normalized.slice(0, firstNl);
-  if (firstLine.endsWith('\r')) firstLine = firstLine.slice(0, -1);
-
-  if (lineMatchesOpenFenceContainers(firstLine, initialOpenFence.containers)) {
+  if (sourceMatchesOpenFenceContainers(normalized, initialOpenFence.containers)) {
     const { prefix, prefixLines } = buildSyntheticContainerFencePrefix(initialOpenFence);
     return {
       parseSource: prefix + normalized,
@@ -1126,9 +1287,9 @@ function detectTrailingOpenFence(tokens: MdToken[], src: string): OpenFenceState
       let indent = 2;
       if (t.map && t.map[0] >= 0) {
         const line = getLine(t.map[0]);
-        const afterOuter = consumeContainerPrefixOnLine(line, containers);
-        if (afterOuter >= 0) {
-          indent = advanceListItemIndent(line, afterOuter);
+        const cur = createLineColumnCursor(line);
+        if (consumeContainerPrefixCursor(cur, containers)) {
+          indent = advanceListItemIndent(cur);
         }
       }
       containers.push({ kind: 'list', indent });
@@ -1172,6 +1333,40 @@ function unwrapTokenPairAt(tokens: MdToken[], openIdx: number): boolean {
   tokens.splice(closeIdx, 1);
   tokens.splice(openIdx, 1);
   return true;
+}
+
+/**
+ * 防御性后置不变量：若为续接前置未闭合围栏前置了合成前缀，但 Markdown-It 在消费正文首行之前
+ * 就将合成首围栏隐式自动闭合（`content === '' && flopsFenceClosed === false`，无显式闭围栏行），
+ * 说明容器/缩进/Tab 续接未能可靠进入围栏，必须 fail-closed 保守压制本块全部引用点击。
+ */
+function isSyntheticLeadingFenceSilentlyAutoClosed(
+  tokens: MdToken[],
+  prefixLines: number,
+): boolean {
+  if (prefixLines <= 0 || tokens.length === 0) return false;
+  let fenceIdx = 0;
+  while (
+    fenceIdx < tokens.length &&
+    (tokens[fenceIdx].type === 'bullet_list_open' ||
+      tokens[fenceIdx].type === 'ordered_list_open' ||
+      tokens[fenceIdx].type === 'list_item_open' ||
+      tokens[fenceIdx].type === 'blockquote_open') &&
+    tokens[fenceIdx].map &&
+    tokens[fenceIdx].map![0] < prefixLines
+  ) {
+    fenceIdx += 1;
+  }
+  if (
+    fenceIdx >= tokens.length ||
+    tokens[fenceIdx].type !== 'fence' ||
+    !tokens[fenceIdx].map ||
+    tokens[fenceIdx].map![0] !== prefixLines - 1
+  ) {
+    return true;
+  }
+  const meta = tokens[fenceIdx].meta as { flopsFenceClosed?: boolean } | undefined;
+  return tokens[fenceIdx].content === '' && meta?.flopsFenceClosed !== true;
 }
 
 /**
@@ -1937,6 +2132,10 @@ export function flopsCodeRefMarkdownPlugin(
     const syntheticFence =
       (state.env.__flopsRefSyntheticFence as SyntheticFencePrefixEnv | undefined) ?? null;
     state.env.__flopsRefTrailingOpenFence = detectTrailingOpenFence(tokens, state.src);
+    const syntheticFenceRejected = syntheticFence
+      ? isSyntheticLeadingFenceSilentlyAutoClosed(tokens, syntheticFence.prefixLines)
+      : false;
+    state.env.__flopsRefSyntheticFenceRejected = syntheticFenceRejected;
     const finishSynthetic = () => {
       if (syntheticFence) {
         stripSyntheticFencePrefixTokens(state.tokens, syntheticFence);
@@ -2015,9 +2214,10 @@ export function flopsCodeRefMarkdownPlugin(
       return;
     }
 
-    // 跨块传播抑制模式：保留全部原生 Markdown 结构，仅将所有候选引用统一终结为不可点击原文
-    if (suppressAllRefs) {
-      state.env.__flopsRefHasUnresolvedScope = true;
+    // 跨块传播抑制模式，或合成围栏前缀被隐式自动闭合未能可靠进入围栏（fail-closed）：
+    // 保留全部原生 Markdown 结构，将所有候选引用统一终结为不可点击原文。
+    if (suppressAllRefs || syntheticFenceRejected) {
+      state.env.__flopsRefHasUnresolvedScope = suppressAllRefs;
       for (let ti = 0; ti < tokens.length; ti += 1) {
         const tok = tokens[ti];
         if (tok.type !== 'inline' || !tok.children || tok.children.length === 0) continue;

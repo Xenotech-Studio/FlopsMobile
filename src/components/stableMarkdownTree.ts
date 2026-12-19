@@ -52,14 +52,16 @@ export function analyzeBlockCodeRefState(
   (isStreaming ? markdownStreaming : markdownFinal).parse(prepared.parseSource, env);
   const parsedTrailingFence =
     (env.__flopsRefTrailingOpenFence as OpenFenceState | null | undefined) ?? null;
-  const trailingOpenFence = prepared.carryOriginalFenceIfEmptyOrAmbiguous
-    ? (parsedTrailingFence ?? initialOpenFence ?? null)
-    : parsedTrailingFence;
+  const syntheticFenceRejected = Boolean(env.__flopsRefSyntheticFenceRejected);
+  const trailingOpenFence =
+    prepared.carryOriginalFenceIfEmptyOrAmbiguous || syntheticFenceRejected
+      ? (parsedTrailingFence ?? initialOpenFence ?? null)
+      : parsedTrailingFence;
 
   return {
     hasUnresolvedScope: Boolean(env.__flopsRefHasUnresolvedScope),
     trailingOpenFence,
-    suppressedByAmbiguousFence: prepared.forceSuppress,
+    suppressedByAmbiguousFence: prepared.forceSuppress || syntheticFenceRejected,
   };
 }
 
