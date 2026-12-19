@@ -89,14 +89,15 @@ function hasControlChar(s: string): boolean {
   return false;
 }
 
-/** 仅按精确单行执行端续读尾注格式剥离（供无行数元信息调用方使用）。 */
+/** 仅按精确单行执行端续读尾注格式剥离（供无行数元信息调用方使用；生产查看器一律走 `parseLocalReadResult`，元信息不可信时不剥离）。 */
 export function stripLocalReadNavTail(content: string): string {
   const s = String(content ?? '');
   const m = STRICT_EXECUTOR_NAV_TAIL_RE.exec(s);
   if (!m) return s;
   const navEnd = Number(m[1]);
+  const navTotal = Number(m[2]);
   const navNextOffset = Number(m[3]);
-  if (navNextOffset !== navEnd + 1) return s;
+  if (navNextOffset !== navEnd + 1 || navTotal <= navEnd) return s;
   return s.slice(0, m.index);
 }
 
@@ -104,7 +105,10 @@ export function hasLocalReadNavTail(content: string): boolean {
   const s = String(content ?? '');
   const m = STRICT_EXECUTOR_NAV_TAIL_RE.exec(s);
   if (!m) return false;
-  return Number(m[3]) === Number(m[1]) + 1;
+  const navEnd = Number(m[1]);
+  const navTotal = Number(m[2]);
+  const navNextOffset = Number(m[3]);
+  return navNextOffset === navEnd + 1 && navTotal > navEnd;
 }
 
 export type ParsedLocalReadPayload = {
@@ -114,11 +118,18 @@ export type ParsedLocalReadPayload = {
   actualStartLine: number;
   returnedLinesKnown: boolean;
   /**
-   * 为 true 表示 `truncated === true` 且未带执行端续读尾注（即 `end >= len(head_lines)`）：
+   * 为 true 表示 `returned_lines`（以及可选的 `start_line` / `total_lines`）齐全且与返回正文行数完全自洽；
+   * 任一元信息缺失、负数、非整数、为 0 却正文非空或与正文行数矛盾时均为 false，此时一律保留原始正文与空行、不剥离疑似尾注。
+   */
+  metadataTrusted: boolean;
+  /** 元信息缺失或不可信时为 true，表示无法可靠判断续读尾注或字节截断边界。 */
+  boundaryUnknown: boolean;
+  /**
+   * 为 true 表示元信息可信、`truncated === true` 且未带执行端续读尾注（即 `end >= len(head_lines)`）：
    * 此时返回的最后一行处于 `max_bytes` 原始字节截断边界，不能假定其为完整行。
    */
   hitByteCutBoundary: boolean;
-  /** 若处于字节截断边界且至少返回了 1 行，则该行号为可能不完整的半行。 */
+  /** 若处于可确认的字节截断边界且至少返回了 1 行，则该行号为可能不完整的半行。 */
   truncatedBoundaryLineNo: number | null;
 };
 
@@ -126,11 +137,10 @@ export type ParsedLocalReadPayload = {
  * 严格按执行端 `runtime_service.py::read_workspace_text` 真实语义还原行数组与截断边界：
  *  - 执行端使用 `"\n".join(lines[start:end])`，仅当 `end < len(lines)` 时在末尾追加精确格式
  *    `\n\n[本次到第 {end} 行；全文共 {total_lines} 行，用 offset={end + 1} 继续读。]`；
- *  - 当 `returned_lines` 存在时，真实正文恒含 `returned_lines` 行，带真实尾注时 `content.split('\n').length`
- *    恒等于 `returned_lines + 2`，且尾注里的 `end` / `total_lines` / `offset` 与返回字段严格一致；
- *    因此文件正文即使出现以 `[本次到第 ` 开头甚至同字面的行，也绝不会被误删；
- *  - 单空行返回 `content=""` 且 `returned_lines=1`，末尾空行返回 `content="a\n"` 且 `returned_lines=2`，原样保留；
- *  - 缺 `returned_lines` 字段时退化为仅按精确单行尾注格式判定（无法 100% 区分同字面正文行，属无字段兼容限制）。
+ *  - 仅当 `returned_lines`（及可选 `start_line` / `total_lines`）合法且与正文行数完全自洽（`metadataTrusted === true`）时，
+ *    才按行数不变量（`split('\n').length === returned_lines + 2`）判定并剥离真实续读尾注；
+ *  - 元信息缺失、为负数、为 0 却正文非空、或与正文行数矛盾时：`metadataTrusted = false`、`boundaryUnknown = true`，
+ *    一律原样保留全部原始正文与所有空行，绝不移除疑似尾注、绝不丢弃任何内容或空行。
  */
 export function parseLocalReadResult(
   res: {
@@ -143,69 +153,92 @@ export function parseLocalReadResult(
   requestedOffset: number,
 ): ParsedLocalReadPayload {
   const rawContent = String(res.content ?? '');
-  const actualStartLine =
-    typeof res.startLine === 'number' && Number.isInteger(res.startLine) && res.startLine >= 1
-      ? res.startLine
-      : requestedOffset;
+  const normalizedRaw = rawContent.replace(/\r\n/g, '\n');
+
+  const startLineProvided = res.startLine !== undefined && res.startLine !== null;
+  const startLineValid =
+    typeof res.startLine === 'number' &&
+    Number.isSafeInteger(res.startLine) &&
+    res.startLine >= 1;
+  const startLineInvalid = startLineProvided && !startLineValid;
+  const actualStartLine = startLineValid ? res.startLine! : requestedOffset;
+
+  const totalLinesProvided = res.totalLines !== undefined && res.totalLines !== null;
+  const totalLinesValid =
+    typeof res.totalLines === 'number' &&
+    Number.isSafeInteger(res.totalLines) &&
+    res.totalLines >= 0;
+  const totalLinesInvalid = totalLinesProvided && !totalLinesValid;
+  const totalLinesKnown = totalLinesValid ? res.totalLines! : null;
 
   const returnedLinesKnown =
     typeof res.returnedLines === 'number' &&
-    Number.isInteger(res.returnedLines) &&
+    Number.isSafeInteger(res.returnedLines) &&
     res.returnedLines >= 0;
 
-  const totalLinesKnown =
-    typeof res.totalLines === 'number' && Number.isInteger(res.totalLines) && res.totalLines >= 0
-      ? res.totalLines
-      : null;
-
-  const normalizedRaw = rawContent.replace(/\r\n/g, '\n');
-  const navMatch = STRICT_EXECUTOR_NAV_TAIL_RE.exec(normalizedRaw);
-
+  let metadataTrusted = false;
   let hasNavTail = false;
-  if (navMatch) {
-    const navEnd = Number(navMatch[1]);
-    const navTotal = Number(navMatch[2]);
-    const navNextOffset = Number(navMatch[3]);
-    const numsSelfConsistent =
-      navNextOffset === navEnd + 1 &&
-      (totalLinesKnown === null || navTotal === totalLinesKnown);
-
-    if (numsSelfConsistent) {
-      if (returnedLinesKnown) {
-        // 有 returned_lines 时以真实行数 + 尾注数值双重校验，100% 区分正文与真实续读尾注
-        const expectedEnd = actualStartLine + res.returnedLines! - 1;
-        const rawLineCount = normalizedRaw.split('\n').length;
-        if (
-          res.returnedLines! > 0 &&
-          navEnd === expectedEnd &&
-          rawLineCount === res.returnedLines! + 2
-        ) {
-          hasNavTail = true;
-        }
-      } else {
-        hasNavTail = true;
-      }
-    }
-  }
-
-  const strippedContent = hasNavTail && navMatch ? normalizedRaw.slice(0, navMatch.index) : normalizedRaw;
-
+  let strippedContent = normalizedRaw;
   let lines: string[];
-  if (returnedLinesKnown) {
-    if (res.returnedLines === 0) {
-      lines = [];
-    } else {
-      const split = strippedContent.split('\n');
-      if (split.length === res.returnedLines! + 1 && split[split.length - 1] === '') {
-        split.pop();
+
+  if (returnedLinesKnown && !startLineInvalid && !totalLinesInvalid) {
+    const expectedLines = res.returnedLines!;
+    if (expectedLines === 0) {
+      if (normalizedRaw.length === 0) {
+        // 真实空文件或越界 0 行响应
+        metadataTrusted = true;
+        lines = [];
+      } else {
+        // 矛盾：returned_lines=0 但 content 非空 → 绝不删正文，标记不可信并原样保留
+        metadataTrusted = false;
+        lines = normalizedRaw.split('\n');
       }
-      lines = split;
+    } else {
+      const rawSplit = normalizedRaw.split('\n');
+      const rawLineCount = rawSplit.length;
+      const expectedEnd = actualStartLine + expectedLines - 1;
+      const totalLinesConsistent = totalLinesKnown === null || expectedEnd <= totalLinesKnown;
+      const navMatch = STRICT_EXECUTOR_NAV_TAIL_RE.exec(normalizedRaw);
+
+      if (navMatch && totalLinesConsistent && rawLineCount === expectedLines + 2) {
+        const navEnd = Number(navMatch[1]);
+        const navTotal = Number(navMatch[2]);
+        const navNextOffset = Number(navMatch[3]);
+        if (
+          navNextOffset === navEnd + 1 &&
+          navEnd === expectedEnd &&
+          navTotal > navEnd &&
+          (totalLinesKnown === null || navTotal === totalLinesKnown)
+        ) {
+          metadataTrusted = true;
+          hasNavTail = true;
+          strippedContent = normalizedRaw.slice(0, navMatch.index);
+          lines = strippedContent.split('\n');
+        } else {
+          // 尾注数值与字段矛盾 → 不可信，原样保留不剥离
+          metadataTrusted = false;
+          lines = rawSplit;
+        }
+      } else if (totalLinesConsistent && rawLineCount === expectedLines) {
+        // 精确命中无尾注行数不变量（包含单空行 content="" -> [""] 与末尾空行 "a\n" -> ["a", ""]）
+        metadataTrusted = true;
+        hasNavTail = false;
+        lines = rawSplit;
+      } else {
+        // returned_lines / total_lines 与实际行数矛盾 → 不可信，原样保留不丢行不剥离
+        metadataTrusted = false;
+        lines = normalizedRaw.length > 0 ? rawSplit : [];
+      }
     }
   } else {
-    lines = strippedContent.length > 0 ? strippedContent.replace(/\n$/, '').split('\n') : [];
+    // returned_lines 缺失/负数/非整数，或 start_line/total_lines 损坏 → 一律保留原始正文与空行，不移除疑似尾注
+    metadataTrusted = false;
+    hasNavTail = false;
+    lines = normalizedRaw.length > 0 ? normalizedRaw.split('\n') : [];
   }
 
-  const hitByteCutBoundary = Boolean(res.truncated && !hasNavTail);
+  const boundaryUnknown = !metadataTrusted;
+  const hitByteCutBoundary = Boolean(metadataTrusted && res.truncated && !hasNavTail);
   const truncatedBoundaryLineNo =
     hitByteCutBoundary && lines.length > 0 ? actualStartLine + lines.length - 1 : null;
 
@@ -215,6 +248,8 @@ export function parseLocalReadResult(
     lines,
     actualStartLine,
     returnedLinesKnown,
+    metadataTrusted,
+    boundaryUnknown,
     hitByteCutBoundary,
     truncatedBoundaryLineNo,
   };
@@ -499,9 +534,10 @@ function hasFlopsRefNameBoundary(src: string, pos: number, posMax: number): bool
 }
 
 /**
- * 当 `<flops_ref ...` 在遇到 `<` / `[[ref:` / 换行时发现属性引号未闭合或语法断裂，
+ * 当 `<flops_ref ...` 在遇到 `<` / `[[ref:` / 换行 / 段尾时发现属性引号未闭合或语法断裂，
  * 计算最小消费止点：仅消费前缀已闭合的合法 `name="val"` 对 + 首个破损属性的非空白前缀，
- * 绝不把同一行后续的普通正文或下一个合法 `<flops_ref` / `[[ref:` 吞进破损标签。
+ * 绝不把同一行后续的普通正文（如 `intro <flops_ref title="unfinished keep this text` 中的 `keep this text`）
+ * 或下一个合法 `<flops_ref` / `[[ref:` 吞进破损标签。
  */
 function computeBrokenOpeningTagStopPos(
   src: string,
@@ -513,10 +549,15 @@ function computeBrokenOpeningTagStopPos(
 
   while (i < hardLimit) {
     const wsStart = i;
-    while (i < hardLimit && (src[i] === ' ' || src[i] === '\t')) i += 1;
-    if (i >= hardLimit) return wsStart;
-    if (src[i] === '<' || src[i] === '\n' || src[i] === '\r') return wsStart;
-    if (src.startsWith('[[ref:', i)) return wsStart;
+    while (
+      i < hardLimit &&
+      (src[i] === ' ' || src[i] === '\t' || src[i] === '\n' || src[i] === '\r')
+    ) {
+      i += 1;
+    }
+    // 仅有尾随空白抵达 hardLimit（合法多行开始标签行尾或流式属性间空格）→ 消费至 hardLimit
+    if (i >= hardLimit) return hardLimit;
+    if (src[i] === '<' || src.startsWith('[[ref:', i)) return wsStart;
 
     const nameStart = i;
     while (i < hardLimit && /[A-Za-z0-9_-]/.test(src[i])) i += 1;
@@ -527,12 +568,17 @@ function computeBrokenOpeningTagStopPos(
 
     let j = i;
     while (j < hardLimit && (src[j] === ' ' || src[j] === '\t')) j += 1;
-    if (j >= hardLimit || src[j] !== '=') {
+    if (j >= hardLimit) {
+      // 流式属性名刚好在末尾截断（例如 `... path="/a.py" line_st`）→ 消费该残缺属性名
+      return i;
+    }
+    if (src[j] !== '=') {
       if (name === 'begin') {
         i = j;
         continue;
       }
-      return i;
+      // 后继不是 `=`（例如 `<flops_ref keep this text`）→ `name` 属于正文，回退到空白前不吞字
+      return wsStart > tagNameEnd ? wsStart : Math.min(hardLimit, tagNameEnd);
     }
 
     j += 1; // skip '='
@@ -572,7 +618,7 @@ function computeBrokenOpeningTagStopPos(
     }
 
     if (foundClose === -1) {
-      // 未闭合属性引号：仅消费该破损属性的首个非空白 token（如 `path="/a/b.py`），保留后面的普通正文与合法引用
+      // 未闭合属性引号：仅消费该破损属性的首个非空白 token（如 `title="unfinished`），保留后面普通正文与合法引用
       let tokEnd = j + 1;
       while (
         tokEnd < hardLimit &&
@@ -687,50 +733,79 @@ function scanOpeningFlopsRefTag(src: string, start: number, posMax: number): Ope
     };
   }
 
-  // 抵达 posMax 仍未闭合：仅当存在未闭合引号且该未闭合引号内部藏有同行 `[[ref:` 时才提前止损，
-  // 避免误伤前面已规范闭合的合法属性（如 title="[[ref:demo]]/a.py:1-2"）后的流式尾片。
-  const firstNl = src.indexOf('\n', tagNameEnd);
-  const lineLimit = firstNl !== -1 && firstNl < posMax ? firstNl : posMax;
+  // 抵达 posMax 仍未闭合：一律经由 `computeBrokenOpeningTagStopPos` 止损，
+  // 既保住 `intro <flops_ref title="unfinished keep this text` 后的普通正文，
+  // 也让无空格流式尾片（如 `path="/cloud/__init__` / `line_st`）自然止损到 posMax；
+  // 同时仅从未闭合引号 `openQuoteStart` 之后排查同行 `[[ref:`，避免误伤前面已闭合属性里的合法 `[[ref:`。
   if (inQuote !== null && openQuoteStart !== -1) {
     const markerAhead = src.indexOf('[[ref:', openQuoteStart + 1);
-    if (markerAhead !== -1 && markerAhead < lineLimit) {
+    if (markerAhead !== -1 && markerAhead < posMax) {
       return {
         status: 'incomplete',
         stopPos: computeBrokenOpeningTagStopPos(src, start, markerAhead),
       };
     }
   }
-  if (firstNl !== -1 && firstNl < posMax) {
-    return {
-      status: 'incomplete',
-      stopPos: computeBrokenOpeningTagStopPos(src, start, firstNl),
-    };
-  }
-  return { status: 'incomplete', stopPos: posMax };
+  return {
+    status: 'incomplete',
+    stopPos: computeBrokenOpeningTagStopPos(src, start, posMax),
+  };
 }
 
 /**
- * 判断候选摘录区间内是否藏有另一个结构合法的 `<flops_ref ...>` / `<flops_ref .../>` 开始标签。
- * 若有，说明前一个 `<flops_ref ...>` 实际未闭合，绝不能跨过它去匹配后一个标签的 `</flops_ref>`；
- * 同时放行源码中仅作为字符串字面量出现的 `"<flops_ref"`（无合法属性+`>`）。
+ * 服务端 `message_normalize.py::_read_ref_card_excerpt` 对卡片摘录正文中的 `</flops_ref>`
+ * 会转义为 `<\u200b/flops_ref>`，而自闭合 `<flops_ref .../>` 代码字面会原样留在摘录中。
  */
-function hasNestedValidOpeningTag(src: string, from: number, beforeCloseIdx: number): boolean {
+const ESCAPED_CLOSE_TOKEN = '<\u200b/flops_ref>';
+const MAX_ESCAPED_INNER_REFS = 16;
+
+/**
+ * 判断候选摘录区间 `[from, beforeCloseIdx)` 内是否存在会抢占外层 `</flops_ref>` 的竞争成对开始标签：
+ *  - 自闭合 `<flops_ref .../>` 代码字面绝不抢占 `</flops_ref>`，放行（外层 card 正常闭合）；
+ *  - 源码中的裸 `"<flops_ref"` 字符串字面（无完整合法属性+`>`）放行；
+ *  - 服务端已用 `<\u200b/flops_ref>` 转义闭合的内层成对代码字面（上限 `MAX_ESCAPED_INNER_REFS`）放行；
+ *  - 未被转义闭合的成对 `<flops_ref ...>` 开始标签则判定为竞争标签（返回其位置），防止未闭合前标签吞掉后续合法 card。
+ */
+function findCompetingPairedOpeningTag(
+  src: string,
+  from: number,
+  beforeCloseIdx: number,
+): number {
   let cursor = from;
+  let escapedCloseCursor = from;
+  let balancedEscaped = 0;
+
   while (cursor < beforeCloseIdx) {
     const nextIdx = src.indexOf('<flops_ref', cursor);
-    if (nextIdx === -1 || nextIdx >= beforeCloseIdx) return false;
+    if (nextIdx === -1 || nextIdx >= beforeCloseIdx) return -1;
     if (hasFlopsRefNameBoundary(src, nextIdx, beforeCloseIdx)) {
       const scan = scanOpeningFlopsRefTag(src, nextIdx, beforeCloseIdx);
       if (scan.status === 'complete') {
         const attrs = parseFlopsRefAttributes(scan.attrStr);
         if (attrs && Object.keys(attrs).length > 0) {
-          return true;
+          if (scan.isSelfClosing) {
+            // 自闭合 `<flops_ref .../>` 摘录代码字面不会竞争 `</flops_ref>`
+            cursor = scan.openEnd + 1;
+            continue;
+          }
+          // 成对 `<flops_ref ...>`：若后续有未配对的服务端转义闭标签 `<\u200b/flops_ref>`，属服务端合法代码摘录字面
+          if (balancedEscaped < MAX_ESCAPED_INNER_REFS) {
+            const searchEscFrom = Math.max(escapedCloseCursor, scan.openEnd + 1);
+            const escIdx = src.indexOf(ESCAPED_CLOSE_TOKEN, searchEscFrom);
+            if (escIdx !== -1 && escIdx + ESCAPED_CLOSE_TOKEN.length <= beforeCloseIdx) {
+              escapedCloseCursor = escIdx + ESCAPED_CLOSE_TOKEN.length;
+              balancedEscaped += 1;
+              cursor = scan.openEnd + 1;
+              continue;
+            }
+          }
+          return nextIdx;
         }
       }
     }
     cursor = nextIdx + '<flops_ref'.length;
   }
-  return false;
+  return -1;
 }
 
 type EvaluatedFlopsRef =
@@ -822,6 +897,8 @@ type InlineScanCursorCache = {
   markerCloseIdx: number;
   nlSearchedFrom: number;
   nlIdx: number;
+  /** 本段内所有服务端转义闭标签 `<\u200b/flops_ref>` 位置（惰性构建最多一次 O(len)）。 */
+  escapedClosePositions: number[] | null;
 };
 
 type MdInlineState = {
@@ -844,9 +921,36 @@ function getInlineCursor(state: MdInlineState): InlineScanCursorCache {
       markerCloseIdx: -1,
       nlSearchedFrom: Number.POSITIVE_INFINITY,
       nlIdx: -1,
+      escapedClosePositions: null,
     };
   }
   return state.__flopsRefCursor;
+}
+
+function getEscapedClosePositions(state: MdInlineState): number[] {
+  const cache = getInlineCursor(state);
+  if (cache.escapedClosePositions !== null) return cache.escapedClosePositions;
+  const positions: number[] = [];
+  let cursor = 0;
+  while (cursor < state.posMax) {
+    const idx = state.src.indexOf(ESCAPED_CLOSE_TOKEN, cursor);
+    if (idx === -1 || idx + ESCAPED_CLOSE_TOKEN.length > state.posMax) break;
+    positions.push(idx);
+    cursor = idx + ESCAPED_CLOSE_TOKEN.length;
+  }
+  cache.escapedClosePositions = positions;
+  return positions;
+}
+
+function findNextPositionAtOrAfter(sorted: number[], minPos: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (sorted[mid] < minPos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < sorted.length ? sorted[lo] : -1;
 }
 
 function findCachedMarkerClose(state: MdInlineState, from: number): number {
@@ -883,57 +987,110 @@ function findCachedCloseTag(state: MdInlineState, from: number): number {
   return cache.closeIdx;
 }
 
-/** 单调游标查找 `[from, beforeCloseIdx)` 内首个结构合法的 `<flops_ref ...>` 开始标签，保证总扫描 O(N)。 */
+/**
+ * 单调游标查找 `[from, beforeCloseIdx)` 内首个竞争成对 `<flops_ref ...>` 开始标签：
+ *  - 跳过自闭合 `<flops_ref .../>` 代码字面；
+ *  - 若本段含服务端转义闭标签 `<\u200b/flops_ref>`，允许有界配对（上限 `MAX_ESCAPED_INNER_REFS`）；
+ *  - 保证同段多枚未闭合成对标签 + 段尾一闭标签的总扫描严格 O(N)。
+ */
 function findCachedNextValidOpeningTag(
   state: MdInlineState,
   from: number,
   beforeCloseIdx: number,
 ): number {
   const cache = getInlineCursor(state);
-  if (
-    cache.openIdx !== -1 &&
-    from >= cache.openSearchedFrom &&
-    from <= cache.openIdx &&
-    cache.openIdx < beforeCloseIdx
-  ) {
-    return cache.openIdx;
-  }
-  if (
-    cache.openIdx === -1 &&
-    from >= cache.openSearchedFrom &&
-    beforeCloseIdx <= cache.openSearchedUpTo
-  ) {
-    return -1;
+  const escapedPositions = getEscapedClosePositions(state);
+  const hasEscapedInRange =
+    escapedPositions.length > 0 &&
+    findNextPositionAtOrAfter(escapedPositions, from) !== -1 &&
+    findNextPositionAtOrAfter(escapedPositions, from) + ESCAPED_CLOSE_TOKEN.length <= beforeCloseIdx;
+
+  if (!hasEscapedInRange) {
+    if (
+      cache.openIdx !== -1 &&
+      from >= cache.openSearchedFrom &&
+      from <= cache.openIdx &&
+      cache.openIdx < beforeCloseIdx
+    ) {
+      return cache.openIdx;
+    }
+    if (
+      cache.openIdx === -1 &&
+      from >= cache.openSearchedFrom &&
+      beforeCloseIdx <= cache.openSearchedUpTo
+    ) {
+      return -1;
+    }
+
+    let cursor =
+      cache.openIdx === -1 &&
+      from >= cache.openSearchedFrom &&
+      cache.openSearchedUpTo > from
+        ? cache.openSearchedUpTo
+        : from;
+
+    let found = -1;
+    while (cursor < beforeCloseIdx) {
+      const nextIdx = state.src.indexOf('<flops_ref', cursor);
+      if (nextIdx === -1 || nextIdx >= beforeCloseIdx) break;
+      if (hasFlopsRefNameBoundary(state.src, nextIdx, beforeCloseIdx)) {
+        const scan = scanOpeningFlopsRefTag(state.src, nextIdx, beforeCloseIdx);
+        if (scan.status === 'complete') {
+          const attrs = parseFlopsRefAttributes(scan.attrStr);
+          if (attrs && Object.keys(attrs).length > 0) {
+            if (scan.isSelfClosing) {
+              cursor = scan.openEnd + 1;
+              continue;
+            }
+            found = nextIdx;
+            break;
+          }
+        }
+      }
+      cursor = nextIdx + '<flops_ref'.length;
+    }
+
+    cache.openSearchedFrom = from;
+    cache.openSearchedUpTo = beforeCloseIdx;
+    cache.openIdx = found;
+    return found;
   }
 
-  let cursor =
-    cache.openIdx === -1 &&
-    from >= cache.openSearchedFrom &&
-    cache.openSearchedUpTo > from
-      ? cache.openSearchedUpTo
-      : from;
-
-  let found = -1;
+  // 含服务端转义 `<\u200b/flops_ref>` 区间：使用预建索引二分查位并有界配对（<= MAX_ESCAPED_INNER_REFS），仍保持 O(N)
+  let cursor = from;
+  let escapedCloseCursor = from;
+  let balancedEscaped = 0;
   while (cursor < beforeCloseIdx) {
     const nextIdx = state.src.indexOf('<flops_ref', cursor);
-    if (nextIdx === -1 || nextIdx >= beforeCloseIdx) break;
+    if (nextIdx === -1 || nextIdx >= beforeCloseIdx) return -1;
     if (hasFlopsRefNameBoundary(state.src, nextIdx, beforeCloseIdx)) {
       const scan = scanOpeningFlopsRefTag(state.src, nextIdx, beforeCloseIdx);
       if (scan.status === 'complete') {
         const attrs = parseFlopsRefAttributes(scan.attrStr);
         if (attrs && Object.keys(attrs).length > 0) {
-          found = nextIdx;
-          break;
+          if (scan.isSelfClosing) {
+            cursor = scan.openEnd + 1;
+            continue;
+          }
+          if (balancedEscaped < MAX_ESCAPED_INNER_REFS) {
+            const escIdx = findNextPositionAtOrAfter(
+              escapedPositions,
+              Math.max(escapedCloseCursor, scan.openEnd + 1),
+            );
+            if (escIdx !== -1 && escIdx + ESCAPED_CLOSE_TOKEN.length <= beforeCloseIdx) {
+              escapedCloseCursor = escIdx + ESCAPED_CLOSE_TOKEN.length;
+              balancedEscaped += 1;
+              cursor = scan.openEnd + 1;
+              continue;
+            }
+          }
+          return nextIdx;
         }
       }
     }
     cursor = nextIdx + '<flops_ref'.length;
   }
-
-  cache.openSearchedFrom = from;
-  cache.openSearchedUpTo = beforeCloseIdx;
-  cache.openIdx = found;
-  return found;
+  return -1;
 }
 
 type MdLike = {
@@ -1030,40 +1187,32 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
       // 先查开始标签闭合所在行的剩余片段
       const sameLineCloseIdx = openLineAfterTag.indexOf(closeToken);
       if (sameLineCloseIdx !== -1) {
-        const beforeClose = openLineAfterTag.slice(0, sameLineCloseIdx);
-        if (hasNestedValidOpeningTag(beforeClose, 0, beforeClose.length)) {
-          return false;
-        }
-        excerptParts.push(beforeClose);
+        excerptParts.push(openLineAfterTag.slice(0, sameLineCloseIdx));
         closeLine = openEndLine;
         trailingText = openLineAfterTag.slice(sameLineCloseIdx + closeToken.length);
       } else {
-        if (hasNestedValidOpeningTag(openLineAfterTag, 0, openLineAfterTag.length)) {
-          return false;
-        }
         excerptParts.push(openLineAfterTag);
 
         for (let ln = openEndLine + 1; ln < scanEndLimit; ln += 1) {
           const lineText = getLineSlice(ln);
           const idx = lineText.indexOf(closeToken);
           if (idx !== -1) {
-            const beforeClose = lineText.slice(0, idx);
-            if (hasNestedValidOpeningTag(beforeClose, 0, beforeClose.length)) {
-              return false;
-            }
-            excerptParts.push(beforeClose);
+            excerptParts.push(lineText.slice(0, idx));
             closeLine = ln;
             trailingText = lineText.slice(idx + closeToken.length);
             break;
-          }
-          if (hasNestedValidOpeningTag(lineText, 0, lineText.length)) {
-            return false;
           }
           excerptParts.push(lineText);
         }
       }
 
       if (closeLine === -1) return false;
+
+      const excerpt = excerptParts.join('\n');
+      // 校验有界摘录内不含会抢占 `</flops_ref>` 的未转义成对开始标签（放行自闭合 `<flops_ref .../>` 与服务端 `<\u200b/flops_ref>` 转义字面）
+      if (findCompetingPairedOpeningTag(excerpt, 0, excerpt.length) !== -1) {
+        return false;
+      }
 
       // 单行成对且同行后有正文 → 交给 inline rule 保持句内自然混排
       if (closeLine === startLine && trailingText.trim().length > 0) {
@@ -1073,7 +1222,6 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
       if (silent) return true;
 
       const attrs = parseFlopsRefAttributes(openScan.attrStr);
-      const excerpt = excerptParts.join('\n');
       const evaluated = evaluateFlopsRefTag(attrs, excerpt);
 
       if (evaluated.type === 'card') {

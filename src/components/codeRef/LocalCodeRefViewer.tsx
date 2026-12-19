@@ -88,6 +88,8 @@ type LoadState =
       truncated: boolean;
       reachedHeadLimit: boolean;
       truncatedBoundaryLineNo: number | null;
+      metadataTrusted: boolean;
+      boundaryUnknown: boolean;
       warningMessage: string | null;
     }
   | {
@@ -286,8 +288,12 @@ export function LocalCodeRefViewerProvider({
           const rawLines = parsed.lines;
           const fileName = codeRefBasename(ref.path) || '该文件';
 
-          // 1. 目标行号明确超出文件总行数
-          if (res.totalLines !== null && ref.lineStart > res.totalLines) {
+          // 1. 仅当元信息可信（或确实 0 行返回）时，才按 totalLines 判定目标行号越界；元信息矛盾但正文非空时优先保留可见可复制
+          if (
+            res.totalLines !== null &&
+            (parsed.metadataTrusted || rawLines.length === 0) &&
+            ref.lineStart > res.totalLines
+          ) {
             setLoadState({
               status: 'error',
               reason: 'out-of-range',
@@ -300,8 +306,11 @@ export function LocalCodeRefViewerProvider({
             rawLines.length > 0 ? actualStart + rawLines.length - 1 : actualStart - 1;
 
           // 2. 真实执行端 local_read_file 仅读取前 max_bytes（默认 200KB）：
-          //    若大文件截断导致目标行根本不可达，必须诚实报错
-          if (res.truncated && (rawLines.length === 0 || lastFetchedLine < ref.lineStart)) {
+          //    若大文件截断导致目标行根本不可达，必须诚实报错（元信息不可信但正文非空时不丢弃原始正文）
+          if (
+            res.truncated &&
+            (rawLines.length === 0 || (parsed.metadataTrusted && lastFetchedLine < ref.lineStart))
+          ) {
             const sizePart = formatByteSize(res.totalBytes);
             const totalPart = res.totalLines !== null ? `共 ${res.totalLines} 行` : '';
             const metaDesc = [sizePart, totalPart].filter(Boolean).join('，');
@@ -320,9 +329,9 @@ export function LocalCodeRefViewerProvider({
             setLoadState({
               status: 'error',
               reason: 'out-of-range',
-              message: parsed.returnedLinesKnown
+              message: parsed.metadataTrusted
                 ? `「${fileName}」目标行区间无返回行（文件为空或超出范围）`
-                : `「${fileName}」目标行区间暂无内容（远端未返回行数元信息，无法进一步确认空行）`,
+                : `「${fileName}」返回内容为空，且远端行数元信息缺失或不可信，无法确认空行与边界`,
             });
             return;
           }
@@ -333,7 +342,15 @@ export function LocalCodeRefViewerProvider({
           const boundaryLineNo = parsed.truncatedBoundaryLineNo;
 
           const warnings: string[] = [];
-          if (boundaryLineNo !== null && boundaryLineNo >= ref.lineStart && boundaryLineNo <= ref.lineEnd) {
+          if (!parsed.metadataTrusted) {
+            warnings.push(
+              '远端返回的行数元信息缺失或与正文矛盾，已原样保留全部返回内容（未移除疑似尾注与空行），行号与截断边界未知',
+            );
+          } else if (
+            boundaryLineNo !== null &&
+            boundaryLineNo >= ref.lineStart &&
+            boundaryLineNo <= ref.lineEnd
+          ) {
             if (boundaryLineNo < ref.lineEnd) {
               warnings.push(
                 `文件超出远端单次读取字节上限：第 ${boundaryLineNo} 行位于字节截断边界可能不完整，第 ${boundaryLineNo + 1}-${ref.lineEnd} 行无法读取`,
@@ -361,11 +378,13 @@ export function LocalCodeRefViewerProvider({
             windowStart: actualStart,
             limit: safeLimit,
             lines,
-            totalLines: res.totalLines,
+            totalLines: parsed.metadataTrusted ? res.totalLines : null,
             totalBytes: res.totalBytes,
             truncated: res.truncated,
             reachedHeadLimit,
             truncatedBoundaryLineNo: boundaryLineNo,
+            metadataTrusted: parsed.metadataTrusted,
+            boundaryUnknown: parsed.boundaryUnknown,
             warningMessage: warnings.length > 0 ? warnings.join('；') : null,
           });
         })
@@ -533,6 +552,9 @@ function LocalCodeRefViewerModal({
 
   const copyableCode = (() => {
     if (loadState.status === 'loaded' && loadState.lines.length > 0) {
+      if (!loadState.metadataTrusted) {
+        return loadState.lines.join('\n');
+      }
       const selected: string[] = [];
       loadState.lines.forEach((line, idx) => {
         const lineNo = loadState.windowStart + idx;
@@ -553,6 +575,7 @@ function LocalCodeRefViewerModal({
   const canExpandAfter =
     loadState.status === 'loaded' &&
     !loadState.reachedHeadLimit &&
+    !(loadState.boundaryUnknown && loadState.truncated) &&
     loadState.limit < MAX_VIEWER_LINES &&
     (loadState.totalLines !== null
       ? loadState.windowStart + loadState.lines.length - 1 < loadState.totalLines
