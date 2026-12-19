@@ -3,12 +3,17 @@
  *
  * 与服务端（backend/agent/conversation_system/message_normalize.py）、
  * 执行端（FlopsDesktop/python_core/shared/service/runtime_service.py）及
- * Web/Desktop（flops-chat-ui/AssistantMarkdownWithRefs.jsx + cocoderFileKind.js）保持同一协议语义：
- *  - 通过原生 Markdown-It block + inline 插件接入解析，CRLF 归一、嵌套列表 ```/~~~ 围栏、
- *    blockquote 隐式闭合、缩进代码块、行内代码与反斜杠转义全部沿用 Markdown-It 原生语法，绝不误解析代码字面；
- *  - 未闭合标签不吞后续普通正文或合法卡片；流式未闭合尾片安全降级为不可点占位；
- *  - 兼容 Web 旧成对无 display（含 begin）标签与 display="card" 多行/空行摘录卡片；
- *  - 裸 `[[ref:...]]` 语法严格对齐服务端 `_parse_ref_marker_body`（必须为 `start-end` 区间）；
+ * Web/Desktop（flops-chat-ui/AssistantMarkdownWithRefs.jsx + cocoderFileKind.js）对齐核心协议，
+ * 并采用严格保守、可验证的客户端解析不变量（绝不为识别率牺牲正文保真与引用目标正确性）：
+ *  - **明确支持的点击引用**：仅通过原生 Markdown-It inline 插件（位于 `escape` 与 `backticks` 之后）解析无歧义的
+ *    自闭合 `<flops_ref kind="local_file_lines" .../>` 与严格服务端口径 `[[ref:path:start-end:device[:mode]]]`；
+ *    不注册自定义 block 规则，所有围栏代码块（```` ``` ````/`~~~`/列表嵌套围栏/blockquote 围栏）、
+ *    4 空格缩进代码块、反斜杠转义、行内反引号与跨段空行 100% 沿用 Markdown-It 原生语法，绝不误解析代码字面；
+ *  - **明确的功能退化边界（不改服务端协议）**：现行服务端卡片摘录不转义字面 `<flops_ref` 开标签或缩进/空行/围栏，
+ *    客户端无法在不猜测的前提下可靠区分“合法成对卡片”与“未闭合外层借用后续/围栏/缩进/转义闭标签”；
+ *    因此移动端**全量成对 `<flops_ref ...>...</flops_ref>` 引用（含 card / 历史 begin）一律按原文保真显示、不渲染可点卡片**；
+ *  - **保真原则**：任何未知 `kind`、字段非法、残缺未闭合标签或流式尾片一律原样以不可点纯文本（`flops_raw_text`）
+ *    逐字符保留（包括空行、`__init__` 下划线、`&amp;` 实体与直引号），绝不吞删正文、绝不构建错误点击目标；
  *  - 提供与 Web `cocoderFileKind.js` 同口径的二进制/媒体文件判定及长行/大文件渲染限幅。
  */
 
@@ -59,11 +64,9 @@ export const MAX_CARD_LINE_CHARS = 400;
 export const MAX_HIGHLIGHT_LINE_CHARS = 500;
 export const MAX_VIEWER_TOTAL_CHARS = 60_000;
 
-/** 块级与行内成对标签有界扫描上限（防 O(N^2) 与巨段吞并，超限时保守保留原文）。 */
-const MAX_OPEN_TAG_LINES = 8;
+/** 单标签与同段成对原文保真扫描上限（防超大输入 DoS）。 */
 const MAX_OPEN_TAG_CHARS = 8_192;
-const MAX_PAIRED_BLOCK_LINES = 64;
-const MAX_PAIRED_EXCERPT_CHARS = 32_768;
+const MAX_PAIRED_RAW_CHARS = 32_768;
 
 const MAX_PATH_LENGTH = 4096;
 const MAX_DEVICE_ID_LENGTH = 128;
@@ -522,21 +525,6 @@ export function parseRefMarkerBody(body: string): LocalFileLinesRef | null {
   });
 }
 
-function makeDegradedLabel(attrs: Record<string, string>, reason: DegradedCodeRefReason): string {
-  const rawTitle = (attrs.title || String(attrs.mention || '').replace(/^@/, '')).trim();
-  const safeTitle = rawTitle && !hasControlChar(rawTitle) ? rawTitle : '';
-  const rawPath = (attrs.path || '').trim();
-  const safeName = rawPath && !hasControlChar(rawPath) ? codeRefBasename(rawPath) : '';
-  const base = safeTitle || safeName;
-  if (reason === 'unknown_kind') {
-    return base ? `${base}（暂不支持）` : '暂不支持的引用';
-  }
-  if (reason === 'incomplete_tag') {
-    return base ? `${base}（引用未完成）` : '代码引用（未完成）';
-  }
-  return base ? `${base}（引用无效）` : '无效代码引用';
-}
-
 type StrictOpenTagScan = {
   openEnd: number; // index of '>'
   isSelfClosing: boolean;
@@ -552,84 +540,38 @@ function hasFlopsRefNameBoundary(src: string, pos: number, posMax: number): bool
 }
 
 /**
- * 对未闭合/残缺的 `<flops_ref ...` 标签，计算可作为纯文本 `flops_raw_text` 原样输出的安全前缀止点：
- * 仅覆盖已规范闭合的 `name="val"` 属性对与紧随其后的 `name="` 起始引号（所有字符 100% 原样展示，绝不吞删任何字），
- * 避免标签内大量 `"` / `_` 落入 Markdown-It 的 `smartquotes` / `emphasis` 触发 O(N^2) 回扫或弯引号篡改。
+ * 扫描残缺/未闭合 `<flops_ref...` 或 `[[ref:...` 的原文保真止点：
+ * 在遇到下一个 `<`、行内反引号 `` ` ``、换行 `\n`、下一个 `[[ref:` 或上限前逐字符推进，
+ * 整段作为原子 `flops_raw_text` 原样输出——保证 `__init__`、`&amp;`、直引号与所有后续正文逐字符保真，
+ * 不被 Markdown 的 emphasis / entity / smartquotes 再解析，且同行后续合法引用与行内代码不受影响。
+ * 由于调用方随后将 `state.pos` 直接推进至返回值，每字符至多访问一次，总复杂度严格 O(N)。
  */
-function scanRawFlopsRefPrefixEnd(src: string, start: number, posMax: number): number {
-  const tagNameEnd = start + '<flops_ref'.length;
+function scanMalformedLiteralEnd(
+  src: string,
+  start: number,
+  posMax: number,
+  prefixLen: number,
+): number {
   const limit = Math.min(posMax, start + MAX_OPEN_TAG_CHARS);
-  let i = tagNameEnd;
-
+  let i = start + prefixLen;
   while (i < limit) {
-    const wsStart = i;
-    while (i < limit && (src[i] === ' ' || src[i] === '\t')) i += 1;
-    if (i >= limit) return wsStart;
-
-    const nameStart = i;
-    while (i < limit && /[A-Za-z0-9_-]/.test(src[i])) i += 1;
-    const name = src.slice(nameStart, i);
-    if (!name || !/^[A-Za-z_][\w-]*$/.test(name)) return wsStart;
-
-    let j = i;
-    while (j < limit && (src[j] === ' ' || src[j] === '\t')) j += 1;
-    if (j >= limit || src[j] !== '=') {
-      if (name === 'begin') {
-        i = j;
-        continue;
-      }
-      return wsStart;
+    const ch = src.charCodeAt(i);
+    if (ch === 0x3c /* '<' */ || ch === 0x60 /* '`' */ || ch === 0x0a /* '\n' */ || ch === 0x0d /* '\r' */) {
+      break;
     }
-
-    j += 1; // skip '='
-    while (j < limit && (src[j] === ' ' || src[j] === '\t')) j += 1;
-    if (j >= limit) return wsStart;
-
-    const quote = src[j];
-    if (quote !== '"' && quote !== "'") return wsStart;
-
-    let k = j + 1;
-    let foundClose = -1;
-    while (k < limit) {
-      const ch = src[k];
-      if (ch === quote) {
-        foundClose = k;
-        break;
-      }
-      if (ch === '<' || ch === '\n' || ch === '\r') break;
-      k += 1;
+    if (ch === 0x5b /* '[' */ && src.startsWith('[[ref:', i)) {
+      break;
     }
-
-    if (foundClose === -1) {
-      // 未闭合属性引号：消费到起始引号为止（含 `name="`），原样输出并把属性值及后续正文交回普通文本流
-      return j + 1;
-    }
-
-    const afterClose = foundClose + 1;
-    if (
-      afterClose < limit &&
-      src[afterClose] !== ' ' &&
-      src[afterClose] !== '\t' &&
-      src[afterClose] !== '/' &&
-      src[afterClose] !== '>' &&
-      src[afterClose] !== '\n' &&
-      src[afterClose] !== '\r'
-    ) {
-      return j + 1;
-    }
-
-    i = afterClose;
+    i += 1;
   }
-
-  return Math.max(tagNameEnd, i);
+  return i;
 }
 
 /**
  * 严格扫描合法完整的 `<flops_ref ...>` / `<flops_ref .../>` 开始标签：
  *  - 遵循服务端 `_flops_ref_attr_escape` 协议：引号内允许字面 `[[ref:`，禁止未转义 `<`、`\n`、`\r`；
  *  - 必须规范闭合到 `>` 且 `parseFlopsRefAttributes(attrStr)` 全部合法，且总长度不超过 `MAX_OPEN_TAG_CHARS`；
- *  - 任何未闭合引号、无引号非法属性（如 `<flops_ref title=unfinished keep this text > after`）或残缺标签
- *    一律返回 `null`，由调用方原样展示完整原文（安全不可点击、绝不做部分吞删）。
+ *  - 任何未闭合引号、无引号非法属性或残缺标签一律返回 `null`，由调用方逐字符原样展示。
  */
 function scanStrictOpeningFlopsRefTag(
   src: string,
@@ -674,83 +616,11 @@ function scanStrictOpeningFlopsRefTag(
   return null;
 }
 
-type EvaluatedFlopsRef =
-  | { type: 'card'; ref: LocalFileLinesRef }
-  | { type: 'inline'; payload: InlineCodeRefPayload };
-
-function evaluateFlopsRefTag(attrs: Record<string, string> | null, excerpt: string | null): EvaluatedFlopsRef {
-  if (attrs === null) {
-    return {
-      type: 'inline',
-      payload: {
-        status: 'degraded',
-        reason: 'invalid_ref',
-        label: '无效代码引用',
-      },
-    };
-  }
-  const kind = (attrs.kind || '').trim();
-  if (kind !== 'local_file_lines') {
-    return {
-      type: 'inline',
-      payload: {
-        status: 'degraded',
-        reason: 'unknown_kind',
-        kind: kind || undefined,
-        label: makeDegradedLabel(attrs, 'unknown_kind'),
-      },
-    };
-  }
-  const validated = validateLocalFileLinesRef({
-    kind: 'local_file_lines',
-    deviceId: attrs.device_id || attrs.executor_id,
-    path: attrs.path,
-    lineStart: attrs.line_start,
-    lineEnd: attrs.line_end,
-    title: attrs.title || String(attrs.mention || '').replace(/^@/, ''),
-    display: attrs.display === 'card' ? 'card' : 'inline',
-    excerpt,
-  });
-  if (!validated) {
-    return {
-      type: 'inline',
-      payload: {
-        status: 'degraded',
-        reason: 'invalid_ref',
-        kind: 'local_file_lines',
-        label: makeDegradedLabel(attrs, 'invalid_ref'),
-      },
-    };
-  }
-  if (validated.display === 'card' && validated.excerpt) {
-    return { type: 'card', ref: validated };
-  }
-  return {
-    type: 'inline',
-    payload: {
-      status: 'valid',
-      ref: { ...validated, display: 'inline', excerpt: null },
-    },
-  };
-}
-
 /** Markdown-It 最小类型面，避免耦合特定版本内部声明。 */
 type MdToken = {
   block: boolean;
   content: string;
   meta: unknown;
-  map?: [number, number] | null;
-};
-
-type MdBlockState = {
-  src: string;
-  bMarks: number[];
-  eMarks: number[];
-  tShift: number[];
-  sCount: number[];
-  blkIndent: number;
-  line: number;
-  push: (type: string, tag: string, nesting: number) => MdToken;
 };
 
 type InlineScanCursorCache = {
@@ -807,47 +677,39 @@ function findCachedNewline(state: MdInlineState, from: number): number {
   return cache.nlIdx;
 }
 
-/** 单调游标查找下一个未转义 `</flops_ref>`：同段多枚未闭合标签 + 段尾闭标签时总扫描严格 O(N)。 */
-function findCachedCloseTag(state: MdInlineState, from: number): number {
+function isEscapedByBackslash(src: string, idx: number): boolean {
+  let count = 0;
+  let k = idx - 1;
+  while (k >= 0 && src.charCodeAt(k) === 0x5c /* '\\' */) {
+    count += 1;
+    k -= 1;
+  }
+  return count % 2 === 1;
+}
+
+/** 单调游标查找同段下一个未被 `\` 转义的 `</flops_ref>`，总扫描严格 O(N)。 */
+function findCachedUnescapedCloseTag(state: MdInlineState, from: number): number {
   const cache = getInlineCursor(state);
   if (from >= cache.closeSearchedFrom && (cache.closeIdx === -1 || from <= cache.closeIdx)) {
     return cache.closeIdx;
   }
+  let cursor = from;
+  let found = -1;
+  while (cursor < state.posMax) {
+    const idx = state.src.indexOf('</flops_ref>', cursor);
+    if (idx === -1 || idx + '</flops_ref>'.length > state.posMax) break;
+    if (!isEscapedByBackslash(state.src, idx)) {
+      found = idx;
+      break;
+    }
+    cursor = idx + '</flops_ref>'.length;
+  }
   cache.closeSearchedFrom = from;
-  cache.closeIdx = state.src.indexOf('</flops_ref>', from);
-  return cache.closeIdx;
+  cache.closeIdx = found;
+  return found;
 }
 
-type MdLike = {
-  block: {
-    ruler: {
-      before: (
-        beforeName: string,
-        ruleName: string,
-        fn: (state: MdBlockState, startLine: number, endLine: number, silent: boolean) => boolean,
-        options?: { alt?: string[] },
-      ) => void;
-    };
-  };
-  inline: {
-    ruler: {
-      after: (
-        afterName: string,
-        ruleName: string,
-        fn: (state: MdInlineState, silent: boolean) => boolean,
-      ) => void;
-    };
-  };
-};
-
-/** Markdown 围栏起止行（含可选 blockquote 前缀）：未闭合 `<flops_ref>` 绝不可跨越围栏借用代码块内的 `</flops_ref>`。 */
-const MARKDOWN_FENCE_LINE_RE = /^[ \t]{0,3}(?:>[ \t]?)*[ \t]{0,3}(?:`{3,}|~{3,})/;
-
-function isMarkdownFenceLine(line: string): boolean {
-  return MARKDOWN_FENCE_LINE_RE.test(line);
-}
-
-/** 按 CommonMark 反引号游程规则判断 `end` 处是否位于未闭合行内反引号代码跨度内（防止借用 `` `</flops_ref>` ``）。 */
+/** 按 CommonMark 反引号游程规则判断 `end` 处是否位于未闭合行内反引号代码跨度内。 */
 function hasUnclosedBacktickBefore(src: string, from: number, end: number): boolean {
   let openRunLen = 0;
   let i = from;
@@ -869,217 +731,31 @@ function hasUnclosedBacktickBefore(src: string, from: number, end: number): bool
   return openRunLen !== 0;
 }
 
-/**
- * 保守不变量：把跨行歧义块（例如外层未闭合与后续卡片冲突，或摘录中含字面 `<flops_ref` 无法可靠区分归属）
- * 整段退化为不可点击纯文本段落，绝不吞正文、绝不建立可能指错文件的链接。
- */
-function emitDegradedRawBlockParagraphs(
-  state: MdBlockState,
-  rawLines: string[],
-  startLine: number,
-  closeLine: number,
-): void {
-  let buf: string[] = [];
-  const flush = () => {
-    if (buf.length === 0) return;
-    const pOpen = state.push('paragraph_open', 'p', 1);
-    pOpen.map = [startLine, closeLine + 1];
-    const tok = state.push('flops_raw_text', '', 0);
-    tok.block = false;
-    tok.content = buf.join('\n');
-    state.push('paragraph_close', 'p', -1);
-    buf = [];
+type MdLike = {
+  inline: {
+    ruler: {
+      after: (
+        afterName: string,
+        ruleName: string,
+        fn: (state: MdInlineState, silent: boolean) => boolean,
+      ) => void;
+    };
   };
-  for (const ln of rawLines) {
-    if (ln.trim().length === 0) {
-      flush();
-    } else {
-      buf.push(ln);
-    }
-  }
-  flush();
-}
+};
 
 /**
- * 原生 Markdown-It 插件（保守、易审计不变量）：
- *  1. 自闭合 `<flops_ref .../>` 与严格服务端口径 `[[ref:path:start-end:device]]` 语义无歧义，校验通过即渲染可点击 pill；
- *     非法/未闭合形态一律以 `flops_raw_text` 原样展示完整原文（不可点击、绝不吞字）。
- *  2. 成对 `<flops_ref ...>excerpt</flops_ref>` 仅在同时满足以下 4 条保守不变量时才解析为卡片/引用：
- *     (a) 开始标签通过严格 XML 属性校验；
- *     (b) 首个 `</flops_ref>` 在有界行数（64）与字符数（32KB）内；
- *     (c) `excerpt` 不跨越 Markdown 围栏（```` ``` ````/`~~~`）且 `</flops_ref>` 不处于未闭合行内反引号内；
- *     (d) `excerpt` 内不含任何 `<flops_ref`（客户端无法在不改服务端协议前提下可靠区分“未闭合外层借用后续闭标签”与
- *         “合法摘录含字面 `<flops_ref`”，遇此歧义一律将整段退化为不可点击原文，绝不建立可能指错文件的链接）。
+ * 原生 Markdown-It 插件（最保守、零块级启发式、严格 O(N)）：
+ *  - 不注册自定义 block rule：围栏代码块（```` ``` ````/`~~~`/列表嵌套/blockquote 围栏）、
+ *    4 空格缩进代码块与跨段空行 100% 沿用 Markdown-It 原生块解析；
+ *  - inline rule 位于 `escape` 与 `backticks` 之后，天然尊重 `\<flops_ref` 转义与行内反引号代码；
+ *  - 仅对无歧义且字段全部合法的自闭合 `<flops_ref kind="local_file_lines" .../>` 与严格 `[[ref:...]]`
+ *    渲染可点击 pill；
+ *  - 所有成对 `<flops_ref ...>...</flops_ref>`（明确功能退化，不渲染卡片）、未知 `kind`、
+ *    字段非法与残缺未闭合标签一律作为原子纯文本 `flops_raw_text` 逐字符保真展示，绝不构建错误点击目标。
  */
 export function flopsCodeRefMarkdownPlugin(md: unknown): void {
   const m = md as MdLike;
 
-  // 1. Block rule: 有界/线性扫描行首成对 `<flops_ref ...>...</flops_ref>`（O(matched_lines)，严禁拼接剩余全文导致 O(N^2)）
-  m.block.ruler.before(
-    'html_block',
-    'flops_ref_block',
-    (state, startLine, endLine, silent) => {
-      if (state.sCount[startLine] - state.blkIndent >= 4) return false;
-
-      const lineStartPos = state.bMarks[startLine] + state.tShift[startLine];
-      const lineEndPos = state.eMarks[startLine];
-      if (!state.src.startsWith('<flops_ref', lineStartPos)) return false;
-      if (!hasFlopsRefNameBoundary(state.src, lineStartPos, lineEndPos)) return false;
-
-      const getLineSlice = (ln: number): string => {
-        const contentStart =
-          ln === startLine
-            ? lineStartPos
-            : state.bMarks[ln] + Math.min(state.tShift[ln], state.blkIndent);
-        return state.src.slice(contentStart, state.eMarks[ln]);
-      };
-
-      // 第一步：仅扫描严格合法的开始标签（最多跨 MAX_OPEN_TAG_LINES 行），自闭合 `<flops_ref .../>` O(1) 退回 inline rule
-      const openLimitLine = Math.min(endLine, startLine + MAX_OPEN_TAG_LINES);
-      let openBuf = '';
-      let openScan: StrictOpenTagScan | null = null;
-      let openEndLine = startLine;
-
-      for (let ln = startLine; ln < openLimitLine; ln += 1) {
-        const text = getLineSlice(ln);
-        if (ln > startLine) {
-          if (text.trim().length === 0) return false;
-          openBuf += '\n';
-        }
-        openBuf += text;
-        if (openBuf.length > MAX_OPEN_TAG_CHARS) return false;
-        const candidate = scanStrictOpeningFlopsRefTag(openBuf, 0, openBuf.length);
-        if (candidate !== null) {
-          openScan = candidate;
-          openEndLine = ln;
-          break;
-        }
-        // 已出现 `>` 或后续 `<` 仍未能通过严格属性校验 → 非法开始标签，立刻退回原文展示
-        if (
-          text.includes('>') ||
-          text.indexOf('<', ln === startLine ? '<flops_ref'.length : 0) !== -1
-        ) {
-          return false;
-        }
-      }
-
-      if (!openScan || openScan.isSelfClosing) {
-        return false;
-      }
-
-      // 第二步：在有界行数（MAX_PAIRED_BLOCK_LINES）与字符预算（MAX_PAIRED_EXCERPT_CHARS）内寻找首个 `</flops_ref>`；
-      // 途中若遇 Markdown 围栏行（``` / ~~~），立刻放弃匹配交回原生 fence 规则，绝不借用代码块内的闭标签。
-      const closeToken = '</flops_ref>';
-      const scanEndLimit = Math.min(endLine, openEndLine + MAX_PAIRED_BLOCK_LINES);
-      const openLineAfterTag = openBuf.slice(openScan.openEnd + 1);
-      const excerptParts: string[] = [];
-      let excerptChars = 0;
-      let closeLine = -1;
-      let trailingText = '';
-
-      const sameLineCloseIdx = openLineAfterTag.indexOf(closeToken);
-      if (sameLineCloseIdx !== -1) {
-        if (sameLineCloseIdx > MAX_PAIRED_EXCERPT_CHARS) return false;
-        const candidateExcerpt = openLineAfterTag.slice(0, sameLineCloseIdx);
-        if (hasUnclosedBacktickBefore(candidateExcerpt, 0, candidateExcerpt.length)) {
-          return false;
-        }
-        excerptParts.push(candidateExcerpt);
-        closeLine = openEndLine;
-        trailingText = openLineAfterTag.slice(sameLineCloseIdx + closeToken.length);
-      } else {
-        excerptChars += openLineAfterTag.length;
-        if (excerptChars > MAX_PAIRED_EXCERPT_CHARS) return false;
-        excerptParts.push(openLineAfterTag);
-
-        for (let ln = openEndLine + 1; ln < scanEndLimit; ln += 1) {
-          const lineText = getLineSlice(ln);
-          if (isMarkdownFenceLine(lineText)) {
-            // 遇到 Markdown 围栏行：绝不跨越围栏去借用代码块中的 `</flops_ref>`
-            return false;
-          }
-          const idx = lineText.indexOf(closeToken);
-          if (idx !== -1) {
-            if (excerptChars + 1 + idx > MAX_PAIRED_EXCERPT_CHARS) return false;
-            const beforeClose = lineText.slice(0, idx);
-            if (hasUnclosedBacktickBefore(beforeClose, 0, beforeClose.length)) {
-              return false;
-            }
-            excerptParts.push(beforeClose);
-            closeLine = ln;
-            trailingText = lineText.slice(idx + closeToken.length);
-            break;
-          }
-          excerptChars += 1 + lineText.length;
-          if (excerptChars > MAX_PAIRED_EXCERPT_CHARS) return false;
-          excerptParts.push(lineText);
-        }
-      }
-
-      if (closeLine === -1) return false;
-
-      const excerpt = excerptParts.join('\n');
-      if (hasUnclosedBacktickBefore(excerpt, 0, excerpt.length)) {
-        return false;
-      }
-
-      // 单行成对且同行后有正文 → 交给 inline rule 保持句内自然混排（含歧义整段安全退化）
-      if (closeLine === startLine && trailingText.trim().length > 0) {
-        return false;
-      }
-
-      if (silent) return true;
-
-      // 保守不变量 (d)：摘录内出现任何 `<flops_ref` 时客户端无法可靠区分“未闭合外层借用后续闭标签”与
-      // “合法摘录含字面 `<flops_ref`”，整段退化为不可点击纯文本原文，绝不建立可能指错文件的链接。
-      if (excerpt.includes('<flops_ref')) {
-        const rawSpan = `${openBuf.slice(0, openScan.openEnd + 1)}${excerpt}${closeToken}`;
-        emitDegradedRawBlockParagraphs(state, rawSpan.split('\n'), startLine, closeLine);
-        if (trailingText.trim().length > 0) {
-          const pOpen = state.push('paragraph_open', 'p', 1);
-          pOpen.map = [closeLine, closeLine + 1];
-          const inlineTok = state.push('inline', '', 0);
-          inlineTok.content = trailingText.trim();
-          inlineTok.map = [closeLine, closeLine + 1];
-          state.push('paragraph_close', 'p', -1);
-        }
-        state.line = closeLine + 1;
-        return true;
-      }
-
-      const evaluated = evaluateFlopsRefTag(openScan.attrs, excerpt);
-
-      if (evaluated.type === 'card') {
-        const tok = state.push('flops_code_card', '', 0);
-        tok.block = true;
-        tok.map = [startLine, closeLine + 1];
-        tok.meta = { ref: evaluated.ref };
-      } else {
-        const pOpen = state.push('paragraph_open', 'p', 1);
-        pOpen.map = [startLine, closeLine + 1];
-        const refTok = state.push('flops_code_ref', '', 0);
-        refTok.block = false;
-        refTok.meta = { payload: evaluated.payload };
-        state.push('paragraph_close', 'p', -1);
-      }
-
-      if (trailingText.trim().length > 0) {
-        const pOpen = state.push('paragraph_open', 'p', 1);
-        pOpen.map = [closeLine, closeLine + 1];
-        const inlineTok = state.push('inline', '', 0);
-        inlineTok.content = trailingText.trim();
-        inlineTok.map = [closeLine, closeLine + 1];
-        state.push('paragraph_close', 'p', -1);
-      }
-
-      state.line = closeLine + 1;
-      return true;
-    },
-    { alt: ['paragraph', 'reference', 'blockquote', 'list'] },
-  );
-
-  // 2. Inline rule: 严格合法的 `<flops_ref .../>`、单段成对 `<flops_ref ...>...</flops_ref>` 与 `[[ref:...]]`；
-  //    任何非法或未闭合标签一律原样保留完整原文（安全不可点击，绝不做部分吞删）。
   m.inline.ruler.after('backticks', 'flops_ref_inline', (state, silent) => {
     const pos = state.pos;
     const posMax = state.posMax;
@@ -1101,90 +777,72 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
 
       const openScan = scanStrictOpeningFlopsRefTag(state.src, pos, posMax);
       if (openScan === null) {
-        // 非法或未闭合开始标签：原样以纯文本输出标签前缀（含已闭合属性与未闭合起始引号），
-        // 后续全部正文零吞删保留，同时避免标签内引号/下划线触发 Markdown-It smartquotes O(N^2) 回扫
-        const rawEnd = scanRawFlopsRefPrefixEnd(state.src, pos, posMax);
+        // 残缺/未闭合开始标签：逐字符原样输出直至下一个 `<` / `` ` `` / `\n` / `[[ref:`，
+        // 完整保留 `__init__`、`&amp;`、直引号及后续正文，不被 Markdown 二次解析
+        const rawEnd = scanMalformedLiteralEnd(state.src, pos, posMax, '<flops_ref'.length);
         return emitLiteralRaw(state.src.slice(pos, rawEnd));
       }
 
       if (openScan.isSelfClosing) {
+        const attrs = openScan.attrs;
+        const kind = (attrs.kind || '').trim();
+        const validated =
+          kind === 'local_file_lines'
+            ? validateLocalFileLinesRef({
+                kind: 'local_file_lines',
+                deviceId: attrs.device_id || attrs.executor_id,
+                path: attrs.path,
+                lineStart: attrs.line_start,
+                lineEnd: attrs.line_end,
+                title: attrs.title || String(attrs.mention || '').replace(/^@/, ''),
+                display: 'inline',
+                excerpt: null,
+              })
+            : null;
+
+        if (!validated) {
+          // 未知 kind 或字段非法：完整保真原文，绝不构建点击目标、绝不吞删原文字段
+          return emitLiteralRaw(state.src.slice(pos, openScan.openEnd + 1));
+        }
+
         if (!silent) {
-          const evaluated = evaluateFlopsRefTag(openScan.attrs, null);
           const tok = state.push('flops_code_ref', '', 0);
           tok.block = false;
           tok.meta = {
-            payload:
-              evaluated.type === 'inline'
-                ? evaluated.payload
-                : ({ status: 'valid', ref: evaluated.ref } satisfies InlineCodeRefPayload),
+            payload: {
+              status: 'valid',
+              ref: { ...validated, display: 'inline', excerpt: null },
+            } satisfies InlineCodeRefPayload,
           };
         }
         state.pos = openScan.openEnd + 1;
         return true;
       }
 
-      // 成对开始标签 `<flops_ref ...>`：应用与 block rule 一致的保守不变量：
-      //  - 缺闭标签、超过行数/字符上限、跨越围栏行或 `</flops_ref>` 位于未闭合反引号代码内 → 仅保留开始标签原文；
-      //  - 摘录内出现 `<flops_ref`（无法可靠区分未闭合借用与合法字面摘录）→ 整段 `[pos, closeEnd]` 安全退化为不可点击原文。
+      // 成对 `<flops_ref ...>`（明确功能退化：全量按原文保真显示、不渲染卡片）：
+      // 若同段内有未转义且不在行内反引号内的 `</flops_ref>` 且长度 <= MAX_PAIRED_RAW_CHARS，
+      // 整段按原子纯文本原样保留（同时防止摘录内字面 `<flops_ref .../>` 被误点）；
+      // 否则仅原样输出开始标签本身，绝不跨段或借用围栏/缩进/转义闭标签。
       const closeToken = '</flops_ref>';
       const excerptStart = openScan.openEnd + 1;
-      const closeIdx = findCachedCloseTag(state, excerptStart);
-      let hasBoundedClose =
+      const closeIdx = findCachedUnescapedCloseTag(state, excerptStart);
+      if (
         closeIdx !== -1 &&
         closeIdx + closeToken.length <= posMax &&
-        closeIdx - excerptStart <= MAX_PAIRED_EXCERPT_CHARS;
-
-      if (hasBoundedClose) {
-        let nlCount = 0;
-        for (let k = excerptStart; k < closeIdx; k += 1) {
-          if (state.src.charCodeAt(k) === 0x0a /* '\n' */) {
-            nlCount += 1;
-            if (nlCount > MAX_PAIRED_BLOCK_LINES) {
-              hasBoundedClose = false;
-              break;
-            }
-          }
-        }
-      }
-
-      if (hasBoundedClose) {
-        if (hasUnclosedBacktickBefore(state.src, excerptStart, closeIdx)) {
-          hasBoundedClose = false;
-        }
-      }
-
-      if (!hasBoundedClose) {
-        // 无合法闭标签/超限/闭标签在行内代码内：保留开始标签原文，绝不吞后续正文或反引号代码
-        return emitLiteralRaw(state.src.slice(pos, openScan.openEnd + 1));
-      }
-
-      const excerpt = state.src.slice(excerptStart, closeIdx);
-      if (
-        excerpt.includes('<flops_ref') ||
-        excerpt.split('\n').some((ln) => isMarkdownFenceLine(ln))
+        closeIdx - excerptStart <= MAX_PAIRED_RAW_CHARS &&
+        !hasUnclosedBacktickBefore(state.src, excerptStart, closeIdx)
       ) {
-        // 歧义跨度：整段退化为不可点击纯文本，绝不吞正文，也绝不建立可能指错文件的链接
         return emitLiteralRaw(state.src.slice(pos, closeIdx + closeToken.length));
       }
-
-      const evaluated = evaluateFlopsRefTag(openScan.attrs, excerpt);
-
-      if (!silent) {
-        if (evaluated.type === 'card') {
-          const tok = state.push('flops_code_card', '', 0);
-          tok.block = true;
-          tok.meta = { ref: evaluated.ref };
-        } else {
-          const tok = state.push('flops_code_ref', '', 0);
-          tok.block = false;
-          tok.meta = { payload: evaluated.payload };
-        }
-      }
-      state.pos = closeIdx + closeToken.length;
-      return true;
+      return emitLiteralRaw(state.src.slice(pos, openScan.openEnd + 1));
     }
 
-    // Branch B: `[[ref:...`
+    // Branch B: 孤立 `</flops_ref>` 闭标签（例如跨段成对原文退化的尾段）→ 原子纯文本保真
+    if (ch === 0x3c /* '<' */ && state.src.startsWith('</flops_ref>', pos)) {
+      return emitLiteralRaw('</flops_ref>');
+    }
+
+    // Branch C: `[[ref:...`
     if (ch === 0x5b /* '[' */ && state.src.startsWith('[[ref:', pos)) {
       const bodyStart = pos + '[[ref:'.length;
       const closeIdx = findCachedMarkerClose(state, bodyStart);
@@ -1200,8 +858,8 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         const body = state.src.slice(bodyStart, closeIdx);
         const validated = parseRefMarkerBody(body);
         if (!validated) {
-          // 裸 marker 语法非法：按服务端口径原样保留
-          return emitLiteralRaw('[[ref:');
+          // 裸 marker 语法非法：整段原样保真（保护其中的 `__init__` / `&amp;`）
+          return emitLiteralRaw(state.src.slice(pos, closeIdx + 2));
         }
         if (!silent) {
           const tok = state.push('flops_code_ref', '', 0);
@@ -1217,8 +875,9 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         return true;
       }
 
-      // 未闭合 `[[ref:...`（含流式尾片与同行后续正文）：原样展示完整原文，绝不部分吞删
-      return emitLiteralRaw('[[ref:');
+      // 未闭合 `[[ref:...`（含流式尾片与同行后续正文）：逐字符保真输出直至边界，绝不部分吞删或二次解析
+      const rawEnd = scanMalformedLiteralEnd(state.src, pos, posMax, '[[ref:'.length);
+      return emitLiteralRaw(state.src.slice(pos, rawEnd));
     }
 
     return false;

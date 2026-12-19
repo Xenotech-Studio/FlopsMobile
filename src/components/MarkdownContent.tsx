@@ -18,8 +18,8 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import { FlowDocAttachment } from '../flowdoc-native-input/FlowDocBlocks';
 import { ConversationAttachmentsContext } from '../chat/ConversationAttachmentsContext';
 import type { ConversationAttachment } from '../api';
-import type { InlineCodeRefPayload, LocalFileLinesRef } from '../chat/assistantCodeRefs';
-import { CodeClipCard, CodeRefInlinePill } from './codeRef/CodeRefViews';
+import type { InlineCodeRefPayload } from '../chat/assistantCodeRefs';
+import { CodeRefInlinePill } from './codeRef/CodeRefViews';
 
 /** react-native-markdown-display 的 AST 节点（只用到这几个字段）。 */
 type MdNode = {
@@ -194,11 +194,6 @@ const MD_RENDER_RULES = {
       {String(node.content ?? '')}
     </Text>
   ),
-  flops_code_card: (node: MdNode & { key: string }) => {
-    const meta = node.sourceMeta as { ref?: LocalFileLinesRef } | undefined;
-    if (!meta?.ref) return null;
-    return <CodeClipCard key={node.key} refData={meta.ref} />;
-  },
   image: (
     node: { key: string; attributes: { src?: string; alt?: string } },
     _children: unknown,
