@@ -73,8 +73,13 @@ const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const WINDOWS_ABS_RE = /^[A-Za-z]:[\\/]/;
 const UNC_ABS_RE = /^\\\\[^\\/\s]+\\[^\\/\s]+/;
 
-/** 服务端 local_read_file 附加的导航尾注，与 backend message_normalize._REF_CARD_READ_NAV_TAIL_RE 一致。 */
-const REF_READ_NAV_TAIL_RE = /\n\n\[本次到第 \d+ 行[\s\S]*$/;
+/**
+ * 真实执行端 `runtime_service.py::read_workspace_text` 在 `end < len(lines)` 时追加的续读尾注（精确单行格式）：
+ *   `\n\n[本次到第 {start + returned_lines} 行；全文共 {total_lines} 行，用 offset={end + 1} 继续读。]`
+ * 绝不按宽松前缀 `[本次到第 ` 剥离，避免把文件正文里以 `[本次到第 ` 开头的普通行误删。
+ */
+const STRICT_EXECUTOR_NAV_TAIL_RE =
+  /\n\n\[本次到第 (\d+) 行；全文共 (\d+) 行，用 offset=(\d+) 继续读。\]$/;
 
 function hasControlChar(s: string): boolean {
   for (let idx = 0; idx < s.length; idx += 1) {
@@ -84,12 +89,22 @@ function hasControlChar(s: string): boolean {
   return false;
 }
 
+/** 仅按精确单行执行端续读尾注格式剥离（供无行数元信息调用方使用）。 */
 export function stripLocalReadNavTail(content: string): string {
-  return String(content ?? '').replace(REF_READ_NAV_TAIL_RE, '');
+  const s = String(content ?? '');
+  const m = STRICT_EXECUTOR_NAV_TAIL_RE.exec(s);
+  if (!m) return s;
+  const navEnd = Number(m[1]);
+  const navNextOffset = Number(m[3]);
+  if (navNextOffset !== navEnd + 1) return s;
+  return s.slice(0, m.index);
 }
 
 export function hasLocalReadNavTail(content: string): boolean {
-  return REF_READ_NAV_TAIL_RE.test(String(content ?? ''));
+  const s = String(content ?? '');
+  const m = STRICT_EXECUTOR_NAV_TAIL_RE.exec(s);
+  if (!m) return false;
+  return Number(m[3]) === Number(m[1]) + 1;
 }
 
 export type ParsedLocalReadPayload = {
@@ -99,7 +114,7 @@ export type ParsedLocalReadPayload = {
   actualStartLine: number;
   returnedLinesKnown: boolean;
   /**
-   * 为 true 表示 `truncated === true` 且未带 `[本次到第 N 行...]` 尾注（即执行端 `end >= len(head_lines)`）：
+   * 为 true 表示 `truncated === true` 且未带执行端续读尾注（即 `end >= len(head_lines)`）：
    * 此时返回的最后一行处于 `max_bytes` 原始字节截断边界，不能假定其为完整行。
    */
   hitByteCutBoundary: boolean;
@@ -109,9 +124,13 @@ export type ParsedLocalReadPayload = {
 
 /**
  * 严格按执行端 `runtime_service.py::read_workspace_text` 真实语义还原行数组与截断边界：
- *  - 执行端使用 `"\n".join(lines[start:end])`，仅当 `end < len(lines)` 时追加 `[本次到第 ... 行...]` 尾注；
- *  - 单空行返回 `content=""` 且 `returned_lines=1`，末尾空行返回 `content="a\n"` 且 `returned_lines=2`，必须原样保留；
- *  - 缺 `returned_lines` 字段时退化保守处理，不凭空臆测空行或完整性。
+ *  - 执行端使用 `"\n".join(lines[start:end])`，仅当 `end < len(lines)` 时在末尾追加精确格式
+ *    `\n\n[本次到第 {end} 行；全文共 {total_lines} 行，用 offset={end + 1} 继续读。]`；
+ *  - 当 `returned_lines` 存在时，真实正文恒含 `returned_lines` 行，带真实尾注时 `content.split('\n').length`
+ *    恒等于 `returned_lines + 2`，且尾注里的 `end` / `total_lines` / `offset` 与返回字段严格一致；
+ *    因此文件正文即使出现以 `[本次到第 ` 开头甚至同字面的行，也绝不会被误删；
+ *  - 单空行返回 `content=""` 且 `returned_lines=1`，末尾空行返回 `content="a\n"` 且 `returned_lines=2`，原样保留；
+ *  - 缺 `returned_lines` 字段时退化为仅按精确单行尾注格式判定（无法 100% 区分同字面正文行，属无字段兼容限制）。
  */
 export function parseLocalReadResult(
   res: {
@@ -119,14 +138,11 @@ export function parseLocalReadResult(
     truncated: boolean;
     startLine?: number | null;
     returnedLines?: number | null;
+    totalLines?: number | null;
   },
   requestedOffset: number,
 ): ParsedLocalReadPayload {
   const rawContent = String(res.content ?? '');
-  const hasNavTail = hasLocalReadNavTail(rawContent);
-  const strippedContent = hasNavTail ? stripLocalReadNavTail(rawContent) : rawContent;
-  const normalized = strippedContent.replace(/\r\n/g, '\n');
-
   const actualStartLine =
     typeof res.startLine === 'number' && Number.isInteger(res.startLine) && res.startLine >= 1
       ? res.startLine
@@ -137,19 +153,56 @@ export function parseLocalReadResult(
     Number.isInteger(res.returnedLines) &&
     res.returnedLines >= 0;
 
+  const totalLinesKnown =
+    typeof res.totalLines === 'number' && Number.isInteger(res.totalLines) && res.totalLines >= 0
+      ? res.totalLines
+      : null;
+
+  const normalizedRaw = rawContent.replace(/\r\n/g, '\n');
+  const navMatch = STRICT_EXECUTOR_NAV_TAIL_RE.exec(normalizedRaw);
+
+  let hasNavTail = false;
+  if (navMatch) {
+    const navEnd = Number(navMatch[1]);
+    const navTotal = Number(navMatch[2]);
+    const navNextOffset = Number(navMatch[3]);
+    const numsSelfConsistent =
+      navNextOffset === navEnd + 1 &&
+      (totalLinesKnown === null || navTotal === totalLinesKnown);
+
+    if (numsSelfConsistent) {
+      if (returnedLinesKnown) {
+        // 有 returned_lines 时以真实行数 + 尾注数值双重校验，100% 区分正文与真实续读尾注
+        const expectedEnd = actualStartLine + res.returnedLines! - 1;
+        const rawLineCount = normalizedRaw.split('\n').length;
+        if (
+          res.returnedLines! > 0 &&
+          navEnd === expectedEnd &&
+          rawLineCount === res.returnedLines! + 2
+        ) {
+          hasNavTail = true;
+        }
+      } else {
+        hasNavTail = true;
+      }
+    }
+  }
+
+  const strippedContent = hasNavTail && navMatch ? normalizedRaw.slice(0, navMatch.index) : normalizedRaw;
+
   let lines: string[];
   if (returnedLinesKnown) {
     if (res.returnedLines === 0) {
       lines = [];
     } else {
-      const split = normalized.split('\n');
+      const split = strippedContent.split('\n');
       if (split.length === res.returnedLines! + 1 && split[split.length - 1] === '') {
         split.pop();
       }
       lines = split;
     }
   } else {
-    lines = normalized.length > 0 ? normalized.replace(/\n$/, '').split('\n') : [];
+    lines = strippedContent.length > 0 ? strippedContent.replace(/\n$/, '').split('\n') : [];
   }
 
   const hitByteCutBoundary = Boolean(res.truncated && !hasNavTail);
@@ -503,7 +556,7 @@ function computeBrokenOpeningTagStopPos(
       return j;
     }
 
-    // 扫描闭合引号（属性值中绝不允许未转义 `<`、`[[ref:` 或换行）
+    // 扫描闭合引号（合法属性值允许含 `[[ref:`，但绝不允许未转义 `<` 或换行）
     let k = j + 1;
     let foundClose = -1;
     while (k < hardLimit) {
@@ -512,7 +565,7 @@ function computeBrokenOpeningTagStopPos(
         foundClose = k;
         break;
       }
-      if (ch === '<' || ch === '\n' || ch === '\r' || src.startsWith('[[ref:', k)) {
+      if (ch === '<' || ch === '\n' || ch === '\r') {
         break;
       }
       k += 1;
@@ -565,47 +618,52 @@ function computeBrokenOpeningTagStopPos(
 
 /**
  * 扫描从 `src[start]`（已确认以 `<flops_ref` 开头）到 `>` 的开始标签。
- * 严格禁止属性值内出现换行、未转义 `<` 或 `[[ref:`；当未闭合属性引号后同存在普通正文或
- * 下一个合法引用时，仅消费破损属性本身，绝不吞并后续正文与合法引用。
+ *
+ * 两阶段策略：
+ *  1. 先按真实 XML 引号闭合规则尝试完整扫描：仅禁止属性值内出现未转义 `<`、`\n`、`\r`
+ *     （对齐服务端 `_flops_ref_attr_escape`，合法 `path` / `title` 允许包含字面 `[[ref:`！）。
+ *     只要所有属性引号规范闭合、遇到 `>` 且 `parseFlopsRefAttributes(attrStr) !== null`，即视为合法完整开始标签。
+ *  2. 仅当第一阶段未闭合或属性语法损坏时，才按破损标签止损（`computeBrokenOpeningTagStopPos`），
+ *     在 `<`、`[[ref:`、换行或首个破损属性词尾及时止损，不吞同一行后续正文与下一个合法引用。
  */
 function scanOpeningFlopsRefTag(src: string, start: number, posMax: number): OpenTagScan {
   const tagNameEnd = start + '<flops_ref'.length;
   let i = tagNameEnd;
   let inQuote: '"' | "'" | null = null;
+  let openQuoteStart = -1;
+  let firstBreakBoundary = -1;
 
   while (i < posMax) {
     const ch = src[i];
     if (inQuote) {
       if (ch === inQuote) {
         inQuote = null;
-      } else if (
-        ch === '\n' ||
-        ch === '\r' ||
-        ch === '<' ||
-        src.startsWith('[[ref:', i)
-      ) {
-        return {
-          status: 'incomplete',
-          stopPos: computeBrokenOpeningTagStopPos(src, start, i),
-        };
+        openQuoteStart = -1;
+      } else if (ch === '\n' || ch === '\r' || ch === '<') {
+        firstBreakBoundary = i;
+        break;
       }
     } else {
       if (ch === '"' || ch === "'") {
         inQuote = ch;
+        openQuoteStart = i;
       } else if (ch === '<' || src.startsWith('[[ref:', i)) {
-        return {
-          status: 'incomplete',
-          stopPos: computeBrokenOpeningTagStopPos(src, start, i),
-        };
+        firstBreakBoundary = i;
+        break;
       } else if (ch === '>') {
         const isSelfClosing = i > tagNameEnd && src[i - 1] === '/';
         const attrEnd = isSelfClosing ? i - 1 : i;
         const attrStr = src.slice(tagNameEnd, attrEnd);
-        // 即使匹配到 `>`，若内部存在错配引号导致属性语法非法且包含嵌套 `<flops_ref`/`[[ref:`，同样不吞后者
-        if (
-          parseFlopsRefAttributes(attrStr) === null &&
-          (attrStr.includes('<') || attrStr.includes('[[ref:'))
-        ) {
+        if (parseFlopsRefAttributes(attrStr) !== null) {
+          return {
+            status: 'complete',
+            openEnd: i,
+            isSelfClosing,
+            attrStr,
+          };
+        }
+        // 碰到 `>` 但属性语法非法（例如未闭合引号被正文引号错配闭合）：退回破损止损
+        if (attrStr.includes('<') || attrStr.includes('[[ref:')) {
           return {
             status: 'incomplete',
             stopPos: computeBrokenOpeningTagStopPos(src, start, i),
@@ -622,8 +680,26 @@ function scanOpeningFlopsRefTag(src: string, start: number, posMax: number): Ope
     i += 1;
   }
 
-  // 抵达当前边界仍未闭合：若是纯流式尾片（无换行），消费至 posMax；若有换行则仅消费到首行断裂处
+  if (firstBreakBoundary !== -1) {
+    return {
+      status: 'incomplete',
+      stopPos: computeBrokenOpeningTagStopPos(src, start, firstBreakBoundary),
+    };
+  }
+
+  // 抵达 posMax 仍未闭合：仅当存在未闭合引号且该未闭合引号内部藏有同行 `[[ref:` 时才提前止损，
+  // 避免误伤前面已规范闭合的合法属性（如 title="[[ref:demo]]/a.py:1-2"）后的流式尾片。
   const firstNl = src.indexOf('\n', tagNameEnd);
+  const lineLimit = firstNl !== -1 && firstNl < posMax ? firstNl : posMax;
+  if (inQuote !== null && openQuoteStart !== -1) {
+    const markerAhead = src.indexOf('[[ref:', openQuoteStart + 1);
+    if (markerAhead !== -1 && markerAhead < lineLimit) {
+      return {
+        status: 'incomplete',
+        stopPos: computeBrokenOpeningTagStopPos(src, start, markerAhead),
+      };
+    }
+  }
   if (firstNl !== -1 && firstNl < posMax) {
     return {
       status: 'incomplete',
@@ -736,12 +812,129 @@ type MdBlockState = {
   push: (type: string, tag: string, nesting: number) => MdToken;
 };
 
+type InlineScanCursorCache = {
+  closeSearchedFrom: number;
+  closeIdx: number;
+  openSearchedFrom: number;
+  openSearchedUpTo: number;
+  openIdx: number;
+  markerCloseSearchedFrom: number;
+  markerCloseIdx: number;
+  nlSearchedFrom: number;
+  nlIdx: number;
+};
+
 type MdInlineState = {
   src: string;
   pos: number;
   posMax: number;
   push: (type: string, tag: string, nesting: number) => MdToken;
+  __flopsRefCursor?: InlineScanCursorCache;
 };
+
+function getInlineCursor(state: MdInlineState): InlineScanCursorCache {
+  if (!state.__flopsRefCursor) {
+    state.__flopsRefCursor = {
+      closeSearchedFrom: Number.POSITIVE_INFINITY,
+      closeIdx: -1,
+      openSearchedFrom: Number.POSITIVE_INFINITY,
+      openSearchedUpTo: -1,
+      openIdx: -1,
+      markerCloseSearchedFrom: Number.POSITIVE_INFINITY,
+      markerCloseIdx: -1,
+      nlSearchedFrom: Number.POSITIVE_INFINITY,
+      nlIdx: -1,
+    };
+  }
+  return state.__flopsRefCursor;
+}
+
+function findCachedMarkerClose(state: MdInlineState, from: number): number {
+  const cache = getInlineCursor(state);
+  if (
+    from >= cache.markerCloseSearchedFrom &&
+    (cache.markerCloseIdx === -1 || from <= cache.markerCloseIdx)
+  ) {
+    return cache.markerCloseIdx;
+  }
+  cache.markerCloseSearchedFrom = from;
+  cache.markerCloseIdx = state.src.indexOf(']]', from);
+  return cache.markerCloseIdx;
+}
+
+function findCachedNewline(state: MdInlineState, from: number): number {
+  const cache = getInlineCursor(state);
+  if (from >= cache.nlSearchedFrom && (cache.nlIdx === -1 || from <= cache.nlIdx)) {
+    return cache.nlIdx;
+  }
+  cache.nlSearchedFrom = from;
+  cache.nlIdx = state.src.indexOf('\n', from);
+  return cache.nlIdx;
+}
+
+/** 单调游标查找下一个 `</flops_ref>`：同一段内多枚未闭合成对标签 + 段尾一闭标签时总扫描严格 O(N)。 */
+function findCachedCloseTag(state: MdInlineState, from: number): number {
+  const cache = getInlineCursor(state);
+  if (from >= cache.closeSearchedFrom && (cache.closeIdx === -1 || from <= cache.closeIdx)) {
+    return cache.closeIdx;
+  }
+  cache.closeSearchedFrom = from;
+  cache.closeIdx = state.src.indexOf('</flops_ref>', from);
+  return cache.closeIdx;
+}
+
+/** 单调游标查找 `[from, beforeCloseIdx)` 内首个结构合法的 `<flops_ref ...>` 开始标签，保证总扫描 O(N)。 */
+function findCachedNextValidOpeningTag(
+  state: MdInlineState,
+  from: number,
+  beforeCloseIdx: number,
+): number {
+  const cache = getInlineCursor(state);
+  if (
+    cache.openIdx !== -1 &&
+    from >= cache.openSearchedFrom &&
+    from <= cache.openIdx &&
+    cache.openIdx < beforeCloseIdx
+  ) {
+    return cache.openIdx;
+  }
+  if (
+    cache.openIdx === -1 &&
+    from >= cache.openSearchedFrom &&
+    beforeCloseIdx <= cache.openSearchedUpTo
+  ) {
+    return -1;
+  }
+
+  let cursor =
+    cache.openIdx === -1 &&
+    from >= cache.openSearchedFrom &&
+    cache.openSearchedUpTo > from
+      ? cache.openSearchedUpTo
+      : from;
+
+  let found = -1;
+  while (cursor < beforeCloseIdx) {
+    const nextIdx = state.src.indexOf('<flops_ref', cursor);
+    if (nextIdx === -1 || nextIdx >= beforeCloseIdx) break;
+    if (hasFlopsRefNameBoundary(state.src, nextIdx, beforeCloseIdx)) {
+      const scan = scanOpeningFlopsRefTag(state.src, nextIdx, beforeCloseIdx);
+      if (scan.status === 'complete') {
+        const attrs = parseFlopsRefAttributes(scan.attrStr);
+        if (attrs && Object.keys(attrs).length > 0) {
+          found = nextIdx;
+          break;
+        }
+      }
+    }
+    cursor = nextIdx + '<flops_ref'.length;
+  }
+
+  cache.openSearchedFrom = from;
+  cache.openSearchedUpTo = beforeCloseIdx;
+  cache.openIdx = found;
+  return found;
+}
 
 type MdLike = {
   block: {
@@ -957,13 +1150,13 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
         return true;
       }
 
-      // Paired opening tag `<flops_ref ...>` within inline paragraph
+      // Paired opening tag `<flops_ref ...>` within inline paragraph（单调游标严格 O(N)，抗多枚未闭合+段尾一闭对抗输入）
       const closeToken = '</flops_ref>';
-      const closeIdx = state.src.indexOf(closeToken, openScan.openEnd + 1);
+      const closeIdx = findCachedCloseTag(state, openScan.openEnd + 1);
       const hasValidMatch =
         closeIdx !== -1 &&
         closeIdx + closeToken.length <= posMax &&
-        !hasNestedValidOpeningTag(state.src, openScan.openEnd + 1, closeIdx);
+        findCachedNextValidOpeningTag(state, openScan.openEnd + 1, closeIdx) === -1;
 
       if (!hasValidMatch) {
         // 未闭合开始标签：仅降级该开始标签本身，绝不吞掉后续普通正文或后续合法 card
@@ -1008,8 +1201,8 @@ export function flopsCodeRefMarkdownPlugin(md: unknown): void {
     // Branch B: `[[ref:...`
     if (ch === 0x5b /* '[' */ && state.src.startsWith('[[ref:', pos)) {
       const bodyStart = pos + '[[ref:'.length;
-      const closeIdx = state.src.indexOf(']]', bodyStart);
-      const nextNl = state.src.indexOf('\n', bodyStart);
+      const closeIdx = findCachedMarkerClose(state, bodyStart);
+      const nextNl = findCachedNewline(state, bodyStart);
       const nextMarker = state.src.indexOf('[[ref:', bodyStart);
 
       if (

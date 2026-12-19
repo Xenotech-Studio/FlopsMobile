@@ -454,6 +454,152 @@ describe('assistantCodeRefs parser, Markdown-It plugin & validation', () => {
     expect(rendered3).toContain('尾');
   });
 
+  test('preserves valid server-serialized tags whose path or title contains literal [[ref:, while keeping same-line broken-quote protection', async () => {
+    const readFile = jest.fn().mockResolvedValue(makeReadResult({ content: 'def main():\n    pass\n' }));
+    const listDevices = jest.fn(async () => []);
+
+    // 真实服务端 backend/agent/conversation_system/message_normalize.py::_flops_ref_assistant_attrs 输出样本
+    const serverInlineWithMarker =
+      '<flops_ref kind="local_file_lines" title="[[ref:demo]]/app.py:1-2" path="/repo/[[ref:demo]]/app.py" line_start="1" line_end="2" device_id="dev_mac" display="inline"/>';
+    const serverCardWithMarker =
+      '<flops_ref kind="local_file_lines" title="[[ref:bad]]/view.tsx:10-12" path="/repo/[[ref:bad]]/view.tsx" line_start="10" line_end="12" device_id="dev_mac" display="card">const x = 1;</flops_ref>';
+
+    render(
+      <LocalCodeRefViewerProvider sessionOverride={{ user_id: 'u1', access_token: 't1', server_base_url: 'https://api.example.test' }} readFile={readFile} listDevices={listDevices}>
+        <MarkdownContent text={`见 ${serverInlineWithMarker} 说明\n\n${serverCardWithMarker}`} />
+      </LocalCodeRefViewerProvider>,
+    );
+
+    const pills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pills).toHaveLength(1);
+    expect(flattenText(pills[0])).toContain('app.py:1-2');
+    const cards = findHostByTestId(tree!.root, 'code-clip-card');
+    expect(cards).toHaveLength(1);
+    expect(flattenText(cards[0])).toContain('view.tsx:10-12');
+    expect(findHostByTestId(tree!.root, 'code-ref-pill-degraded-incomplete_tag')).toHaveLength(0);
+
+    // 点击含字面 [[ref: 路径的合法 pill：真实传入完整路径
+    act(() => pills[0].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledWith(
+      expect.objectContaining({ deviceId: 'dev_mac', path: '/repo/[[ref:demo]]/app.py' }),
+    );
+    act(() => tree!.root.findByProps({ testID: 'code-ref-viewer-close' }).props.onPress());
+
+    // 同一行坏标签后紧跟合法含 [[ref: 属性的引用：坏标签不吞正文与合法引用
+    const mixedLine = `前文 <flops_ref kind="local_file_lines" path="/broken/a.py 正文保留 ${serverInlineWithMarker} 尾文`;
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={mixedLine} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(1);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill-degraded-incomplete_tag')).toHaveLength(1);
+    expect(flattenText(tree!.root)).toContain('正文保留');
+    expect(flattenText(tree!.root)).toContain('尾文');
+
+    // 流式尾片：前面已闭合的合法属性含 [[ref: 不应提前截断导致属性文本泄漏
+    const streamingWithClosedMarkerAttr =
+      '流式 <flops_ref kind="local_file_lines" title="[[ref:demo]]/app.py:1-2" path="/repo/[[ref:demo]]/app.py" line_st';
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={streamingWithClosedMarkerAttr} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    const degraded = findHostByTestId(tree!.root, 'code-ref-pill-degraded-incomplete_tag');
+    expect(degraded).toHaveLength(1);
+    expect(flattenText(degraded[0])).toContain('[[ref:demo]]/app.py:1-2（引用未完成）');
+    expect(flattenText(tree!.root)).not.toContain('line_st');
+
+    // 已闭合含 [[ref: 的 title 后跟未闭合 path + 正文 + 合法裸 [[ref:...]]
+    const closedMarkerThenBrokenQuote =
+      '前 <flops_ref kind="local_file_lines" title="[[ref:demo]]/a.py:1-2" path="/broken/a.py 正常文字 [[ref:/repo/ok.py:5-6:dev_1]] 尾';
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider readFile={readFile} listDevices={listDevices}>
+          <MarkdownContent text={closedMarkerThenBrokenQuote} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    const okPills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(okPills).toHaveLength(1);
+    expect(flattenText(okPills[0])).toContain('ok.py:5-6');
+    expect(flattenText(tree!.root)).toContain('正常文字');
+    expect(flattenText(tree!.root)).toContain('尾');
+  });
+
+  test('same-paragraph adversarial unclosed paired tags + single closing tag scales linearly (500/1000/2000) without breaking normal refs or fences', () => {
+    const measureMs = (doc: string): number => {
+      const start = performance.now();
+      stableMarkdownTree(doc);
+      return performance.now() - start;
+    };
+
+    const buildAdversarialPairedParagraph = (n: number) =>
+      Array.from(
+        { length: n },
+        (_, i) =>
+          `<flops_ref kind="local_file_lines" title="adv${i}.py:${i + 1}-${i + 2}" path="/repo/adv${i}.py" line_start="${i + 1}" line_end="${i + 2}" device_id="dev_1" display="card">`,
+      ).join(' ') + 'final_excerpt</flops_ref>';
+
+    const buildAdversarialOpenMarkerParagraph = (n: number) =>
+      Array.from({ length: n }, (_, i) => `[[ref:/repo/m${i}.py:1-2:dev_1`).join(' ');
+
+    // 预热 JIT
+    stableMarkdownTree(buildAdversarialPairedParagraph(50));
+    stableMarkdownTree(buildAdversarialOpenMarkerParagraph(50));
+
+    // 先验证小规模语义：前 4 个未闭合成对标签降级为 incomplete_tag，最后 1 个正常闭合为 card
+    const smallAdv = buildAdversarialPairedParagraph(5);
+    render(
+      <LocalCodeRefViewerProvider readFile={jest.fn()}>
+        <MarkdownContent text={smallAdv} />
+      </LocalCodeRefViewerProvider>,
+    );
+    expect(findHostByTestId(tree!.root, 'code-ref-pill-degraded-incomplete_tag')).toHaveLength(4);
+    const cards = findHostByTestId(tree!.root, 'code-clip-card');
+    expect(cards).toHaveLength(1);
+    expect(flattenText(cards[0])).toContain('adv4.py:5-6');
+    expect(flattenText(cards[0])).toContain('final_excerpt');
+
+    // 验证 500 / 1000 / 2000 对抗规模为线性 O(N)
+    const tAdv500 = measureMs(buildAdversarialPairedParagraph(500));
+    const tAdv1000 = measureMs(buildAdversarialPairedParagraph(1000));
+    const tAdv2000 = measureMs(buildAdversarialPairedParagraph(2000));
+
+    expect(tAdv2000).toBeLessThan(1500);
+    expect(tAdv2000 / Math.max(tAdv500, 1)).toBeLessThan(9);
+    expect(tAdv1000).toBeGreaterThanOrEqual(0);
+
+    const tMk500 = measureMs(buildAdversarialOpenMarkerParagraph(500));
+    const tMk2000 = measureMs(buildAdversarialOpenMarkerParagraph(2000));
+    expect(tMk2000).toBeLessThan(1500);
+    expect(tMk2000 / Math.max(tMk500, 1)).toBeLessThan(9);
+
+    // 回归：对抗后正常引用、流式围栏与成对卡片混排仍精确解析
+    const regMd = [
+      '```ts',
+      '<flops_ref kind="local_file_lines" title="lit.py:1-1" path="/repo/lit.py" line_start="1" line_end="1" device_id="dev_1" display="inline"/>',
+      '```',
+      '',
+      '正常行内 <flops_ref kind="local_file_lines" title="ok.py:1-2" path="/repo/ok.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/> 与 <flops_ref kind="local_file_lines" title="stream.py:3-4" path="/repo/stream',
+    ].join('\n');
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider readFile={jest.fn()}>
+          <MarkdownContent text={regMd} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(1);
+    expect(findHostByTestId(tree!.root, 'code-ref-pill-degraded-incomplete_tag')).toHaveLength(1);
+    expect(flattenText(tree!.root)).toContain('lit.py:1-1');
+  });
+
   test('bounded linear block scanning scales linearly across 500/1000/2000 line-start refs and cards', () => {
     const measureMs = (doc: string): number => {
       const start = performance.now();
@@ -870,6 +1016,146 @@ describe('LocalCodeRefViewer session isolation, real binary/large-file limits & 
     expect(findHostByTestId(tree!.root, 'code-ref-expand-after')).toHaveLength(1);
   });
 
+  test('distinguishes real RuntimeService nav tail from file content starting with "[本次到第 " (and exact nav-tail text or truncated half-line)', async () => {
+    // 以下样本全部来自真实 FlopsDesktop RuntimeService.read_workspace_text 输出
+    // Case A: 正文第 3 行以 "[本次到第 " 开头，无真实尾注（returned_lines=3, total_lines=3）
+    const caseA = parseLocalReadResult(
+      {
+        content: '第一行正文\n\n[本次到第 10 行] 这是文件正文',
+        truncated: false,
+        startLine: 1,
+        returnedLines: 3,
+        totalLines: 3,
+      },
+      1,
+    );
+    expect(caseA).toMatchObject({
+      hasNavTail: false,
+      lines: ['第一行正文', '', '[本次到第 10 行] 这是文件正文'],
+      hitByteCutBoundary: false,
+    });
+
+    // Case A2: 正文第 3 行字面完全同执行端尾注，但 returned_lines=3 -> 行数不变量（3 !== 3+2）判定为正文而非尾注
+    const caseA2 = parseLocalReadResult(
+      {
+        content: '第一行正文\n\n[本次到第 3 行；全文共 3 行，用 offset=4 继续读。]',
+        truncated: false,
+        startLine: 1,
+        returnedLines: 3,
+        totalLines: 3,
+      },
+      1,
+    );
+    expect(caseA2).toMatchObject({
+      hasNavTail: false,
+      lines: ['第一行正文', '', '[本次到第 3 行；全文共 3 行，用 offset=4 继续读。]'],
+      hitByteCutBoundary: false,
+    });
+
+    // Case B: 正文第 3 行以 "[本次到第 " 开头，且因 offset=1 limit=3 (<4) 带真实执行端尾注 -> 仅剥离真实尾注，保留第 3 行正文
+    const caseB = parseLocalReadResult(
+      {
+        content:
+          '第一行正文\n\n[本次到第 10 行] 这是文件正文\n\n[本次到第 3 行；全文共 4 行，用 offset=4 继续读。]',
+        truncated: false,
+        startLine: 1,
+        returnedLines: 3,
+        totalLines: 4,
+      },
+      1,
+    );
+    expect(caseB).toMatchObject({
+      hasNavTail: true,
+      lines: ['第一行正文', '', '[本次到第 10 行] 这是文件正文'],
+      hitByteCutBoundary: false,
+    });
+
+    // Case B3: 正文第 3 行字面完全同执行端尾注 + 末尾还带真实执行端尾注 -> 仅剥离真实尾注，正文行原样保留
+    const caseB3 = parseLocalReadResult(
+      {
+        content:
+          '第一行正文\n\n[本次到第 3 行；全文共 4 行，用 offset=4 继续读。]\n\n[本次到第 3 行；全文共 4 行，用 offset=4 继续读。]',
+        truncated: false,
+        startLine: 1,
+        returnedLines: 3,
+        totalLines: 4,
+      },
+      1,
+    );
+    expect(caseB3).toMatchObject({
+      hasNavTail: true,
+      lines: ['第一行正文', '', '[本次到第 3 行；全文共 4 行，用 offset=4 继续读。]'],
+      hitByteCutBoundary: false,
+    });
+
+    // Case C: 200KB 字节截断半行恰好位于空行之后且以 "[本次到第 " 开头 -> 不得误删，且诚实标示字节截断边界！
+    const caseC = parseLocalReadResult(
+      {
+        content: `${'y'.repeat(179)}\n\n[本次到第 1002 `,
+        truncated: true,
+        startLine: 1000,
+        returnedLines: 3,
+        totalLines: 1003,
+      },
+      1000,
+    );
+    expect(caseC).toMatchObject({
+      hasNavTail: false,
+      lines: ['y'.repeat(179), '', '[本次到第 1002 '],
+      hitByteCutBoundary: true,
+      truncatedBoundaryLineNo: 1002,
+    });
+
+    // 在实际 LocalCodeRefViewer 中验证：Case A 正文第 3 行完整渲染且高亮，Case C 半行保留并显示截断警告
+    const listDevices = jest.fn(async () => []);
+    const readCaseA = jest.fn().mockResolvedValue(
+      makeReadResult({
+        content: '第一行正文\n\n[本次到第 10 行] 这是文件正文',
+        truncated: false,
+        totalLines: 3,
+        totalBytes: 58,
+        startLine: 1,
+        returnedLines: 3,
+      }),
+    );
+    const msgA =
+      '<flops_ref kind="local_file_lines" title="doc.txt:3-3" path="/repo/doc.txt" line_start="3" line_end="3" device_id="dev_1" display="inline"/>';
+    render(
+      <LocalCodeRefViewerProvider sessionOverride={sessionA} readFile={readCaseA} listDevices={listDevices}>
+        <MarkdownContent text={msgA} />
+      </LocalCodeRefViewerProvider>,
+    );
+    act(() => findHostByTestId(tree!.root, 'code-ref-pill')[0].props.onPress());
+    await flushMicrotasks();
+    const line3 = tree!.root.findByProps({ testID: 'code-ref-line-highlighted-3' });
+    expect(flattenText(line3)).toContain('[本次到第 10 行] 这是文件正文');
+
+    const readCaseC = jest.fn().mockResolvedValue(
+      makeReadResult({
+        content: `${'y'.repeat(179)}\n\n[本次到第 1002 `,
+        truncated: true,
+        totalLines: 1003,
+        totalBytes: 200106,
+        startLine: 1000,
+        returnedLines: 3,
+      }),
+    );
+    const msgC =
+      '<flops_ref kind="local_file_lines" title="big.txt:1002-1002" path="/repo/big.txt" line_start="1002" line_end="1002" device_id="dev_1" display="inline"/>';
+    act(() => {
+      tree!.update(
+        <LocalCodeRefViewerProvider sessionOverride={sessionA} readFile={readCaseC} listDevices={listDevices}>
+          <MarkdownContent text={msgC} />
+        </LocalCodeRefViewerProvider>,
+      );
+    });
+    act(() => findHostByTestId(tree!.root, 'code-ref-pill')[0].props.onPress());
+    await flushMicrotasks();
+    const line1002 = tree!.root.findByProps({ testID: 'code-ref-line-truncated-1002' });
+    expect(flattenText(line1002)).toContain('[本次到第 1002 ');
+    expect(flattenText(tree!.root.findByProps({ testID: 'code-ref-warning' }))).toContain('第 1002 行位于字节截断边界');
+  });
+
   test('honestly reports error when large file max_bytes truncation makes target line unreachable or partially cut off', async () => {
     // 1. 2.5MB 大文件第 40000 行超出执行端 200KB 头部窗口：returned_lines=0, truncated=true → 诚实报错
     const readUnreachable = jest.fn().mockResolvedValue(
@@ -968,11 +1254,11 @@ describe('LocalCodeRefViewer session isolation, real binary/large-file limits & 
     expect(flattenText(tree!.root)).toContain(`本行共 ${hugeLine.length} 字符，已截断显示`);
   });
 
-  test('tapping inline pill loads context lines, strips nav tail, highlights target range, and supports copy', async () => {
+  test('tapping inline pill loads context lines, strips real nav tail, highlights target range, and supports copy', async () => {
     const readFile = jest.fn().mockResolvedValue(
       makeReadResult({
-        content: 'a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n\n[本次到第 5 行；全文共 5 行]',
-        totalLines: 5,
+        content: 'a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n\n[本次到第 5 行；全文共 8 行，用 offset=6 继续读。]',
+        totalLines: 8,
         startLine: 1,
         returnedLines: 5,
       }),
@@ -1177,8 +1463,9 @@ describe('readCocoderFile API privacy (omitRequestBody + omitResponseBody) & err
     }
   });
 
-  test('utility helpers strip nav tail and classify errors accurately', () => {
-    expect(stripLocalReadNavTail('a\nb\n\n[本次到第 2 行，共 10 行]')).toBe('a\nb');
+  test('utility helpers strip only exact nav tail format and classify errors accurately', () => {
+    expect(stripLocalReadNavTail('a\nb\n\n[本次到第 2 行；全文共 10 行，用 offset=3 继续读。]')).toBe('a\nb');
+    expect(stripLocalReadNavTail('a\n\n[本次到第 10 行] 这是文件正文')).toBe('a\n\n[本次到第 10 行] 这是文件正文');
     expect(classifyCodeRefReadError(new CocoderApiError('Executor x is offline', { status: 400 }))).toBe(
       'executor-offline',
     );
