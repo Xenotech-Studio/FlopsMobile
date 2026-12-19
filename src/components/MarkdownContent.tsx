@@ -1,11 +1,12 @@
 /**
  * Markdown 渲染 + 可选复制按钮，与 FlopsDesktop 的 MarkdownContent 能力对齐
  */
-import React, { useContext, useMemo, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
   TouchableOpacity,
+  Linking,
   StyleSheet,
   type ViewStyle,
   type TextStyle,
@@ -18,6 +19,11 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import { FlowDocAttachment } from '../flowdoc-native-input/FlowDocBlocks';
 import { ConversationAttachmentsContext } from '../chat/ConversationAttachmentsContext';
 import type { ConversationAttachment } from '../api';
+import {
+  parseAssistantMarkdownRefs,
+  parseInlineCodeRefHref,
+} from '../chat/assistantCodeRefs';
+import { CodeClipCard, CodeRefInlinePill } from './codeRef/CodeRefViews';
 
 /** react-native-markdown-display 的 AST 节点（只用到这几个字段）。 */
 type MdNode = {
@@ -175,6 +181,37 @@ const MD_RENDER_RULES = {
       textgroupStyle={(styles as { textgroup?: TextStyle }).textgroup}
     />
   ),
+  link: (
+    node: MdNode & { key: string },
+    children: React.ReactNode,
+    _parent: unknown,
+    styles: Record<string, unknown>,
+    onLinkPress?: (url: string) => boolean,
+  ) => {
+    const href = typeof node.attributes?.href === 'string' ? node.attributes.href : '';
+    const codeRefPayload = parseInlineCodeRefHref(href);
+    if (codeRefPayload) {
+      return <CodeRefInlinePill key={node.key} payload={codeRefPayload} />;
+    }
+    return (
+      <Text
+        key={node.key}
+        style={styles.link as TextStyle}
+        onPress={() => {
+          if (onLinkPress) {
+            const shouldOpen = onLinkPress(href);
+            if (href && shouldOpen) {
+              Linking.openURL(href).catch(() => {});
+            }
+          } else if (href) {
+            Linking.openURL(href).catch(() => {});
+          }
+        }}
+      >
+        {children}
+      </Text>
+    );
+  },
   image: (
     node: { key: string; attributes: { src?: string; alt?: string } },
     _children: unknown,
@@ -391,9 +428,26 @@ function MarkdownContentImpl({
 
   const [copied, setCopied] = useState(false);
   const [usageDetailOpen, setUsageDetailOpen] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const source = String(text ?? '').trim();
-  const markdownTree = useMemo(() => stableMarkdownTree(source), [source]);
+  const segments = useMemo(() => parseAssistantMarkdownRefs(source), [source]);
+  const segmentTrees = useMemo(
+    () =>
+      segments.map((seg) =>
+        seg.type === 'md' && seg.text.trim().length > 0 ? stableMarkdownTree(seg.text) : null,
+      ),
+    [segments],
+  );
+  const hasVisibleSegments = segments.some(
+    (seg) => seg.type === 'card' || (seg.type === 'md' && seg.text.trim().length > 0),
+  );
   const hasUsage = typeof usageHint === 'string' && usageHint.trim().length > 0;
   const hasCompress = typeof compressHint === 'string' && compressHint.trim().length > 0;
   const detailText =
@@ -412,7 +466,8 @@ function MarkdownContentImpl({
     if (!source) return;
     Clipboard.setString(source);
     setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopied(false), 1200);
   };
 
   const showToolbar =
@@ -428,10 +483,30 @@ function MarkdownContentImpl({
   return (
     <View style={styles.wrap}>
       <View style={[styles.content, contentWrapperStyle]}>
-        {source ? (
-          <Markdown style={markdownStyles} rules={MD_RENDER_RULES}>
-            {markdownTree}
-          </Markdown>
+        {hasVisibleSegments ? (
+          segments.length === 1 && segments[0].type === 'md' && segmentTrees[0] ? (
+            <Markdown style={markdownStyles} rules={MD_RENDER_RULES}>
+              {segmentTrees[0]}
+            </Markdown>
+          ) : (
+            segments.map((seg, i) => {
+              if (seg.type === 'card') {
+                return (
+                  <CodeClipCard
+                    key={`code-card-${i}-${seg.ref.path}-${seg.ref.lineStart}-${seg.ref.lineEnd}`}
+                    refData={seg.ref}
+                  />
+                );
+              }
+              const tree = segmentTrees[i];
+              if (!tree) return null;
+              return (
+                <Markdown key={`md-seg-${i}`} style={markdownStyles} rules={MD_RENDER_RULES}>
+                  {tree}
+                </Markdown>
+              );
+            })
+          )
         ) : showToolbar ? null : (
           <Text style={styles.placeholder}>（无内容）</Text>
         )}

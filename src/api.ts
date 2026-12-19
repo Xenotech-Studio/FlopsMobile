@@ -2188,6 +2188,104 @@ export async function getLocalExecutorDevices(
   return (await res.json()) as { devices: Array<Record<string, unknown>> };
 }
 
+export type CocoderReadFileResult = {
+  ok: true;
+  content: string;
+  truncated: boolean;
+  totalBytes: number | null;
+  totalLines: number | null;
+  kind?: string;
+};
+
+export class CocoderApiError extends Error {
+  status?: number;
+  detail?: string;
+  constructor(message: string, opts?: { status?: number; detail?: string }) {
+    super(message);
+    this.name = 'CocoderApiError';
+    this.status = opts?.status;
+    this.detail = opts?.detail;
+  }
+}
+
+/**
+ * 复用服务端既有 `POST /api/cocoder/read_file` 读取执行端本地文件行段（不改服务端协议）。
+ * 用于移动端点击 `<flops_ref kind="local_file_lines" .../>` 查看目标设备代码上下文。
+ */
+export async function readCocoderFile(
+  session: Session,
+  params: {
+    deviceId: string;
+    path: string;
+    offset?: number;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<CocoderReadFileResult> {
+  const base = ensureSlash(session.server_base_url);
+  const body: Record<string, unknown> = {
+    device_id: params.deviceId,
+    path: params.path,
+  };
+  if (typeof params.offset === 'number' && Number.isFinite(params.offset)) {
+    body.offset = Math.floor(params.offset);
+  }
+  if (typeof params.limit === 'number' && Number.isFinite(params.limit)) {
+    body.limit = Math.floor(params.limit);
+  }
+  const res = await fetchWithDebugLog(
+    `${base}api/cocoder/read_file`,
+    {
+      method: 'POST',
+      headers: authHeaders(session.access_token),
+      body: JSON.stringify(body),
+      ...(params.signal ? { signal: params.signal } : {}),
+    },
+    { log4xxAsInfo: true },
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { detail?: unknown; error?: unknown };
+    const detail =
+      typeof err.detail === 'string'
+        ? err.detail
+        : typeof err.error === 'string'
+          ? err.error
+          : `HTTP ${res.status}`;
+    throw new CocoderApiError(detail, { status: res.status, detail });
+  }
+  const data = (await res.json()) as Record<string, unknown>;
+  if (data.ok === false || data.success === false) {
+    const detail =
+      typeof data.error === 'string'
+        ? data.error
+        : typeof data.detail === 'string'
+          ? data.detail
+          : 'read failed';
+    throw new CocoderApiError(detail, { status: 200, detail });
+  }
+  const kind = typeof data.kind === 'string' ? data.kind : undefined;
+  const content =
+    typeof data.content === 'string'
+      ? data.content
+      : typeof data.text === 'string'
+        ? data.text
+        : '';
+  return {
+    ok: true,
+    content,
+    truncated: Boolean(data.truncated),
+    totalBytes:
+      typeof data.total_bytes === 'number' && Number.isFinite(data.total_bytes)
+        ? data.total_bytes
+        : null,
+    totalLines:
+      typeof data.total_lines === 'number' && Number.isFinite(data.total_lines)
+        ? data.total_lines
+        : null,
+    kind,
+  };
+}
+
 export async function getLocalExecutorCodingSessions(
   session: Session,
   deviceId: string,

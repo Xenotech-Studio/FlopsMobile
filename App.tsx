@@ -34,6 +34,7 @@ import { UpgradeRequiredOverlay } from './src/components/UpgradeRequiredOverlay'
 import { EncryptionReloginOverlay } from './src/components/EncryptionReloginOverlay';
 import { BroadcastModeOverlay, BroadcastInsetProvider } from './src/components/BroadcastModeOverlay';
 import { ImageViewerProvider } from './src/components/imageViewer';
+import { LocalCodeRefViewerProvider } from './src/components/codeRef';
 import { BroadcastStatsReporter } from './src/components/BroadcastStatsReporter';
 import { RemoteMicInviteOverlay } from './src/components/RemoteMicInviteOverlay';
 import { setPreviewApiImpl } from './src/flowdoc-native-input/previewApi';
@@ -141,7 +142,9 @@ export default function App() {
                       开它，避免每处各摆一个 Modal 长出 N 套缩放手势。放在 SessionProvider 下
                       （保存图片要 server_base_url 归一相对 url）、AppContent 外（Modal 要盖住导航栈）。 */}
                   <ImageViewerProvider>
-                    <AppContent />
+                    <LocalCodeRefViewerProvider>
+                      <AppContent />
+                    </LocalCodeRefViewerProvider>
                   </ImageViewerProvider>
                 </BroadcastInsetProvider>
                 <UpgradeRequiredOverlay />

@@ -93,3 +93,7 @@ export function useSession(): SessionContextValue {
   if (!ctx) throw new Error('useSession must be used within SessionProvider');
   return ctx;
 }
+
+export function useOptionalSession(): SessionContextValue | null {
+  return useContext(SessionContext);
+}
