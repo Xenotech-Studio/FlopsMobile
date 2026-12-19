@@ -771,10 +771,485 @@ type MdToken = {
   block: boolean;
   level: number;
   content: string;
+  markup?: string;
+  info?: string;
   meta: unknown;
   map?: [number, number] | null;
   children?: MdToken[] | null;
 };
+
+type MdBlockState = {
+  src: string;
+  tokens: MdToken[];
+  bMarks: number[];
+  eMarks: number[];
+  tShift: number[];
+  sCount: number[];
+  blkIndent: number;
+  skipChars: (pos: number, code: number) => number;
+  skipSpaces: (pos: number) => number;
+};
+
+export type OpenFenceContainer =
+  | { kind: 'blockquote' }
+  | { kind: 'list'; indent: number };
+
+export type OpenFenceState = {
+  marker: '`' | '~';
+  length: number;
+  info: string;
+  /** 外层到内层的围栏所属容器栈（blockquote / list）。 */
+  containers: OpenFenceContainer[];
+  /** Markdown-It 解析该围栏开行时的精确 `state.blkIndent`。 */
+  blkIndent: number;
+};
+
+export type SyntheticFencePrefixEnv = {
+  prefixLines: number;
+  keepBlockquote: boolean;
+};
+
+export function openFenceStateEquals(
+  a: OpenFenceState | null | undefined,
+  b: OpenFenceState | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.marker !== b.marker ||
+    a.length !== b.length ||
+    a.info !== b.info ||
+    a.blkIndent !== b.blkIndent ||
+    a.containers.length !== b.containers.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.containers.length; i += 1) {
+    const ca = a.containers[i];
+    const cb = b.containers[i];
+    if (ca.kind !== cb.kind) return false;
+    if (ca.kind === 'list' && cb.kind === 'list' && ca.indent !== cb.indent) return false;
+  }
+  return true;
+}
+
+/**
+ * 仅裁剪首尾纯空白行，保留首条非空行的前导缩进空格/Tab：
+ * 1. 保留 4 空格缩进代码块（避免 `.trim()` 把 `    ~~~xml` 误变成围栏）；
+ * 2. 保留跨块列表围栏续行的前导缩进（如 `  ~~~` / `    ~~~`）；
+ * 3. 保留顶层 4 空格伪闭围栏缩进（避免 `.trim()` 把 `    ~~~` 误当合法闭围栏）。
+ */
+export function stripOuterBlankLines(raw: string): string {
+  const s = String(raw ?? '');
+  if (!s.trim()) return '';
+  return s.replace(/^(?:[ \t]*\r?\n)+/, '').replace(/(?:\r?\n[ \t]*)+$/, '');
+}
+
+function advanceListItemIndent(line: string, startPos: number): number {
+  let pos = startPos;
+  let preSpaces = 0;
+  while (pos < line.length && line[pos] === ' ' && preSpaces < 3) {
+    pos += 1;
+    preSpaces += 1;
+  }
+  if (pos >= line.length) return 2;
+  let markerLen = 0;
+  const ch = line[pos];
+  if (ch === '-' || ch === '*' || ch === '+') {
+    markerLen = 1;
+    pos += 1;
+  } else if (ch >= '0' && ch <= '9') {
+    const numStart = pos;
+    while (pos < line.length && line[pos] >= '0' && line[pos] <= '9' && pos - numStart < 9) {
+      pos += 1;
+    }
+    if (pos < line.length && (line[pos] === '.' || line[pos] === ')')) {
+      pos += 1;
+      markerLen = pos - numStart;
+    } else {
+      return 2;
+    }
+  } else {
+    return 2;
+  }
+  let afterSpaces = 0;
+  let scan = pos;
+  while (scan < line.length && (line[scan] === ' ' || line[scan] === '\t')) {
+    afterSpaces += line[scan] === '\t' ? 4 - ((preSpaces + markerLen + afterSpaces) % 4) : 1;
+    scan += 1;
+  }
+  // CommonMark §5.2: 空行或 >=5 空格缩进代码时，内容缩进按 marker 后 1 空格计
+  const effectiveAfter = scan >= line.length || afterSpaces >= 5 ? 1 : Math.max(1, afterSpaces);
+  return preSpaces + markerLen + effectiveAfter;
+}
+
+function consumeContainerPrefixOnLine(
+  line: string,
+  containers: ReadonlyArray<OpenFenceContainer>,
+): number {
+  let pos = 0;
+  for (let i = 0; i < containers.length; i += 1) {
+    const c = containers[i];
+    if (c.kind === 'blockquote') {
+      let sp = 0;
+      while (pos < line.length && line[pos] === ' ' && sp < 3) {
+        pos += 1;
+        sp += 1;
+      }
+      if (pos >= line.length || line[pos] !== '>') return -1;
+      pos += 1;
+      if (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) pos += 1;
+    } else {
+      const need = Math.max(2, c.indent);
+      let col = 0;
+      while (pos < line.length && col < need) {
+        if (line[pos] === ' ') {
+          col += 1;
+          pos += 1;
+        } else if (line[pos] === '\t') {
+          col += 4 - (col % 4);
+          pos += 1;
+        } else {
+          break;
+        }
+      }
+      if (col < need) return -1;
+    }
+  }
+  return pos;
+}
+
+export function lineMatchesOpenFenceContainers(
+  line: string,
+  containers: ReadonlyArray<OpenFenceContainer>,
+): boolean {
+  return consumeContainerPrefixOnLine(line, containers) >= 0;
+}
+
+function hasMatchingTopLevelClosingFenceLine(
+  source: string,
+  marker: '`' | '~',
+  minLength: number,
+): boolean {
+  let lineStart = 0;
+  while (lineStart <= source.length) {
+    let lineEnd = source.indexOf('\n', lineStart);
+    const hasNext = lineEnd !== -1;
+    if (!hasNext) lineEnd = source.length;
+    let rawEnd = lineEnd;
+    if (rawEnd > lineStart && source.charCodeAt(rawEnd - 1) === 0x0d /* '\r' */) {
+      rawEnd -= 1;
+    }
+    let pos = lineStart;
+    let leadSpaces = 0;
+    while (pos < rawEnd && source.charCodeAt(pos) === 0x20 /* ' ' */ && leadSpaces < 4) {
+      pos += 1;
+      leadSpaces += 1;
+    }
+    if (leadSpaces < 4 && pos < rawEnd && source[pos] === marker) {
+      let run = 0;
+      while (pos + run < rawEnd && source[pos + run] === marker) run += 1;
+      if (run >= minLength) {
+        let tail = pos + run;
+        while (tail < rawEnd && (source[tail] === ' ' || source[tail] === '\t')) tail += 1;
+        if (tail === rawEnd) return true;
+      }
+    }
+    if (!hasNext) break;
+    lineStart = lineEnd + 1;
+  }
+  return false;
+}
+
+function buildSyntheticContainerFencePrefix(fence: OpenFenceState): {
+  prefix: string;
+  prefixLines: number;
+} {
+  const safeInfo = fence.info.replace(/[\r\n]/g, '');
+  const openMarker = fence.marker.repeat(fence.length) + safeInfo;
+  if (fence.containers.length === 0) {
+    return { prefix: `${openMarker}\n`, prefixLines: 1 };
+  }
+  const lines: string[] = [];
+  let currentLine = '';
+  let bqPrefix = '';
+  let listIndentSinceBq = 0;
+
+  for (let i = 0; i < fence.containers.length; i += 1) {
+    const c = fence.containers[i];
+    if (c.kind === 'blockquote') {
+      currentLine += '> ';
+      bqPrefix = currentLine;
+      listIndentSinceBq = 0;
+    } else {
+      const ind = Math.max(2, c.indent);
+      if (i > 0 && fence.containers[i - 1].kind === 'list') {
+        lines.push(currentLine);
+        currentLine = bqPrefix + ' '.repeat(listIndentSinceBq);
+      }
+      if (ind <= 4) {
+        currentLine += `-${' '.repeat(ind - 1)}`;
+      } else {
+        // CommonMark 允许最多 9 位数字序号 + "." + 1..4 空格 + 0..3 前导空格，避免 >=4 前导空格触发缩进代码块
+        const digits = Math.min(9, Math.max(1, ind - 2));
+        const rem = Math.max(1, ind - digits - 1);
+        const afterSp = Math.min(4, rem);
+        const leadSp = Math.min(3, Math.max(0, rem - afterSp));
+        currentLine += `${' '.repeat(leadSp)}1${'0'.repeat(digits - 1)}.${' '.repeat(afterSp)}`;
+      }
+      listIndentSinceBq += ind;
+    }
+  }
+  lines.push(currentLine + openMarker);
+  return { prefix: `${lines.join('\n')}\n`, prefixLines: lines.length };
+}
+
+export type PreparedOpenFenceSource = {
+  parseSource: string;
+  syntheticFence: SyntheticFencePrefixEnv | null;
+  forceSuppress: boolean;
+  carryOriginalFenceIfEmptyOrAmbiguous: boolean;
+};
+
+/**
+ * 将前置文本块传播下来的未闭合 Markdown 围栏状态应用到当前文本块：
+ * - 顶层围栏：直接前置精确开围栏行，由原生 Markdown-It 按 CommonMark 闭合长度/字符/缩进规则解析；
+ * - 嵌套列表/blockquote 围栏：
+ *   1. 若本块首行继续相同容器前缀，前置精确容器+开围栏行，与原生 Markdown-It 保持一致；
+ *   2. 若跨工具块后缩进/引用前缀被摊平但本块含匹配顶层闭围栏行，按顶层围栏前置以保护代码字面并在闭合后恢复独立引用；
+ *   3. 否则无法可靠区分「退出容器」与「跨工具块仍处未闭合围栏」，保守整块压制点击并延续未闭合围栏态。
+ */
+export function prepareSourceWithOpenFence(
+  rawSource: string,
+  initialOpenFence: OpenFenceState | null | undefined,
+): PreparedOpenFenceSource {
+  const normalized = stripOuterBlankLines(rawSource);
+  if (!initialOpenFence) {
+    return {
+      parseSource: normalized,
+      syntheticFence: null,
+      forceSuppress: false,
+      carryOriginalFenceIfEmptyOrAmbiguous: false,
+    };
+  }
+  if (!normalized) {
+    return {
+      parseSource: '',
+      syntheticFence: null,
+      forceSuppress: false,
+      carryOriginalFenceIfEmptyOrAmbiguous: true,
+    };
+  }
+  if (initialOpenFence.containers.length === 0) {
+    const safeInfo = initialOpenFence.info.replace(/[\r\n]/g, '');
+    const openMarker = initialOpenFence.marker.repeat(initialOpenFence.length) + safeInfo;
+    return {
+      parseSource: `${openMarker}\n${normalized}`,
+      syntheticFence: { prefixLines: 1, keepBlockquote: false },
+      forceSuppress: false,
+      carryOriginalFenceIfEmptyOrAmbiguous: false,
+    };
+  }
+
+  const firstNl = normalized.indexOf('\n');
+  let firstLine = firstNl === -1 ? normalized : normalized.slice(0, firstNl);
+  if (firstLine.endsWith('\r')) firstLine = firstLine.slice(0, -1);
+
+  if (lineMatchesOpenFenceContainers(firstLine, initialOpenFence.containers)) {
+    const { prefix, prefixLines } = buildSyntheticContainerFencePrefix(initialOpenFence);
+    return {
+      parseSource: prefix + normalized,
+      syntheticFence: { prefixLines, keepBlockquote: true },
+      forceSuppress: false,
+      carryOriginalFenceIfEmptyOrAmbiguous: false,
+    };
+  }
+
+  if (hasMatchingTopLevelClosingFenceLine(normalized, initialOpenFence.marker, initialOpenFence.length)) {
+    const safeInfo = initialOpenFence.info.replace(/[\r\n]/g, '');
+    const openMarker = initialOpenFence.marker.repeat(initialOpenFence.length) + safeInfo;
+    return {
+      parseSource: `${openMarker}\n${normalized}`,
+      syntheticFence: { prefixLines: 1, keepBlockquote: false },
+      forceSuppress: false,
+      carryOriginalFenceIfEmptyOrAmbiguous: false,
+    };
+  }
+
+  return {
+    parseSource: normalized,
+    syntheticFence: null,
+    forceSuppress: true,
+    carryOriginalFenceIfEmptyOrAmbiguous: true,
+  };
+}
+
+function detectTrailingOpenFence(tokens: MdToken[], src: string): OpenFenceState | null {
+  let idx = tokens.length - 1;
+  while (
+    idx >= 0 &&
+    (tokens[idx].type === 'bullet_list_close' ||
+      tokens[idx].type === 'ordered_list_close' ||
+      tokens[idx].type === 'list_item_close' ||
+      tokens[idx].type === 'blockquote_close')
+  ) {
+    idx -= 1;
+  }
+  if (idx < 0 || tokens[idx].type !== 'fence') return null;
+  const tok = tokens[idx];
+  const meta = tok.meta as
+    | { flopsFenceClosed?: boolean; flopsFenceBlkIndent?: number }
+    | undefined;
+  if (meta?.flopsFenceClosed !== false) return null;
+  const markup = String(tok.markup ?? '');
+  if (markup.length < 3 || (markup[0] !== '`' && markup[0] !== '~')) return null;
+
+  const bounds = buildLineBounds(src);
+  const getLine = (lineIdx: number): string => {
+    const s = bounds.starts[lineIdx];
+    let e = bounds.ends[lineIdx];
+    if (s === undefined || e === undefined) return '';
+    if (e > s && src.charCodeAt(e - 1) === 0x0d /* '\r' */) e -= 1;
+    return src.slice(s, e);
+  };
+
+  const containers: OpenFenceContainer[] = [];
+  for (let i = 0; i < idx; i += 1) {
+    const t = tokens[i];
+    if (t.type === 'blockquote_open') {
+      containers.push({ kind: 'blockquote' });
+    } else if (t.type === 'blockquote_close') {
+      if (containers.length > 0 && containers[containers.length - 1].kind === 'blockquote') {
+        containers.pop();
+      }
+    } else if (t.type === 'list_item_open') {
+      let indent = 2;
+      if (t.map && t.map[0] >= 0) {
+        const line = getLine(t.map[0]);
+        const afterOuter = consumeContainerPrefixOnLine(line, containers);
+        if (afterOuter >= 0) {
+          indent = advanceListItemIndent(line, afterOuter);
+        }
+      }
+      containers.push({ kind: 'list', indent });
+    } else if (t.type === 'list_item_close') {
+      if (containers.length > 0 && containers[containers.length - 1].kind === 'list') {
+        containers.pop();
+      }
+    }
+  }
+
+  return {
+    marker: markup[0] as '`' | '~',
+    length: markup.length,
+    info: String(tok.info ?? '').replace(/[\r\n]/g, ''),
+    containers,
+    blkIndent: typeof meta?.flopsFenceBlkIndent === 'number' ? meta.flopsFenceBlkIndent : 0,
+  };
+}
+
+function findMatchingCloseIndex(tokens: MdToken[], openIdx: number): number {
+  const openType = tokens[openIdx]?.type;
+  if (!openType || !openType.endsWith('_open')) return -1;
+  const closeType = `${openType.slice(0, -5)}_close`;
+  let depth = 1;
+  for (let i = openIdx + 1; i < tokens.length; i += 1) {
+    if (tokens[i].type === openType) depth += 1;
+    else if (tokens[i].type === closeType) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function unwrapTokenPairAt(tokens: MdToken[], openIdx: number): boolean {
+  const closeIdx = findMatchingCloseIndex(tokens, openIdx);
+  if (closeIdx < 0) return false;
+  for (let i = openIdx + 1; i < closeIdx; i += 1) {
+    tokens[i].level = Math.max(0, tokens[i].level - 1);
+  }
+  tokens.splice(closeIdx, 1);
+  tokens.splice(openIdx, 1);
+  return true;
+}
+
+/**
+ * 清理因跨块围栏续接前置的合成容器/空围栏 token，保持真实内容块结构与开闭配平：
+ * - 若合成首围栏内容为空（本块以闭围栏行起手），删除该空围栏；
+ * - 始终解包合成的 `bullet_list_open`/`list_item_open`（不渲染幽灵空圆点）；
+ * - 合成 `blockquote_open`/`blockquote_close` 仅在变为空容器时移除，否则保留引用视觉块。
+ */
+function stripSyntheticFencePrefixTokens(
+  tokens: MdToken[],
+  env: SyntheticFencePrefixEnv,
+): void {
+  const { prefixLines, keepBlockquote } = env;
+  if (prefixLines <= 0 || tokens.length === 0) return;
+
+  // 定位并按需删除位于合成开围栏行的空 fence token
+  let fenceIdx = 0;
+  while (
+    fenceIdx < tokens.length &&
+    (tokens[fenceIdx].type === 'bullet_list_open' ||
+      tokens[fenceIdx].type === 'ordered_list_open' ||
+      tokens[fenceIdx].type === 'list_item_open' ||
+      tokens[fenceIdx].type === 'blockquote_open') &&
+    tokens[fenceIdx].map &&
+    tokens[fenceIdx].map![0] < prefixLines
+  ) {
+    fenceIdx += 1;
+  }
+
+  if (
+    fenceIdx < tokens.length &&
+    tokens[fenceIdx].type === 'fence' &&
+    tokens[fenceIdx].map &&
+    tokens[fenceIdx].map![0] === prefixLines - 1 &&
+    tokens[fenceIdx].content === ''
+  ) {
+    tokens.splice(fenceIdx, 1);
+  }
+
+  // 从内向外解包合成前缀产生的列表容器；合成 blockquote 仅当内部为空或不保留时解包
+  let changed = true;
+  while (changed && tokens.length > 0) {
+    changed = false;
+    let leadEnd = 0;
+    while (
+      leadEnd < tokens.length &&
+      (tokens[leadEnd].type === 'bullet_list_open' ||
+        tokens[leadEnd].type === 'ordered_list_open' ||
+        tokens[leadEnd].type === 'list_item_open' ||
+        tokens[leadEnd].type === 'blockquote_open') &&
+      tokens[leadEnd].map &&
+      tokens[leadEnd].map![0] < prefixLines
+    ) {
+      leadEnd += 1;
+    }
+    for (let i = leadEnd - 1; i >= 0; i -= 1) {
+      const t = tokens[i];
+      if (
+        t.type === 'bullet_list_open' ||
+        t.type === 'ordered_list_open' ||
+        t.type === 'list_item_open'
+      ) {
+        if (unwrapTokenPairAt(tokens, i)) {
+          changed = true;
+          break;
+        }
+      } else if (t.type === 'blockquote_open') {
+        const closeIdx = findMatchingCloseIndex(tokens, i);
+        const isEmpty = closeIdx === i + 1;
+        if ((!keepBlockquote || isEmpty) && closeIdx > i) {
+          unwrapTokenPairAt(tokens, i);
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+}
 
 type CandOpenMeta = {
   start: number;
@@ -1224,7 +1699,18 @@ type ResolvedDocSpan =
       closeEnd: number | null;
     };
 
+type MdBlockRuleEntry = {
+  name: string;
+  fn: (state: MdBlockState, startLine: number, endLine: number, silent: boolean) => boolean;
+  __flopsFenceWrapped?: boolean;
+};
+
 type MdLike = {
+  block: {
+    ruler: {
+      __rules__?: MdBlockRuleEntry[];
+    };
+  };
   core: {
     ruler: {
       after: (
@@ -1282,6 +1768,59 @@ export function flopsCodeRefMarkdownPlugin(
   const m = md as MdLike;
   const isStreaming = Boolean(options?.streaming);
   const suppressAllRefs = Boolean(options?.suppressAll);
+
+  // 包装原生 fence 块规则：无副作用记录每个围栏是否遇到显式闭合行及精确 blkIndent，
+  // 供跨工具块围栏状态传播与 Markdown-It 解析规则保持 100% 一致。
+  const blockRules = m.block?.ruler?.__rules__;
+  if (Array.isArray(blockRules)) {
+    const fenceEntry = blockRules.find((r) => r.name === 'fence');
+    if (fenceEntry && !fenceEntry.__flopsFenceWrapped) {
+      const origFence = fenceEntry.fn;
+      fenceEntry.fn = function wrappedFlopsFence(state, startLine, endLine, silent) {
+        const beforeLen = state.tokens.length;
+        const ok = origFence(state, startLine, endLine, silent);
+        if (!ok || silent) return ok;
+        if (state.tokens.length > beforeLen) {
+          const tok = state.tokens[state.tokens.length - 1];
+          if (tok && tok.type === 'fence' && tok.map) {
+            const [sLine, eLine] = tok.map;
+            const markup = String(tok.markup ?? '');
+            const markerCode = markup.charCodeAt(0);
+            const openLen = markup.length;
+            let closed = false;
+            const closeLine = eLine - 1;
+            if (closeLine > sLine && openLen >= 3) {
+              let pos = state.bMarks[closeLine] + state.tShift[closeLine];
+              const max = state.eMarks[closeLine];
+              if (
+                pos < max &&
+                state.sCount[closeLine] >= state.blkIndent &&
+                state.sCount[closeLine] - state.blkIndent < 4 &&
+                state.src.charCodeAt(pos) === markerCode
+              ) {
+                const mem = pos;
+                pos = state.skipChars(pos, markerCode);
+                if (pos - mem >= openLen && state.skipSpaces(pos) >= max) {
+                  closed = true;
+                }
+              }
+            }
+            const prevMeta =
+              tok.meta && typeof tok.meta === 'object'
+                ? (tok.meta as Record<string, unknown>)
+                : {};
+            tok.meta = {
+              ...prevMeta,
+              flopsFenceClosed: closed,
+              flopsFenceBlkIndent: state.blkIndent,
+            };
+          }
+        }
+        return ok;
+      };
+      fenceEntry.__flopsFenceWrapped = true;
+    }
+  }
 
   // Stage 1: 中性候选 token 分词（仅记录精确偏移与结构，不在此阶段放行任何点击）
   m.inline.ruler.after('backticks', 'flops_ref_tokenize', (state, silent) => {
@@ -1395,6 +1934,15 @@ export function flopsCodeRefMarkdownPlugin(
   // Stage 2: 整消息一次遍历 post-inline AST，完成精确配对、作用域抑制与无二次搜索源码重建
   m.core.ruler.after('inline', 'flops_ref_resolve', (state) => {
     const tokens = state.tokens;
+    const syntheticFence =
+      (state.env.__flopsRefSyntheticFence as SyntheticFencePrefixEnv | undefined) ?? null;
+    state.env.__flopsRefTrailingOpenFence = detectTrailingOpenFence(tokens, state.src);
+    const finishSynthetic = () => {
+      if (syntheticFence) {
+        stripSyntheticFencePrefixTokens(state.tokens, syntheticFence);
+      }
+    };
+
     let hasAnyCandidate = false;
     const events: RefAstEvent[] = [];
 
@@ -1463,6 +2011,7 @@ export function flopsCodeRefMarkdownPlugin(
 
     if (!hasAnyCandidate) {
       state.env.__flopsRefHasUnresolvedScope = false;
+      finishSynthetic();
       return;
     }
 
@@ -1476,6 +2025,7 @@ export function flopsCodeRefMarkdownPlugin(
         finalizeChildrenSlice(tok.children, 0, tok.children.length, true, state, nextChildren);
         tok.children = nextChildren;
       }
+      finishSynthetic();
       return;
     }
 
@@ -1704,6 +2254,7 @@ export function flopsCodeRefMarkdownPlugin(
         finalizeChildrenSlice(tok.children, 0, tok.children.length, false, state, nextChildren);
         tok.children = nextChildren;
       }
+      finishSynthetic();
       return;
     }
 
@@ -1910,6 +2461,7 @@ export function flopsCodeRefMarkdownPlugin(
     }
 
     state.tokens = nextTokens;
+    finishSynthetic();
   });
 }
 

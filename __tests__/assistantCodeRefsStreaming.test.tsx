@@ -28,7 +28,10 @@ import { ChatMessageArea } from '../src/screens/chat/ChatMessageArea';
 import { SubagentCard } from '../src/screens/chat-cards/SubagentCard';
 import { SubagentConversationMessages } from '../src/components/SubagentConversationMessages';
 import { MarkdownContent } from '../src/components/MarkdownContent';
-import { computeMessageBlocksCodeRefSuppression } from '../src/components/stableMarkdownTree';
+import {
+  computeMessageBlocksCodeRefSuppression,
+  stableMarkdownTree,
+} from '../src/components/stableMarkdownTree';
 import {
   LocalCodeRefViewerProvider,
   type CodeRefReadFileFn,
@@ -200,6 +203,7 @@ function renderCommittedAssistantMessages(messages: ChatMessage[]) {
                 text={blk.content}
                 isStreaming={msgIsIncomplete}
                 suppressCodeRefs={scope.suppressByIndex[bi]}
+                initialOpenFence={scope.initialOpenFenceByIndex[bi]}
               />
             ) : (
               <View key={`tool-${bi}`} testID={`committed-tool-${bi}`}>
@@ -241,6 +245,11 @@ afterEach(() => {
 });
 
 describe('Full-chain ChatMessageArea, SubagentCard, SubagentConversationMessages, and real streamChatV2Loop code-ref safety', () => {
+  const defaultSession: Session = {
+    server_base_url: 'http://127.0.0.1:8080',
+    access_token: 'tok-default',
+    user_id: 'alice',
+  };
   const beforePill =
     '<flops_ref kind="local_file_lines" title="before.py:1-2" path="/repo/before.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
   const leakedLiteral =
@@ -795,5 +804,594 @@ describe('Full-chain ChatMessageArea, SubagentCard, SubagentConversationMessages
         server.close((err) => (err ? reject(err) : resolve())),
       );
     }
+  });
+
+  test('ChatMessageArea: ~~~xml / ```xml / 长度闭合规则跨工具块传播（流式逐帧 + 历史回看 + 真实 Provider 零误点与闭合恢复）', async () => {
+    const readFile = jest.fn<ReturnType<CodeRefReadFileFn>, Parameters<CodeRefReadFileFn>>(
+      async () => makeReadResult({ content: 'ok()\n' }),
+    );
+    const inFenceRef =
+      '<flops_ref kind="local_file_lines" title="in_fence.py:1-2" path="/repo/in_fence.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
+    const inFenceRef2 =
+      '<flops_ref kind="local_file_lines" title="in_fence_2.py:3-4" path="/repo/in_fence_2.py" line_start="3" line_end="4" device_id="dev_1" display="inline"/>';
+
+    // 1. 实测流式逐帧：前块开启 ~~~xml，工具块后下块先流出字面自闭合引用（未闭合），再流出 ~~~ 与独立正常引用
+    const streamingFrames: StreamBlock[][] = [
+      [
+        { type: 'text', content: '示例：\n~~~xml\n<demo>' },
+        sampleToolBlock,
+        { type: 'text', content: `${inFenceRef}` },
+      ],
+      [
+        { type: 'text', content: '示例：\n~~~xml\n<demo>' },
+        sampleToolBlock,
+        { type: 'text', content: `${inFenceRef}\n~~~` },
+      ],
+      [
+        { type: 'text', content: '示例：\n~~~xml\n<demo>' },
+        sampleToolBlock,
+        { type: 'text', content: `${inFenceRef}\n~~~\n\n独立引用：${afterPill}` },
+      ],
+    ];
+
+    // Frame 0 & Frame 1：围栏内字面引用 0 可点、代码字面可见、Provider 0 调用
+    for (const blocks of streamingFrames.slice(0, 2)) {
+      renderRealChatMessageArea({
+        session: defaultSession,
+        readFile,
+        loading: true,
+        currentAssistantBlocks: blocks,
+      });
+      expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+      expect(flattenText(tree!.root)).toContain('in_fence.py');
+    }
+    expect(readFile).not.toHaveBeenCalled();
+
+    // Frame 2：围栏闭合后，in_fence.py 仍作为代码字面 0 点击，after.py 恢复可点并触发真实 Provider 读取
+    renderRealChatMessageArea({
+      session: defaultSession,
+      readFile,
+      loading: true,
+      currentAssistantBlocks: streamingFrames[2],
+    });
+    const livePills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(livePills).toHaveLength(1);
+    expect(flattenText(livePills[0])).toContain('after.py:9-10');
+    expect(flattenText(tree!.root)).toContain('in_fence.py');
+
+    // 2. 历史/落库消息同样跨工具块传播 ~~~xml、~~~~ 闭合长度与 4 空格伪闭合保护 + 空文本块透传 + 跨消息隔离
+    const historyMsgs: ChatMessage[] = [
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '四波浪围栏：\n~~~~xml\nline1' },
+          sampleToolBlock,
+          { type: 'text', content: '   ' }, // 空白块不重置未闭合围栏
+          sampleToolBlock,
+          { type: 'text', content: `${inFenceRef}\n~~~\n    ~~~~\n${inFenceRef2}` }, // 短 ~~~ 与 4 空格 ~~~~ 均不得闭合 ~~~~
+          sampleToolBlock,
+          { type: 'text', content: `~~~~~\n\n闭合后可点：${afterPill}` }, // 5 波浪 >= 4 合法闭合
+        ],
+      },
+      {
+        // 反引号围栏不可被 ~~~ 闭合，直到 ``` 才闭合
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '```xml\n<root>' },
+          sampleToolBlock,
+          { type: 'text', content: `~~~\n${inFenceRef}\n\`\`\`\n\n反引号闭合后：${beforePill}` },
+        ],
+      },
+      {
+        // 未闭合围栏留在消息 3 尾部，不得污染消息 4
+        role: 'assistant',
+        content: '',
+        blocks: [{ type: 'text', content: '~~~xml\nstill open in msg 3' }],
+      },
+      {
+        // 独立消息 4：不受消息 3 未闭合围栏污染
+        role: 'assistant',
+        content: `独立消息：${afterPill}`,
+      },
+      {
+        // 空消息安全渲染，不崩溃
+        role: 'assistant',
+        content: '',
+      },
+    ];
+
+    renderRealChatMessageArea({
+      session: defaultSession,
+      readFile,
+      loading: false,
+      currentAssistantBlocks: [],
+      messages: historyMsgs,
+    });
+
+    const historyPills = findHostByTestId(tree!.root, 'code-ref-pill');
+    // 仅有 3 处合法可点：msg0 闭合后的 after.py、msg1 闭合后的 before.py、msg3 隔离独立消息的 after.py
+    expect(historyPills.map((p) => flattenText(p))).toEqual([
+      expect.stringContaining('after.py:9-10'),
+      expect.stringContaining('before.py:1-2'),
+      expect.stringContaining('after.py:9-10'),
+    ]);
+    const fullText = flattenText(tree!.root);
+    expect(fullText).toContain('in_fence.py');
+    expect(fullText).toContain('in_fence_2.py');
+    expect(fullText).toContain('（无内容）');
+    expect(readFile).not.toHaveBeenCalled();
+
+    // 真实点击 msg0 闭合后的 after.py -> 触发 Provider.readFile
+    act(() => historyPills[0].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
+    );
+  });
+
+  test('ChatMessageArea: 嵌套列表与 blockquote 围栏跨工具块传播、歧义续行保守不点击与闭合恢复', async () => {
+    const readFile = jest.fn<ReturnType<CodeRefReadFileFn>, Parameters<CodeRefReadFileFn>>(
+      async () => makeReadResult({ content: 'ok()\n' }),
+    );
+    const inNested =
+      '<flops_ref kind="local_file_lines" title="in_nested.py:1-2" path="/repo/in_nested.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
+    const ambigRef =
+      '<flops_ref kind="local_file_lines" title="ambig.py:1-2" path="/repo/ambig.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
+
+    const messages: ChatMessage[] = [
+      // 1. 列表嵌套围栏跨工具块同缩进续行 + 闭合后恢复
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '- 说明\n  ~~~xml\n  <a/>' },
+          sampleToolBlock,
+          { type: 'text', content: `  ${inNested}\n  ~~~\n\n列表闭合后：${afterPill}` },
+        ],
+      },
+      // 2. 深层嵌套列表（4 空格缩进）跨工具块续行 + 闭合后恢复
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '- a\n  - b\n    ~~~xml\n    <b/>' },
+          sampleToolBlock,
+          { type: 'text', content: `    ${inNested}\n    ~~~\n\n深层列表闭合后：${beforePill}` },
+        ],
+      },
+      // 3. Blockquote 嵌套围栏跨工具块同引用前缀续行 + 闭合后恢复
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '> ```xml\n> <q/>' },
+          sampleToolBlock,
+          { type: 'text', content: `> ${inNested}\n> \`\`\`\n\n引用块闭合后：${afterPill}` },
+        ],
+      },
+      // 4. Blockquote 嵌套围栏跨工具块后丢失 `>` 且无闭合围栏：无法可信判定，保守禁止点击且保留原文
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '> ```xml\n> <q/>' },
+          sampleToolBlock,
+          { type: 'text', content: `歧义续行保留原文 ${ambigRef}` },
+        ],
+      },
+      // 5. Blockquote 嵌套围栏跨工具块后摊平但显式闭合 ~~~：保护围栏内字面并在闭合后恢复独立引用
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [
+          { type: 'text', content: '> ~~~xml\n> <q/>' },
+          sampleToolBlock,
+          { type: 'text', content: `${inNested}\n~~~\n\n摊平显式闭合后：${beforePill}` },
+        ],
+      },
+    ];
+
+    renderRealChatMessageArea({
+      session: defaultSession,
+      readFile,
+      loading: false,
+      currentAssistantBlocks: [],
+      messages,
+    });
+
+    const pills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pills.map((p) => flattenText(p))).toEqual([
+      expect.stringContaining('after.py:9-10'),
+      expect.stringContaining('before.py:1-2'),
+      expect.stringContaining('after.py:9-10'),
+      expect.stringContaining('before.py:1-2'),
+    ]);
+    expect(pills.some((p) => flattenText(p).includes('in_nested'))).toBe(false);
+    expect(pills.some((p) => flattenText(p).includes('ambig'))).toBe(false);
+    const fullText = flattenText(tree!.root);
+    expect(fullText).toContain('in_nested.py');
+    expect(fullText).toContain('歧义续行保留原文');
+    expect(fullText).toContain('ambig.py');
+
+    act(() => pills[2].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/after.py' }),
+    );
+  });
+
+  test('SubagentCard: 前置未闭合引用/未闭合围栏后 failed 的 result.error 预览必须继承抑制，且跨消息隔离', async () => {
+    const readFile = jest.fn<ReturnType<CodeRefReadFileFn>, Parameters<CodeRefReadFileFn>>(
+      async () => makeReadResult({ content: 'ok()\n' }),
+    );
+    const errorRef =
+      '<flops_ref kind="local_file_lines" title="err_leak.py:1-2" path="/repo/err_leak.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
+
+    // 场景 A：前置 agent_blocks 遗留未闭合配对引用 + failed result.error
+    const failedAfterUnclosedRef = {
+      type: 'tool',
+      tool_name: 'subagent_start',
+      status: 'completed',
+      arguments: JSON.stringify({ agent_type: 'claude', prompt: 'diag' }),
+      result: {
+        success: false,
+        error: `诊断失败：${errorRef}`,
+        agent_blocks: [
+          {
+            type: 'text',
+            content:
+              '<flops_ref kind="local_file_lines" title="open.py:1-3" path="/repo/open.py" line_start="1" line_end="3" device_id="dev_1" display="card">\n未闭合摘录',
+          },
+          { type: 'tool', tool_name: 'Read', status: 'completed', arguments: '{}' },
+        ],
+      },
+    };
+
+    // 场景 B：前置 agent_blocks 遗留未闭合 ~~~xml 围栏 + failed result.error
+    const failedAfterOpenFence = {
+      type: 'tool',
+      tool_name: 'subagent_start',
+      status: 'completed',
+      arguments: JSON.stringify({ agent_type: 'claude', prompt: 'diag fence' }),
+      result: {
+        success: false,
+        error: `围栏后失败：${errorRef}`,
+        agent_blocks: [
+          { type: 'text', content: '~~~xml\n<partial>' },
+          { type: 'tool', tool_name: 'Read', status: 'completed', arguments: '{}' },
+        ],
+      },
+    };
+
+    // 场景 C：无 agent_blocks、仅 replyText 遗留未闭合配对引用 + failed result.error
+    const failedAfterReplyUnclosed = {
+      type: 'tool',
+      tool_name: 'subagent_start',
+      status: 'completed',
+      arguments: JSON.stringify({ agent_type: 'claude', prompt: 'diag stdout' }),
+      result: {
+        success: false,
+        stdout:
+          '<flops_ref kind="local_file_lines" title="open.py:1-3" path="/repo/open.py" line_start="1" line_end="3" device_id="dev_1" display="card">\n未闭合',
+        error: `stdout 后失败：${errorRef}`,
+      },
+    };
+
+    // 场景 D：独立另一条干净 SubagentCard（无前序未闭合作用域）正常可点，证明不同消息严格隔离
+    const cleanSeparateCard = {
+      type: 'tool',
+      tool_name: 'subagent_start',
+      status: 'completed',
+      arguments: JSON.stringify({ agent_type: 'claude', prompt: 'clean' }),
+      result: {
+        success: true,
+        agent_blocks: [
+          { type: 'text', content: '~~~xml\n<ok/>\n~~~' },
+          { type: 'tool', tool_name: 'Read', status: 'completed', arguments: '{}' },
+          { type: 'text', content: `独立子任务完成：${afterPill}` },
+        ],
+      },
+    };
+
+    // 场景 E：SubagentCard 跨工具块未闭合 ~~~xml 围栏在 preview 与 full 态均阻止围栏内误点并闭合恢复
+    const subagentFenceCrossTool = {
+      type: 'tool',
+      tool_name: 'subagent_start',
+      status: 'completed',
+      arguments: JSON.stringify({ agent_type: 'claude', prompt: 'fence cross tool' }),
+      result: {
+        success: true,
+        agent_blocks: [
+          { type: 'text', content: '~~~xml\n<demo>' },
+          { type: 'tool', tool_name: 'Read', status: 'completed', arguments: '{}' },
+          { type: 'text', content: `${leakedLiteral}\n~~~\n\n子任务闭合后：${beforePill}` },
+        ],
+      },
+    };
+
+    const baseSubagentProps = {
+      agentLabel: 'Claude',
+      iconColor: '#666',
+      styles: chatStyles,
+      colors: lightColors,
+      getToolStatusLabel: (s: string) => s,
+      renderToolCardSafetyActions: () => null,
+      isSubmitting: false,
+    };
+
+    render(
+      <LocalCodeRefViewerProvider
+        sessionOverride={defaultSession}
+        readFile={readFile}
+        listDevices={async () => []}
+      >
+        <View>
+          <SubagentCard
+            {...baseSubagentProps}
+            block={failedAfterUnclosedRef}
+            cardKey="sub-fail-ref"
+          />
+          <SubagentCard
+            {...baseSubagentProps}
+            block={failedAfterOpenFence}
+            cardKey="sub-fail-fence"
+          />
+          <SubagentCard
+            {...baseSubagentProps}
+            block={failedAfterReplyUnclosed}
+            cardKey="sub-fail-reply"
+          />
+          <SubagentCard
+            {...baseSubagentProps}
+            block={cleanSeparateCard}
+            cardKey="sub-clean-separate"
+          />
+          <SubagentCard
+            {...baseSubagentProps}
+            block={subagentFenceCrossTool}
+            cardKey="sub-fence-cross"
+          />
+        </View>
+      </LocalCodeRefViewerProvider>,
+    );
+
+    const pills = findHostByTestId(tree!.root, 'code-ref-pill');
+    // 场景 A/B/C 全部 0 误点；仅场景 D（after.py）与场景 E 闭合后（before.py）可点
+    expect(pills.map((p) => flattenText(p))).toEqual([
+      expect.stringContaining('after.py:9-10'),
+      expect.stringContaining('before.py:1-2'),
+    ]);
+    expect(pills.some((p) => flattenText(p).includes('err_leak'))).toBe(false);
+    expect(pills.some((p) => flattenText(p).includes('leaked'))).toBe(false);
+    const fullText = flattenText(tree!.root);
+    expect(fullText).toContain('诊断失败：');
+    expect(fullText).toContain('围栏后失败：');
+    expect(fullText).toContain('stdout 后失败：');
+    expect(fullText).toContain('err_leak.py');
+    expect(readFile).not.toHaveBeenCalled();
+
+    // 真实点击场景 E 闭合后恢复的 before.py
+    act(() => pills[1].props.onPress());
+    await flushMicrotasks();
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deviceId: 'dev_1', path: '/repo/before.py' }),
+    );
+
+    // 场景 F：running 态超过 RUNNING_STEP_WINDOW(20) 步时，第 0 步被折叠隐藏的未闭合 ~~~xml 围栏仍须传播到尾部可见步骤
+    const manySteps = [
+      { type: 'text', content: '~~~xml\n<early-step>' },
+      ...Array.from({ length: 22 }, (_, idx) => ({
+        type: 'tool',
+        tool_name: 'Read',
+        status: 'completed',
+        arguments: JSON.stringify({ step: idx }),
+      })),
+      { type: 'text', content: `${leakedLiteral}\n~~~\n\n窗口尾步闭合后：${afterPill}` },
+    ];
+    render(
+      <LocalCodeRefViewerProvider
+        sessionOverride={defaultSession}
+        readFile={readFile}
+        listDevices={async () => []}
+      >
+        <SubagentCard
+          {...baseSubagentProps}
+          block={{
+            type: 'tool',
+            tool_name: 'subagent_start',
+            status: 'running',
+            arguments: JSON.stringify({ agent_type: 'claude', prompt: 'long run' }),
+            result: { agent_blocks: manySteps },
+          }}
+          cardKey="sub-running-window-fence"
+        />
+      </LocalCodeRefViewerProvider>,
+    );
+    const windowPills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(windowPills.map((p) => flattenText(p))).toEqual([
+      expect.stringContaining('after.py:9-10'),
+    ]);
+    expect(flattenText(tree!.root)).toContain('leaked.py');
+
+    // 场景 G：ChatMessageArea 的 trailingThinkingText 承接未闭合围栏态时保守禁止误点
+    renderRealChatMessageArea({
+      session: defaultSession,
+      readFile,
+      loading: true,
+      currentAssistantBlocks: [{ type: 'text', content: '~~~xml\n<open>' }],
+      trailingThinkingText: `状态提示 ${leakedLiteral}`,
+    });
+    expect(findHostByTestId(tree!.root, 'code-ref-pill')).toHaveLength(0);
+    expect(flattenText(tree!.root)).toContain('状态提示');
+  });
+
+  test('SubagentConversationMessages: 跨工具块 ~~~xml 围栏传播与跨消息隔离', async () => {
+    const readFile = jest.fn<ReturnType<CodeRefReadFileFn>, Parameters<CodeRefReadFileFn>>(
+      async () => makeReadResult({ content: 'ok()\n' }),
+    );
+    const messages = [
+      {
+        role: 'assistant',
+        blocks: [
+          { type: 'text', content: '~~~xml\n<part1>' },
+          { type: 'tool', tool_name: 'Read', status: 'completed', arguments: '{}' },
+          { type: 'text', content: `${leakedLiteral}\n~~~\n\n${afterPill}` },
+        ],
+      },
+      {
+        role: 'assistant',
+        blocks: [{ type: 'text', content: '~~~xml\nopen tail in msg 1' }],
+      },
+      {
+        role: 'assistant',
+        blocks: [{ type: 'text', content: `隔离消息 2：${beforePill}` }],
+      },
+    ];
+
+    render(
+      <LocalCodeRefViewerProvider
+        sessionOverride={defaultSession}
+        readFile={readFile}
+        listDevices={async () => []}
+      >
+        <SubagentConversationMessages
+          messages={messages}
+          styles={chatStyles}
+          colors={lightColors}
+          getToolStatusLabel={(s) => s}
+        />
+      </LocalCodeRefViewerProvider>,
+    );
+
+    const pills = findHostByTestId(tree!.root, 'code-ref-pill');
+    expect(pills.map((p) => flattenText(p))).toEqual([
+      expect.stringContaining('after.py:9-10'),
+      expect.stringContaining('before.py:1-2'),
+    ]);
+    expect(flattenText(tree!.root)).toContain('leaked.py');
+  });
+
+  test('跨块围栏状态与单字符串 Markdown-It 解析结果一致，且 4 空格代码块与行内反引号不误判为未闭合围栏', () => {
+    const refIn =
+      '<flops_ref kind="local_file_lines" title="inside.py:1-2" path="/repo/inside.py" line_start="1" line_end="2" device_id="dev_1" display="inline"/>';
+    const refOut =
+      '<flops_ref kind="local_file_lines" title="outside.py:3-4" path="/repo/outside.py" line_start="3" line_end="4" device_id="dev_1" display="inline"/>';
+
+    const extractRefTitles = (treeNode: unknown): string[] => {
+      const titles: string[] = [];
+      const walk = (n: unknown) => {
+        if (!n) return;
+        if (Array.isArray(n)) {
+          n.forEach(walk);
+          return;
+        }
+        if (typeof n === 'object') {
+          const obj = n as {
+            type?: string;
+            sourceMeta?: { payload?: { ref?: { title?: string } } };
+            children?: unknown[];
+          };
+          if (obj.type === 'flops_code_ref' && obj.sourceMeta?.payload?.ref?.title) {
+            titles.push(obj.sourceMeta.payload.ref.title);
+          }
+          if (Array.isArray(obj.children)) obj.children.forEach(walk);
+        }
+      };
+      walk(treeNode);
+      return titles;
+    };
+
+    const pairs: Array<[string, string, string]> = [
+      ['top ~~~', '~~~xml\ncode', `${refIn}\n~~~\n\n${refOut}`],
+      ['top ```', '```xml\ncode', `${refIn}\n\`\`\`\n\n${refOut}`],
+      ['top ~~~~ short+long', '~~~~xml\ncode', `~~~\n${refIn}\n~~~~~\n\n${refOut}`],
+      ['list(2) nested', '- item\n  ~~~xml\n  code', `  ${refIn}\n  ~~~\n\n${refOut}`],
+      ['list(4) nested', '- a\n  - b\n    ~~~xml\n    code', `    ${refIn}\n    ~~~\n\n${refOut}`],
+      ['bq nested', '> ```xml\n> code', `> ${refIn}\n> \`\`\`\n\n${refOut}`],
+      ['bq>list nested', '> - ~~~xml\n>   code', `>   ${refIn}\n>   ~~~\n\n${refOut}`],
+      ['list>bq nested', '- > ~~~xml\n  > code', `  > ${refIn}\n  > ~~~\n\n${refOut}`],
+      ['ordered list(6) nested', '1000. item\n      ~~~xml\n      code', `      ${refIn}\n      ~~~\n\n${refOut}`],
+      ['4-space code_block not fence', '    ~~~xml\n    code', `${refOut}`],
+      ['inline backtick ~~~ not fence', 'inline `~~~xml` text', `${refOut}`],
+    ];
+
+    for (const [label, block0, block2] of pairs) {
+      const single = extractRefTitles(stableMarkdownTree(`${block0}\n\n${block2}`, false, false));
+      // 注意：单字符串中 ~~~xml 后换行拼接 block2 保持同一围栏（仅对未闭合围栏用单 \n，非围栏用 \n\n）
+      const scope = computeMessageBlocksCodeRefSuppression(
+        [{ type: 'text', content: block0 }, sampleToolBlock, { type: 'text', content: block2 }],
+        false,
+      );
+      const sep = scope.initialOpenFenceByIndex[2] ? '\n' : '\n\n';
+      const singleJoined = extractRefTitles(
+        stableMarkdownTree(`${block0}${sep}${block2}`, false, false),
+      );
+      const crossBlock = [
+        ...extractRefTitles(
+          stableMarkdownTree(block0, false, scope.suppressByIndex[0], scope.initialOpenFenceByIndex[0]),
+        ),
+        ...extractRefTitles(
+          stableMarkdownTree(block2, false, scope.suppressByIndex[2], scope.initialOpenFenceByIndex[2]),
+        ),
+      ];
+      expect({ label, crossBlock }).toEqual({ label, crossBlock: singleJoined });
+      // 非围栏场景（4 空格 code_block 与行内反引号）不得产生未闭合围栏
+      if (label.includes('not fence')) {
+        expect(scope.initialOpenFenceByIndex[2]).toBeNull();
+        expect(single).toEqual(['outside.py:3-4']);
+      } else {
+        expect(scope.initialOpenFenceByIndex[2]).not.toBeNull();
+        expect(crossBlock).toEqual(['outside.py:3-4']);
+      }
+    }
+  });
+
+  test('跨块围栏作用域分析在 500/1000/2000/4000 块规模下保持线性性能（无二次退化）', () => {
+    const measure = (count: number, adversarialUnclosed: boolean) => {
+      const blocks: Array<{ type: string; content?: string }> = [];
+      if (adversarialUnclosed) {
+        blocks.push({ type: 'text', content: '~~~~xml\nopen' });
+      }
+      for (let i = 0; i < count; i += 1) {
+        blocks.push({ type: 'tool' });
+        if (adversarialUnclosed) {
+          blocks.push({ type: 'text', content: `line ${i} ~~~ ${leakedLiteral}` });
+        } else if (i % 10 === 0) {
+          blocks.push({ type: 'text', content: '~~~xml\n<a/>' });
+          blocks.push({ type: 'tool' });
+          blocks.push({ type: 'text', content: `${leakedLiteral}\n~~~\n\n${afterPill}` });
+        } else {
+          blocks.push({ type: 'text', content: `普通回复块 ${i}` });
+        }
+      }
+      const t0 = Date.now();
+      const res = computeMessageBlocksCodeRefSuppression(blocks, false);
+      const ms = Date.now() - t0;
+      return { ms, res };
+    };
+
+    // 预热 JIT
+    measure(50, false);
+    measure(50, true);
+
+    const sizes = [500, 1000, 2000, 4000];
+    const normalTimes: number[] = [];
+    const advTimes: number[] = [];
+    for (const n of sizes) {
+      const rNorm = measure(n, false);
+      const rAdv = measure(n, true);
+      normalTimes.push(rNorm.ms);
+      advTimes.push(rAdv.ms);
+      expect(rNorm.res.tailOpenFence).toBeNull();
+      expect(rAdv.res.tailOpenFence).not.toBeNull();
+    }
+    // 4000 块对抗与混合场景均应在合理线性时间内完成（< 2500ms）
+    expect(normalTimes[normalTimes.length - 1]).toBeLessThan(2500);
+    expect(advTimes[advTimes.length - 1]).toBeLessThan(2500);
   });
 });

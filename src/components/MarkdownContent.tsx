@@ -18,7 +18,12 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import { FlowDocAttachment } from '../flowdoc-native-input/FlowDocBlocks';
 import { ConversationAttachmentsContext } from '../chat/ConversationAttachmentsContext';
 import type { ConversationAttachment } from '../api';
-import type { InlineCodeRefPayload, LocalFileLinesRef } from '../chat/assistantCodeRefs';
+import {
+  stripOuterBlankLines,
+  type InlineCodeRefPayload,
+  type LocalFileLinesRef,
+  type OpenFenceState,
+} from '../chat/assistantCodeRefs';
 import { CodeClipCard, CodeRefInlinePill } from './codeRef/CodeRefViews';
 
 /** react-native-markdown-display 的 AST 节点（只用到这几个字段）。 */
@@ -401,6 +406,8 @@ type Props = {
   isStreaming?: boolean;
   /** 同一消息前置文本块遗留未闭合/歧义成对引用作用域时，由外层跨工具块传播的整块引用抑制标志。 */
   suppressCodeRefs?: boolean;
+  /** 同一消息前置文本块遗留未闭合 Markdown 代码围栏时，由外层跨工具块传播的围栏续接状态。 */
+  initialOpenFence?: OpenFenceState | null;
 };
 
 function MarkdownContentImpl({
@@ -421,6 +428,7 @@ function MarkdownContentImpl({
   contentWrapperStyle,
   isStreaming = false,
   suppressCodeRefs = false,
+  initialOpenFence = null,
 }: Props) {
   const { colors } = useAppTheme();
   const markdownStyles = useMemo(() => buildMarkdownStyles(colors), [colors]);
@@ -437,9 +445,16 @@ function MarkdownContentImpl({
   }, []);
 
   const source = String(text ?? '').trim();
+  const parseSource = useMemo(() => stripOuterBlankLines(String(text ?? '')), [text]);
   const markdownTree = useMemo(
-    () => stableMarkdownTree(source, Boolean(isStreaming), Boolean(suppressCodeRefs)),
-    [source, isStreaming, suppressCodeRefs],
+    () =>
+      stableMarkdownTree(
+        parseSource,
+        Boolean(isStreaming),
+        Boolean(suppressCodeRefs),
+        initialOpenFence ?? null,
+      ),
+    [parseSource, isStreaming, suppressCodeRefs, initialOpenFence],
   );
   const hasUsage = typeof usageHint === 'string' && usageHint.trim().length > 0;
   const hasCompress = typeof compressHint === 'string' && compressHint.trim().length > 0;
@@ -577,6 +592,23 @@ function MarkdownContentImpl({
  * 主题(colors)走 useAppTheme context，不受 memo 阻断，仍会刷新。
  */
 function markdownPropsEqual(a: Props, b: Props): boolean {
+  const fenceA = a.initialOpenFence ?? null;
+  const fenceB = b.initialOpenFence ?? null;
+  let sameFence = fenceA === fenceB;
+  if (!sameFence && fenceA && fenceB) {
+    sameFence =
+      fenceA.marker === fenceB.marker &&
+      fenceA.length === fenceB.length &&
+      fenceA.info === fenceB.info &&
+      fenceA.blkIndent === fenceB.blkIndent &&
+      fenceA.containers.length === fenceB.containers.length &&
+      fenceA.containers.every(
+        (ca, idx) =>
+          ca.kind === fenceB.containers[idx].kind &&
+          (ca.kind !== 'list' ||
+            (fenceB.containers[idx].kind === 'list' && ca.indent === fenceB.containers[idx].indent)),
+      );
+  }
   return (
     a.text === b.text &&
     a.showCopyButton === b.showCopyButton &&
@@ -592,7 +624,8 @@ function markdownPropsEqual(a: Props, b: Props): boolean {
     a.compressAriaLabel === b.compressAriaLabel &&
     a.contentWrapperStyle === b.contentWrapperStyle &&
     Boolean(a.isStreaming) === Boolean(b.isStreaming) &&
-    Boolean(a.suppressCodeRefs) === Boolean(b.suppressCodeRefs)
+    Boolean(a.suppressCodeRefs) === Boolean(b.suppressCodeRefs) &&
+    sameFence
   );
 }
 

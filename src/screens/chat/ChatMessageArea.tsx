@@ -570,6 +570,7 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                                       text={block.content}
                                       isStreaming
                                       suppressCodeRefs={streamRefScope.suppressByIndex[bi]}
+                                      initialOpenFence={streamRefScope.initialOpenFenceByIndex[bi]}
                                     />
                                   </View>
                                 ) : (
@@ -593,7 +594,10 @@ export const ChatMessageArea = forwardRef<ChatMessageAreaHandle, ChatMessageArea
                               <MarkdownContent
                                 text={trailingThinkingText}
                                 isStreaming
-                                suppressCodeRefs={streamRefScope.tailUnresolved}
+                                suppressCodeRefs={
+                                  streamRefScope.tailUnresolved ||
+                                  Boolean(streamRefScope.tailOpenFence)
+                                }
                               />
                             </View>
                           ) : null}

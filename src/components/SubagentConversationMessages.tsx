@@ -83,6 +83,7 @@ export function SubagentConversationMessages({
                         text={text}
                         showCopyButton={false}
                         suppressCodeRefs={blockRefScope.suppressByIndex[bi]}
+                        initialOpenFence={blockRefScope.initialOpenFenceByIndex[bi]}
                       />
                     </View>
                   );

@@ -315,6 +315,7 @@ function AgentToolBlocks({
               showCopyButton={false}
               isStreaming={isStreaming}
               suppressCodeRefs={blockRefScope.suppressByIndex[i]}
+              initialOpenFence={blockRefScope.initialOpenFenceByIndex[i]}
             />
           </View>
         );
@@ -445,7 +446,8 @@ function SubagentCardImpl({
   const hasError = Boolean(errorMsg || (res && res.success === false));
   const isRunning = block.status === 'running';
 
-  // 半展开预览：最后一条纯文本（无工具）消息；同步基于完整 agentBlocks 传播前置未闭合/歧义引用抑制态
+  // 半展开预览：最后一条纯文本（无工具）消息；同步基于完整 agentBlocks 传播前置未闭合/歧义引用与未闭合围栏态；
+  // 失败态 result.error 诊断预览同样继承前序作用域（不同消息彼此隔离），无法可信判定时保守禁止点击。
   let lastText = '';
   let lastTextIdx = -1;
   if (agentBlocks) {
@@ -458,12 +460,24 @@ function SubagentCardImpl({
     }
   }
   if (!lastText && replyText) lastText = replyText;
-  const previewText = String((hasError && errorMsg ? errorMsg : lastText) || '').trim();
+  const previewRawText = String((hasError && errorMsg ? errorMsg : lastText) || '');
+  const previewText = previewRawText.trim();
   const isWorking = ['running', 'pending', 'waiting'].includes(String(block.status || ''));
+  const agentBlocksRefScope = agentBlocks
+    ? computeMessageBlocksCodeRefSuppression(agentBlocks, isWorking)
+    : hasError && errorMsg && replyText
+      ? computeMessageBlocksCodeRefSuppression([{ type: 'text', content: replyText }], isWorking)
+      : null;
   const previewSuppressCodeRefs =
-    !hasError && agentBlocks && lastTextIdx >= 0
-      ? computeMessageBlocksCodeRefSuppression(agentBlocks, isWorking).suppressByIndex[lastTextIdx]
-      : false;
+    hasError && errorMsg
+      ? Boolean(agentBlocksRefScope?.tailUnresolved || agentBlocksRefScope?.tailOpenFence)
+      : agentBlocks && agentBlocksRefScope && lastTextIdx >= 0
+        ? agentBlocksRefScope.suppressByIndex[lastTextIdx]
+        : false;
+  const previewInitialOpenFence =
+    !(hasError && errorMsg) && agentBlocks && agentBlocksRefScope && lastTextIdx >= 0
+      ? agentBlocksRefScope.initialOpenFenceByIndex[lastTextIdx]
+      : null;
 
   const stepCount = agentBlocks ? agentBlocks.filter((b) => b && b.type === 'tool').length : 0;
   const durationSec = res && typeof (res as any).duration_seconds === 'number' ? ((res as any).duration_seconds as number) : null;
@@ -596,10 +610,11 @@ function SubagentCardImpl({
               <View style={[styles.subPreview, { maxHeight: previewMax }]}>
                 <View onLayout={(e) => setPreviewH(e.nativeEvent.layout.height)}>
                   <MarkdownContent
-                    text={previewText}
+                    text={previewRawText}
                     showCopyButton={false}
                     isStreaming={isWorking}
                     suppressCodeRefs={previewSuppressCodeRefs}
+                    initialOpenFence={previewInitialOpenFence}
                   />
                 </View>
                 {previewClipped ? (
