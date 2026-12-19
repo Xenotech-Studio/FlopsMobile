@@ -96,23 +96,27 @@ function AttachmentAwareTextgroup({
   // 与 kids 一一对齐。不能用 React.Children.toArray——它会丢弃 null 并重排下标，破坏对齐。
   const renderedArr: React.ReactNode[] = Array.isArray(rendered) ? rendered : [rendered];
 
-  // 先定位命中会话附件的链接子节点下标
+  // 先定位命中会话附件的链接子节点下标，以及嵌在列表/引用块内的块级代码卡片下标（防止 RN <Text> 内嵌 <View>）
   const attByIndex = new Map<number, ConversationAttachment>();
-  if (attMap && attMap.size > 0) {
-    kids.forEach((c, i) => {
-      if (c?.type !== 'link') return;
+  const blockCardIndices = new Set<number>();
+  kids.forEach((c, i) => {
+    if (c?.type === 'flops_code_card') {
+      blockCardIndices.add(i);
+      return;
+    }
+    if (attMap && attMap.size > 0 && c?.type === 'link') {
       const href = typeof c.attributes?.href === 'string' ? c.attributes.href.trim() : '';
       const att = href ? resolveAttachment(attMap, href) : undefined;
       if (att) attByIndex.set(i, att);
-    });
-  }
+    }
+  });
 
-  // 无附件 → 原样库默认 inline 文本，布局不变
-  if (attByIndex.size === 0) {
+  // 无附件且无内嵌块级代码卡片 → 原样库默认 inline 文本，布局不变
+  if (attByIndex.size === 0 && blockCardIndices.size === 0) {
     return <Text style={textgroupStyle}>{rendered}</Text>;
   }
 
-  // 有附件 → 文本段 / 卡片交替拆分
+  // 有附件或代码卡片 → 文本段 / 卡片交替拆分
   const out: React.ReactNode[] = [];
   let buf: React.ReactNode[] = [];
   let bufBlank = true;
@@ -141,6 +145,9 @@ function AttachmentAwareTextgroup({
           display="card"
         />,
       );
+    } else if (blockCardIndices.has(i)) {
+      flush(i);
+      out.push(renderedArr[i]);
     } else {
       buf.push(renderedArr[i]);
       if (!isBlankInline(c)) bufBlank = false;
