@@ -3656,10 +3656,14 @@ export function ChatScreen({
               const tcid = String(event.tool_call_id);
               const isSuspended = (s: string) =>
                 s === 'awaiting_authorization' || s === 'awaiting_confirmation' || s === 'confirming';
-              const patchB = (b: ToolBlock): ToolBlock =>
-                b?.type === 'tool' && String(b.tool_call_id || '') === tcid && isSuspended(b.status)
-                  ? { ...b, status: 'completed', result: event.result as ToolBlock['result'], auth_request: undefined }
-                  : b;
+              const patchB = (b: ToolBlock): ToolBlock => {
+                if (b?.type !== 'tool' || String(b.tool_call_id || '') !== tcid) return b;
+                const isAskResumed = String(b.tool_name || '') === 'ask_user_question' && event.result !== undefined;
+                if (isSuspended(b.status) || isAskResumed) {
+                  return { ...b, status: 'completed', result: event.result as ToolBlock['result'], auth_request: undefined };
+                }
+                return b;
+              };
               setCurrentAssistantBlocks((prev) => prev.map((b) => patchB(b as ToolBlock)));
               setMessages((prev) =>
                 prev.map((msg) => {

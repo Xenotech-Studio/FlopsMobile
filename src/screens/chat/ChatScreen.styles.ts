@@ -1123,6 +1123,8 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   auqOptLabelSelected: { color: c.textPrimary },
   auqOptDesc: { flex: 1, fontSize: 12.5, color: c.textMuted },
   auqOptCheck: { fontSize: 13, fontWeight: '700', color: c.textPrimary },
+  auqOtherAnswered: { alignItems: 'flex-start' },
+  auqOtherAnswerText: { flex: 1, fontSize: 13.5, color: c.textPrimary },
   auqOtherRow: {
     flexDirection: 'row',
     alignItems: 'center',

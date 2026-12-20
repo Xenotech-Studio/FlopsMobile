@@ -199,3 +199,144 @@ test('多题与多选 ask 自定义输入支持回车推进/提交且不渲染�
   ]);
   act(() => tree.unmount());
 });
+
+test('回答后准确展示自定义答案（即时提交、刷新恢复、预设+自定义、不误命中子串、不编造历史缺失）', async () => {
+  // 1) 即时提交自定义答案「谁」立即渲染 auq-other-answered
+  const onSubmit = jest.fn().mockResolvedValue(undefined);
+  const pendingBlock = {
+    type: 'tool' as const,
+    status: 'awaiting_user',
+    arguments: JSON.stringify({
+      questions: [{ header: '自定义测试', question: '你今天想喝什么?', options: ['咖啡', '茶'] }],
+    }),
+  };
+  let tree!: renderer.ReactTestRenderer;
+  act(() => {
+    tree = renderer.create(
+      <AskUserQuestionCard block={pendingBlock} cardKey="ask-imm" styles={{}} placeholderColor="#888" onSubmit={onSubmit} />,
+    );
+  });
+  const input = tree.root.findByType(TextInput);
+  act(() => {
+    input.props.onChangeText('谁');
+  });
+  const submitBtn = tree.root.findByProps({ testID: 'auq-other-submit' });
+  await act(async () => {
+    submitBtn.props.onPress();
+  });
+  const customRowImm = tree.root.findByProps({ testID: 'auq-other-answered' });
+  expect(customRowImm.findAllByType(Text).map((t) => t.props.children).join('')).toContain('谁');
+  expect(JSON.stringify(tree.toJSON())).toContain('已回应');
+  act(() => tree.unmount());
+
+  // 2) 刷新恢复：单选「奶茶」不误标「茶」，多选「咖啡、气泡水」同时展示预设勾选与自定义原文
+  const hydratedSingle = {
+    type: 'tool' as const,
+    status: 'completed',
+    arguments: JSON.stringify({
+      questions: [{ header: '自定义测试', question: '你今天想喝什么?', options: ['咖啡', '茶'] }],
+    }),
+    result: { status: 'answered', answers: [{ header: '自定义测试', question: '你今天想喝什么?', answer: '奶茶' }] },
+  };
+  act(() => {
+    tree = renderer.create(
+      <AskUserQuestionCard block={hydratedSingle} cardKey="ask-sub" styles={{}} placeholderColor="#888" onSubmit={jest.fn()} />,
+    );
+  });
+  // Only the custom row has checkmark ✓ (preset buttons do not)
+  const checkmarks = tree.root.findAllByType(Text).filter((t) => t.props.children === '✓');
+  expect(checkmarks.length).toBe(1);
+  expect(
+    tree.root
+      .findByProps({ testID: 'auq-other-answered' })
+      .findAllByType(Text)
+      .map((t) => t.props.children)
+      .join(''),
+  ).toContain('奶茶');
+  act(() => tree.unmount());
+
+  const hydratedMulti = {
+    type: 'tool' as const,
+    status: 'completed',
+    arguments: JSON.stringify({
+      questions: [{ header: '偏好', question: '需要哪些?', multiSelect: true, options: ['咖啡', '茶'] }],
+    }),
+    result: { status: 'answered', answers: [{ header: '偏好', question: '需要哪些?', answer: '咖啡、气泡水' }] },
+  };
+  act(() => {
+    tree = renderer.create(
+      <AskUserQuestionCard block={hydratedMulti} cardKey="ask-mc" styles={{}} placeholderColor="#888" onSubmit={jest.fn()} />,
+    );
+  });
+  expect(tree.root.findAllByType(Text).filter((t) => t.props.children === '✓').length).toBe(2);
+  expect(
+    tree.root
+      .findByProps({ testID: 'auq-other-answered' })
+      .findAllByType(Text)
+      .map((t) => t.props.children)
+      .join(''),
+  ).toContain('气泡水');
+  act(() => tree.unmount());
+
+  // 3) 历史缺失 answers 时只显示已回应、不编造自定义答案
+  const histMissing = {
+    type: 'tool' as const,
+    status: 'completed',
+    arguments: JSON.stringify({
+      questions: [{ header: '旧题', question: '旧提问', options: ['甲', '乙'] }],
+    }),
+    result: { status: 'answered' },
+  };
+  act(() => {
+    tree = renderer.create(
+      <AskUserQuestionCard block={histMissing} cardKey="ask-hist" styles={{}} placeholderColor="#888" onSubmit={jest.fn()} />,
+    );
+  });
+  expect(JSON.stringify(tree.toJSON())).toContain('已回应');
+  expect(tree.root.findAllByProps({ testID: 'auq-other-answered' }).length).toBe(0);
+  expect(tree.root.findAllByType(TextInput).length).toBe(0);
+  act(() => tree.unmount());
+
+  // 4) 历史重建（含中间穿插 task_event）按 tool_call_id 精确挂回自定义答案
+  const rawWithInterleaved: ConversationMessage[] = [
+    {
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        {
+          id: 'call-ask-1',
+          type: 'function',
+          function: {
+            name: 'ask_user_question',
+            arguments: JSON.stringify({ questions: [{ header: '自定义测试', question: '你今天想喝什么?', options: ['咖啡', '茶'] }] }),
+          },
+        },
+      ],
+    },
+    {
+      role: 'user',
+      content: '后台任务完成',
+      isMeta: true,
+      kind: 'task_event',
+      arrival: 'injection',
+      task_event: { kind: 'subagent_done', summary: 'done' },
+    } as unknown as ConversationMessage,
+    {
+      role: 'tool',
+      tool_call_id: 'call-ask-1',
+      content: JSON.stringify({
+        success: true,
+        status: 'answered',
+        answers: [{ header: '自定义测试', question: '你今天想喝什么?', answer: '谁' }],
+      }),
+    },
+  ];
+  const local = rawMessagesToLocal(rawWithInterleaved, null);
+  const askBlock = local[0]?.role === 'assistant'
+    ? local[0].blocks?.find((b) => b.type === 'tool' && b.tool_name === 'ask_user_question')
+    : null;
+  expect(askBlock && askBlock.type === 'tool' && askBlock.result).toMatchObject({
+    status: 'answered',
+    answers: [{ header: '自定义测试', question: '你今天想喝什么?', answer: '谁' }],
+  });
+});
