@@ -69,8 +69,14 @@ async function mount(listRows = rows(['c1', 'c2', 'c3'])) {
   }
 
   mockListConversations.mockResolvedValue({ conversations: listRows, hasMore: false, total: listRows.length });
+  let tree: { unmount: () => void } | null = null;
   await RTR.act(async () => {
-    RTR.create(React.createElement(ctxMod.ConversationProvider, null, React.createElement(Capture)));
+    tree = RTR.create(React.createElement(ctxMod.ConversationProvider, null, React.createElement(Capture)));
+  });
+  activeCleanups.push(() => {
+    RTR.act(() => {
+      tree?.unmount();
+    });
   });
 
   return {
@@ -96,8 +102,16 @@ async function mount(listRows = rows(['c1', 'c2', 'c3'])) {
   };
 }
 
+const activeCleanups: Array<() => void> = [];
+
 beforeEach(() => {
   mockListConversations.mockReset();
+});
+
+afterEach(() => {
+  while (activeCleanups.length > 0) {
+    activeCleanups.pop()?.();
+  }
 });
 
 test('inbox_snapshot.tasks 种子：{cid:[taskId]} → bgRunning 为 true', async () => {

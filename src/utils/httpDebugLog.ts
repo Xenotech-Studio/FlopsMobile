@@ -87,11 +87,111 @@ function logResponse(
   lines.forEach((l) => { logLine(level, l); pushInAppLog(l); });
 }
 
-/** 可选：将预期内的 4xx 按普通 log 输出；omitResponseBody / omitRequestBody 避免调试日志泄露代码正文或敏感路径 */
+/** 后台任务 / 执行端相关端点（含设备 ID、任务 ID、命令/路径/日志正文），调试日志必须全路径脱敏 */
+const LOCAL_EXECUTOR_BG_TASK_DETAIL_RE = /\/api\/local_executor\/([^/?#]+)\/bg_tasks\/([^/?#]+)(?:[?#].*)?$/;
+const LOCAL_EXECUTOR_BG_TASKS_RE = /\/api\/local_executor\/([^/?#]+)\/bg_tasks(?:[?#].*)?$/;
+const LOCAL_EXECUTOR_DEVICES_RE = /\/api\/local_executor\/devices(?:[?#].*)?$/;
+
+function isLocalExecutorSensitiveUrl(url: string): boolean {
+  return (
+    LOCAL_EXECUTOR_BG_TASK_DETAIL_RE.test(url) ||
+    LOCAL_EXECUTOR_BG_TASKS_RE.test(url) ||
+    LOCAL_EXECUTOR_DEVICES_RE.test(url)
+  );
+}
+
+/** 对敏感请求做 URL 脱敏：隐藏服务地址、设备 ID、任务 ID 与查询参数，仅保留诊断用接口形态。 */
+export function sanitizeUrlForLog(
+  url: string,
+  forceRedact = false,
+): { displayUrl: string; redacted: boolean; sensitiveFragments: string[] } {
+  const fragments: string[] = [];
+  const collectOriginAndQuery = (raw: string) => {
+    const schemeMatch = raw.match(/^(https?:\/\/[^/?#]+)/i);
+    if (schemeMatch?.[1]) fragments.push(schemeMatch[1]);
+    const qIdx = raw.indexOf('?');
+    if (qIdx >= 0) fragments.push(raw.slice(qIdx));
+  };
+
+  const detailMatch = url.match(LOCAL_EXECUTOR_BG_TASK_DETAIL_RE);
+  if (detailMatch) {
+    collectOriginAndQuery(url);
+    if (detailMatch[1]) fragments.push(detailMatch[1], decodeURIComponentSafe(detailMatch[1]));
+    if (detailMatch[2]) fragments.push(detailMatch[2], decodeURIComponentSafe(detailMatch[2]));
+    return {
+      displayUrl: '<server>/api/local_executor/<redacted>/bg_tasks/<redacted>',
+      redacted: true,
+      sensitiveFragments: fragments.filter(Boolean),
+    };
+  }
+
+  const listMatch = url.match(LOCAL_EXECUTOR_BG_TASKS_RE);
+  if (listMatch) {
+    collectOriginAndQuery(url);
+    if (listMatch[1]) fragments.push(listMatch[1], decodeURIComponentSafe(listMatch[1]));
+    return {
+      displayUrl: '<server>/api/local_executor/<redacted>/bg_tasks',
+      redacted: true,
+      sensitiveFragments: fragments.filter(Boolean),
+    };
+  }
+
+  if (LOCAL_EXECUTOR_DEVICES_RE.test(url)) {
+    collectOriginAndQuery(url);
+    return {
+      displayUrl: '<server>/api/local_executor/devices',
+      redacted: true,
+      sensitiveFragments: fragments.filter(Boolean),
+    };
+  }
+
+  if (forceRedact) {
+    collectOriginAndQuery(url);
+    const stripped = url.replace(/^https?:\/\/[^/?#]+/i, '<server>').replace(/[?#].*$/, '');
+    return {
+      displayUrl: stripped || '<redacted>',
+      redacted: true,
+      sensitiveFragments: fragments.filter(Boolean),
+    };
+  }
+
+  return { displayUrl: url, redacted: false, sensitiveFragments: [] };
+}
+
+function decodeURIComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function sanitizeErrorMessageForLog(
+  message: string,
+  rawUrl: string,
+  displayUrl: string,
+  sensitiveFragments: string[],
+): string {
+  let out = message;
+  if (rawUrl && out.includes(rawUrl)) {
+    out = out.split(rawUrl).join(displayUrl);
+  }
+  // 长片段优先替换，避免局部子串破坏更长匹配
+  const unique = [...new Set(sensitiveFragments)].sort((a, b) => b.length - a.length);
+  for (const frag of unique) {
+    if (frag.length >= 2 && out.includes(frag)) {
+      out = out.split(frag).join('<redacted>');
+    }
+  }
+  return out;
+}
+
+/** 可选：将预期内的 4xx 按普通 log 输出；omitResponseBody / omitRequestBody / redactUrl 避免调试日志泄露敏感内容或标识 */
 export type FetchDebugOptions = {
   log4xxAsInfo?: boolean;
   omitResponseBody?: boolean;
   omitRequestBody?: boolean;
+  redactUrl?: boolean;
 };
 
 /**
@@ -143,6 +243,15 @@ export async function fetchWithDebugLog(
 ): Promise<Response> {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   const method = (init?.method || 'GET').toUpperCase();
+  const sensitiveExecutorEndpoint = isLocalExecutorSensitiveUrl(url);
+  const { displayUrl, redacted: urlRedacted, sensitiveFragments } = sanitizeUrlForLog(
+    url,
+    Boolean(options?.redactUrl),
+  );
+  const omitReqBody = Boolean(options?.omitRequestBody || sensitiveExecutorEndpoint);
+  const omitResBody = Boolean(
+    options?.omitResponseBody || sensitiveExecutorEndpoint || /\/refs\/resolve(?:\?|$)/.test(url),
+  );
   const initWithHeaders = withCompatHeaders(await withDeviceAttribution(input, init));
   const reqHeaders = headersToObject(initWithHeaders.headers as Headers | Record<string, string> | undefined);
   let reqBody: string | null = null;
@@ -153,7 +262,7 @@ export async function fetchWithDebugLog(
   }
 
   if (ENABLE_HTTP_DEBUG) {
-    logRequest(method, url, reqHeaders, options?.omitRequestBody ? '[不打印请求体]' : reqBody);
+    logRequest(method, displayUrl, reqHeaders, omitReqBody ? '[不打印请求体]' : reqBody);
   }
 
   try {
@@ -165,11 +274,7 @@ export async function fetchWithDebugLog(
     const responseLevel: 'log' | 'warn' = res.ok || isExpected4xx ? 'log' : 'warn';
 
     if (ENABLE_HTTP_DEBUG) {
-      if (
-        options?.omitResponseBody ||
-        /\/refs\/resolve(?:\?|$)/.test(url) ||
-        /\/local_executor\/[^/]+\/bg_tasks(?:\/|\?|$)/.test(url)
-      ) {
+      if (omitResBody) {
         logResponse(res.status, res.statusText, resHeaders, '[不打印正文]', responseLevel);
       } else if (contentType.includes('event-stream') || contentType.includes('stream')) {
         logResponse(res.status, res.statusText, resHeaders, '[streaming，不打印 body]', responseLevel);
@@ -187,7 +292,10 @@ export async function fetchWithDebugLog(
     return res;
   } catch (err) {
     if (ENABLE_HTTP_DEBUG) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg = urlRedacted
+        ? sanitizeErrorMessageForLog(rawMsg, url, displayUrl, sensitiveFragments)
+        : rawMsg;
       const name = err instanceof Error ? err.name : 'Error';
       const lines = [`${TAG} <<< 请求未得到响应（网络/超时等）`, `${TAG}     ${name}: ${msg}`];
       lines.forEach((l) => { logLine('warn', l); pushInAppLog(l); });

@@ -2192,7 +2192,7 @@ export async function getLocalExecutorDevices(
       headers: authHeaders(session.access_token),
       ...(opts?.signal ? { signal: opts.signal } : {}),
     },
-    { omitResponseBody: true, omitRequestBody: true },
+    { omitResponseBody: true, omitRequestBody: true, redactUrl: true },
   );
   if (!res.ok) throw new Error(`获取设备列表失败: ${res.status}`);
   return (await res.json()) as { devices: Array<Record<string, unknown>> };
@@ -2213,7 +2213,7 @@ export async function getLocalExecutorBgTasks(
       headers: authHeaders(session.access_token),
       ...(opts?.signal ? { signal: opts.signal } : {}),
     },
-    { omitResponseBody: true, omitRequestBody: true },
+    { omitResponseBody: true, omitRequestBody: true, redactUrl: true },
   );
   if (!res.ok) throw new Error(`获取后台任务失败: ${res.status}`);
   return (await res.json()) as Record<string, unknown>;
@@ -2235,7 +2235,7 @@ export async function getLocalExecutorBgTaskDetail(
       headers: authHeaders(session.access_token),
       ...(opts?.signal ? { signal: opts.signal } : {}),
     },
-    { omitResponseBody: true, omitRequestBody: true },
+    { omitResponseBody: true, omitRequestBody: true, redactUrl: true },
   );
   if (!res.ok) throw new Error(`获取任务详情失败: ${res.status}`);
   return (await res.json()) as Record<string, unknown>;

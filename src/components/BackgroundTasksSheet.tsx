@@ -7,10 +7,12 @@
  *  - GET /api/local_executor/{device_id}/bg_tasks?running_only=true
  *  - GET /api/local_executor/{device_id}/bg_tasks/{task_id}?tail_bytes=16384
  *
- * 竞态与一致性保障：
- *  - 每次会话切换、账号切换/登出、关闭重开、切换选中任务都会递增请求代数并 abort 既有请求，
- *    确保晚到的旧列表/旧详情响应绝不写入新上下文；
- *  - 读取失败时清空旧快照并明确标记错误/状态未知，绝不把过时结果当成当前状态。
+ * 生命周期与竞态保障：
+ *  - 列表与详情各自仅维护单一自调度轮询链（单定时器 + 单 AbortController + 单调代数）；
+ *  - 手动刷新会中止在途请求并重建同一条轮询链（绝不让自动刷新停摆）；
+ *  - 列表或详情连续失败（含连续 ok:false / 抛错）自动按指数退避继续重试，恢复后即刻回到常速轮询；
+ *  - selectedTask 绑定所属 scopeKey（user_id + access_token + convId），切换账号/会话首帧即失效，
+ *    绝不会用新 session 向旧选中任务发请求；关闭、退出、切会话/切号或卸载时立即 abort 并清全部定时器。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -55,8 +57,27 @@ import {
   type UnmatchedInboxTaskEntry,
 } from '../utils/backgroundTasks';
 
-const LIST_POLL_MS = 10_000;
-const DETAIL_POLL_MS = 3_000;
+export const LIST_POLL_MS = 10_000;
+export const LIST_POLL_MAX_BACKOFF_MS = 40_000;
+export const DETAIL_POLL_MS = 3_000;
+export const DETAIL_POLL_MAX_BACKOFF_MS = 24_000;
+
+export function listBackoffDelayMs(consecutiveFailures: number): number {
+  if (consecutiveFailures <= 0) return LIST_POLL_MS;
+  return Math.min(
+    LIST_POLL_MAX_BACKOFF_MS,
+    LIST_POLL_MS * Math.pow(2, Math.min(consecutiveFailures, 2)),
+  );
+}
+
+export function detailBackoffDelayMs(consecutiveFailures: number): number {
+  if (consecutiveFailures <= 0) return DETAIL_POLL_MS;
+  return Math.min(
+    DETAIL_POLL_MAX_BACKOFF_MS,
+    DETAIL_POLL_MS * Math.pow(2, Math.min(consecutiveFailures, 3)),
+  );
+}
+
 const EMPTY_DEVICE_IDS: string[] = [];
 
 type OnlineDeviceInfo = {
@@ -65,7 +86,10 @@ type OnlineDeviceInfo = {
   online?: boolean;
 };
 
-type SelectedTaskRef = ExecutorTaskEntry & { inboxTaskId: string };
+type SelectedTaskRef = ExecutorTaskEntry & {
+  inboxTaskId: string;
+  scopeKey: string;
+};
 
 type Props = {
   visible: boolean;
@@ -146,6 +170,15 @@ export function BackgroundTasksSheet({
   const scopeKey = `${session?.user_id ?? ''}\0${session?.access_token ?? ''}\0${convId}`;
   const runningTaskCount = Object.keys(runningTasks || {}).length;
 
+  /** 同步作用域门控：切账号/切会话的首帧立即让旧 selectedTask 失效，防止新 session 向旧任务发请求。 */
+  const activeSelectedTask =
+    selectedTask && selectedTask.scopeKey === scopeKey ? selectedTask : null;
+  const activeSelectedTaskKey = activeSelectedTask
+    ? `${activeSelectedTask.scopeKey}\0${activeSelectedTask.deviceId}\0${String(activeSelectedTask.task?.task_id ?? '')}`
+    : '';
+  const activeSelectedTaskRef = useRef<SelectedTaskRef | null>(activeSelectedTask);
+  activeSelectedTaskRef.current = activeSelectedTask;
+
   const cancelListRequest = useCallback(() => {
     listReqGenRef.current += 1;
     if (listAbortRef.current) {
@@ -192,7 +225,6 @@ export function BackgroundTasksSheet({
     };
   }, [cancelListRequest, cancelDetailRequest]);
 
-  // 开关控制：关闭时立刻中止全部请求并清理本地状态，避免重开时晚到旧响应串入
   useEffect(() => {
     if (visible) {
       modalRef.current?.present();
@@ -202,7 +234,6 @@ export function BackgroundTasksSheet({
     }
   }, [visible, resetAllSheetState]);
 
-  // 切换对话 / 切换账号 / 退出登录：立刻中止旧请求并重置所有上下文数据
   useEffect(() => {
     resetAllSheetState();
   }, [scopeKey, resetAllSheetState]);
@@ -226,91 +257,117 @@ export function BackgroundTasksSheet({
     [hintDeviceIdsKey],
   );
 
-  const fetchListOnce = useCallback(async () => {
+  /** 单一列表轮询链：同时用于自动轮询与手动刷新；每次启动先中止旧链，完成后按退避续订下一次。 */
+  const startListPollingChain = useCallback(() => {
     if (!session || !visible || !convId) return;
     cancelListRequest();
-    const gen = ++listReqGenRef.current;
-    const controller = new AbortController();
-    listAbortRef.current = controller;
-    const isStale = () =>
-      !aliveRef.current || gen !== listReqGenRef.current || controller.signal.aborted;
+    const gen = listReqGenRef.current;
 
-    setRefreshing(true);
-    try {
-      let devices: OnlineDeviceInfo[] = [];
-      let devErr: string | null = null;
+    const runCycle = async (consecutiveFailures: number) => {
+      const isChainStale = () => !aliveRef.current || gen !== listReqGenRef.current;
+      if (isChainStale()) return;
+
+      if (listTimerRef.current) {
+        clearTimeout(listTimerRef.current);
+        listTimerRef.current = null;
+      }
+      const controller = new AbortController();
+      listAbortRef.current = controller;
+      const isStale = () => isChainStale() || controller.signal.aborted;
+
+      setRefreshing(true);
+      let hadFailure = false;
       try {
-        const res = await getLocalExecutorDevices(session, { signal: controller.signal });
-        if (isStale()) return;
-        if (Array.isArray(res?.devices)) {
-          devices = res.devices.map((d) => ({
-            device_id: typeof d?.device_id === 'string' ? d.device_id : '',
-            device_name: typeof d?.device_name === 'string' ? d.device_name : '',
-            online: Boolean(d?.online),
-          }));
-        }
-      } catch (err) {
-        if (isStale() || isAbortError(err)) return;
-        devErr = err instanceof Error ? err.message : String(err);
-      }
-
-      if (isStale()) return;
-      setOnlineDevices(devices);
-      setDevicesError(devErr);
-
-      const onlineDeviceIds = devices
-        .filter((d) => d.online && d.device_id)
-        .map((d) => String(d.device_id));
-      const targetIds = [...new Set([...hintDeviceIds, ...onlineDeviceIds])];
-      if (targetIds.length === 0) {
-        setStateByDev({});
-        return;
-      }
-
-      setStateByDev((prev) => {
-        const next: Record<string, DeviceTasksState> = {};
-        for (const id of targetIds) {
-          next[id] = { data: prev[id]?.data ?? null, error: null, loading: true };
-        }
-        return next;
-      });
-
-      await Promise.all(
-        targetIds.map(async (did) => {
-          try {
-            const payload = (await getLocalExecutorBgTasks(session, did, {
-              runningOnly: true,
-              signal: controller.signal,
-            })) as ExecutorDeviceBgTasksResponse;
-            if (isStale()) return;
-            if (payload && payload.ok === false) {
-              setStateByDev((prev) => ({
-                ...prev,
-                [did]: {
-                  data: null,
-                  error: String(payload.error || '读取执行端任务失败'),
-                  loading: false,
-                },
-              }));
-              return;
-            }
-            setStateByDev((prev) => ({
-              ...prev,
-              [did]: { data: payload, error: null, loading: false },
-            }));
-          } catch (err) {
-            if (isStale() || isAbortError(err)) return;
-            const message = err instanceof Error ? err.message : String(err);
-            setStateByDev((prev) => ({
-              ...prev,
-              [did]: { data: null, error: message, loading: false },
+        let devices: OnlineDeviceInfo[] = [];
+        let devErr: string | null = null;
+        try {
+          const res = await getLocalExecutorDevices(session, { signal: controller.signal });
+          if (isStale()) return;
+          if (Array.isArray(res?.devices)) {
+            devices = res.devices.map((d) => ({
+              device_id: typeof d?.device_id === 'string' ? d.device_id : '',
+              device_name: typeof d?.device_name === 'string' ? d.device_name : '',
+              online: Boolean(d?.online),
             }));
           }
-        }),
-      );
-    } finally {
-      if (!isStale()) setRefreshing(false);
-    }
+        } catch (err) {
+          if (isStale() || isAbortError(err)) return;
+          devErr = err instanceof Error ? err.message : String(err);
+          hadFailure = true;
+        }
+
+        if (isStale()) return;
+        setOnlineDevices(devices);
+        setDevicesError(devErr);
+
+        const onlineDeviceIds = devices
+          .filter((d) => d.online && d.device_id)
+          .map((d) => String(d.device_id));
+        const targetIds = [...new Set([...hintDeviceIds, ...onlineDeviceIds])];
+        if (targetIds.length === 0) {
+          setStateByDev({});
+          return;
+        }
+
+        setStateByDev((prev) => {
+          const next: Record<string, DeviceTasksState> = {};
+          for (const id of targetIds) {
+            next[id] = { data: prev[id]?.data ?? null, error: null, loading: true };
+          }
+          return next;
+        });
+
+        await Promise.all(
+          targetIds.map(async (did) => {
+            try {
+              const payload = (await getLocalExecutorBgTasks(session, did, {
+                runningOnly: true,
+                signal: controller.signal,
+              })) as ExecutorDeviceBgTasksResponse;
+              if (isStale()) return;
+              if (payload && payload.ok === false) {
+                hadFailure = true;
+                setStateByDev((prev) => ({
+                  ...prev,
+                  [did]: {
+                    data: null,
+                    error: String(payload.error || '读取执行端任务失败'),
+                    loading: false,
+                  },
+                }));
+                return;
+              }
+              setStateByDev((prev) => ({
+                ...prev,
+                [did]: { data: payload, error: null, loading: false },
+              }));
+            } catch (err) {
+              if (isStale() || isAbortError(err)) return;
+              hadFailure = true;
+              const message = err instanceof Error ? err.message : String(err);
+              setStateByDev((prev) => ({
+                ...prev,
+                [did]: { data: null, error: message, loading: false },
+              }));
+            }
+          }),
+        );
+      } finally {
+        if (listAbortRef.current === controller) listAbortRef.current = null;
+        if (!isStale()) {
+          setRefreshing(false);
+          const nextFailures = hadFailure ? consecutiveFailures + 1 : 0;
+          const delay = listBackoffDelayMs(nextFailures);
+          if (listTimerRef.current) clearTimeout(listTimerRef.current);
+          listTimerRef.current = setTimeout(() => {
+            listTimerRef.current = null;
+            if (!isChainStale()) void runCycle(nextFailures);
+          }, delay);
+        }
+      }
+    };
+
+    void runCycle(0);
   }, [session, visible, convId, hintDeviceIds, cancelListRequest]);
 
   const runningIdsSignature = useMemo(
@@ -319,7 +376,10 @@ export function BackgroundTasksSheet({
   );
 
   useEffect(() => {
-    if (!visible || !session || !convId || selectedTask) return;
+    if (!visible || !session || !convId || activeSelectedTaskKey) {
+      cancelListRequest();
+      return;
+    }
     if (runningTaskCount === 0) {
       cancelListRequest();
       setStateByDev({});
@@ -327,99 +387,114 @@ export function BackgroundTasksSheet({
       setRefreshing(false);
       return;
     }
-    let cancelled = false;
-    void fetchListOnce();
-    const schedule = () => {
-      listTimerRef.current = setTimeout(() => {
-        if (cancelled || !aliveRef.current) return;
-        void fetchListOnce().finally(() => {
-          if (!cancelled && aliveRef.current) schedule();
-        });
-      }, LIST_POLL_MS);
-    };
-    schedule();
+    startListPollingChain();
     return () => {
-      cancelled = true;
       cancelListRequest();
     };
   }, [
     visible,
     session,
     convId,
-    selectedTask,
+    activeSelectedTaskKey,
     runningTaskCount,
     runningIdsSignature,
-    fetchListOnce,
+    startListPollingChain,
     cancelListRequest,
   ]);
 
-  const selectedTaskKey = selectedTask
-    ? `${selectedTask.deviceId}\0${String(selectedTask.task?.task_id ?? '')}`
-    : '';
+  /** 单一详情轮询链：连续 ok:false / 网络错误自动按退避重试直至恢复或任务终态；手动刷新重建同链。 */
+  const startDetailPollingChain = useCallback(
+    (taskRef: SelectedTaskRef) => {
+      if (!session || !visible || !convId || taskRef.scopeKey !== scopeKey) return;
+      const taskId = String(taskRef.task?.task_id ?? '').trim();
+      if (!taskRef.deviceId || !taskId) return;
 
-  const fetchDetailOnce = useCallback(async () => {
-    if (!session || !visible || !convId || !selectedTask?.deviceId || !selectedTask.task?.task_id) {
-      return;
-    }
-    cancelDetailRequest();
-    const gen = ++detailReqGenRef.current;
-    const controller = new AbortController();
-    detailAbortRef.current = controller;
-    const isStale = () =>
-      !aliveRef.current || gen !== detailReqGenRef.current || controller.signal.aborted;
+      cancelDetailRequest();
+      const gen = detailReqGenRef.current;
 
-    setDetailLoading(true);
-    try {
-      const json = (await getLocalExecutorBgTaskDetail(
-        session,
-        selectedTask.deviceId,
-        String(selectedTask.task.task_id),
-        { tailBytes: 16384, signal: controller.signal },
-      )) as ExecutorBgTaskDetailResponse;
-      if (isStale()) return;
-      if (json && json.ok !== false && json.task) {
-        setDetailData(json);
-        setDetailError(null);
-      } else {
-        setDetailData(null);
-        setDetailError(String(json?.error || '任务信息暂不可用'));
-      }
-    } catch (err) {
-      if (isStale() || isAbortError(err)) return;
-      setDetailData(null);
-      setDetailError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (!isStale()) setDetailLoading(false);
-    }
-  }, [session, visible, convId, selectedTask, cancelDetailRequest]);
+      const runCycle = async (consecutiveFailures: number) => {
+        const isChainStale = () => !aliveRef.current || gen !== detailReqGenRef.current;
+        if (isChainStale()) return;
 
-  // 选中任务变化（A → B 或返回列表）：先中止并清掉旧任务详情，避免晚到响应覆盖新任务
+        if (detailTimerRef.current) {
+          clearTimeout(detailTimerRef.current);
+          detailTimerRef.current = null;
+        }
+        const controller = new AbortController();
+        detailAbortRef.current = controller;
+        const isStale = () => isChainStale() || controller.signal.aborted;
+
+        setDetailLoading(true);
+        let shouldContinue = true;
+        let nextFailures = 0;
+        try {
+          const json = (await getLocalExecutorBgTaskDetail(session, taskRef.deviceId, taskId, {
+            tailBytes: 16384,
+            signal: controller.signal,
+          })) as ExecutorBgTaskDetailResponse;
+          if (isStale()) return;
+          if (json && json.ok !== false && json.task) {
+            setDetailData(json);
+            setDetailError(null);
+            const st = String(json.task.status || '').toLowerCase();
+            if (st && st !== 'running') {
+              shouldContinue = false;
+            } else {
+              nextFailures = 0;
+              shouldContinue = true;
+            }
+          } else {
+            setDetailData(null);
+            setDetailError(String(json?.error || '任务信息暂不可用'));
+            nextFailures = consecutiveFailures + 1;
+            shouldContinue = true;
+          }
+        } catch (err) {
+          if (isStale() || isAbortError(err)) return;
+          setDetailData(null);
+          setDetailError(err instanceof Error ? err.message : String(err));
+          nextFailures = consecutiveFailures + 1;
+          shouldContinue = true;
+        } finally {
+          if (detailAbortRef.current === controller) detailAbortRef.current = null;
+          if (!isStale()) {
+            setDetailLoading(false);
+            if (shouldContinue) {
+              const delay = detailBackoffDelayMs(nextFailures);
+              if (detailTimerRef.current) clearTimeout(detailTimerRef.current);
+              detailTimerRef.current = setTimeout(() => {
+                detailTimerRef.current = null;
+                if (!isChainStale()) void runCycle(nextFailures);
+              }, delay);
+            }
+          }
+        }
+      };
+
+      void runCycle(0);
+    },
+    [session, visible, convId, scopeKey, cancelDetailRequest],
+  );
+
   useEffect(() => {
     cancelDetailRequest();
     setDetailData(null);
     setDetailError(null);
     setDetailLoading(false);
-    if (!visible || !selectedTask || !session || !convId) return;
-    void fetchDetailOnce();
+    const taskRef = activeSelectedTaskRef.current;
+    if (!visible || !session || !convId || !activeSelectedTaskKey || !taskRef) return;
+    startDetailPollingChain(taskRef);
     return () => {
       cancelDetailRequest();
     };
-  }, [visible, selectedTaskKey, session, convId, selectedTask, fetchDetailOnce, cancelDetailRequest]);
-
-  useEffect(() => {
-    if (!visible || !selectedTask || !session || !convId) return;
-    const fetchedStatus = String(detailData?.task?.status || '').toLowerCase();
-    if (detailData && fetchedStatus && fetchedStatus !== 'running') return;
-    detailTimerRef.current = setTimeout(() => {
-      void fetchDetailOnce();
-    }, DETAIL_POLL_MS);
-    return () => {
-      if (detailTimerRef.current) {
-        clearTimeout(detailTimerRef.current);
-        detailTimerRef.current = null;
-      }
-    };
-  }, [visible, selectedTaskKey, session, convId, selectedTask, detailData, fetchDetailOnce]);
+  }, [
+    visible,
+    session,
+    convId,
+    activeSelectedTaskKey,
+    startDetailPollingChain,
+    cancelDetailRequest,
+  ]);
 
   const onlineIds = useMemo(
     () =>
@@ -457,7 +532,6 @@ export function BackgroundTasksSheet({
     refreshing ||
     displayedDeviceIds.some((did) => Boolean(stateByDev[did]?.loading) && !stateByDev[did]?.data);
 
-  // 与顶栏角标严格 1:1 一致：以权威 inbox runningTasks 为唯一条目集，不额外添加未在 inbox 的游离任务
   const items = useMemo<ReconciledBackgroundTaskItem[]>(
     () =>
       reconcileConversationBackgroundTasks(runningTasks, executorEntries, {
@@ -502,7 +576,9 @@ export function BackgroundTasksSheet({
     [colors.bottomSheetBackdropOpacity],
   );
 
-  const detailTask = detailError ? selectedTask?.task ?? null : detailData?.task || selectedTask?.task || null;
+  const detailTask = detailError
+    ? activeSelectedTask?.task ?? null
+    : detailData?.task || activeSelectedTask?.task || null;
   const detailStatus = detailError
     ? { label: '状态未知', color: colors.danger, icon: 'alert-circle-outline' }
     : detailTask
@@ -512,7 +588,7 @@ export function BackgroundTasksSheet({
     !detailError && detailTask ? formatTaskRuntime(computeTaskRuntimeSeconds(detailTask)) : '';
   const detailLogPreview = !detailError ? formatTailPreview(detailTask?.log_tail) : '';
   const detailLogSupported = detailData ? detailData.log_tail_supported !== false : true;
-  const headerTitle = selectedTask
+  const headerTitle = activeSelectedTask
     ? String(detailTask?.description || detailTask?.command || '任务详情').trim() || '任务详情'
     : runningTaskCount > 0
       ? `后台任务 (${runningTaskCount})`
@@ -534,7 +610,7 @@ export function BackgroundTasksSheet({
       <View testID="background-tasks-sheet" style={styles.container}>
         <View style={styles.header}>
           <View style={styles.headerLeft}>
-            {selectedTask ? (
+            {activeSelectedTask ? (
               <TouchableOpacity
                 testID="background-tasks-back-button"
                 accessibilityRole="button"
@@ -558,10 +634,10 @@ export function BackgroundTasksSheet({
             <TouchableOpacity
               testID="background-tasks-refresh-button"
               accessibilityRole="button"
-              accessibilityLabel={selectedTask ? '刷新任务详情' : '刷新后台任务'}
+              accessibilityLabel={activeSelectedTask ? '刷新任务详情' : '刷新后台任务'}
               onPress={() => {
-                if (selectedTask) void fetchDetailOnce();
-                else void fetchListOnce();
+                if (activeSelectedTask) startDetailPollingChain(activeSelectedTask);
+                else if (runningTaskCount > 0) startListPollingChain();
               }}
               style={styles.headerIconBtn}
               activeOpacity={0.7}
@@ -587,7 +663,7 @@ export function BackgroundTasksSheet({
         </View>
 
         <BottomSheetScrollView contentContainerStyle={styles.scrollContent}>
-          {selectedTask && detailTask ? (
+          {activeSelectedTask && detailTask ? (
             <View testID="background-task-detail-view" style={styles.detailWrap}>
               <View style={styles.card}>
                 <View style={styles.detailMetaRow}>
@@ -603,11 +679,11 @@ export function BackgroundTasksSheet({
                     </Text>
                   </View>
                 </View>
-                {(detailData?.device_name || selectedTask.deviceName) ? (
+                {(detailData?.device_name || activeSelectedTask.deviceName) ? (
                   <View style={[styles.detailMetaRow, styles.rowBorder]}>
                     <Text style={styles.metaLabel}>执行端</Text>
                     <Text style={styles.metaValue} numberOfLines={1}>
-                      {detailData?.device_name || selectedTask.deviceName}
+                      {detailData?.device_name || activeSelectedTask.deviceName}
                     </Text>
                   </View>
                 ) : null}
@@ -773,7 +849,12 @@ export function BackgroundTasksSheet({
                       accessibilityLabel={`查看后台任务：${desc}`}
                       accessibilityHint="点按查看任务详情与最近输出"
                       activeOpacity={0.65}
-                      onPress={() => setSelectedTask(item as SelectedTaskRef)}
+                      onPress={() =>
+                        setSelectedTask({
+                          ...(item as ExecutorTaskEntry & { inboxTaskId: string }),
+                          scopeKey,
+                        })
+                      }
                     >
                       {rowContent}
                     </TouchableOpacity>

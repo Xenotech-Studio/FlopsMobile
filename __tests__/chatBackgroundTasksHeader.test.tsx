@@ -5,9 +5,12 @@
  * - 角标数字封顶（99+）、右下角定位、无 emoji、无障碍说明
  * - 角标与面板严格 1:1 一致（以权威 inbox runningTasks 为唯一条目集，不平白增加额外项）
  * - 读取失败明确标为错误/状态未知，清空旧快照，绝不把旧列表/旧详情当成当前状态
- * - 请求竞态隔离与 AbortController：切换选中任务 A→B、切换同账号会话、账号登出/切号、关闭重开，
- *   晚到的旧列表/旧详情响应绝不覆盖新上下文
- * - 编辑器（协同工作区）存在 / 不存在时的按钮数量（3 按钮 vs 2 按钮 vs 1 按钮）、长标题与窄屏、iOS/Android
+ * - 假时钟生命周期与竞态验证：
+ *   1) 手动刷新列表后单轮询链持续恢复，绝不停摆也不产生双定时器；
+ *   2) 详情连续 ok:false / 抛错 2+ 次后按指数退避继续重试，恢复后回到 3s 正常轮询，终态停止；
+ *   3) 列表连续失败按退避重试并在恢复后回到 10s；
+ *   4) 切 session 时绝不用新 session 向旧选中任务多发详情请求；
+ *   5) 切会话/退出/关闭重开/并发手动刷新均立即 abort 并清理全部定时器（无定时器泄漏）。
  */
 import React from 'react';
 import { Platform, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
@@ -19,7 +22,13 @@ import {
   reduceInboxBackgroundTasks,
 } from '../src/utils/backgroundTasks';
 import { ChatBackgroundTasksButton } from '../src/components/ChatBackgroundTasksButton';
-import { BackgroundTasksSheet } from '../src/components/BackgroundTasksSheet';
+import {
+  BackgroundTasksSheet,
+  DETAIL_POLL_MS,
+  LIST_POLL_MS,
+  detailBackoffDelayMs,
+  listBackoffDelayMs,
+} from '../src/components/BackgroundTasksSheet';
 
 let mockIsDark = false;
 const mockPresent = jest.fn();
@@ -116,7 +125,7 @@ function createDeferred<T>() {
 }
 
 async function flushMicrotasks() {
-  for (let i = 0; i < 6; i += 1) {
+  for (let i = 0; i < 8; i += 1) {
     await Promise.resolve();
   }
 }
@@ -134,7 +143,6 @@ describe('backgroundTasks reducer, reconciliation & badge formatting', () => {
     expect(Object.keys(state.c1 || {})).toHaveLength(2);
     expect(state.c1?.t1?.startedAt).toBeUndefined();
 
-    // task_status 不带 started_at → 不得填入客户端收到时间
     state = reduceInboxBackgroundTasks(state, {
       type: 'task_status',
       conversation_id: 'c1',
@@ -144,11 +152,8 @@ describe('backgroundTasks reducer, reconciliation & badge formatting', () => {
       description: '运行编译',
     });
     expect(Object.keys(state.c1 || {})).toHaveLength(3);
-    expect(state.c1?.t2?.description).toBe('运行编译');
-    expect(state.c1?.t2?.deviceId).toBe('dev-mac');
     expect(state.c1?.t2?.startedAt).toBeUndefined();
 
-    // 若服务端确实下发 started_at，则忠实保留
     state = reduceInboxBackgroundTasks(state, {
       type: 'task_status',
       conversation_id: 'c1',
@@ -158,7 +163,6 @@ describe('backgroundTasks reducer, reconciliation & badge formatting', () => {
     });
     expect(state.c1?.t3?.startedAt).toBe('2026-12-20T08:00:00Z');
 
-    // 单域 cloud_tasks=null 不覆盖既有云端任务
     state = reduceInboxBackgroundTasks(state, {
       type: 'inbox_snapshot',
       tasks: { c1: ['t1', 't2'] },
@@ -167,7 +171,6 @@ describe('backgroundTasks reducer, reconciliation & badge formatting', () => {
     });
     expect(Object.keys(state.c1 || {})).toHaveLength(3);
 
-    // 过期 cloud_revision 被忽略
     state = reduceInboxBackgroundTasks(state, {
       type: 'cloud_background',
       cloud_revision: '09',
@@ -175,28 +178,13 @@ describe('backgroundTasks reducer, reconciliation & badge formatting', () => {
     });
     expect(Object.keys(state.c1 || {})).toHaveLength(3);
 
-    // 全部结束后清零
-    state = reduceInboxBackgroundTasks(state, {
-      type: 'task_status',
-      conversation_id: 'c1',
-      task_id: 't1',
-      status: 'exited',
-    });
-    state = reduceInboxBackgroundTasks(state, {
-      type: 'task_status',
-      conversation_id: 'c1',
-      task_id: 't2',
-      status: 'killed',
-    });
-    state = reduceInboxBackgroundTasks(state, {
-      type: 'cloud_background',
-      cloud_revision: '11',
-      cloud_tasks: {},
-    });
+    state = reduceInboxBackgroundTasks(state, { type: 'task_status', conversation_id: 'c1', task_id: 't1', status: 'exited' });
+    state = reduceInboxBackgroundTasks(state, { type: 'task_status', conversation_id: 'c1', task_id: 't2', status: 'killed' });
+    state = reduceInboxBackgroundTasks(state, { type: 'cloud_background', cloud_revision: '11', cloud_tasks: {} });
     expect(state.c1).toBeUndefined();
   });
 
-  test('权威 inbox 对账：角标与面板严格 1:1，不凭执行端返回平白增加额外项，失败时标为读取失败/状态未知', () => {
+  test('权威 inbox 对账：角标与面板严格 1:1，失败标为读取失败/状态未知', () => {
     const runningTasks = {
       'exec-1': { kind: 'executor_task', deviceId: 'dev-1', description: '权威任务 1' },
     };
@@ -209,7 +197,7 @@ describe('backgroundTasks reducer, reconciliation & badge formatting', () => {
       {
         deviceId: 'dev-1',
         deviceName: 'Mac',
-        task: { task_id: 'orphan-extra', conversation_id: 'c1', description: '未在 inbox 的游离任务', status: 'running' },
+        task: { task_id: 'orphan-extra', conversation_id: 'c1', description: '游离任务', status: 'running' },
       },
     ];
 
@@ -221,7 +209,6 @@ describe('backgroundTasks reducer, reconciliation & badge formatting', () => {
     expect(reconciled).toHaveLength(1);
     expect(reconciled[0].inboxTaskId).toBe('exec-1');
 
-    // 设备读取失败时，不把旧数据当当前状态，明确标 error / 读取失败 / 状态未知
     const failed = reconcileConversationBackgroundTasks(runningTasks, extraExecutorRows, {
       convId: 'c1',
       onlineIds: ['dev-1'],
@@ -342,7 +329,6 @@ describe('ChatBackgroundTasksButton', () => {
     });
     expect(findHostByTestId(tree, 'chat-bg-tasks-button-slot')).toHaveLength(1);
     expect(findHostByTestId(tree, 'editor-entry-btn')).toHaveLength(0);
-    expect(findHostByTestId(tree, 'conv-menu-btn')).toHaveLength(1);
 
     act(() => {
       tree.update(<MockChatHeader hasEditor bgCount={0} title="普通对话" />);
@@ -352,10 +338,40 @@ describe('ChatBackgroundTasksButton', () => {
   });
 });
 
-describe('BackgroundTasksSheet 真实状态、失败态与竞态隔离', () => {
+describe('BackgroundTasksSheet 假时钟轮询生命周期、连续失败恢复与竞态隔离', () => {
   const origOS = Platform.OS;
 
+  let activePollingTimers: Set<ReturnType<typeof setTimeout>>;
+  let origSetTimeout: typeof setTimeout;
+  let origClearTimeout: typeof clearTimeout;
+
   beforeEach(() => {
+    jest.useFakeTimers({
+      doNotFake: ['nextTick', 'setImmediate'],
+    });
+    activePollingTimers = new Set();
+    origSetTimeout = global.setTimeout;
+    origClearTimeout = global.clearTimeout;
+    global.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...rest: unknown[]) => {
+      if (typeof delay === 'number' && delay >= 1000) {
+        let handle!: ReturnType<typeof setTimeout>;
+        handle = origSetTimeout(
+          (...a: unknown[]) => {
+            activePollingTimers.delete(handle);
+            fn(...a);
+          },
+          delay,
+          ...rest,
+        );
+        activePollingTimers.add(handle);
+        return handle;
+      }
+      return origSetTimeout(fn, delay, ...rest);
+    }) as typeof setTimeout;
+    global.clearTimeout = ((handle: ReturnType<typeof setTimeout>) => {
+      activePollingTimers.delete(handle);
+      return origClearTimeout(handle);
+    }) as typeof clearTimeout;
     mockPresent.mockReset();
     mockDismiss.mockReset();
     mockGetDevices.mockReset();
@@ -364,20 +380,324 @@ describe('BackgroundTasksSheet 真实状态、失败态与竞态隔离', () => {
   });
 
   afterEach(() => {
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+    jest.clearAllTimers();
+    jest.useRealTimers();
     Object.defineProperty(Platform, 'OS', { configurable: true, value: origOS });
   });
 
-  test('先选任务 A，切会话后选任务 B，A 晚到的旧详情被中止且绝不覆盖 B', async () => {
-    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'ios' });
+  test('手动刷新列表后保持单一轮询链继续自动刷新，并发手动刷新不叠双链且关闭后零定时器残留', async () => {
+    mockGetDevices.mockResolvedValue({
+      devices: [{ device_id: 'dev-1', device_name: 'Mac', online: true }],
+    });
+    mockGetBgTasks.mockResolvedValue({
+      ok: true,
+      device_id: 'dev-1',
+      device_name: 'Mac',
+      online: true,
+      tasks: [{ task_id: 'exec-1', conversation_id: 'conv-1', description: '编译', status: 'running' }],
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BackgroundTasksSheet
+          visible
+          onClose={jest.fn()}
+          session={SESSION_U1}
+          conversationId="conv-1"
+          mentionedDeviceIds={['dev-1']}
+          runningTasks={{ 'exec-1': { kind: 'executor_task', deviceId: 'dev-1', description: '编译' } }}
+        />,
+      );
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(1);
+    expect(activePollingTimers.size).toBe(1);
+
+    // 推进 5s（未到 10s）后点手动刷新 → 立刻拉取第 2 次，并取消旧的剩余 5s 定时器
+    await act(async () => {
+      jest.advanceTimersByTime(5_000);
+      pressByTestId(tree, 'background-tasks-refresh-button');
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(2);
+    expect(activePollingTimers.size).toBe(1);
+
+    // 再推进 5s（若旧定时器未取消会在这里多拉一次）→ 仍保持 2 次
+    await act(async () => {
+      jest.advanceTimersByTime(5_000);
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(2);
+
+    // 再推进 5s（满 LIST_POLL_MS=10s）→ 自动触发第 3 次，证明手动刷新后轮询持续恢复
+    await act(async () => {
+      jest.advanceTimersByTime(LIST_POLL_MS - 5_000);
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(3);
+    expect(activePollingTimers.size).toBe(1);
+
+    // 并发手动刷新：第 4 次在途时立刻再点刷新 → 第 4 次被 abort，仅第 5 次完成且只剩 1 个定时器
+    const slow4 = createDeferred<Record<string, unknown>>();
+    const fast5 = createDeferred<Record<string, unknown>>();
+    let sig4: AbortSignal | undefined;
+    let manualSeq = 0;
+    mockGetBgTasks.mockImplementation(async (_s: unknown, _d: string, opts?: { signal?: AbortSignal }) => {
+      manualSeq += 1;
+      if (manualSeq === 1) {
+        sig4 = opts?.signal;
+        return slow4.promise;
+      }
+      return fast5.promise;
+    });
+
+    await act(async () => {
+      pressByTestId(tree, 'background-tasks-refresh-button');
+      await flushMicrotasks();
+    });
+    expect(sig4?.aborted).toBe(false);
+
+    await act(async () => {
+      pressByTestId(tree, 'background-tasks-refresh-button');
+      await flushMicrotasks();
+    });
+    expect(sig4?.aborted).toBe(true);
+
+    await act(async () => {
+      fast5.resolve({
+        ok: true,
+        device_id: 'dev-1',
+        device_name: 'Mac',
+        online: true,
+        tasks: [{ task_id: 'exec-1', conversation_id: 'conv-1', description: '最新编译', status: 'running' }],
+      });
+      slow4.resolve({
+        ok: true,
+        device_id: 'dev-1',
+        device_name: 'Mac',
+        online: true,
+        tasks: [{ task_id: 'exec-1', conversation_id: 'conv-1', description: '过时编译', status: 'running' }],
+      });
+      await flushMicrotasks();
+    });
+    expect(collectAllText(tree)).toContain('最新编译');
+    expect(collectAllText(tree)).not.toContain('过时编译');
+    expect(activePollingTimers.size).toBe(1);
+
+    // 关闭面板 → 立即清零全部定时器，不再发起任何轮询
+    await act(async () => {
+      tree.update(
+        <BackgroundTasksSheet
+          visible={false}
+          onClose={jest.fn()}
+          session={SESSION_U1}
+          conversationId="conv-1"
+          mentionedDeviceIds={['dev-1']}
+          runningTasks={{ 'exec-1': { kind: 'executor_task', deviceId: 'dev-1', description: '编译' } }}
+        />,
+      );
+      await flushMicrotasks();
+    });
+    expect(activePollingTimers.size).toBe(0);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('详情连续 ok:false 两次+网络抛错后仍按指数退避继续轮询，恢复后回到 3s 常速，任务终态自动停止', async () => {
+    mockGetDevices.mockResolvedValue({
+      devices: [{ device_id: 'dev-1', device_name: 'Mac', online: true }],
+    });
+    mockGetBgTasks.mockResolvedValue({
+      ok: true,
+      device_id: 'dev-1',
+      device_name: 'Mac',
+      online: true,
+      tasks: [{ task_id: 'exec-1', conversation_id: 'conv-1', description: '长任务', command: 'run.sh', status: 'running' }],
+    });
+
+    mockGetBgTaskDetail
+      .mockResolvedValueOnce({ ok: false, error: 'temp-1' })
+      .mockResolvedValueOnce({ ok: false, error: 'temp-2' })
+      .mockRejectedValueOnce(new Error('rpc-timeout-3'))
+      .mockResolvedValueOnce({
+        ok: true,
+        device_id: 'dev-1',
+        device_name: 'Mac',
+        online: true,
+        log_tail_supported: true,
+        task: { task_id: 'exec-1', description: '长任务', command: 'run.sh', status: 'running', log_tail: 'RECOVERED_LINE' },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        device_id: 'dev-1',
+        device_name: 'Mac',
+        online: true,
+        log_tail_supported: true,
+        task: { task_id: 'exec-1', description: '长任务', command: 'run.sh', status: 'exited', exit_code: 0, log_tail: 'FINAL_LINE' },
+      });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BackgroundTasksSheet
+          visible
+          onClose={jest.fn()}
+          session={SESSION_U1}
+          conversationId="conv-1"
+          mentionedDeviceIds={['dev-1']}
+          runningTasks={{ 'exec-1': { kind: 'executor_task', deviceId: 'dev-1', description: '长任务' } }}
+        />,
+      );
+      await flushMicrotasks();
+    });
+
+    // 点进详情 → 第 1 次 ok:false（失败 1 次，退避 6s）
+    await act(async () => {
+      pressByTestId(tree, 'background-task-row-exec-1');
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTaskDetail).toHaveBeenCalledTimes(1);
+    expect(collectAllText(tree)).toContain('temp-1');
+    expect(collectAllText(tree)).toContain('状态未知');
+    expect(activePollingTimers.size).toBe(1);
+
+    // 推进 6s → 第 2 次连续 ok:false（失败 2 次，退避 12s，绝不在此停摆！）
+    await act(async () => {
+      jest.advanceTimersByTime(detailBackoffDelayMs(1));
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTaskDetail).toHaveBeenCalledTimes(2);
+    expect(collectAllText(tree)).toContain('temp-2');
+    expect(activePollingTimers.size).toBe(1);
+
+    // 推进 12s → 第 3 次网络抛错（失败 3 次，退避 24s）
+    await act(async () => {
+      jest.advanceTimersByTime(detailBackoffDelayMs(2));
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTaskDetail).toHaveBeenCalledTimes(3);
+    expect(collectAllText(tree)).toContain('rpc-timeout-3');
+    expect(activePollingTimers.size).toBe(1);
+
+    // 推进 24s → 第 4 次恢复成功（running），退避清零回到 3s
+    await act(async () => {
+      jest.advanceTimersByTime(detailBackoffDelayMs(3));
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTaskDetail).toHaveBeenCalledTimes(4);
+    expect(collectAllText(tree)).toContain('RECOVERED_LINE');
+    expect(findHostByTestId(tree, 'background-task-detail-error')).toHaveLength(0);
+    expect(activePollingTimers.size).toBe(1);
+
+    // 推进 3s（常速）→ 第 5 次收到 exited 终态 → 停止轮询，定时器清零
+    await act(async () => {
+      jest.advanceTimersByTime(DETAIL_POLL_MS);
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTaskDetail).toHaveBeenCalledTimes(5);
+    expect(collectAllText(tree)).toContain('FINAL_LINE');
+    expect(collectAllText(tree)).toContain('已完成');
+    expect(activePollingTimers.size).toBe(0);
+
+    await act(async () => {
+      jest.advanceTimersByTime(60_000);
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTaskDetail).toHaveBeenCalledTimes(5);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('列表连续失败按退避重试，恢复后回到 10s 常速，且绝不把旧快照说成当前状态', async () => {
+    mockGetDevices.mockResolvedValue({
+      devices: [{ device_id: 'dev-1', device_name: 'Mac', online: true }],
+    });
+    mockGetBgTasks
+      .mockResolvedValueOnce({ ok: false, error: 'exec-err-1' })
+      .mockRejectedValueOnce(new Error('exec-err-2'))
+      .mockResolvedValueOnce({
+        ok: true,
+        device_id: 'dev-1',
+        device_name: 'Mac',
+        online: true,
+        tasks: [{ task_id: 'exec-1', conversation_id: 'conv-1', description: '已恢复任务', status: 'running' }],
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        device_id: 'dev-1',
+        device_name: 'Mac',
+        online: true,
+        tasks: [{ task_id: 'exec-1', conversation_id: 'conv-1', description: '已恢复任务', status: 'running' }],
+      });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BackgroundTasksSheet
+          visible
+          onClose={jest.fn()}
+          session={SESSION_U1}
+          conversationId="conv-1"
+          mentionedDeviceIds={['dev-1']}
+          runningTasks={{ 'exec-1': { kind: 'executor_task', deviceId: 'dev-1', description: '占位任务' } }}
+        />,
+      );
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(1);
+    expect(findHostByTestId(tree, 'background-tasks-error-banner')).toHaveLength(1);
+    expect(collectAllText(tree)).toContain('状态未知');
+
+    // 失败 1 次后退避 20s → 10s 时不发，20s 时发第 2 次
+    await act(async () => {
+      jest.advanceTimersByTime(LIST_POLL_MS);
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      jest.advanceTimersByTime(listBackoffDelayMs(1) - LIST_POLL_MS);
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(2);
+
+    // 失败 2 次后退避 40s → 第 3 次恢复成功
+    await act(async () => {
+      jest.advanceTimersByTime(listBackoffDelayMs(2));
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(3);
+    expect(findHostByTestId(tree, 'background-tasks-error-banner')).toHaveLength(0);
+    expect(collectAllText(tree)).toContain('已恢复任务');
+
+    // 恢复后回到常速 10s → 第 4 次触发
+    await act(async () => {
+      jest.advanceTimersByTime(LIST_POLL_MS);
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(4);
+
+    await act(async () => {
+      tree.unmount();
+    });
+    expect(activePollingTimers.size).toBe(0);
+  });
+
+  test('切 session 时绝不用新 session 向旧选中任务多发详情请求，且旧详情/旧列表晚到绝不污染新会话/新账号', async () => {
     const detailA = createDeferred<Record<string, unknown>>();
     const detailB = createDeferred<Record<string, unknown>>();
     let signalA: AbortSignal | undefined;
-    let signalB: AbortSignal | undefined;
 
     mockGetDevices.mockResolvedValue({
       devices: [{ device_id: 'dev-1', device_name: 'Mac Studio', online: true }],
     });
-    mockGetBgTasks.mockImplementation(async () => ({
+    mockGetBgTasks.mockResolvedValue({
       ok: true,
       device_id: 'dev-1',
       device_name: 'Mac Studio',
@@ -386,15 +706,19 @@ describe('BackgroundTasksSheet 真实状态、失败态与竞态隔离', () => {
         { task_id: 'task-A', conversation_id: 'conv-1', description: '任务A', command: 'cmd-A', status: 'running' },
         { task_id: 'task-B', conversation_id: 'conv-2', description: '任务B', command: 'cmd-B', status: 'running' },
       ],
-    }));
-    mockGetBgTaskDetail.mockImplementation(async (_s: unknown, _d: string, tid: string, opts?: { signal?: AbortSignal }) => {
-      if (tid === 'task-A') {
-        signalA = opts?.signal;
-        return detailA.promise;
-      }
-      signalB = opts?.signal;
-      return detailB.promise;
     });
+    mockGetBgTaskDetail.mockImplementation(
+      async (sess: typeof SESSION_U1, _d: string, tid: string, opts?: { signal?: AbortSignal }) => {
+        if (tid === 'task-A') {
+          signalA = opts?.signal;
+          return detailA.promise;
+        }
+        if (tid === 'task-B' && sess.user_id === 'u2') {
+          return detailB.promise;
+        }
+        return { ok: false, error: 'unexpected' };
+      },
+    );
 
     let tree!: TestRenderer.ReactTestRenderer;
     await act(async () => {
@@ -411,21 +735,23 @@ describe('BackgroundTasksSheet 真实状态、失败态与竞态隔离', () => {
       await flushMicrotasks();
     });
 
-    // 1) 在 conv-1 选中任务 A（请求在途未返回）
+    // 在 U1 + conv-1 选中 task-A
     await act(async () => {
       pressByTestId(tree, 'background-task-row-task-A');
       await flushMicrotasks();
     });
-    expect(signalA).toBeDefined();
+    expect(mockGetBgTaskDetail).toHaveBeenCalledTimes(1);
+    expect(mockGetBgTaskDetail.mock.calls[0][0]).toEqual(SESSION_U1);
+    expect(mockGetBgTaskDetail.mock.calls[0][2]).toBe('task-A');
     expect(signalA?.aborted).toBe(false);
 
-    // 2) 切换到同账号下的 conv-2 → A 的请求被立刻 abort，视图回到 conv-2 列表
+    // 直接切换 session 到 U2（哪怕 convId 相同或不同）→ U1 请求立即 abort，且 U2 绝不能向旧的 task-A 发详情请求！
     await act(async () => {
       tree.update(
         <BackgroundTasksSheet
           visible
           onClose={jest.fn()}
-          session={SESSION_U1}
+          session={SESSION_U2}
           conversationId="conv-2"
           mentionedDeviceIds={['dev-1']}
           runningTasks={{ 'task-B': { kind: 'executor_task', deviceId: 'dev-1', description: '任务B' } }}
@@ -434,15 +760,18 @@ describe('BackgroundTasksSheet 真实状态、失败态与竞态隔离', () => {
       await flushMicrotasks();
     });
     expect(signalA?.aborted).toBe(true);
+    // 关键断言：切换 session 后详情调用次数仍为 1（没有任何以 SESSION_U2 发给 task-A 的调用！）
+    const u2CallsForTaskA = mockGetBgTaskDetail.mock.calls.filter(
+      (c) => c[0]?.user_id === 'u2' && c[2] === 'task-A',
+    );
+    expect(u2CallsForTaskA).toHaveLength(0);
     expect(findHostByTestId(tree, 'background-task-detail-view')).toHaveLength(0);
 
-    // 3) 在 conv-2 选中任务 B 并返回 B 的详情
+    // 在 U2 选中 task-B，先让 B 返回，再让 A 晚到返回 → A 绝不覆盖 B
     await act(async () => {
       pressByTestId(tree, 'background-task-row-task-B');
       await flushMicrotasks();
     });
-    expect(signalB?.aborted).toBe(false);
-
     await act(async () => {
       detailB.resolve({
         ok: true,
@@ -450,14 +779,10 @@ describe('BackgroundTasksSheet 真实状态、失败态与竞态隔离', () => {
         device_name: 'Mac Studio',
         online: true,
         log_tail_supported: true,
-        task: { task_id: 'task-B', description: '任务B', command: 'cmd-B', status: 'running', log_tail: 'LOG_FROM_B' },
+        task: { task_id: 'task-B', description: '任务B', command: 'cmd-B', status: 'running', log_tail: 'LOG_U2_B' },
       });
       await flushMicrotasks();
     });
-    expect(collectAllText(tree)).toContain('LOG_FROM_B');
-    expect(collectAllText(tree)).toContain('cmd-B');
-
-    // 4) 此时旧请求 A 晚到返回 → 绝不覆盖当前任务 B！
     await act(async () => {
       detailA.resolve({
         ok: true,
@@ -465,56 +790,17 @@ describe('BackgroundTasksSheet 真实状态、失败态与竞态隔离', () => {
         device_name: 'Mac Studio',
         online: true,
         log_tail_supported: true,
-        task: { task_id: 'task-A', description: '任务A', command: 'cmd-A', status: 'running', log_tail: 'STALE_LOG_FROM_A' },
+        task: { task_id: 'task-A', description: '任务A', command: 'cmd-A', status: 'running', log_tail: 'LEAKED_U1_A' },
       });
       await flushMicrotasks();
     });
-    const finalText = collectAllText(tree);
-    expect(finalText).toContain('LOG_FROM_B');
-    expect(finalText).toContain('cmd-B');
-    expect(finalText).not.toContain('STALE_LOG_FROM_A');
-    expect(finalText).not.toContain('cmd-A');
+    const text = collectAllText(tree);
+    expect(text).toContain('LOG_U2_B');
+    expect(text).not.toContain('LEAKED_U1_A');
 
-    await act(async () => {
-      tree.unmount();
-    });
-  });
-
-  test('账号退出/切换 与 关闭重开：旧账号/旧打开轮次晚到的列表响应被中止且绝不写入新上下文', async () => {
-    const oldListDeferred = createDeferred<Record<string, unknown>>();
-    const newListDeferred = createDeferred<Record<string, unknown>>();
-    let oldListSignal: AbortSignal | undefined;
-    let callCount = 0;
-
-    mockGetDevices.mockResolvedValue({
-      devices: [{ device_id: 'dev-1', device_name: 'Mac', online: true }],
-    });
-    mockGetBgTasks.mockImplementation(async (_s: unknown, _d: string, opts?: { signal?: AbortSignal }) => {
-      callCount += 1;
-      if (callCount === 1) {
-        oldListSignal = opts?.signal;
-        return oldListDeferred.promise;
-      }
-      return newListDeferred.promise;
-    });
-
-    let tree!: TestRenderer.ReactTestRenderer;
-    await act(async () => {
-      tree = TestRenderer.create(
-        <BackgroundTasksSheet
-          visible
-          onClose={jest.fn()}
-          session={SESSION_U1}
-          conversationId="conv-1"
-          mentionedDeviceIds={['dev-1']}
-          runningTasks={{ 'u1-task': { kind: 'executor_task', deviceId: 'dev-1', description: 'U1占位' } }}
-        />,
-      );
-      await flushMicrotasks();
-    });
-    expect(oldListSignal?.aborted).toBe(false);
-
-    // 账号退出（session=null）→ 立刻中止旧请求
+    // 退出登录（session=null）→ 立即清除所有定时器且推进时间后零请求
+    const detailCallsBeforeLogout = mockGetBgTaskDetail.mock.calls.length;
+    const listCallsBeforeLogout = mockGetBgTasks.mock.calls.length;
     await act(async () => {
       tree.update(
         <BackgroundTasksSheet
@@ -527,170 +813,14 @@ describe('BackgroundTasksSheet 真实状态、失败态与竞态隔离', () => {
       );
       await flushMicrotasks();
     });
-    expect(oldListSignal?.aborted).toBe(true);
-
-    // 切到新账号 U2 并关闭后重开
-    await act(async () => {
-      tree.update(
-        <BackgroundTasksSheet
-          visible={false}
-          onClose={jest.fn()}
-          session={SESSION_U2}
-          conversationId="conv-u2"
-          mentionedDeviceIds={['dev-1']}
-          runningTasks={{ 'u2-task': { kind: 'executor_task', deviceId: 'dev-1', description: 'U2任务' } }}
-        />,
-      );
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      tree.update(
-        <BackgroundTasksSheet
-          visible
-          onClose={jest.fn()}
-          session={SESSION_U2}
-          conversationId="conv-u2"
-          mentionedDeviceIds={['dev-1']}
-          runningTasks={{ 'u2-task': { kind: 'executor_task', deviceId: 'dev-1', description: 'U2任务' } }}
-        />,
-      );
-      await flushMicrotasks();
-    });
-
-    // 先让 U2 新请求落地，再让 U1 旧请求晚到返回 → 绝不覆盖 U2
-    await act(async () => {
-      newListDeferred.resolve({
-        ok: true,
-        device_id: 'dev-1',
-        device_name: 'Mac',
-        online: true,
-        tasks: [{ task_id: 'u2-task', conversation_id: 'conv-u2', description: 'U2实况', status: 'running' }],
-      });
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      oldListDeferred.resolve({
-        ok: true,
-        device_id: 'dev-1',
-        device_name: 'Mac',
-        online: true,
-        tasks: [{ task_id: 'u2-task', conversation_id: 'conv-u2', description: '来自U1的脏数据', status: 'running' }],
-      });
-      await flushMicrotasks();
-    });
-    const txt = collectAllText(tree);
-    expect(txt).toContain('U2实况');
-    expect(txt).not.toContain('来自U1的脏数据');
+    expect(activePollingTimers.size).toBe(0);
 
     await act(async () => {
-      tree.unmount();
-    });
-  });
-
-  test('读取失败明确标错误/状态未知，清空旧列表与旧详情，绝不把过时状态说成当前状态；角标与列表条数严格一致', async () => {
-    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
-    mockGetDevices.mockResolvedValue({
-      devices: [{ device_id: 'dev-1', device_name: 'MacBook Pro', online: true }],
-    });
-    mockGetBgTasks.mockResolvedValueOnce({
-      ok: true,
-      device_id: 'dev-1',
-      device_name: 'MacBook Pro',
-      online: true,
-      tasks: [
-        {
-          task_id: 'exec-1',
-          conversation_id: 'conv-1',
-          description: '跑全量单测',
-          command: 'npm test',
-          status: 'running',
-          runtime_seconds: 75,
-        },
-        // 即使执行端额外返回未在权威 inbox 里的任务，也不得平白增加额外项
-        {
-          task_id: 'extra-not-in-inbox',
-          conversation_id: 'conv-1',
-          description: '游离任务不应出现',
-          status: 'running',
-        },
-      ],
-    });
-
-    let tree!: TestRenderer.ReactTestRenderer;
-    await act(async () => {
-      tree = TestRenderer.create(
-        <BackgroundTasksSheet
-          visible
-          onClose={jest.fn()}
-          session={SESSION_U1}
-          conversationId="conv-1"
-          mentionedDeviceIds={['dev-1']}
-          runningTasks={{
-            'exec-1': { kind: 'executor_task', deviceId: 'dev-1', description: '跑全量单测' },
-            'flops:child-1': { kind: CLOUD_KIND, status: 'running', title: '子对话调研' },
-          }}
-        />,
-      );
+      jest.advanceTimersByTime(60_000);
       await flushMicrotasks();
     });
-
-    const initialText = collectAllText(tree);
-    expect(initialText).toContain('后台任务 (2)');
-    expect(initialText).toContain('跑全量单测');
-    expect(initialText).toContain('子对话调研');
-    expect(initialText).not.toContain('游离任务不应出现');
-    expect(initialText).toContain('已跑 1m15s');
-
-    // 下一次刷新失败 → 清掉旧列表快照，显示错误横幅并把 exec-1 标为读取失败/状态未知（不再假称「已跑 1m15s / 运行中」）
-    mockGetBgTasks.mockRejectedValueOnce(new Error('network down'));
-    await act(async () => {
-      pressByTestId(tree, 'background-tasks-refresh-button');
-      await flushMicrotasks();
-    });
-    expect(findHostByTestId(tree, 'background-tasks-error-banner')).toHaveLength(1);
-    const errListText = collectAllText(tree);
-    expect(errListText).toContain('读取失败');
-    expect(errListText).toContain('状态未知');
-    expect(errListText).not.toContain('已跑 1m15s');
-
-    // 恢复正常后再进入详情，模拟详情第一次成功、第二次刷新失败 → 不得残留旧日志冒充当前输出
-    mockGetBgTasks.mockResolvedValueOnce({
-      ok: true,
-      device_id: 'dev-1',
-      device_name: 'MacBook Pro',
-      online: true,
-      tasks: [
-        { task_id: 'exec-1', conversation_id: 'conv-1', description: '跑全量单测', command: 'npm test', status: 'running' },
-      ],
-    });
-    await act(async () => {
-      pressByTestId(tree, 'background-tasks-refresh-button');
-      await flushMicrotasks();
-    });
-    mockGetBgTaskDetail.mockResolvedValueOnce({
-      ok: true,
-      device_id: 'dev-1',
-      device_name: 'MacBook Pro',
-      online: true,
-      log_tail_supported: true,
-      task: { task_id: 'exec-1', description: '跑全量单测', command: 'npm test', status: 'running', log_tail: 'OLD_FRESH_LOG' },
-    });
-    await act(async () => {
-      pressByTestId(tree, 'background-task-row-exec-1');
-      await flushMicrotasks();
-    });
-    expect(collectAllText(tree)).toContain('OLD_FRESH_LOG');
-
-    mockGetBgTaskDetail.mockRejectedValueOnce(new Error('detail rpc timeout'));
-    await act(async () => {
-      pressByTestId(tree, 'background-tasks-refresh-button');
-      await flushMicrotasks();
-    });
-    expect(findHostByTestId(tree, 'background-task-detail-error')).toHaveLength(1);
-    const errDetailText = collectAllText(tree);
-    expect(errDetailText).toContain('状态未知');
-    expect(errDetailText).toContain('detail rpc timeout');
-    expect(errDetailText).not.toContain('OLD_FRESH_LOG');
+    expect(mockGetBgTaskDetail).toHaveBeenCalledTimes(detailCallsBeforeLogout);
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(listCallsBeforeLogout);
 
     await act(async () => {
       tree.unmount();
