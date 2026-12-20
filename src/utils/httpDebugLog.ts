@@ -51,10 +51,19 @@ function headersToObject(h: Headers | Record<string, string> | undefined): Recor
   return { ...h };
 }
 
-function maskSecretHeaders(obj: Record<string, string>): Record<string, string> {
+function maskSecretHeaders(
+  obj: Record<string, string>,
+  redactAttribution = false,
+): Record<string, string> {
   const out = { ...obj };
-  if (out.Authorization) out.Authorization = 'Bearer ***';
-  if (out.authorization) out.authorization = 'Bearer ***';
+  for (const key of Object.keys(out)) {
+    const lower = key.toLowerCase();
+    if (lower === 'authorization') {
+      out[key] = 'Bearer ***';
+    } else if (redactAttribution && lower === 'x-flops-device-id') {
+      out[key] = '<redacted>';
+    }
+  }
   return out;
 }
 
@@ -67,8 +76,14 @@ function logLine(level: 'log' | 'warn', ...args: unknown[]) {
   (level === 'warn' ? console.warn : console.log)(...args);
 }
 
-function logRequest(method: string, url: string, headers: Record<string, string>, body: string | null) {
-  const h = truncate(JSON.stringify(maskSecretHeaders(headers), null, 0), MAX_HEADERS_LOG);
+function logRequest(
+  method: string,
+  url: string,
+  headers: Record<string, string>,
+  body: string | null,
+  redactAttribution = false,
+) {
+  const h = truncate(JSON.stringify(maskSecretHeaders(headers, redactAttribution), null, 0), MAX_HEADERS_LOG);
   const b = body == null ? '(无)' : truncate(sanitizeBodyForLog(body), MAX_BODY_LOG);
   const lines = [`${TAG} >>> ${method} ${url}`, `${TAG}     Request Headers: ${h}`, `${TAG}     Request Body: ${b}`];
   lines.forEach((l) => { logLine('log', l); pushInAppLog(l); });
@@ -79,9 +94,10 @@ function logResponse(
   statusText: string,
   headers: Record<string, string>,
   body: string | null,
-  level: 'log' | 'warn' = 'log'
+  level: 'log' | 'warn' = 'log',
+  redactAttribution = false,
 ) {
-  const h = truncate(JSON.stringify(maskSecretHeaders(headers), null, 0), MAX_HEADERS_LOG);
+  const h = truncate(JSON.stringify(maskSecretHeaders(headers, redactAttribution), null, 0), MAX_HEADERS_LOG);
   const b = body == null ? '(无)' : truncate(body, MAX_BODY_LOG);
   const lines = [`${TAG} <<< ${status} ${statusText}`, `${TAG}     Response Headers: ${h}`, `${TAG}     Response Body: ${b}`];
   lines.forEach((l) => { logLine(level, l); pushInAppLog(l); });
@@ -166,24 +182,19 @@ function decodeURIComponentSafe(value: string): string {
   }
 }
 
-function sanitizeErrorMessageForLog(
-  message: string,
-  rawUrl: string,
-  displayUrl: string,
-  sensitiveFragments: string[],
-): string {
-  let out = message;
-  if (rawUrl && out.includes(rawUrl)) {
-    out = out.split(rawUrl).join(displayUrl);
+function safeErrorNameForLog(err: unknown): string {
+  if (err instanceof Error && typeof err.name === 'string') {
+    const trimmed = err.name.trim();
+    if (/^[A-Za-z0-9_$-]{1,40}$/.test(trimmed)) return trimmed;
   }
-  // 长片段优先替换，避免局部子串破坏更长匹配
-  const unique = [...new Set(sensitiveFragments)].sort((a, b) => b.length - a.length);
-  for (const frag of unique) {
-    if (frag.length >= 2 && out.includes(frag)) {
-      out = out.split(frag).join('<redacted>');
-    }
-  }
-  return out;
+  return 'Error';
+}
+
+function redactedErrorSummaryForLog(err: unknown): string {
+  const name = safeErrorNameForLog(err);
+  if (name === 'AbortError') return '[请求已取消，错误详情已脱敏]';
+  if (name === 'TimeoutError') return '[请求超时，错误详情已脱敏]';
+  return '[网络异常，错误详情已脱敏]';
 }
 
 /** 可选：将预期内的 4xx 按普通 log 输出；omitResponseBody / omitRequestBody / redactUrl 避免调试日志泄露敏感内容或标识 */
@@ -244,7 +255,7 @@ export async function fetchWithDebugLog(
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   const method = (init?.method || 'GET').toUpperCase();
   const sensitiveExecutorEndpoint = isLocalExecutorSensitiveUrl(url);
-  const { displayUrl, redacted: urlRedacted, sensitiveFragments } = sanitizeUrlForLog(
+  const { displayUrl, redacted: urlRedacted } = sanitizeUrlForLog(
     url,
     Boolean(options?.redactUrl),
   );
@@ -262,7 +273,7 @@ export async function fetchWithDebugLog(
   }
 
   if (ENABLE_HTTP_DEBUG) {
-    logRequest(method, displayUrl, reqHeaders, omitReqBody ? '[不打印请求体]' : reqBody);
+    logRequest(method, displayUrl, reqHeaders, omitReqBody ? '[不打印请求体]' : reqBody, urlRedacted);
   }
 
   try {
@@ -275,16 +286,16 @@ export async function fetchWithDebugLog(
 
     if (ENABLE_HTTP_DEBUG) {
       if (omitResBody) {
-        logResponse(res.status, res.statusText, resHeaders, '[不打印正文]', responseLevel);
+        logResponse(res.status, res.statusText, resHeaders, '[不打印正文]', responseLevel, urlRedacted);
       } else if (contentType.includes('event-stream') || contentType.includes('stream')) {
-        logResponse(res.status, res.statusText, resHeaders, '[streaming，不打印 body]', responseLevel);
+        logResponse(res.status, res.statusText, resHeaders, '[streaming，不打印 body]', responseLevel, urlRedacted);
       } else {
         try {
           const clone = res.clone();
           const text = await clone.text();
-          logResponse(res.status, res.statusText, resHeaders, text, responseLevel);
+          logResponse(res.status, res.statusText, resHeaders, text, responseLevel, urlRedacted);
         } catch (e) {
-          logResponse(res.status, res.statusText, resHeaders, `(读取 body 失败: ${e})`, responseLevel);
+          logResponse(res.status, res.statusText, resHeaders, `(读取 body 失败: ${e})`, responseLevel, urlRedacted);
         }
       }
     }
@@ -292,11 +303,12 @@ export async function fetchWithDebugLog(
     return res;
   } catch (err) {
     if (ENABLE_HTTP_DEBUG) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
+      const name = urlRedacted ? safeErrorNameForLog(err) : err instanceof Error ? err.name : 'Error';
       const msg = urlRedacted
-        ? sanitizeErrorMessageForLog(rawMsg, url, displayUrl, sensitiveFragments)
-        : rawMsg;
-      const name = err instanceof Error ? err.name : 'Error';
+        ? redactedErrorSummaryForLog(err)
+        : err instanceof Error
+          ? err.message
+          : String(err);
       const lines = [`${TAG} <<< 请求未得到响应（网络/超时等）`, `${TAG}     ${name}: ${msg}`];
       lines.forEach((l) => { logLine('warn', l); pushInAppLog(l); });
     }

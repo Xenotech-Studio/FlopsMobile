@@ -26,6 +26,7 @@ import {
   BackgroundTasksSheet,
   DETAIL_POLL_MS,
   LIST_POLL_MS,
+  REQUEST_TIMEOUT_MS,
   detailBackoffDelayMs,
   listBackoffDelayMs,
 } from '../src/components/BackgroundTasksSheet';
@@ -825,5 +826,209 @@ describe('BackgroundTasksSheet 假时钟轮询生命周期、连续失败恢复�
     await act(async () => {
       tree.unmount();
     });
+  });
+
+  test('列表请求永久挂起：有限超时中止并标状态未知，按退避续轮询并恢复，不把错误造成功且无计时器残留', async () => {
+    let hungSignal: AbortSignal | undefined;
+    mockGetDevices.mockResolvedValue({
+      devices: [{ device_id: 'dev-1', device_name: 'Mac', online: true }],
+    });
+    // 第 1 次 bg_tasks 永久挂起（即使收到 abort 也不 reject），第 2 次恢复成功
+    mockGetBgTasks
+      .mockImplementationOnce((_s: unknown, _d: string, opts?: { signal?: AbortSignal }) => {
+        hungSignal = opts?.signal;
+        return new Promise(() => {});
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        device_id: 'dev-1',
+        device_name: 'Mac',
+        online: true,
+        tasks: [{ task_id: 'exec-1', conversation_id: 'conv-1', description: '超时后恢复任务', status: 'running' }],
+      });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BackgroundTasksSheet
+          visible
+          onClose={jest.fn()}
+          session={SESSION_U1}
+          conversationId="conv-1"
+          mentionedDeviceIds={['dev-1']}
+          runningTasks={{ 'exec-1': { kind: 'executor_task', deviceId: 'dev-1', description: '挂起测试' } }}
+        />,
+      );
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(1);
+    expect(hungSignal?.aborted).toBe(false);
+    // 请求挂起中仅有 1 个超时定时器（无重复轮询链）
+    expect(activePollingTimers.size).toBe(1);
+
+    // 推进 REQUEST_TIMEOUT_MS (12s) → 触发超时 abort，显示请求超时/状态未知，并挂上退避定时器（仅 1 个）
+    await act(async () => {
+      jest.advanceTimersByTime(REQUEST_TIMEOUT_MS);
+      await flushMicrotasks();
+    });
+    expect(hungSignal?.aborted).toBe(true);
+    expect(findHostByTestId(tree, 'background-tasks-error-banner')).toHaveLength(1);
+    const timeoutText = collectAllText(tree);
+    expect(timeoutText).toContain('请求超时');
+    expect(timeoutText).toContain('状态未知');
+    expect(timeoutText).not.toContain('已完成');
+    expect(activePollingTimers.size).toBe(1);
+
+    // 推进 10s 未到退避时间（20s）→ 不发；推进满 20s → 自动重试并恢复成功！
+    await act(async () => {
+      jest.advanceTimersByTime(LIST_POLL_MS);
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      jest.advanceTimersByTime(listBackoffDelayMs(1) - LIST_POLL_MS);
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(2);
+    expect(findHostByTestId(tree, 'background-tasks-error-banner')).toHaveLength(0);
+    expect(collectAllText(tree)).toContain('超时后恢复任务');
+    expect(activePollingTimers.size).toBe(1);
+
+    await act(async () => {
+      tree.unmount();
+    });
+    expect(activePollingTimers.size).toBe(0);
+  });
+
+  test('详情请求永久挂起：超时清旧日志标状态未知并按退避恢复；挂起中切会话/手动刷新/并发立即中止且无计时器残留', async () => {
+    let hungDetailSig: AbortSignal | undefined;
+    let hungDetailSig2: AbortSignal | undefined;
+
+    mockGetDevices.mockResolvedValue({
+      devices: [{ device_id: 'dev-1', device_name: 'Mac', online: true }],
+    });
+    mockGetBgTasks.mockResolvedValue({
+      ok: true,
+      device_id: 'dev-1',
+      device_name: 'Mac',
+      online: true,
+      tasks: [
+        { task_id: 'exec-1', conversation_id: 'conv-1', description: '详情挂起测试', command: 'run.sh', status: 'running' },
+        { task_id: 'exec-2', conversation_id: 'conv-2', description: '新会话任务', command: 'run2.sh', status: 'running' },
+      ],
+    });
+    mockGetBgTaskDetail
+      .mockResolvedValueOnce({
+        ok: true,
+        device_id: 'dev-1',
+        device_name: 'Mac',
+        online: true,
+        log_tail_supported: true,
+        task: { task_id: 'exec-1', description: '详情挂起测试', command: 'run.sh', status: 'running', log_tail: 'INITIAL_LOG' },
+      })
+      .mockImplementationOnce((_s: unknown, _d: string, _t: string, opts?: { signal?: AbortSignal }) => {
+        hungDetailSig = opts?.signal;
+        return new Promise(() => {});
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        device_id: 'dev-1',
+        device_name: 'Mac',
+        online: true,
+        log_tail_supported: true,
+        task: { task_id: 'exec-1', description: '详情挂起测试', command: 'run.sh', status: 'running', log_tail: 'RECOVERED_AFTER_HANG' },
+      })
+      .mockImplementationOnce((_s: unknown, _d: string, _t: string, opts?: { signal?: AbortSignal }) => {
+        hungDetailSig2 = opts?.signal;
+        return new Promise(() => {});
+      });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BackgroundTasksSheet
+          visible
+          onClose={jest.fn()}
+          session={SESSION_U1}
+          conversationId="conv-1"
+          mentionedDeviceIds={['dev-1']}
+          runningTasks={{ 'exec-1': { kind: 'executor_task', deviceId: 'dev-1', description: '详情挂起测试' } }}
+        />,
+      );
+      await flushMicrotasks();
+    });
+
+    // 进入详情 → 第 1 次成功
+    await act(async () => {
+      pressByTestId(tree, 'background-task-row-exec-1');
+      await flushMicrotasks();
+    });
+    expect(collectAllText(tree)).toContain('INITIAL_LOG');
+    expect(activePollingTimers.size).toBe(1);
+
+    // 推进 3s → 第 2 次详情请求永久挂起
+    await act(async () => {
+      jest.advanceTimersByTime(DETAIL_POLL_MS);
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTaskDetail).toHaveBeenCalledTimes(2);
+    expect(hungDetailSig?.aborted).toBe(false);
+    expect(activePollingTimers.size).toBe(1);
+
+    // 推进 12s 超时 → 中止挂起请求，清掉旧日志，显示状态未知 + 请求超时（绝不造成功或已完成）
+    await act(async () => {
+      jest.advanceTimersByTime(REQUEST_TIMEOUT_MS);
+      await flushMicrotasks();
+    });
+    expect(hungDetailSig?.aborted).toBe(true);
+    expect(findHostByTestId(tree, 'background-task-detail-error')).toHaveLength(1);
+    const hungText = collectAllText(tree);
+    expect(hungText).toContain('状态未知');
+    expect(hungText).toContain('请求超时');
+    expect(hungText).not.toContain('INITIAL_LOG');
+    expect(hungText).not.toContain('已完成');
+    expect(activePollingTimers.size).toBe(1);
+
+    // 推进退避 6s → 第 3 次重试恢复成功
+    await act(async () => {
+      jest.advanceTimersByTime(detailBackoffDelayMs(1));
+      await flushMicrotasks();
+    });
+    expect(mockGetBgTaskDetail).toHaveBeenCalledTimes(3);
+    expect(collectAllText(tree)).toContain('RECOVERED_AFTER_HANG');
+    expect(activePollingTimers.size).toBe(1);
+
+    // 推进 3s → 第 4 次再次挂起，在挂起期间用户切到 conv-2（主动取消，而非超时退避）
+    await act(async () => {
+      jest.advanceTimersByTime(DETAIL_POLL_MS);
+      await flushMicrotasks();
+    });
+    expect(hungDetailSig2?.aborted).toBe(false);
+
+    await act(async () => {
+      tree.update(
+        <BackgroundTasksSheet
+          visible
+          onClose={jest.fn()}
+          session={SESSION_U1}
+          conversationId="conv-2"
+          mentionedDeviceIds={['dev-1']}
+          runningTasks={{ 'exec-2': { kind: 'executor_task', deviceId: 'dev-1', description: '新会话任务' } }}
+        />,
+      );
+      await flushMicrotasks();
+    });
+    // 主动取消立刻 abort 挂起的旧详情请求，不弹出超时错误，且 conv-2 仅 1 条列表轮询链
+    expect(hungDetailSig2?.aborted).toBe(true);
+    expect(findHostByTestId(tree, 'background-task-detail-view')).toHaveLength(0);
+    expect(findHostByTestId(tree, 'background-tasks-error-banner')).toHaveLength(0);
+    expect(activePollingTimers.size).toBe(1);
+
+    // 退出卸载 → 计时器归零
+    await act(async () => {
+      tree.unmount();
+    });
+    expect(activePollingTimers.size).toBe(0);
   });
 });

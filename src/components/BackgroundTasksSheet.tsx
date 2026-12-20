@@ -61,6 +61,87 @@ export const LIST_POLL_MS = 10_000;
 export const LIST_POLL_MAX_BACKOFF_MS = 40_000;
 export const DETAIL_POLL_MS = 3_000;
 export const DETAIL_POLL_MAX_BACKOFF_MS = 24_000;
+export const REQUEST_TIMEOUT_MS = 12_000;
+
+class RequestTimeoutError extends Error {
+  constructor(message = '请求超时') {
+    super(message);
+    this.name = 'TimeoutError';
+  }
+}
+
+/**
+ * 为单次请求叠加有限超时与子级 AbortController，并与父级取消信号解耦：
+ * - 父级 abort（关闭面板 / 退出 / 切会话 / 手动刷新）：立刻清超时定时器 + abort 子信号 + 抛 AbortError；
+ * - 超时到期（哪怕底层 fetch 永久挂起且忽略 signal）：立刻 abort 子信号 + 抛 TimeoutError（按失败退避续轮询）。
+ */
+function runWithTimeout<T>(
+  executor: (signal: AbortSignal) => Promise<T>,
+  parentController: AbortController,
+  timeoutMs: number,
+): Promise<T> {
+  const reqController = new AbortController();
+  if (parentController.signal.aborted) {
+    reqController.abort();
+    const abortErr = new Error('Aborted');
+    abortErr.name = 'AbortError';
+    return Promise.reject(abortErr);
+  }
+
+  let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  let settled = false;
+
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      parentController.signal.removeEventListener('abort', onParentAbort);
+    };
+
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      cb();
+    };
+
+    const onParentAbort = () => {
+      reqController.abort();
+      finish(() => {
+        const abortErr = new Error('Aborted');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+      });
+    };
+
+    parentController.signal.addEventListener('abort', onParentAbort, { once: true });
+
+    timeoutTimer = setTimeout(() => {
+      timeoutTimer = null;
+      timedOut = true;
+      reqController.abort();
+      finish(() => reject(new RequestTimeoutError('请求超时')));
+    }, timeoutMs);
+
+    Promise.resolve()
+      .then(() => executor(reqController.signal))
+      .then(
+        (value) => finish(() => resolve(value)),
+        (err) => {
+          finish(() => {
+            if ((timedOut || reqController.signal.aborted) && !parentController.signal.aborted) {
+              reject(new RequestTimeoutError('请求超时'));
+            } else {
+              reject(err);
+            }
+          });
+        },
+      );
+  });
+}
 
 export function listBackoffDelayMs(consecutiveFailures: number): number {
   if (consecutiveFailures <= 0) return LIST_POLL_MS;
@@ -280,8 +361,13 @@ export function BackgroundTasksSheet({
       try {
         let devices: OnlineDeviceInfo[] = [];
         let devErr: string | null = null;
+        let devicesTimedOut = false;
         try {
-          const res = await getLocalExecutorDevices(session, { signal: controller.signal });
+          const res = await runWithTimeout(
+            (sig) => getLocalExecutorDevices(session, { signal: sig }),
+            controller,
+            REQUEST_TIMEOUT_MS,
+          );
           if (isStale()) return;
           if (Array.isArray(res?.devices)) {
             devices = res.devices.map((d) => ({
@@ -293,12 +379,17 @@ export function BackgroundTasksSheet({
         } catch (err) {
           if (isStale() || isAbortError(err)) return;
           devErr = err instanceof Error ? err.message : String(err);
+          devicesTimedOut = err instanceof RequestTimeoutError;
           hadFailure = true;
         }
 
         if (isStale()) return;
         setOnlineDevices(devices);
         setDevicesError(devErr);
+        if (devicesTimedOut) {
+          setStateByDev({});
+          return;
+        }
 
         const onlineDeviceIds = devices
           .filter((d) => d.online && d.device_id)
@@ -320,10 +411,11 @@ export function BackgroundTasksSheet({
         await Promise.all(
           targetIds.map(async (did) => {
             try {
-              const payload = (await getLocalExecutorBgTasks(session, did, {
-                runningOnly: true,
-                signal: controller.signal,
-              })) as ExecutorDeviceBgTasksResponse;
+              const payload = (await runWithTimeout(
+                (sig) => getLocalExecutorBgTasks(session, did, { runningOnly: true, signal: sig }),
+                controller,
+                REQUEST_TIMEOUT_MS,
+              )) as ExecutorDeviceBgTasksResponse;
               if (isStale()) return;
               if (payload && payload.ok === false) {
                 hadFailure = true;
@@ -428,10 +520,15 @@ export function BackgroundTasksSheet({
         let shouldContinue = true;
         let nextFailures = 0;
         try {
-          const json = (await getLocalExecutorBgTaskDetail(session, taskRef.deviceId, taskId, {
-            tailBytes: 16384,
-            signal: controller.signal,
-          })) as ExecutorBgTaskDetailResponse;
+          const json = (await runWithTimeout(
+            (sig) =>
+              getLocalExecutorBgTaskDetail(session, taskRef.deviceId, taskId, {
+                tailBytes: 16384,
+                signal: sig,
+              }),
+            controller,
+            REQUEST_TIMEOUT_MS,
+          )) as ExecutorBgTaskDetailResponse;
           if (isStale()) return;
           if (json && json.ok !== false && json.task) {
             setDetailData(json);

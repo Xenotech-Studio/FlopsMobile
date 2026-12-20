@@ -1,17 +1,22 @@
 /**
- * 后台任务列表/详情 API 网络调试日志隐私保护测试（覆盖 __DEV__=true）：
- * - 真实经过 fetchWithDebugLog（不 mock httpDebugLog），同时核查 console 与内存日志缓存；
- * - 实际发往 global.fetch 的 URL 必须原样保留（服务地址、deviceId、taskId、查询参数不变）；
- * - 全部日志路径（正常请求、非 2xx 响应、网络抛错 catch）均不得泄露服务地址、设备 ID、任务 ID、
- *   查询参数、认证 token、命令文本、路径（cwd/log_path）或日志尾部（log_tail），同时保留接口诊断形态。
+ * 后台任务列表/详情 API 网络调试日志隐私保护测试（覆盖 __DEV__=true + 真实 deviceAttribution）：
+ * - 真实经过 withDeviceAttribution 与 fetchWithDebugLog（均不 mock）；
+ * - 实际发往 global.fetch 的 URL、查询参数与真实归因头 X-Flops-Device-Id 原样发出；
+ * - 仅对启用 redactUrl 的敏感后台任务 API：
+ *   - 正常 200、500 错误、网络异常（含单独携带裸 host / tail_bytes / 任意底层错误原文）全部路径，
+ *     console 与内存日志均不泄露归因头值 X-Flops-Device-Id、服务地址/host、设备/任务 ID、查询参数、
+ *     任意底层异常原文、正文/路径/token，同时保留错误类型/状态码与固定脱敏诊断说明；
+ * - 普通非 redactUrl 接口保持既有日志行为不受误伤。
  */
 import {
   getLocalExecutorBgTaskDetail,
   getLocalExecutorBgTasks,
   getLocalExecutorDevices,
 } from '../src/api';
+import { registerDeviceApiOrigin } from '../src/utils/deviceAttribution';
 import {
   clearHttpDebugLog,
+  fetchWithDebugLog,
   getHttpDebugLogLines,
 } from '../src/utils/httpDebugLog';
 
@@ -19,13 +24,15 @@ jest.mock('react-native-argon2', () => ({ __esModule: true, default: jest.fn() }
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
 );
-jest.mock('../src/utils/deviceAttribution', () => ({
-  withDeviceAttribution: async (_input: unknown, init?: RequestInit) => init ?? {},
+jest.mock('../src/utils/clientInstanceId', () => ({
+  getBeaconDeviceId: jest.fn().mockResolvedValue('beacon-device-attr-778899'),
 }));
 
-const PRIVATE_ORIGIN = 'https://flops-private.internal:8443';
+const PRIVATE_HOST = 'flops-private.internal:8443';
+const PRIVATE_ORIGIN = `https://${PRIVATE_HOST}`;
 const DEVICE_ID = 'dev-macbook-9981';
 const TASK_ID = 'task-secret-4422';
+const ATTRIBUTION_ID = 'beacon-device-attr-778899';
 
 const SESSION = {
   user_id: 'u-priv',
@@ -48,8 +55,12 @@ function makeJsonResponse(body: Record<string, unknown>, status = 200): Response
   return res as unknown as Response;
 }
 
-describe('Background tasks HTTP debug log privacy (__DEV__=true)', () => {
+describe('Background tasks HTTP debug log privacy with real deviceAttribution (__DEV__=true)', () => {
   const origFetch = global.fetch;
+
+  beforeAll(() => {
+    registerDeviceApiOrigin(PRIVATE_ORIGIN);
+  });
 
   beforeEach(() => {
     clearHttpDebugLog();
@@ -60,11 +71,11 @@ describe('Background tasks HTTP debug log privacy (__DEV__=true)', () => {
     jest.restoreAllMocks();
   });
 
-  test('正常响应与 500 响应：实际 fetch URL 不变，console 与内存日志均脱敏 URL 与正文且保留诊断信息', async () => {
+  test('正常 200 与 500 响应：真实发出 X-Flops-Device-Id 与完整 URL，console 与内存日志均脱敏归因头/URL/正文', async () => {
     expect(__DEV__).toBe(true);
     const consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
     const consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    const fetchedUrls: string[] = [];
+    const capturedRequests: Array<{ url: string; headers: Record<string, string> }> = [];
 
     const sensitiveCmd = 'cat /Users/steven/private_keys/secret.pem && deploy';
     const sensitiveCwd = '/Users/steven/ConfidentialRepo/prod';
@@ -72,9 +83,12 @@ describe('Background tasks HTTP debug log privacy (__DEV__=true)', () => {
     const sensitiveLogTail = 'SECRET_API_KEY=sk-live-9876543210\nbuild ok';
 
     let detailCall = 0;
-    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : String(input);
-      fetchedUrls.push(url);
+      capturedRequests.push({
+        url,
+        headers: (init?.headers as Record<string, string>) ?? {},
+      });
       if (url.includes(`/bg_tasks/${TASK_ID}`)) {
         detailCall += 1;
         if (detailCall === 2) {
@@ -121,26 +135,27 @@ describe('Background tasks HTTP debug log privacy (__DEV__=true)', () => {
       });
     }) as unknown as typeof fetch;
 
-    const devices = await getLocalExecutorDevices(SESSION);
-    expect(devices.devices).toHaveLength(1);
-
-    const list = await getLocalExecutorBgTasks(SESSION, DEVICE_ID, { runningOnly: true });
-    expect((list as { ok?: boolean }).ok).toBe(true);
-
-    const detail = await getLocalExecutorBgTaskDetail(SESSION, DEVICE_ID, TASK_ID, { tailBytes: 4096 });
-    expect((detail as { ok?: boolean }).ok).toBe(true);
-
+    await getLocalExecutorDevices(SESSION);
+    await getLocalExecutorBgTasks(SESSION, DEVICE_ID, { runningOnly: true });
+    await getLocalExecutorBgTaskDetail(SESSION, DEVICE_ID, TASK_ID, { tailBytes: 4096 });
     await expect(
       getLocalExecutorBgTaskDetail(SESSION, DEVICE_ID, TASK_ID, { tailBytes: 4096 }),
     ).rejects.toThrow('获取任务详情失败: 500');
 
-    // 1) 实际请求 URL 与查询参数原样发出，未被脱敏逻辑破坏
-    expect(fetchedUrls).toEqual([
+    // 1) 实际发出请求未受脱敏影响：URL、参数与真实归因头 X-Flops-Device-Id 均原样发送
+    expect(capturedRequests.map((r) => r.url)).toEqual([
       `${PRIVATE_ORIGIN}/api/local_executor/devices`,
       `${PRIVATE_ORIGIN}/api/local_executor/${DEVICE_ID}/bg_tasks?running_only=true`,
       `${PRIVATE_ORIGIN}/api/local_executor/${DEVICE_ID}/bg_tasks/${TASK_ID}?tail_bytes=4096`,
       `${PRIVATE_ORIGIN}/api/local_executor/${DEVICE_ID}/bg_tasks/${TASK_ID}?tail_bytes=4096`,
     ]);
+    for (const req of capturedRequests) {
+      const deviceHeaderKey = Object.keys(req.headers).find(
+        (k) => k.toLowerCase() === 'x-flops-device-id',
+      );
+      expect(deviceHeaderKey).toBeDefined();
+      expect(req.headers[deviceHeaderKey!]).toBe(ATTRIBUTION_ID);
+    }
 
     const inAppDump = getHttpDebugLogLines().join('\n');
     const consoleDump = [
@@ -151,17 +166,20 @@ describe('Background tasks HTTP debug log privacy (__DEV__=true)', () => {
       .join('\n');
     const combined = `${inAppDump}\n${consoleDump}`;
 
-    // 2) 保留诊断形态（方法、脱敏端点、状态码、正文脱敏占位符）
+    // 2) 保留诊断信息（脱敏 URL、状态码、脱敏占位符）
     expect(inAppDump).toContain('GET <server>/api/local_executor/devices');
     expect(inAppDump).toContain('GET <server>/api/local_executor/<redacted>/bg_tasks');
     expect(inAppDump).toContain('GET <server>/api/local_executor/<redacted>/bg_tasks/<redacted>');
     expect(inAppDump).toContain('200 OK');
     expect(inAppDump).toContain('500 Internal Server Error');
     expect(inAppDump).toContain('[不打印正文]');
+    expect(inAppDump).toContain('<redacted>');
 
-    // 3) console 与内存日志均不得出现服务地址、设备 ID、任务 ID、查询参数、正文/路径/token
+    // 3) console 与内存日志绝不泄露真实归因头值、服务地址/host、设备/任务 ID、参数或正文
     for (const secret of [
+      ATTRIBUTION_ID,
       PRIVATE_ORIGIN,
+      PRIVATE_HOST,
       'flops-private.internal',
       DEVICE_ID,
       TASK_ID,
@@ -179,12 +197,15 @@ describe('Background tasks HTTP debug log privacy (__DEV__=true)', () => {
     }
   });
 
-  test('网络异常 catch 路径：即使底层 fetch 抛错携带原始 URL/设备/任务 ID，日志也完成脱敏', async () => {
+  test('网络异常 catch 路径：即使异常原文单独携带裸 host、tail_bytes 或自定义敏感文本，也不输出底层原文', async () => {
     const consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
     const consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
 
-    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
-      throw new Error(`request to ${String(input)} failed for ${DEVICE_ID}/${TASK_ID}`);
+    global.fetch = jest.fn(async () => {
+      const err = new TypeError(
+        `connect ETIMEDOUT flops-private.internal tail_bytes=8192 peer=${ATTRIBUTION_ID} raw_hint=leak_me`,
+      );
+      throw err;
     }) as unknown as typeof fetch;
 
     await expect(
@@ -197,10 +218,43 @@ describe('Background tasks HTTP debug log privacy (__DEV__=true)', () => {
       ...consoleWarnSpy.mock.calls.flat().map(String),
     ].join('\n');
 
+    // 保留错误类型 + 固定脱敏说明
     expect(combined).toContain('GET <server>/api/local_executor/<redacted>/bg_tasks/<redacted>');
-    expect(combined).toContain('Error:');
-    for (const secret of [PRIVATE_ORIGIN, 'flops-private.internal', DEVICE_ID, TASK_ID, 'tail_bytes=8192']) {
+    expect(combined).toContain('TypeError: [网络异常，错误详情已脱敏]');
+
+    for (const secret of [
+      ATTRIBUTION_ID,
+      PRIVATE_HOST,
+      'flops-private.internal',
+      'tail_bytes=8192',
+      'ETIMEDOUT',
+      'leak_me',
+      DEVICE_ID,
+      TASK_ID,
+    ]) {
       expect(combined).not.toContain(secret);
     }
+  });
+
+  test('仅对启用 redactUrl 的敏感 API 脱敏，普通 API 保留既有日志行为', async () => {
+    const consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+    global.fetch = jest.fn(async () => {
+      throw new Error('normal-api-failure-detail');
+    }) as unknown as typeof fetch;
+
+    await expect(
+      fetchWithDebugLog(`${PRIVATE_ORIGIN}/api/health`, { method: 'GET' }),
+    ).rejects.toThrow('normal-api-failure-detail');
+
+    const combined = [
+      ...getHttpDebugLogLines(),
+      ...consoleLogSpy.mock.calls.flat().map(String),
+      ...consoleWarnSpy.mock.calls.flat().map(String),
+    ].join('\n');
+
+    expect(combined).toContain(`${PRIVATE_ORIGIN}/api/health`);
+    expect(combined).toContain('normal-api-failure-detail');
   });
 });
