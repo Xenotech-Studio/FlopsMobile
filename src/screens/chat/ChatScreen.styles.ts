@@ -414,6 +414,13 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   circleBtnDisabled: { opacity: 0.4 },
   /** 左上角按钮槽：相对定位容器，让未读 badge 绝对锚在按钮右上角。宽高交给内部按钮撑。 */
   headerLeftSlot: { position: 'relative' },
+  /** 右上角操作簇：后台任务入口（有运行中任务时显示）+ 既有 ⋯ / 协同胶囊，右缘锚定不挤占标题伸缩。 */
+  headerRightSlot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 0,
+  },
   /**
    * 右上角双选项胶囊：协同入口 + ⋯ 并排成一颗。外形跟 header 圆钮同一套（同底色、
    * 同阴影），圆角取高度一半，宽度由两格自适应撑开。

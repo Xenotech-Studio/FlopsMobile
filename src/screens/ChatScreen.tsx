@@ -101,7 +101,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { convProfileLog } from '../debug/conversationLoadProfile';
 import { PRESS_SPRING_CONFIG } from '../constants/animation';
 import { useSession } from '../context/SessionContext';
-import { useConversationsStatus, useManualUnreadHold, useSetActiveConversation, useSubscribeHistoryInvalidation, useUnreadConvMap } from '../context/ConversationContext';
+import { useConversationBackgroundTasks, useConversationsStatus, useManualUnreadHold, useSetActiveConversation, useSubscribeHistoryInvalidation, useUnreadConvMap } from '../context/ConversationContext';
 import { useTtsPlayback, togglePlayback, isTtsPlaybackSupported } from '../audio/ttsPlayer';
 import {
   setActiveConversation as setRealtimeActiveConversation,
@@ -264,6 +264,8 @@ import {
   formatWidgetEcho,
 } from '../utils/toolCardParsers';
 import { ReadPagesDetailSheet } from '../components/ReadPagesDetailSheet';
+import { BackgroundTasksSheet } from '../components/BackgroundTasksSheet';
+import { ChatBackgroundTasksButton } from '../components/ChatBackgroundTasksButton';
 import { ModelSelectSheet } from '../components/ModelSelectSheet';
 import type { ModelSelectOption } from '../components/ModelSelectSheet';
 import { BlurSelectSheet } from '../components/BlurSelectSheet';
@@ -2618,6 +2620,10 @@ export function ChatScreen({
     setConversationAttachments(
       Array.isArray(conversation.attachments) ? conversation.attachments : [],
     );
+    const md = Array.isArray(conversation.mentioned_devices) ? conversation.mentioned_devices : [];
+    setMentionedDeviceIds(
+      md.map((d) => String(d?.device_id ?? '').trim()).filter(Boolean),
+    );
     const sums = conversation.context_summaries;
     setContextSummaries(Array.isArray(sums) ? sums : []);
     const aid = conversation.active_context_summary_id;
@@ -2938,6 +2944,14 @@ export function ChatScreen({
      用 ref 读 unreadMap 只为聚焦时的判空，不进依赖——否则聚焦期间未读态每变一次就会重跑、
      误触发失焦分支的 GET。GET 结果丢弃（messagesLimit=1，纯为服务端副作用，不动本页 state）。 */
   const unreadMap = useUnreadConvMap();
+  const conversationBgTasks = useConversationBackgroundTasks(conversationId);
+  const bgTaskCount = Object.keys(conversationBgTasks).length;
+  const [bgTasksSheetVisible, setBgTasksSheetVisible] = useState(false);
+  const [mentionedDeviceIds, setMentionedDeviceIds] = useState<string[]>([]);
+  useEffect(() => {
+    setBgTasksSheetVisible(false);
+    setMentionedDeviceIds([]);
+  }, [conversationId]);
   const { isManualUnreadHeld, clearConversationOnBlur } = useManualUnreadHold();
   const unreadMapRef = useRef(unreadMap);
   unreadMapRef.current = unreadMap;
@@ -7791,7 +7805,15 @@ export function ChatScreen({
             </Text>
           </View>
         ) : null}
-        {headerActions}
+        <View style={styles.headerRightSlot} testID="chat-header-right-actions">
+          {conversationId && bgTaskCount > 0 ? (
+            <ChatBackgroundTasksButton
+              count={bgTaskCount}
+              onPress={() => setBgTasksSheetVisible(true)}
+            />
+          ) : null}
+          {headerActions}
+        </View>
       </View>
 
       {/* ── 协同工作模式：工作区主体（最底层，被 sheet 与 composer 盖住的部分靠 inset 让位）── */}
@@ -8852,6 +8874,14 @@ export function ChatScreen({
           : ''
       }
       entry={readPagesModalEntry?.entry ?? null}
+    />
+    <BackgroundTasksSheet
+      visible={bgTasksSheetVisible}
+      onClose={() => setBgTasksSheetVisible(false)}
+      session={session}
+      conversationId={String(conversationId || '')}
+      runningTasks={conversationBgTasks}
+      mentionedDeviceIds={mentionedDeviceIds}
     />
     </SafeAreaView>
 

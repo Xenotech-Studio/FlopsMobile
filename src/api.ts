@@ -844,6 +844,8 @@ export type Conversation = {
    *  结构与归一化见 utils/collabLayout；服务端权威在会话根 meta 的同名字段。 */
   cowriter_layout?: Record<string, unknown> | null;
   cowriter_layout_seq?: number;
+  /** 对话使用过的执行端设备摘要（供后台任务面板按设备查询实时状态）。 */
+  mentioned_devices?: Array<{ device_id?: string; device_name?: string }>;
 };
 
 /** 会话列表页大小（服务端分页）：首屏 + 每次滚到底加载的条数。
@@ -2188,6 +2190,47 @@ export async function getLocalExecutorDevices(
   });
   if (!res.ok) throw new Error(`获取设备列表失败: ${res.status}`);
   return (await res.json()) as { devices: Array<Record<string, unknown>> };
+}
+
+/** 查询某台执行端上的后台任务列表（对齐 server.py GET /api/local_executor/{device_id}/bg_tasks）。 */
+export async function getLocalExecutorBgTasks(
+  session: Session,
+  deviceId: string,
+  opts?: { runningOnly?: boolean; signal?: AbortSignal },
+): Promise<Record<string, unknown>> {
+  const base = ensureSlash(session.server_base_url);
+  const runningOnly = opts?.runningOnly !== false;
+  const res = await fetchWithDebugLog(
+    `${base}api/local_executor/${encodeURIComponent(deviceId)}/bg_tasks?running_only=${runningOnly ? 'true' : 'false'}`,
+    {
+      method: 'GET',
+      headers: authHeaders(session.access_token),
+      signal: opts?.signal,
+    },
+  );
+  if (!res.ok) throw new Error(`获取后台任务失败: ${res.status}`);
+  return (await res.json()) as Record<string, unknown>;
+}
+
+/** 查询单个后台任务详情及最近日志尾部（对齐 server.py GET /api/local_executor/{device_id}/bg_tasks/{task_id}）。 */
+export async function getLocalExecutorBgTaskDetail(
+  session: Session,
+  deviceId: string,
+  taskId: string,
+  opts?: { tailBytes?: number; signal?: AbortSignal },
+): Promise<Record<string, unknown>> {
+  const base = ensureSlash(session.server_base_url);
+  const tailBytes = opts?.tailBytes ?? 16384;
+  const res = await fetchWithDebugLog(
+    `${base}api/local_executor/${encodeURIComponent(deviceId)}/bg_tasks/${encodeURIComponent(taskId)}?tail_bytes=${encodeURIComponent(String(tailBytes))}`,
+    {
+      method: 'GET',
+      headers: authHeaders(session.access_token),
+      signal: opts?.signal,
+    },
+  );
+  if (!res.ok) throw new Error(`获取任务详情失败: ${res.status}`);
+  return (await res.json()) as Record<string, unknown>;
 }
 
 export type CocoderReadFileResult = {

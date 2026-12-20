@@ -35,6 +35,11 @@
  */
 import { useConversationArchives } from '../hooks/useConversationArchives';
 import { useConversationSearchIndex } from '../hooks/useConversationSearchIndex';
+import {
+  reduceInboxBackgroundTasks,
+  type BackgroundTaskMap,
+  type BackgroundTaskMeta,
+} from '../utils/backgroundTasks';
 import React, {
   createContext,
   useCallback,
@@ -92,9 +97,7 @@ const INBOX_STALL_MS = 65_000;
 const REFRESH_WINDOW_MAX = 200;
 
 type BoolMap = Record<string, boolean>;
-/** conversationId → { taskId: true }。存 id 集合而不是布尔：一个会话可能同时跑多个后台任务，
- *  粗粒度布尔会在其中一个结束时把整条会话的转圈误灭（服务端注释里点名的坑）。 */
-type TaskIdMap = Record<string, Record<string, true>>;
+const EMPTY_BG_TASKS: Record<string, BackgroundTaskMeta> = Object.freeze({});
 
 type LoadOpts = {
   silent?: boolean;
@@ -124,6 +127,8 @@ type ConversationContextValue = {
   awaitingUserMap: BoolMap;
   /** 会话是否有后台任务在跑（agent 未跑但任务还在跑的那种）。与 runningMap 独立，UI 取或。 */
   bgTaskRunningMap: BoolMap;
+  /** 会话级运行中后台任务明细表（conversationId → { taskId: meta }），含执行端任务与云端任务。 */
+  bgTasksByConv: BackgroundTaskMap;
   loading: boolean;
   error: string | null;
   streamConnected: boolean;
@@ -205,23 +210,6 @@ function snapshotToMap(obj: unknown): BoolMap {
   ) as BoolMap;
 }
 
-/** inbox_snapshot.tasks（`{cid: [taskId, ...]}`）→ `{cid: {taskId: true}}`。
- *  空数组 / 非法项直接丢掉，保证「有 key 就一定有在跑的任务」。 */
-function snapshotToTaskIds(obj: unknown): TaskIdMap {
-  if (!obj || typeof obj !== 'object') return {};
-  const out: TaskIdMap = {};
-  for (const [cid, tids] of Object.entries(obj as Record<string, unknown>)) {
-    if (!Array.isArray(tids)) continue;
-    const ids: Record<string, true> = {};
-    tids.forEach((t) => {
-      const s = String(t ?? '').trim();
-      if (s) ids[s] = true;
-    });
-    if (Object.keys(ids).length > 0) out[String(cid)] = ids;
-  }
-  return out;
-}
-
 const PIN_SNAPSHOT_STORAGE_KEY = '@FlopsMobile/pinSnapshot.v1';
 
 async function readCachedPinSnapshot(
@@ -292,10 +280,10 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     setPendingUnread({});
   }
   const unreadRequests = unreadScopeRef.current.requests;
-  /** 「有后台任务在跑」的会话 → 任务 id 集合。**只由 inbox SSE 维护**：
-   *  GET /api/conversations 的行投影里根本没有后台任务字段（server.py 的 _project），
-   *  所以列表刷新既补不出它、也绝不能清它 —— mergeFlag 那套 running/unread 语义不碰这份。 */
-  const [bgTaskIdsByConv, setBgTaskIdsByConv] = useState<TaskIdMap>({});
+  /** 「有后台任务在跑」的会话 → 任务明细集合。**只由 inbox SSE 维护**（含 `inbox_snapshot`、
+   *  `cloud_background`、`task_status`）：GET /api/conversations 的行投影里根本没有后台任务字段
+   *  （server.py 的 _project），所以列表刷新既补不出它、也绝不能清它。 */
+  const [bgTasksByConv, setBgTasksByConv] = useState<BackgroundTaskMap>({});
   const [loading, setLoading] = useState(false);
   /** 本账号的首次列表请求是否已跑完（成功/失败都算）。loading 初始是 false、要等 effect 里
    *  loadConvs 起步才变 true，只看 loading 的话首帧会先闪一下「暂无历史对话」空态。 */
@@ -610,7 +598,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       setAwaitingUserMap({});
       manualUnreadHoldRef.current = {};
       abortAllBlurClears();
-      setBgTaskIdsByConv({});
+      setBgTasksByConv({});
       setProjectConvs({});
       setProjectConvsLoading({});
       setError(null);
@@ -630,7 +618,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     setEverLoaded(false);
     // 后台任务集合是上个账号的，清掉等新账号的 inbox_snapshot 重新种
     setAwaitingUserMap({});
-    setBgTaskIdsByConv({});
+    setBgTasksByConv({});
     setProjectConvs({});
     setProjectConvsLoading({});
     const userId = session.user_id;
@@ -783,29 +771,19 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         ) {
           setAwaitingUserMap(snapshotToMap(msg.awaiting_user));
         }
-        // 后台任务运行集种子：msg.tasks = { cid: [taskId, ...] }。快照即权威 —— 服务端是对
-        // 该用户**全部**对话做的全量扫描（server.py _inbox_snapshot_conv_pairs 传 only_conv_ids=None），
-        // 所以整表替换、缺省即清空：断线期间跑完的任务靠重连这一帧收尾，不会残留 ⏳。
-        setBgTaskIdsByConv(snapshotToTaskIds(msg.tasks));
+        // 后台任务运行集种子：同时归约 msg.tasks（执行端任务）与 msg.cloud_tasks（云端/跨对话任务）。
+        // 断线期间跑完的任务靠重连快照收尾，且单域 null 不覆盖另一健康域。
+        setBgTasksByConv((prev) => reduceInboxBackgroundTasks(prev, msg));
+        return;
+      }
+      if (type === 'cloud_background') {
+        setBgTasksByConv((prev) => reduceInboxBackgroundTasks(prev, msg));
         return;
       }
       if (type === 'task_status' && msg.conversation_id != null) {
         /* 后台任务级实时状态（与 conversation_run 互补：那个是「agent 在跑」，这个是
-         * 「agent 未跑但后台任务还在跑」）。按 task_id 精确增删 —— 存集合而不是布尔，
-         * 否则一个会话里多个任务、先结束的那个就会把整条会话的转圈误灭。 */
-        const id = String(msg.conversation_id).trim();
-        const taskId = String(msg.task_id ?? '').trim();
-        const status = String(msg.status ?? '').toLowerCase();
-        if (!id || !taskId) return;
-        setBgTaskIdsByConv((prev) => {
-          const cur = { ...(prev[id] ?? {}) };
-          if (status === 'running') cur[taskId] = true;
-          else delete cur[taskId];
-          const next = { ...prev };
-          if (Object.keys(cur).length > 0) next[id] = cur;
-          else delete next[id];
-          return next;
-        });
+         * 「agent 未跑但后台任务还在跑」）。按 task_id 精确增删并保留描述/设备元信息。 */
+        setBgTasksByConv((prev) => reduceInboxBackgroundTasks(prev, msg));
         return;
       }
       if (type === 'conversation_history_changed' && msg.conversation_id != null) {
@@ -1340,14 +1318,14 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     [],
   );
 
-  /** `{cid: {taskId: true}}` → `{cid: true}`，给行渲染直接用（有 key 即有在跑的任务）。 */
+  /** `{cid: {taskId: meta}}` → `{cid: true}`，给行渲染直接用（有 key 即有在跑的任务）。 */
   const bgTaskRunningMap = useMemo<BoolMap>(() => {
     const out: BoolMap = {};
-    for (const [cid, ids] of Object.entries(bgTaskIdsByConv)) {
-      if (ids && Object.keys(ids).length > 0) out[cid] = true;
+    for (const [cid, tasks] of Object.entries(bgTasksByConv)) {
+      if (tasks && Object.keys(tasks).length > 0) out[cid] = true;
     }
     return out;
-  }, [bgTaskIdsByConv]);
+  }, [bgTasksByConv]);
 
   const value: ConversationContextValue = {
     archives,
@@ -1365,6 +1343,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     unreadMap: displayedUnreadMap,
     awaitingUserMap,
     bgTaskRunningMap,
+    bgTasksByConv,
     loading,
     error,
     streamConnected,
@@ -1479,6 +1458,20 @@ export function useAwaitingUserConvMap(): BoolMap {
  *  行渲染时取或——Desktop 的 tab ⏳ 就是这么判的（FlopsDesktop index.js panelRunningTasksById）。 */
 export function useBgTaskRunningConvMap(): BoolMap {
   return useConversationContext().bgTaskRunningMap;
+}
+
+/** 会话级后台任务映射表（conversationId → { taskId: BackgroundTaskMeta }）。 */
+export function useBgTasksByConvMap(): BackgroundTaskMap {
+  return useConversationContext().bgTasksByConv;
+}
+
+/** 当前指定对话的运行中后台任务明细（无任务时返回稳定空对象引用）。 */
+export function useConversationBackgroundTasks(
+  conversationId?: string | null,
+): Record<string, BackgroundTaskMeta> {
+  const { bgTasksByConv } = useConversationContext();
+  if (!conversationId) return EMPTY_BG_TASKS;
+  return bgTasksByConv[conversationId] ?? EMPTY_BG_TASKS;
 }
 
 /** 上报「当前正打开着的对话」（ChatScreen 获焦调 setActiveConversation(id)、失焦调 null）。
