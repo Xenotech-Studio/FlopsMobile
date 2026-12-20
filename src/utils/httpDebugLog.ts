@@ -51,18 +51,77 @@ function headersToObject(h: Headers | Record<string, string> | undefined): Recor
   return { ...h };
 }
 
-function maskSecretHeaders(
-  obj: Record<string, string>,
-  redactAttribution = false,
-): Record<string, string> {
+function maskSecretHeaders(obj: Record<string, string>): Record<string, string> {
   const out = { ...obj };
   for (const key of Object.keys(out)) {
+    if (key.toLowerCase() === 'authorization') out[key] = 'Bearer ***';
+  }
+  return out;
+}
+
+/** 对脱敏敏感接口的请求头仅保留极简白名单（并对敏感头做固定占位脱敏），防止自定义头/Referer 等回显敏感信息 */
+const REDACTED_SAFE_REQUEST_HEADERS = new Set([
+  'accept',
+  'content-type',
+  'x-client-platform',
+  'x-client-version',
+]);
+
+function safeContentTypeForLog(raw: string): string {
+  const parts = raw
+    .split(';')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const mediaType =
+    parts[0] && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(parts[0])
+      ? parts[0]
+      : '<redacted>';
+  const charset = parts.find((p) => /^charset=[a-z0-9._-]+$/i.test(p));
+  return charset ? `${mediaType}; ${charset}` : mediaType;
+}
+
+function sanitizeRequestHeadersForRedactedLog(obj: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  let omittedCount = 0;
+  for (const key of Object.keys(obj)) {
     const lower = key.toLowerCase();
     if (lower === 'authorization') {
       out[key] = 'Bearer ***';
-    } else if (redactAttribution && lower === 'x-flops-device-id') {
+    } else if (lower === 'x-flops-device-id') {
       out[key] = '<redacted>';
+    } else if (REDACTED_SAFE_REQUEST_HEADERS.has(lower)) {
+      out[key] = lower === 'content-type' ? safeContentTypeForLog(obj[key]) : obj[key];
+    } else {
+      omittedCount += 1;
     }
+  }
+  if (omittedCount > 0) {
+    out._redacted_headers = `${omittedCount} omitted`;
+  }
+  return out;
+}
+
+/** 对脱敏敏感接口的响应头仅保留极简安全白名单，彻底杜绝 Content-Location / Location / Link / 代理头回显 URL、ID 或参数 */
+function sanitizeResponseHeadersForRedactedLog(obj: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  let omittedCount = 0;
+  for (const key of Object.keys(obj)) {
+    const lower = key.toLowerCase();
+    const val = obj[key];
+    if (lower === 'content-type') {
+      out[key] = safeContentTypeForLog(val);
+    } else if (lower === 'content-length') {
+      out[key] = /^\d{1,16}$/.test(val.trim()) ? val.trim() : '<redacted>';
+    } else if (lower === 'retry-after') {
+      out[key] = /^\d{1,10}$/.test(val.trim()) ? val.trim() : '<redacted>';
+    } else if (lower === 'date') {
+      out[key] = /^[A-Za-z0-9,: -]{1,40}$/.test(val.trim()) ? val.trim() : '<redacted>';
+    } else {
+      omittedCount += 1;
+    }
+  }
+  if (omittedCount > 0) {
+    out._redacted_headers = `${omittedCount} omitted`;
   }
   return out;
 }
@@ -81,12 +140,19 @@ function logRequest(
   url: string,
   headers: Record<string, string>,
   body: string | null,
-  redactAttribution = false,
+  redactSensitive = false,
 ) {
-  const h = truncate(JSON.stringify(maskSecretHeaders(headers, redactAttribution), null, 0), MAX_HEADERS_LOG);
+  const safeHeaders = redactSensitive
+    ? sanitizeRequestHeadersForRedactedLog(headers)
+    : maskSecretHeaders(headers);
+  const h = truncate(JSON.stringify(safeHeaders, null, 0), MAX_HEADERS_LOG);
   const b = body == null ? '(无)' : truncate(sanitizeBodyForLog(body), MAX_BODY_LOG);
   const lines = [`${TAG} >>> ${method} ${url}`, `${TAG}     Request Headers: ${h}`, `${TAG}     Request Body: ${b}`];
   lines.forEach((l) => { logLine('log', l); pushInAppLog(l); });
+}
+
+function safeStatusTextForLog(statusText: string): string {
+  return /^[A-Za-z0-9 _-]{0,40}$/.test(statusText) ? statusText : '';
 }
 
 function logResponse(
@@ -95,11 +161,16 @@ function logResponse(
   headers: Record<string, string>,
   body: string | null,
   level: 'log' | 'warn' = 'log',
-  redactAttribution = false,
+  redactSensitive = false,
 ) {
-  const h = truncate(JSON.stringify(maskSecretHeaders(headers, redactAttribution), null, 0), MAX_HEADERS_LOG);
+  const safeHeaders = redactSensitive
+    ? sanitizeResponseHeadersForRedactedLog(headers)
+    : maskSecretHeaders(headers);
+  const safeStatusText = redactSensitive ? safeStatusTextForLog(statusText) : statusText;
+  const h = truncate(JSON.stringify(safeHeaders, null, 0), MAX_HEADERS_LOG);
   const b = body == null ? '(无)' : truncate(body, MAX_BODY_LOG);
-  const lines = [`${TAG} <<< ${status} ${statusText}`, `${TAG}     Response Headers: ${h}`, `${TAG}     Response Body: ${b}`];
+  const statusLine = safeStatusText ? `${status} ${safeStatusText}` : String(status);
+  const lines = [`${TAG} <<< ${statusLine}`, `${TAG}     Response Headers: ${h}`, `${TAG}     Response Body: ${b}`];
   lines.forEach((l) => { logLine(level, l); pushInAppLog(l); });
 }
 
@@ -295,7 +366,14 @@ export async function fetchWithDebugLog(
           const text = await clone.text();
           logResponse(res.status, res.statusText, resHeaders, text, responseLevel, urlRedacted);
         } catch (e) {
-          logResponse(res.status, res.statusText, resHeaders, `(读取 body 失败: ${e})`, responseLevel, urlRedacted);
+          logResponse(
+            res.status,
+            res.statusText,
+            resHeaders,
+            urlRedacted ? '[读取 body 失败，详情已脱敏]' : `(读取 body 失败: ${e})`,
+            responseLevel,
+            urlRedacted,
+          );
         }
       }
     }

@@ -40,9 +40,16 @@ const SESSION = {
   access_token: 'secret-token-xyz',
 };
 
-function makeJsonResponse(body: Record<string, unknown>, status = 200): Response {
+function makeJsonResponse(
+  body: Record<string, unknown>,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
   const text = JSON.stringify(body);
-  const headers = new Headers({ 'content-type': 'application/json' });
+  const headers = new Headers({
+    'content-type': 'application/json',
+    ...(extraHeaders ?? {}),
+  });
   const res = {
     ok: status >= 200 && status < 300,
     status,
@@ -50,7 +57,7 @@ function makeJsonResponse(body: Record<string, unknown>, status = 200): Response
     headers,
     json: async () => JSON.parse(text),
     text: async () => text,
-    clone: () => makeJsonResponse(body, status),
+    clone: () => makeJsonResponse(body, status, extraHeaders),
   };
   return res as unknown as Response;
 }
@@ -81,6 +88,18 @@ describe('Background tasks HTTP debug log privacy with real deviceAttribution (_
     const sensitiveCwd = '/Users/steven/ConfidentialRepo/prod';
     const sensitiveLogPath = '/var/tmp/flops_secret_task.log';
     const sensitiveLogTail = 'SECRET_API_KEY=sk-live-9876543210\nbuild ok';
+    const cookieSecret = 'sid-cookie-secret-9988';
+
+    const buildEchoResponseHeaders = (url: string): Record<string, string> => ({
+      'content-type': `application/json; charset=utf-8; profile="${PRIVATE_ORIGIN}/schema"`,
+      'content-length': '512',
+      'content-location': url,
+      location: `${PRIVATE_ORIGIN}/redirect/${DEVICE_ID}?task=${TASK_ID}`,
+      link: `<${url}>; rel="canonical"`,
+      'x-request-url': url,
+      'x-flops-device-id': ATTRIBUTION_ID,
+      'set-cookie': `session=${cookieSecret}`,
+    });
 
     let detailCall = 0;
     global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -89,58 +108,101 @@ describe('Background tasks HTTP debug log privacy with real deviceAttribution (_
         url,
         headers: (init?.headers as Record<string, string>) ?? {},
       });
+      const echoHeaders = buildEchoResponseHeaders(url);
       if (url.includes(`/bg_tasks/${TASK_ID}`)) {
         detailCall += 1;
         if (detailCall === 2) {
           return makeJsonResponse(
             { ok: false, detail: `crash in ${sensitiveCwd} reading ${sensitiveLogPath}` },
             500,
+            echoHeaders,
           );
         }
-        return makeJsonResponse({
-          ok: true,
-          device_id: DEVICE_ID,
-          device_name: 'Private Mac',
-          online: true,
-          log_tail_supported: true,
-          task: {
-            task_id: TASK_ID,
-            command: sensitiveCmd,
-            cwd: sensitiveCwd,
-            log_path: sensitiveLogPath,
-            log_tail: sensitiveLogTail,
-            status: 'running',
-          },
-        });
-      }
-      if (url.includes('/bg_tasks')) {
-        return makeJsonResponse({
-          ok: true,
-          device_id: DEVICE_ID,
-          device_name: 'Private Mac',
-          online: true,
-          tasks: [
-            {
+        return makeJsonResponse(
+          {
+            ok: true,
+            device_id: DEVICE_ID,
+            device_name: 'Private Mac',
+            online: true,
+            log_tail_supported: true,
+            task: {
               task_id: TASK_ID,
               command: sensitiveCmd,
               cwd: sensitiveCwd,
               log_path: sensitiveLogPath,
+              log_tail: sensitiveLogTail,
               status: 'running',
             },
-          ],
-        });
+          },
+          200,
+          echoHeaders,
+        );
       }
-      return makeJsonResponse({
-        devices: [{ device_id: DEVICE_ID, device_name: 'Private Mac', online: true }],
-      });
+      if (url.includes('/bg_tasks')) {
+        return makeJsonResponse(
+          {
+            ok: true,
+            device_id: DEVICE_ID,
+            device_name: 'Private Mac',
+            online: true,
+            tasks: [
+              {
+                task_id: TASK_ID,
+                command: sensitiveCmd,
+                cwd: sensitiveCwd,
+                log_path: sensitiveLogPath,
+                status: 'running',
+              },
+            ],
+          },
+          200,
+          echoHeaders,
+        );
+      }
+      return makeJsonResponse(
+        {
+          devices: [{ device_id: DEVICE_ID, device_name: 'Private Mac', online: true }],
+        },
+        200,
+        echoHeaders,
+      );
     }) as unknown as typeof fetch;
 
-    await getLocalExecutorDevices(SESSION);
-    await getLocalExecutorBgTasks(SESSION, DEVICE_ID, { runningOnly: true });
-    await getLocalExecutorBgTaskDetail(SESSION, DEVICE_ID, TASK_ID, { tailBytes: 4096 });
+    const devicesRes = await getLocalExecutorDevices(SESSION);
+    const listRes = await getLocalExecutorBgTasks(SESSION, DEVICE_ID, { runningOnly: true });
+    const detailRes = await getLocalExecutorBgTaskDetail(SESSION, DEVICE_ID, TASK_ID, {
+      tailBytes: 4096,
+    });
     await expect(
       getLocalExecutorBgTaskDetail(SESSION, DEVICE_ID, TASK_ID, { tailBytes: 4096 }),
     ).rejects.toThrow('获取任务详情失败: 500');
+
+    // 直接验证 fetchWithDebugLog(redactUrl: true) 返回给调用方的真实 Response 与响应头不受日志过滤影响
+    const rawDetailUrl = `${PRIVATE_ORIGIN}/api/local_executor/${DEVICE_ID}/bg_tasks/${TASK_ID}?tail_bytes=2048`;
+    const rawRes = await fetchWithDebugLog(
+      rawDetailUrl,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${SESSION.access_token}`,
+          Referer: rawDetailUrl,
+        },
+      },
+      { redactUrl: true, omitResponseBody: true },
+    );
+    expect(rawRes.headers.get('content-location')).toBe(rawDetailUrl);
+    expect(rawRes.headers.get('x-request-url')).toBe(rawDetailUrl);
+    const lastReqHeaders = capturedRequests[capturedRequests.length - 1]?.headers ?? {};
+    const refererKey = Object.keys(lastReqHeaders).find((k) => k.toLowerCase() === 'referer');
+    expect(refererKey).toBeDefined();
+    expect(lastReqHeaders[refererKey!]).toBe(rawDetailUrl);
+
+    // 真实解析后的业务返回值完好无损
+    expect(devicesRes.devices[0]?.device_id).toBe(DEVICE_ID);
+    const listTasks = (listRes as { tasks?: Array<{ task_id?: string }> }).tasks ?? [];
+    expect(listTasks[0]?.task_id).toBe(TASK_ID);
+    const detailTask = (detailRes as { task?: { log_tail?: string } }).task;
+    expect(detailTask?.log_tail).toBe(sensitiveLogTail);
 
     // 1) 实际发出请求未受脱敏影响：URL、参数与真实归因头 X-Flops-Device-Id 均原样发送
     expect(capturedRequests.map((r) => r.url)).toEqual([
@@ -148,6 +210,7 @@ describe('Background tasks HTTP debug log privacy with real deviceAttribution (_
       `${PRIVATE_ORIGIN}/api/local_executor/${DEVICE_ID}/bg_tasks?running_only=true`,
       `${PRIVATE_ORIGIN}/api/local_executor/${DEVICE_ID}/bg_tasks/${TASK_ID}?tail_bytes=4096`,
       `${PRIVATE_ORIGIN}/api/local_executor/${DEVICE_ID}/bg_tasks/${TASK_ID}?tail_bytes=4096`,
+      rawDetailUrl,
     ]);
     for (const req of capturedRequests) {
       const deviceHeaderKey = Object.keys(req.headers).find(
@@ -166,7 +229,7 @@ describe('Background tasks HTTP debug log privacy with real deviceAttribution (_
       .join('\n');
     const combined = `${inAppDump}\n${consoleDump}`;
 
-    // 2) 保留诊断信息（脱敏 URL、状态码、脱敏占位符）
+    // 2) 保留诊断信息（脱敏 URL、状态码、极简安全白名单响应头、脱敏占位符）
     expect(inAppDump).toContain('GET <server>/api/local_executor/devices');
     expect(inAppDump).toContain('GET <server>/api/local_executor/<redacted>/bg_tasks');
     expect(inAppDump).toContain('GET <server>/api/local_executor/<redacted>/bg_tasks/<redacted>');
@@ -174,8 +237,12 @@ describe('Background tasks HTTP debug log privacy with real deviceAttribution (_
     expect(inAppDump).toContain('500 Internal Server Error');
     expect(inAppDump).toContain('[不打印正文]');
     expect(inAppDump).toContain('<redacted>');
+    expect(inAppDump).toContain('application/json; charset=utf-8');
+    expect(inAppDump).toContain('"content-length":"512"');
+    expect(inAppDump).toContain('"_redacted_headers"');
 
-    // 3) console 与内存日志绝不泄露真实归因头值、服务地址/host、设备/任务 ID、参数或正文
+    // 3) console 与内存日志绝不泄露任何非白名单响应头（含 Content-Location/Location/Link/X-Request-Url/Set-Cookie）、
+    //    真实归因头值、服务地址/host、设备/任务 ID、参数或正文
     for (const secret of [
       ATTRIBUTION_ID,
       PRIVATE_ORIGIN,
@@ -185,6 +252,13 @@ describe('Background tasks HTTP debug log privacy with real deviceAttribution (_
       TASK_ID,
       'running_only=true',
       'tail_bytes=4096',
+      'tail_bytes=2048',
+      'content-location',
+      'x-request-url',
+      'set-cookie',
+      cookieSecret,
+      'rel="canonical"',
+      'profile=',
       sensitiveCmd,
       sensitiveCwd,
       sensitiveLogPath,
@@ -236,16 +310,34 @@ describe('Background tasks HTTP debug log privacy with real deviceAttribution (_
     }
   });
 
-  test('仅对启用 redactUrl 的敏感 API 脱敏，普通 API 保留既有日志行为', async () => {
+  test('仅对启用 redactUrl 的敏感 API 脱敏，普通 API 保留既有日志与响应头行为', async () => {
     const consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
     const consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const healthUrl = `${PRIVATE_ORIGIN}/api/health`;
+    const healthLocation = `${PRIVATE_ORIGIN}/api/health?v=1`;
 
+    let call = 0;
     global.fetch = jest.fn(async () => {
+      call += 1;
+      if (call === 1) {
+        return makeJsonResponse({ status: 'ok', region: 'cn-east' }, 200, {
+          'content-location': healthLocation,
+          'x-custom-trace': 'trace-normal-123',
+        });
+      }
       throw new Error('normal-api-failure-detail');
     }) as unknown as typeof fetch;
 
+    const okRes = await fetchWithDebugLog(healthUrl, {
+      method: 'GET',
+      headers: { Authorization: 'Bearer normal-token-keep-masked' },
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get('content-location')).toBe(healthLocation);
+    expect(await okRes.json()).toEqual({ status: 'ok', region: 'cn-east' });
+
     await expect(
-      fetchWithDebugLog(`${PRIVATE_ORIGIN}/api/health`, { method: 'GET' }),
+      fetchWithDebugLog(healthUrl, { method: 'GET' }),
     ).rejects.toThrow('normal-api-failure-detail');
 
     const combined = [
@@ -254,7 +346,12 @@ describe('Background tasks HTTP debug log privacy with real deviceAttribution (_
       ...consoleWarnSpy.mock.calls.flat().map(String),
     ].join('\n');
 
-    expect(combined).toContain(`${PRIVATE_ORIGIN}/api/health`);
+    expect(combined).toContain(healthUrl);
+    expect(combined).toContain(healthLocation);
+    expect(combined).toContain('trace-normal-123');
+    expect(combined).toContain('"region":"cn-east"');
     expect(combined).toContain('normal-api-failure-detail');
+    expect(combined).toContain('Bearer ***');
+    expect(combined).not.toContain('normal-token-keep-masked');
   });
 });
