@@ -340,3 +340,75 @@ test('回答后准确展示自定义答案（即时提交、刷新恢复、预�
     answers: [{ header: '自定义测试', question: '你今天想喝什么?', answer: '谁' }],
   });
 });
+
+test('ConversationMessage.tool_call_id matches out-of-order and nullable tool results accurately', () => {
+  const rawMessages: ConversationMessage[] = [
+    {
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        {
+          id: 'call-ask-a',
+          type: 'function',
+          function: {
+            name: 'ask_user_question',
+            arguments: JSON.stringify({ questions: [{ header: 'Q1', question: '选什么?', options: ['A', 'B'] }] }),
+          },
+        },
+        {
+          id: 'call-other-b',
+          type: 'function',
+          function: {
+            name: 'other_tool',
+            arguments: '{}',
+          },
+        },
+      ],
+    },
+    // 顺序颠倒：先到 call-other-b，再到 call-ask-a
+    {
+      role: 'tool',
+      tool_call_id: 'call-other-b',
+      content: JSON.stringify({ ok: true, from: 'b' }),
+    },
+    {
+      role: 'tool',
+      tool_call_id: 'call-ask-a',
+      content: JSON.stringify({
+        success: true,
+        status: 'answered',
+        answers: [{ header: 'Q1', question: '选什么?', answer: '自定义答案A' }],
+      }),
+    },
+    // 兼容历史/可空 tool_call_id: null，按位置兜底不报错
+    {
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        {
+          id: 'call-null-c',
+          type: 'function',
+          function: { name: 'legacy_tool', arguments: '{}' },
+        },
+      ],
+    },
+    {
+      role: 'tool',
+      tool_call_id: null,
+      content: JSON.stringify({ ok: true, legacy: true }),
+    },
+  ];
+
+  const local = rawMessagesToLocal(rawMessages, null);
+  const blocks = local[0]?.role === 'assistant' ? (local[0].blocks || []) : [];
+  const askBlock = blocks.find((b) => b.type === 'tool' && b.tool_call_id === 'call-ask-a');
+  const otherBlock = blocks.find((b) => b.type === 'tool' && b.tool_call_id === 'call-other-b');
+  const legacyBlock = blocks.find((b) => b.type === 'tool' && b.tool_call_id === 'call-null-c');
+
+  expect(askBlock && askBlock.type === 'tool' && askBlock.result).toMatchObject({
+    status: 'answered',
+    answers: [{ header: 'Q1', question: '选什么?', answer: '自定义答案A' }],
+  });
+  expect(otherBlock && otherBlock.type === 'tool' && otherBlock.result).toEqual({ ok: true, from: 'b' });
+  expect(legacyBlock && legacyBlock.type === 'tool' && legacyBlock.result).toEqual({ ok: true, legacy: true });
+});

@@ -756,6 +756,8 @@ export type ConversationMessage = {
   isMeta?: boolean;
   metadata?: Record<string, unknown>;
   tool_calls?: Array<{ id?: string; type?: string; function?: { name?: string; arguments?: string } }>;
+  /** tool 角色消息关联的 assistant tool_call id（与服务端 OpenAI 消息契约一致） */
+  tool_call_id?: string | null;
 };
 
 export type AgentProfile = {
