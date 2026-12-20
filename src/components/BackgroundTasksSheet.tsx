@@ -2,10 +2,15 @@
  * 对话页后台任务面板（Mobile BottomSheetModal，对齐 Web/Desktop BackgroundTasksPill + ExecutorTaskDetailModal 语义）。
  *
  * 复用真实数据源：
- *  - inbox SSE 归约的本对话 runningTasks（执行端任务 + 云端跨对话任务 + 外部等待/离线兜底）
+ *  - inbox SSE 归约的本对话 runningTasks（权威条目集，与顶栏角标 1:1 一致）
  *  - GET /api/local_executor/devices
  *  - GET /api/local_executor/{device_id}/bg_tasks?running_only=true
  *  - GET /api/local_executor/{device_id}/bg_tasks/{task_id}?tail_bytes=16384
+ *
+ * 竞态与一致性保障：
+ *  - 每次会话切换、账号切换/登出、关闭重开、切换选中任务都会递增请求代数并 abort 既有请求，
+ *    确保晚到的旧列表/旧详情响应绝不写入新上下文；
+ *  - 读取失败时清空旧快照并明确标记错误/状态未知，绝不把过时结果当成当前状态。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -36,10 +41,9 @@ import { TASK_FONT_SIZE_BODY, TASK_FONT_SIZE_SMALL } from '../theme/typography';
 import {
   CLOUD_KIND,
   INBOX_FALLBACK_KIND,
-  cloudTaskEntries,
   computeTaskRuntimeSeconds,
   formatTaskRuntime,
-  unmatchedInboxTaskEntries,
+  reconcileConversationBackgroundTasks,
   type BackgroundTaskMeta,
   type CloudTaskEntry,
   type DeviceTasksState,
@@ -47,6 +51,7 @@ import {
   type ExecutorBgTaskRecord,
   type ExecutorDeviceBgTasksResponse,
   type ExecutorTaskEntry,
+  type ReconciledBackgroundTaskItem,
   type UnmatchedInboxTaskEntry,
 } from '../utils/backgroundTasks';
 
@@ -54,13 +59,13 @@ const LIST_POLL_MS = 10_000;
 const DETAIL_POLL_MS = 3_000;
 const EMPTY_DEVICE_IDS: string[] = [];
 
-type SheetListItem = ExecutorTaskEntry | CloudTaskEntry | UnmatchedInboxTaskEntry;
-
 type OnlineDeviceInfo = {
   device_id?: string;
   device_name?: string;
   online?: boolean;
 };
+
+type SelectedTaskRef = ExecutorTaskEntry & { inboxTaskId: string };
 
 type Props = {
   visible: boolean;
@@ -70,6 +75,10 @@ type Props = {
   runningTasks: Record<string, BackgroundTaskMeta>;
   mentionedDeviceIds?: string[];
 };
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError');
+}
 
 function formatTailPreview(logTail: string | null | undefined): string {
   if (!logTail) return '';
@@ -99,7 +108,10 @@ function statusMeta(
   if (s === 'killed') {
     return { label: '已终止', color: colors.danger, icon: 'alert-circle-outline' };
   }
-  return { label: s || '运行中', color: colors.textSecondary, icon: 'time-outline' };
+  if (s === 'unknown') {
+    return { label: '状态未知', color: colors.danger, icon: 'alert-circle-outline' };
+  }
+  return { label: s || '状态未知', color: colors.textSecondary, icon: 'time-outline' };
 }
 
 export function BackgroundTasksSheet({
@@ -116,52 +128,84 @@ export function BackgroundTasksSheet({
   const aliveRef = useRef(true);
   const listTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const detailTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const listReqGenRef = useRef(0);
+  const detailReqGenRef = useRef(0);
+  const listAbortRef = useRef<AbortController | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
 
   const [onlineDevices, setOnlineDevices] = useState<OnlineDeviceInfo[]>([]);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
   const [stateByDev, setStateByDev] = useState<Record<string, DeviceTasksState>>({});
   const [refreshing, setRefreshing] = useState(false);
-  const [selectedTask, setSelectedTask] = useState<ExecutorTaskEntry | null>(null);
+  const [selectedTask, setSelectedTask] = useState<SelectedTaskRef | null>(null);
   const [detailData, setDetailData] = useState<ExecutorBgTaskDetailResponse | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
   const convId = String(conversationId || '').trim();
+  const scopeKey = `${session?.user_id ?? ''}\0${session?.access_token ?? ''}\0${convId}`;
   const runningTaskCount = Object.keys(runningTasks || {}).length;
+
+  const cancelListRequest = useCallback(() => {
+    listReqGenRef.current += 1;
+    if (listAbortRef.current) {
+      listAbortRef.current.abort();
+      listAbortRef.current = null;
+    }
+    if (listTimerRef.current) {
+      clearTimeout(listTimerRef.current);
+      listTimerRef.current = null;
+    }
+  }, []);
+
+  const cancelDetailRequest = useCallback(() => {
+    detailReqGenRef.current += 1;
+    if (detailAbortRef.current) {
+      detailAbortRef.current.abort();
+      detailAbortRef.current = null;
+    }
+    if (detailTimerRef.current) {
+      clearTimeout(detailTimerRef.current);
+      detailTimerRef.current = null;
+    }
+  }, []);
+
+  const resetAllSheetState = useCallback(() => {
+    cancelListRequest();
+    cancelDetailRequest();
+    setOnlineDevices([]);
+    setDevicesError(null);
+    setStateByDev({});
+    setRefreshing(false);
+    setSelectedTask(null);
+    setDetailData(null);
+    setDetailError(null);
+    setDetailLoading(false);
+  }, [cancelListRequest, cancelDetailRequest]);
 
   useEffect(() => {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
-      if (listTimerRef.current) clearTimeout(listTimerRef.current);
-      if (detailTimerRef.current) clearTimeout(detailTimerRef.current);
+      cancelListRequest();
+      cancelDetailRequest();
     };
-  }, []);
+  }, [cancelListRequest, cancelDetailRequest]);
 
+  // 开关控制：关闭时立刻中止全部请求并清理本地状态，避免重开时晚到旧响应串入
   useEffect(() => {
     if (visible) {
       modalRef.current?.present();
     } else {
       modalRef.current?.dismiss();
-      setSelectedTask(null);
-      setDetailData(null);
-      setDetailError(null);
-      if (listTimerRef.current) {
-        clearTimeout(listTimerRef.current);
-        listTimerRef.current = null;
-      }
-      if (detailTimerRef.current) {
-        clearTimeout(detailTimerRef.current);
-        detailTimerRef.current = null;
-      }
+      resetAllSheetState();
     }
-  }, [visible]);
+  }, [visible, resetAllSheetState]);
 
-  // 切换对话时清空旧任务详情，避免跨会话串台
+  // 切换对话 / 切换账号 / 退出登录：立刻中止旧请求并重置所有上下文数据
   useEffect(() => {
-    setSelectedTask(null);
-    setDetailData(null);
-    setDetailError(null);
-  }, [convId]);
+    resetAllSheetState();
+  }, [scopeKey, resetAllSheetState]);
 
   const hintDeviceIdsKey = useMemo(() => {
     const set = new Set<string>();
@@ -183,12 +227,21 @@ export function BackgroundTasksSheet({
   );
 
   const fetchListOnce = useCallback(async () => {
-    if (!session || !visible) return;
+    if (!session || !visible || !convId) return;
+    cancelListRequest();
+    const gen = ++listReqGenRef.current;
+    const controller = new AbortController();
+    listAbortRef.current = controller;
+    const isStale = () =>
+      !aliveRef.current || gen !== listReqGenRef.current || controller.signal.aborted;
+
     setRefreshing(true);
     try {
       let devices: OnlineDeviceInfo[] = [];
+      let devErr: string | null = null;
       try {
-        const res = await getLocalExecutorDevices(session);
+        const res = await getLocalExecutorDevices(session, { signal: controller.signal });
+        if (isStale()) return;
         if (Array.isArray(res?.devices)) {
           devices = res.devices.map((d) => ({
             device_id: typeof d?.device_id === 'string' ? d.device_id : '',
@@ -196,22 +249,28 @@ export function BackgroundTasksSheet({
             online: Boolean(d?.online),
           }));
         }
-      } catch {
-        // 设备列表失败时仍尝试已关联设备与 inbox 兜底展示
+      } catch (err) {
+        if (isStale() || isAbortError(err)) return;
+        devErr = err instanceof Error ? err.message : String(err);
       }
-      if (!aliveRef.current) return;
-      if (devices.length > 0) setOnlineDevices(devices);
+
+      if (isStale()) return;
+      setOnlineDevices(devices);
+      setDevicesError(devErr);
 
       const onlineDeviceIds = devices
         .filter((d) => d.online && d.device_id)
         .map((d) => String(d.device_id));
       const targetIds = [...new Set([...hintDeviceIds, ...onlineDeviceIds])];
-      if (targetIds.length === 0) return;
+      if (targetIds.length === 0) {
+        setStateByDev({});
+        return;
+      }
 
       setStateByDev((prev) => {
-        const next = { ...prev };
+        const next: Record<string, DeviceTasksState> = {};
         for (const id of targetIds) {
-          next[id] = { ...next[id], loading: true };
+          next[id] = { data: prev[id]?.data ?? null, error: null, loading: true };
         }
         return next;
       });
@@ -221,26 +280,38 @@ export function BackgroundTasksSheet({
           try {
             const payload = (await getLocalExecutorBgTasks(session, did, {
               runningOnly: true,
+              signal: controller.signal,
             })) as ExecutorDeviceBgTasksResponse;
-            if (!aliveRef.current) return;
+            if (isStale()) return;
+            if (payload && payload.ok === false) {
+              setStateByDev((prev) => ({
+                ...prev,
+                [did]: {
+                  data: null,
+                  error: String(payload.error || '读取执行端任务失败'),
+                  loading: false,
+                },
+              }));
+              return;
+            }
             setStateByDev((prev) => ({
               ...prev,
               [did]: { data: payload, error: null, loading: false },
             }));
           } catch (err) {
-            if (!aliveRef.current) return;
+            if (isStale() || isAbortError(err)) return;
             const message = err instanceof Error ? err.message : String(err);
             setStateByDev((prev) => ({
               ...prev,
-              [did]: { data: prev[did]?.data ?? null, error: message, loading: false },
+              [did]: { data: null, error: message, loading: false },
             }));
           }
         }),
       );
     } finally {
-      if (aliveRef.current) setRefreshing(false);
+      if (!isStale()) setRefreshing(false);
     }
-  }, [session, visible, hintDeviceIds]);
+  }, [session, visible, convId, hintDeviceIds, cancelListRequest]);
 
   const runningIdsSignature = useMemo(
     () => Object.keys(runningTasks || {}).sort().join(','),
@@ -248,7 +319,14 @@ export function BackgroundTasksSheet({
   );
 
   useEffect(() => {
-    if (!visible || !session || selectedTask) return;
+    if (!visible || !session || !convId || selectedTask) return;
+    if (runningTaskCount === 0) {
+      cancelListRequest();
+      setStateByDev({});
+      setDevicesError(null);
+      setRefreshing(false);
+      return;
+    }
     let cancelled = false;
     void fetchListOnce();
     const schedule = () => {
@@ -262,54 +340,74 @@ export function BackgroundTasksSheet({
     schedule();
     return () => {
       cancelled = true;
-      if (listTimerRef.current) {
-        clearTimeout(listTimerRef.current);
-        listTimerRef.current = null;
-      }
+      cancelListRequest();
     };
-  }, [visible, session, selectedTask, runningIdsSignature, fetchListOnce]);
+  }, [
+    visible,
+    session,
+    convId,
+    selectedTask,
+    runningTaskCount,
+    runningIdsSignature,
+    fetchListOnce,
+    cancelListRequest,
+  ]);
+
+  const selectedTaskKey = selectedTask
+    ? `${selectedTask.deviceId}\0${String(selectedTask.task?.task_id ?? '')}`
+    : '';
 
   const fetchDetailOnce = useCallback(async () => {
-    if (!session || !selectedTask?.deviceId || !selectedTask.task?.task_id) return;
+    if (!session || !visible || !convId || !selectedTask?.deviceId || !selectedTask.task?.task_id) {
+      return;
+    }
+    cancelDetailRequest();
+    const gen = ++detailReqGenRef.current;
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+    const isStale = () =>
+      !aliveRef.current || gen !== detailReqGenRef.current || controller.signal.aborted;
+
     setDetailLoading(true);
     try {
       const json = (await getLocalExecutorBgTaskDetail(
         session,
         selectedTask.deviceId,
         String(selectedTask.task.task_id),
-        { tailBytes: 16384 },
+        { tailBytes: 16384, signal: controller.signal },
       )) as ExecutorBgTaskDetailResponse;
-      if (!aliveRef.current) return;
-      if (json && json.task) {
+      if (isStale()) return;
+      if (json && json.ok !== false && json.task) {
         setDetailData(json);
         setDetailError(null);
       } else {
-        if (json) setDetailData(json);
+        setDetailData(null);
         setDetailError(String(json?.error || '任务信息暂不可用'));
       }
     } catch (err) {
-      if (!aliveRef.current) return;
+      if (isStale() || isAbortError(err)) return;
+      setDetailData(null);
       setDetailError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (aliveRef.current) setDetailLoading(false);
+      if (!isStale()) setDetailLoading(false);
     }
-  }, [session, selectedTask]);
+  }, [session, visible, convId, selectedTask, cancelDetailRequest]);
 
+  // 选中任务变化（A → B 或返回列表）：先中止并清掉旧任务详情，避免晚到响应覆盖新任务
   useEffect(() => {
-    if (!visible || !selectedTask || !session) return;
+    cancelDetailRequest();
     setDetailData(null);
     setDetailError(null);
+    setDetailLoading(false);
+    if (!visible || !selectedTask || !session || !convId) return;
     void fetchDetailOnce();
     return () => {
-      if (detailTimerRef.current) {
-        clearTimeout(detailTimerRef.current);
-        detailTimerRef.current = null;
-      }
+      cancelDetailRequest();
     };
-  }, [visible, selectedTask, session, fetchDetailOnce]);
+  }, [visible, selectedTaskKey, session, convId, selectedTask, fetchDetailOnce, cancelDetailRequest]);
 
   useEffect(() => {
-    if (!visible || !selectedTask || !session) return;
+    if (!visible || !selectedTask || !session || !convId) return;
     const fetchedStatus = String(detailData?.task?.status || '').toLowerCase();
     if (detailData && fetchedStatus && fetchedStatus !== 'running') return;
     detailTimerRef.current = setTimeout(() => {
@@ -321,7 +419,7 @@ export function BackgroundTasksSheet({
         detailTimerRef.current = null;
       }
     };
-  }, [visible, selectedTask, session, detailData, fetchDetailOnce]);
+  }, [visible, selectedTaskKey, session, convId, selectedTask, detailData, fetchDetailOnce]);
 
   const onlineIds = useMemo(
     () =>
@@ -339,7 +437,9 @@ export function BackgroundTasksSheet({
   const executorEntries = useMemo<ExecutorTaskEntry[]>(() => {
     const out: ExecutorTaskEntry[] = [];
     for (const did of displayedDeviceIds) {
-      const d = stateByDev[did]?.data;
+      const st = stateByDev[did];
+      if (!st || st.error || st.data?.ok === false) continue;
+      const d = st.data;
       const arr = Array.isArray(d?.tasks) ? d.tasks : [];
       for (const task of arr) {
         if (convId && String(task?.conversation_id || '') !== convId) continue;
@@ -353,27 +453,34 @@ export function BackgroundTasksSheet({
     return out;
   }, [displayedDeviceIds, stateByDev, convId]);
 
-  const cloudEntries = useMemo(() => cloudTaskEntries(runningTasks), [runningTasks]);
   const viewLoading =
     refreshing ||
     displayedDeviceIds.some((did) => Boolean(stateByDev[did]?.loading) && !stateByDev[did]?.data);
 
-  const unmatchedEntries = useMemo(
+  // 与顶栏角标严格 1:1 一致：以权威 inbox runningTasks 为唯一条目集，不额外添加未在 inbox 的游离任务
+  const items = useMemo<ReconciledBackgroundTaskItem[]>(
     () =>
-      unmatchedInboxTaskEntries(runningTasks, executorEntries, {
+      reconcileConversationBackgroundTasks(runningTasks, executorEntries, {
         convId,
         onlineIds,
         onlineDevices,
         stateByDev,
         viewLoading,
+        devicesError,
       }),
-    [runningTasks, executorEntries, convId, onlineIds, onlineDevices, stateByDev, viewLoading],
+    [runningTasks, executorEntries, convId, onlineIds, onlineDevices, stateByDev, viewLoading, devicesError],
   );
 
-  const items = useMemo<SheetListItem[]>(
-    () => [...executorEntries, ...cloudEntries, ...unmatchedEntries],
-    [executorEntries, cloudEntries, unmatchedEntries],
-  );
+  const listErrorBanner = useMemo(() => {
+    if (devicesError) return `读取执行端失败：${devicesError}（状态未知）`;
+    const failed = displayedDeviceIds
+      .map((did) => ({ did, err: stateByDev[did]?.error }))
+      .filter((x) => Boolean(x.err));
+    if (failed.length > 0) {
+      return `执行端状态读取失败（${failed.map((f) => f.err).join('；')}）`;
+    }
+    return null;
+  }, [devicesError, displayedDeviceIds, stateByDev]);
 
   const handleSheetChanges = useCallback(
     (index: number) => {
@@ -395,10 +502,15 @@ export function BackgroundTasksSheet({
     [colors.bottomSheetBackdropOpacity],
   );
 
-  const detailTask = detailData?.task || selectedTask?.task || null;
-  const detailStatus = detailTask ? statusMeta(detailTask, colors, isDark) : null;
-  const detailRuntime = detailTask ? formatTaskRuntime(computeTaskRuntimeSeconds(detailTask)) : '';
-  const detailLogPreview = formatTailPreview(detailTask?.log_tail);
+  const detailTask = detailError ? selectedTask?.task ?? null : detailData?.task || selectedTask?.task || null;
+  const detailStatus = detailError
+    ? { label: '状态未知', color: colors.danger, icon: 'alert-circle-outline' }
+    : detailTask
+      ? statusMeta(detailTask, colors, isDark)
+      : null;
+  const detailRuntime =
+    !detailError && detailTask ? formatTaskRuntime(computeTaskRuntimeSeconds(detailTask)) : '';
+  const detailLogPreview = !detailError ? formatTailPreview(detailTask?.log_tail) : '';
   const detailLogSupported = detailData ? detailData.log_tail_supported !== false : true;
   const headerTitle = selectedTask
     ? String(detailTask?.description || detailTask?.command || '任务详情').trim() || '任务详情'
@@ -427,7 +539,10 @@ export function BackgroundTasksSheet({
                 testID="background-tasks-back-button"
                 accessibilityRole="button"
                 accessibilityLabel="返回后台任务列表"
-                onPress={() => setSelectedTask(null)}
+                onPress={() => {
+                  cancelDetailRequest();
+                  setSelectedTask(null);
+                }}
                 style={styles.headerIconBtn}
                 activeOpacity={0.7}
                 hitSlop={8}
@@ -484,7 +599,7 @@ export function BackgroundTasksSheet({
                       color={detailStatus?.color || colors.textSecondary}
                     />
                     <Text style={[styles.statusText, { color: detailStatus?.color || colors.textSecondary }]}>
-                      {detailStatus?.label || '运行中'}
+                      {detailStatus?.label || '状态未知'}
                     </Text>
                   </View>
                 </View>
@@ -532,15 +647,17 @@ export function BackgroundTasksSheet({
               ) : null}
 
               {detailError ? (
-                <View style={styles.errorBox}>
-                  <Text style={styles.errorText}>{detailError}</Text>
+                <View testID="background-task-detail-error" style={styles.errorBox}>
+                  <Text style={styles.errorText}>读取失败：{detailError}</Text>
                 </View>
               ) : null}
 
               <View style={styles.section}>
                 <Text style={styles.sectionHeader}>最近输出</Text>
                 <View style={styles.codeCard}>
-                  {!detailLogSupported ? (
+                  {detailError ? (
+                    <Text style={styles.emptySubText}>实时输出读取失败，请点击右上角刷新重试</Text>
+                  ) : !detailLogSupported ? (
                     <Text style={styles.emptySubText}>当前执行端版本暂不支持实时日志尾部查看</Text>
                   ) : detailLogPreview ? (
                     <Text style={styles.codeText} selectable>
@@ -561,101 +678,108 @@ export function BackgroundTasksSheet({
               <Text style={styles.emptySubText}>任务完成后会自动通知并在此消失</Text>
             </View>
           ) : (
-            <View style={styles.card}>
-              {items.map((item, idx) => {
-                const isCloud = item.kind === CLOUD_KIND;
-                const isFallback = item.kind === INBOX_FALLBACK_KIND;
-                const nonInteractive = isCloud || isFallback;
-                const t = item.task as ExecutorBgTaskRecord & BackgroundTaskMeta;
-                const desc =
-                  String(t?.description || t?.title || t?.command || '').trim() || '本对话后台任务';
-                const shortId = String(t?.execution_task_id || t?.task_id || '').slice(0, 8);
-                const rt = !nonInteractive ? formatTaskRuntime(computeTaskRuntimeSeconds(t)) : '';
-                const st = isCloud
-                  ? {
-                      label: (item as CloudTaskEntry).cloudStatus.label,
-                      color: isDark ? '#93c5fd' : '#2563eb',
-                      icon: 'cloud-outline',
-                    }
-                  : isFallback
+            <View style={styles.listWrap}>
+              {listErrorBanner ? (
+                <View testID="background-tasks-error-banner" style={styles.errorBox}>
+                  <Text style={styles.errorText}>{listErrorBanner}</Text>
+                </View>
+              ) : null}
+              <View style={styles.card}>
+                {items.map((item, idx) => {
+                  const isCloud = item.kind === CLOUD_KIND;
+                  const isFallback = item.kind === INBOX_FALLBACK_KIND;
+                  const nonInteractive = isCloud || isFallback;
+                  const t = item.task as ExecutorBgTaskRecord & BackgroundTaskMeta;
+                  const desc =
+                    String(t?.description || t?.title || t?.command || '').trim() || '本对话后台任务';
+                  const shortId = String(t?.execution_task_id || t?.task_id || '').slice(0, 8);
+                  const rt = !nonInteractive ? formatTaskRuntime(computeTaskRuntimeSeconds(t)) : '';
+                  const st = isCloud
                     ? {
-                        label: (item as UnmatchedInboxTaskEntry).statusLabel,
-                        color:
-                          (item as UnmatchedInboxTaskEntry).fallbackState === 'offline' ||
-                          (item as UnmatchedInboxTaskEntry).fallbackState === 'error'
-                            ? colors.danger
-                            : isDark
-                              ? '#93c5fd'
-                              : '#2563eb',
-                        icon:
-                          (item as UnmatchedInboxTaskEntry).fallbackState === 'offline' ||
-                          (item as UnmatchedInboxTaskEntry).fallbackState === 'error'
-                            ? 'alert-circle-outline'
-                            : 'time-outline',
+                        label: (item as CloudTaskEntry).cloudStatus.label,
+                        color: isDark ? '#93c5fd' : '#2563eb',
+                        icon: 'cloud-outline',
                       }
-                    : statusMeta(t, colors, isDark);
+                    : isFallback
+                      ? {
+                          label: (item as UnmatchedInboxTaskEntry).statusLabel,
+                          color:
+                            (item as UnmatchedInboxTaskEntry).fallbackState === 'offline' ||
+                            (item as UnmatchedInboxTaskEntry).fallbackState === 'error'
+                              ? colors.danger
+                              : isDark
+                                ? '#93c5fd'
+                                : '#2563eb',
+                          icon:
+                            (item as UnmatchedInboxTaskEntry).fallbackState === 'offline' ||
+                            (item as UnmatchedInboxTaskEntry).fallbackState === 'error'
+                              ? 'alert-circle-outline'
+                              : 'time-outline',
+                        }
+                      : statusMeta(t, colors, isDark);
 
-                const rowContent = (
-                  <View style={[styles.taskRow, idx > 0 && styles.rowBorder]}>
-                    <View style={styles.taskRowMain}>
-                      <Text style={styles.taskDesc} numberOfLines={2}>
-                        {desc}
-                      </Text>
-                      <View style={styles.taskMetaLine}>
-                        <View style={styles.statusRow}>
-                          <Ionicons name={st.icon} size={13} color={st.color} />
-                          <Text style={[styles.statusText, { color: st.color }]}>{st.label}</Text>
+                  const rowContent = (
+                    <View style={[styles.taskRow, idx > 0 && styles.rowBorder]}>
+                      <View style={styles.taskRowMain}>
+                        <Text style={styles.taskDesc} numberOfLines={2}>
+                          {desc}
+                        </Text>
+                        <View style={styles.taskMetaLine}>
+                          <View style={styles.statusRow}>
+                            <Ionicons name={st.icon} size={13} color={st.color} />
+                            <Text style={[styles.statusText, { color: st.color }]}>{st.label}</Text>
+                          </View>
+                          {isCloud ? (
+                            <Text style={styles.metaChip}>{(item as CloudTaskEntry).groupName}</Text>
+                          ) : null}
+                          {isFallback && (item as UnmatchedInboxTaskEntry).tagLabel ? (
+                            <Text style={styles.metaChip}>{(item as UnmatchedInboxTaskEntry).tagLabel}</Text>
+                          ) : null}
+                          {!isCloud && item.deviceName ? (
+                            <Text style={styles.metaChip} numberOfLines={1}>
+                              {item.deviceName}
+                            </Text>
+                          ) : null}
+                          {rt ? <Text style={styles.metaChip}>已跑 {rt}</Text> : null}
+                          {!nonInteractive && shortId ? (
+                            <Text style={[styles.metaChip, styles.monoText]}>{shortId}</Text>
+                          ) : null}
                         </View>
-                        {isCloud ? (
-                          <Text style={styles.metaChip}>{(item as CloudTaskEntry).groupName}</Text>
-                        ) : null}
-                        {isFallback && (item as UnmatchedInboxTaskEntry).tagLabel ? (
-                          <Text style={styles.metaChip}>{(item as UnmatchedInboxTaskEntry).tagLabel}</Text>
-                        ) : null}
-                        {!isCloud && item.deviceName ? (
-                          <Text style={styles.metaChip} numberOfLines={1}>
-                            {item.deviceName}
+                        {isCloud && (item as CloudTaskEntry).cloudStatus.detail ? (
+                          <Text style={styles.cloudDetail}>
+                            {(item as CloudTaskEntry).cloudStatus.detail}
                           </Text>
                         ) : null}
-                        {rt ? <Text style={styles.metaChip}>已跑 {rt}</Text> : null}
-                        {!nonInteractive && shortId ? (
-                          <Text style={[styles.metaChip, styles.monoText]}>{shortId}</Text>
-                        ) : null}
                       </View>
-                      {isCloud && (item as CloudTaskEntry).cloudStatus.detail ? (
-                        <Text style={styles.cloudDetail}>
-                          {(item as CloudTaskEntry).cloudStatus.detail}
-                        </Text>
+                      {!nonInteractive ? (
+                        <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
                       ) : null}
                     </View>
-                    {!nonInteractive ? (
-                      <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
-                    ) : null}
-                  </View>
-                );
-
-                const rowKey = `${item.deviceId}:${String(t?.task_id || idx)}`;
-                if (nonInteractive) {
-                  return (
-                    <View key={rowKey} testID={`background-task-row-${String(t?.task_id || idx)}`}>
-                      {rowContent}
-                    </View>
                   );
-                }
-                return (
-                  <TouchableOpacity
-                    key={rowKey}
-                    testID={`background-task-row-${String(t?.task_id || idx)}`}
-                    accessibilityRole="button"
-                    accessibilityLabel={`查看后台任务：${desc}`}
-                    accessibilityHint="点按查看任务详情与最近输出"
-                    activeOpacity={0.65}
-                    onPress={() => setSelectedTask(item as ExecutorTaskEntry)}
-                  >
-                    {rowContent}
-                  </TouchableOpacity>
-                );
-              })}
+
+                  const rowKey = `${item.deviceId}:${item.inboxTaskId}`;
+                  if (nonInteractive) {
+                    return (
+                      <View key={rowKey} testID={`background-task-row-${item.inboxTaskId}`}>
+                        {rowContent}
+                      </View>
+                    );
+                  }
+                  return (
+                    <TouchableOpacity
+                      key={rowKey}
+                      testID={`background-task-row-${item.inboxTaskId}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`查看后台任务：${desc}`}
+                      accessibilityHint="点按查看任务详情与最近输出"
+                      activeOpacity={0.65}
+                      onPress={() => setSelectedTask(item as SelectedTaskRef)}
+                    >
+                      {rowContent}
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
             </View>
           )}
         </BottomSheetScrollView>
@@ -724,6 +848,7 @@ function createStyles(c: AppColors, isDark: boolean) {
       paddingBottom: 48,
       backgroundColor: c.backgroundSecondary,
     },
+    listWrap: { gap: 12 },
     card: {
       backgroundColor: c.surface,
       borderRadius: 24,

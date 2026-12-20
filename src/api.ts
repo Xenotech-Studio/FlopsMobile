@@ -2182,12 +2182,18 @@ async function requireDurableProtocol(session: Session, conversationId: string):
 
 export async function getLocalExecutorDevices(
   session: Session,
+  opts?: { signal?: AbortSignal },
 ): Promise<{ devices: Array<Record<string, unknown>> }> {
   const base = ensureSlash(session.server_base_url);
-  const res = await fetchWithDebugLog(`${base}api/local_executor/devices`, {
-    method: 'GET',
-    headers: authHeaders(session.access_token),
-  });
+  const res = await fetchWithDebugLog(
+    `${base}api/local_executor/devices`,
+    {
+      method: 'GET',
+      headers: authHeaders(session.access_token),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    },
+    { omitResponseBody: true, omitRequestBody: true },
+  );
   if (!res.ok) throw new Error(`获取设备列表失败: ${res.status}`);
   return (await res.json()) as { devices: Array<Record<string, unknown>> };
 }
@@ -2205,8 +2211,9 @@ export async function getLocalExecutorBgTasks(
     {
       method: 'GET',
       headers: authHeaders(session.access_token),
-      signal: opts?.signal,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
     },
+    { omitResponseBody: true, omitRequestBody: true },
   );
   if (!res.ok) throw new Error(`获取后台任务失败: ${res.status}`);
   return (await res.json()) as Record<string, unknown>;
@@ -2226,8 +2233,9 @@ export async function getLocalExecutorBgTaskDetail(
     {
       method: 'GET',
       headers: authHeaders(session.access_token),
-      signal: opts?.signal,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
     },
+    { omitResponseBody: true, omitRequestBody: true },
   );
   if (!res.ok) throw new Error(`获取任务详情失败: ${res.status}`);
   return (await res.json()) as Record<string, unknown>;

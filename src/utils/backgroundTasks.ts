@@ -262,6 +262,12 @@ export function reduceInboxBackgroundTasks(
     const cur = { ...(previous[cid] ?? {}) };
     if (status === 'running') {
       const existing = cur[taskId];
+      const serverStartedAt =
+        typeof event.started_at === 'string' && event.started_at.trim()
+          ? event.started_at.trim()
+          : typeof event.startedAt === 'string' && event.startedAt.trim()
+            ? event.startedAt.trim()
+            : '';
       cur[taskId] = {
         ...existing,
         kind: EXECUTOR_KIND,
@@ -274,7 +280,11 @@ export function reduceInboxBackgroundTasks(
             ? event.device_id.trim()
             : existing?.deviceId ?? '',
         status: 'running',
-        startedAt: existing?.startedAt || new Date().toISOString(),
+        ...(serverStartedAt
+          ? { startedAt: serverStartedAt }
+          : existing?.startedAt
+            ? { startedAt: existing.startedAt }
+            : {}),
       };
     } else {
       delete cur[taskId];
@@ -411,6 +421,168 @@ export function unmatchedInboxTaskEntries(
         description: desc,
         started_at: meta.startedAt || '',
         status: 'running',
+        conversation_id: convId,
+      },
+    });
+  }
+  return out;
+}
+
+export type ReconciledBackgroundTaskItem =
+  | (ExecutorTaskEntry & { inboxTaskId: string })
+  | (CloudTaskEntry & { inboxTaskId: string })
+  | (UnmatchedInboxTaskEntry & { inboxTaskId: string });
+
+/**
+ * 以权威 inbox 运行集（`runningTasks`，与顶栏角标同源）为唯一条目集合，对账执行端实时快照：
+ * - 条目总数恒等于 `Object.keys(runningTasks).length`（与角标严格一致，不平白增加额外项）；
+ * - 命中健康执行端任务时升级为可点进详情的 ExecutorTaskEntry；
+ * - 设备列表或对应执行端读取失败时明确标为 error（读取失败/状态未知），绝不把旧列表说成当前状态；
+ * - 服务端未提供 started_at 时保持空字符串，绝不捏造客户端收到时间。
+ */
+export function reconcileConversationBackgroundTasks(
+  runningTasks: Record<string, BackgroundTaskMeta> | null | undefined,
+  executorEntries: ExecutorTaskEntry[] = [],
+  opts: {
+    convId?: string;
+    onlineIds?: string[];
+    onlineDevices?: Array<{ device_id?: string; device_name?: string; online?: boolean }>;
+    stateByDev?: Record<string, DeviceTasksState>;
+    viewLoading?: boolean;
+    devicesError?: string | null;
+  } = {},
+): ReconciledBackgroundTaskItem[] {
+  if (!runningTasks || typeof runningTasks !== 'object') return [];
+  const {
+    convId = '',
+    onlineIds = [],
+    onlineDevices = [],
+    stateByDev = {},
+    viewLoading = false,
+    devicesError = null,
+  } = opts;
+
+  const onlineSet = new Set(onlineIds);
+  const devicesById = new Map<string, { device_id?: string; device_name?: string; online?: boolean }>();
+  for (const d of onlineDevices) {
+    const id = String(d?.device_id ?? '').trim();
+    if (id) devicesById.set(id, d);
+  }
+
+  const anyDeviceFailed =
+    Boolean(devicesError) ||
+    Object.values(stateByDev).some((s) => Boolean(s?.error || s?.data?.ok === false));
+
+  const healthyExecutorEntries = executorEntries.filter((entry) => {
+    const t = entry?.task;
+    if (!t || typeof t !== 'object') return false;
+    if (convId && String(t.conversation_id ?? '') !== convId) return false;
+    const devState = stateByDev[entry.deviceId];
+    if (devState?.error || devState?.data?.ok === false) return false;
+    return true;
+  });
+
+  const findMatchingExecutorEntry = (
+    inboxId: string,
+    preferredDeviceId: string,
+  ): ExecutorTaskEntry | null => {
+    let fallbackMatch: ExecutorTaskEntry | null = null;
+    for (const entry of healthyExecutorEntries) {
+      const t = entry.task;
+      const matchesId =
+        String(t.task_id ?? '').trim() === inboxId ||
+        String(t.logical_task_id ?? '').trim() === inboxId ||
+        String(t.execution_task_id ?? '').trim() === inboxId;
+      if (!matchesId) continue;
+      if (!preferredDeviceId || entry.deviceId === preferredDeviceId) return entry;
+      if (!fallbackMatch) fallbackMatch = entry;
+    }
+    return fallbackMatch;
+  };
+
+  const out: ReconciledBackgroundTaskItem[] = [];
+  for (const [rawId, meta] of Object.entries(runningTasks)) {
+    const id = String(rawId || '').trim();
+    if (!id || !meta) continue;
+
+    if (meta.kind === CLOUD_KIND) {
+      out.push({
+        inboxTaskId: id,
+        kind: CLOUD_KIND,
+        deviceId: CLOUD_KIND,
+        deviceName: '其他 Flops 对话',
+        groupName: '其他 Flops 对话',
+        task: { ...meta, task_id: id, ...(meta.startedAt ? { started_at: meta.startedAt } : {}) },
+        cloudStatus: cloudTaskPresentation(meta),
+      });
+      continue;
+    }
+
+    const devId = String(meta.deviceId || '').trim();
+    const matched = findMatchingExecutorEntry(id, devId);
+    if (matched) {
+      out.push({
+        ...matched,
+        inboxTaskId: id,
+      });
+      continue;
+    }
+
+    const isExternalWait = id.startsWith('xw_');
+    const devState = devId ? stateByDev[devId] : null;
+    const devInfo = devId ? devicesById.get(devId) : null;
+    const deviceName = String(devState?.data?.device_name || devInfo?.device_name || devId || '').trim();
+
+    let fallbackState: UnmatchedInboxTaskEntry['fallbackState'] = 'pending_sync';
+    let statusLabel = '状态未知';
+    let tagLabel = '待同步';
+    let desc = String(meta.description || '').trim();
+
+    if (isExternalWait) {
+      fallbackState = 'external_wait';
+      statusLabel = '等待中';
+      tagLabel = '网站等待';
+      if (!desc) desc = '外部网站等待';
+    } else if (
+      devicesError ||
+      (devId && (devState?.error || devState?.data?.ok === false)) ||
+      (!devId && anyDeviceFailed)
+    ) {
+      fallbackState = 'error';
+      statusLabel = '读取失败';
+      tagLabel = '状态未知';
+      if (!desc) desc = '本对话后台任务';
+    } else if (
+      devId &&
+      (devState?.data?.online === false || (devicesById.size > 0 && !onlineSet.has(devId)))
+    ) {
+      fallbackState = 'offline';
+      statusLabel = '执行端离线';
+      tagLabel = '';
+      if (!desc) desc = '本对话后台任务';
+    } else if (viewLoading) {
+      fallbackState = 'syncing';
+      statusLabel = '同步中';
+      tagLabel = '';
+      if (!desc) desc = '本对话后台任务';
+    } else if (!desc) {
+      desc = '本对话后台任务';
+    }
+
+    out.push({
+      inboxTaskId: id,
+      kind: INBOX_FALLBACK_KIND,
+      deviceId: devId || 'inbox',
+      deviceName,
+      fallbackState,
+      statusLabel,
+      tagLabel,
+      task: {
+        ...meta,
+        task_id: id,
+        description: desc,
+        started_at: meta.startedAt || '',
+        status: fallbackState === 'error' ? 'unknown' : 'running',
         conversation_id: convId,
       },
     });

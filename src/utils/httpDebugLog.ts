@@ -165,7 +165,11 @@ export async function fetchWithDebugLog(
     const responseLevel: 'log' | 'warn' = res.ok || isExpected4xx ? 'log' : 'warn';
 
     if (ENABLE_HTTP_DEBUG) {
-      if (options?.omitResponseBody || /\/refs\/resolve(?:\?|$)/.test(url)) {
+      if (
+        options?.omitResponseBody ||
+        /\/refs\/resolve(?:\?|$)/.test(url) ||
+        /\/local_executor\/[^/]+\/bg_tasks(?:\/|\?|$)/.test(url)
+      ) {
         logResponse(res.status, res.statusText, resHeaders, '[不打印正文]', responseLevel);
       } else if (contentType.includes('event-stream') || contentType.includes('stream')) {
         logResponse(res.status, res.statusText, resHeaders, '[streaming，不打印 body]', responseLevel);
