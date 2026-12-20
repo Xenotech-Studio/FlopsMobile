@@ -1645,7 +1645,9 @@ export function TodayScreen() {
     </View>
   ) : null;
 
-  const searchHeader = searchPresentationReady || searchRows.length > 0 ? (
+  const showSearchHeader = searchRows.length > 0 ||
+    (searchPresentationReady && (search.searching || searchBusy || Boolean(searchIndexError)));
+  const searchHeader = showSearchHeader ? (
     <View style={styles.footerWrap}>
       {renderSearchHeaderRow()}
       {searchRows.length > 0 ? searchProgress : null}

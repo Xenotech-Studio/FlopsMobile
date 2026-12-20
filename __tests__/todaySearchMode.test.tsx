@@ -761,7 +761,7 @@ test('reopening search mid-close reverses transition cleanly and supports repeat
   }
 });
 
-test('search pane uses 搜索对话 header without filter and standby empty state', async () => {
+test('search pane hides the header only in standby and keeps results without a filter', async () => {
   expect(title('查看全部对话')).toBeUndefined();
 
   const openSearchPane = () => {
@@ -779,11 +779,11 @@ test('search pane uses 搜索对话 header without filter and standby empty stat
     node => Array.isArray(node.props.actions) && node.props.actions.some((a: { id?: string }) => a.id === 'unread'),
   ).length > 0;
 
-  // 1. Entering search with empty keyword shows 搜索对话 header, no filter button,
-  // empty data (no ordinary conversation list), and search standby empty state.
+  // 1. Entering search shows the standby prompt without a list header or filter.
   openSearchPane();
   expect(searchList().props.data).toHaveLength(0);
-  expect(searchPaneTexts()).toContain('搜索对话');
+  expect(searchPaneTexts()).not.toContain('搜索对话');
+  expect(searchList().props.ListHeaderComponent).toBeNull();
   expect(searchPaneTexts()).toContain('输入关键词搜索对话');
   expect(searchPaneTexts().some(t => t.includes('个结果'))).toBe(false);
   expect(searchPaneHasFilter()).toBe(false);
@@ -796,7 +796,8 @@ test('search pane uses 搜索对话 header without filter and standby empty stat
   // 2. Whitespace-only query stays in standby without treating empty query as match-all.
   await setQuery('   ');
   expect(searchList().props.data).toHaveLength(0);
-  expect(searchPaneTexts()).toContain('搜索对话');
+  expect(searchPaneTexts()).not.toContain('搜索对话');
+  expect(searchList().props.ListHeaderComponent).toBeNull();
   expect(searchPaneTexts()).toContain('输入关键词搜索对话');
   expect(searchPaneHasFilter()).toBe(false);
 
@@ -818,7 +819,8 @@ test('search pane uses 搜索对话 header without filter and standby empty stat
   // 5. Clearing keyword returns cleanly to standby empty state rather than ordinary list.
   await setQuery('');
   expect(searchList().props.data).toHaveLength(0);
-  expect(searchPaneTexts()).toContain('搜索对话');
+  expect(searchPaneTexts()).not.toContain('搜索对话');
+  expect(searchList().props.ListHeaderComponent).toBeNull();
   expect(searchPaneTexts()).toContain('输入关键词搜索对话');
   expect(searchPaneTexts().some(t => t.includes('个结果'))).toBe(false);
   expect(searchPaneHasFilter()).toBe(false);
@@ -867,6 +869,7 @@ test.each(['ios', 'android'] as const)('%s keeps short refreshes quiet and cente
   expect(title('正在准备搜索索引…')).toBeUndefined();
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
   expect(title('正在准备搜索索引…')).toBeDefined();
+  expect(title('搜索对话')).toBeDefined();
   expect(emptyCell().props.children.props.children[0].props.accessibilityValue).toBeUndefined();
   expect(searchList().props.ListHeaderComponent.props.children[1]).toBeNull();
 
@@ -880,6 +883,7 @@ test.each(['ios', 'android'] as const)('%s keeps short refreshes quiet and cente
   mockIndexError = 'offline';
   await update();
   expect(title('搜索索引更新失败')).toBeDefined();
+  expect(title('搜索对话')).toBeDefined();
   expect(title('没有匹配的对话')).toBeUndefined();
   expect(title('0 个结果')).toBeUndefined();
 });

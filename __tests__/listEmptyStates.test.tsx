@@ -97,7 +97,7 @@ jest.mock('react-native-reanimated', () => {
 });
 jest.mock('react-native-haptic-feedback', () => ({ trigger: jest.fn() }));
 jest.mock('react-native-vector-icons/Ionicons', () => (props: any) =>
-  require('react').createElement(require('react-native').View, { testID: `icon:${props.name}` }),
+  require('react').createElement(require('react-native').View, { testID: `icon:${props.name}`, color: props.color }),
 );
 jest.mock('@react-native-menu/menu', () => ({ MenuView: require('react-native').View }));
 jest.mock('react-native-draggable-flatlist', () => {
@@ -322,13 +322,16 @@ test.each([false, true])('ListEmptyState renders neutral, error, and action butt
   let tree!: TestRenderer.ReactTestRenderer;
   act(() => {
     tree = TestRenderer.create(
-      <ListEmptyState
-        testID="empty-card"
-        tone="error"
-        title="加载失败"
-        description="请检查网络"
-        action={{ label: '重试', testID: 'retry-btn', onPress: onAction }}
-      />,
+      <>
+        <ListEmptyState compact icon="search-outline" title="输入关键词" />
+        <ListEmptyState
+          testID="empty-card"
+          tone="error"
+          title="加载失败"
+          description="请检查网络"
+          action={{ label: '重试', testID: 'retry-btn', onPress: onAction }}
+        />
+      </>,
     );
   });
 
@@ -336,7 +339,17 @@ test.each([false, true])('ListEmptyState renders neutral, error, and action butt
   expect(texts).toContain('加载失败');
   expect(texts).toContain('请检查网络');
   expect(texts).toContain('重试');
-  expect(tree.root.findByProps({ testID: 'icon:alert-circle-outline' })).toBeTruthy();
+  const colors = dark ? darkColors : lightColors;
+  for (const [name, color, size] of [
+    ['alert-circle-outline', colors.danger, 52],
+    ['search-outline', colors.textMuted, 44],
+  ] as const) {
+    const icon = tree.root.findByProps({ testID: `icon:${name}` });
+    expect(icon.props.color).toBe(color);
+    const slot = StyleSheet.flatten(icon.parent?.parent?.props.style);
+    expect(slot).toMatchObject({ width: size, height: size });
+    expect(slot.backgroundColor).toBeUndefined();
+  }
 
   const emptyRootView = tree.root
     .findAllByProps({ testID: 'empty-card' })
@@ -350,7 +363,7 @@ test.each([false, true])('ListEmptyState renders neutral, error, and action butt
   expect(retryBtn.props.accessibilityRole).toBe('button');
   act(() => retryBtn.props.onPress());
   expect(onAction).toHaveBeenCalledTimes(1);
-  expect(lightColors.errorBg).not.toBe(darkColors.errorBg);
+  expect(StyleSheet.flatten(retryBtn.props.style({ pressed: false })).backgroundColor).toBe(colors.surface);
 
   act(() => tree.unmount());
 });
