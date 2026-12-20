@@ -39,6 +39,7 @@ import {
   TouchableOpacity,
   Vibration,
   View,
+  type LayoutChangeEvent,
 } from 'react-native';
 import { KeyboardAvoidingView, useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller';
 import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
@@ -92,6 +93,10 @@ import {
   listUnorderedDumpParentsForProject,
 } from '../utils/taskChoreRegion';
 import { filterTasksByStatusLevel } from '../utils/taskFilters';
+import {
+  computeCenteredTitleBalancePadding,
+  isInlineFilterOutOfView,
+} from '../utils/inlineFilterVisibility';
 import { BlurHeaderBackground, BlurFooterBackground } from '../components/BlurHeaderBackground';
 import { PullToRefreshRing } from '../components/PullToRefreshRing';
 import { ConversationDeleteModal } from '../components/ConversationDeleteModal';
@@ -158,6 +163,7 @@ const TODAY_LIST_TOP_GAP = 8;
  *  原总空隙（顶栏圆钮底 → 段头文字/筛选图标视觉顶）= 12(topBar paddingBottom) + 8(list) + 8(headerWrap) + 8(sectionRow marginTop) + 10(filterBtn padding) = 46pt；
  *  此处收紧为 12 + 6 + 0 + 0 + 10 = 28pt（约原空隙的 60%），不缩顶部安全区、不与顶栏渐变重叠。 */
 const TODAY_PIN_HEADER_TOP_GAP = 6;
+const HEADER_RIGHT_GAP = 8;
 const EMPTY_TASK_ROWS: TaskItem[] = [];
 const EMPTY_CONVERSATION_ROWS: ConversationListItem[] = [];
 const STATUS_KEY = 'statusLevel_todayTasks';
@@ -593,12 +599,30 @@ export function TodayScreen() {
 
   const handleScroll = useCallback(
     (e: { nativeEvent: { contentOffset: { y: number } } }) => {
-      if (Platform.OS !== 'ios') return;
       const y = e.nativeEvent.contentOffset.y;
+      iosScrollYRef.current = y;
+      syncHeaderFilterVisibilityRef.current();
+      if (Platform.OS !== 'ios') return;
       const pull = y <= 0 ? Math.min(-y, 120) : 0;
       updatePullDistance(pull);
     },
     [updatePullDistance]
+  );
+
+  const handleAndroidPinScroll = useCallback(
+    (e: { nativeEvent: { contentOffset: { y: number } } }) => {
+      androidPinScrollYRef.current = e.nativeEvent.contentOffset.y;
+      syncHeaderFilterVisibilityRef.current();
+    },
+    [],
+  );
+
+  const handleAndroidTaskScroll = useCallback(
+    (e: { nativeEvent: { contentOffset: { y: number } } }) => {
+      androidTaskScrollYRef.current = e.nativeEvent.contentOffset.y;
+      syncHeaderFilterVisibilityRef.current();
+    },
+    [],
   );
 
   const handleSearchScroll = useAnimatedScrollHandler(event => {
@@ -1161,24 +1185,46 @@ export function TodayScreen() {
     opacity: 1 - pinFilterMenuOpenSV.value,
   }));
   const pinFilterBtnRef = useRef<View>(null);
+  const headerPinFilterBtnRef = useRef<View>(null);
   const [pinFilterMenuPos, setPinFilterMenuPos] = useState({ top: 0, right: 20 });
-  const openAndroidPinFilterMenu = useCallback(() => {
-    const show = () => {
-      setPinFilterMenuOpen(true);
-      onPinFilterMenuOpen();
-    };
-    const node = pinFilterBtnRef.current;
-    if (node?.measureInWindow) {
-      node.measureInWindow((x, y, w, h) => {
-        setPinFilterMenuPos({ top: y + h + 6, right: Math.max(12, layoutWidth - (x + w)) });
+  const openAndroidPinFilterMenuFrom = useCallback(
+    (anchorRef: React.RefObject<View | null>) => {
+      const show = () => {
+        setPinFilterMenuOpen(true);
+        onPinFilterMenuOpen();
+      };
+      const node = anchorRef.current;
+      if (node?.measureInWindow) {
+        node.measureInWindow((x, y, w, h) => {
+          setPinFilterMenuPos({ top: y + h + 6, right: Math.max(12, layoutWidth - (x + w)) });
+          show();
+        });
+      } else {
         show();
-      });
-    } else {
-      show();
-    }
-  }, [onPinFilterMenuOpen, layoutWidth]);
+      }
+    },
+    [onPinFilterMenuOpen, layoutWidth],
+  );
+  const openAndroidPinFilterMenu = useCallback(
+    () => openAndroidPinFilterMenuFrom(pinFilterBtnRef),
+    [openAndroidPinFilterMenuFrom],
+  );
+  const openAndroidHeaderPinFilterMenu = useCallback(
+    () => openAndroidPinFilterMenuFrom(headerPinFilterBtnRef),
+    [openAndroidPinFilterMenuFrom],
+  );
 
   const headerHeight = insets.top + 8 + 12 + HEADER_CIRCLE_BTN_SIZE;
+  const [headerFilterVisible, setHeaderFilterVisible] = useState(false);
+  const [measuredTitleWidth, setMeasuredTitleWidth] = useState(0);
+  const topBarHeightRef = useRef(0);
+  const viewportHeightRef = useRef(0);
+  const iosScrollYRef = useRef(0);
+  const androidPinScrollYRef = useRef(0);
+  const androidTaskScrollYRef = useRef(0);
+  const pinHeaderRowLayoutRef = useRef<{ y: number; height: number } | null>(null);
+  const taskSectionRowLayoutRef = useRef<{ y: number; height: number } | null>(null);
+  const syncHeaderFilterVisibilityRef = useRef<() => void>(() => {});
   const showSearchBar = searchActive;
   const searchBarInteractive = searchActive && !searchClosing;
   // Keep TextInput editable while closed so a tap on the bottom search button
@@ -1276,6 +1322,220 @@ export function TodayScreen() {
   const hasPins = pinIds.length > 0;
   const hasBusinessHeader = hasPins || showTaskPanel;
   const businessListPaddingTop = headerHeight + (showPinHeader ? TODAY_PIN_HEADER_TOP_GAP : TODAY_LIST_TOP_GAP);
+  const androidPinPaddingTop = headerHeight + (hasPins ? TODAY_PIN_HEADER_TOP_GAP : TODAY_LIST_TOP_GAP);
+  const androidTaskPaddingTop = headerHeight + TODAY_LIST_TOP_GAP;
+
+  const syncHeaderFilterVisibility = useCallback(() => {
+    const hasInlineFilter = !searchActive && (showTaskPanel || showPinHeader);
+    const activeScrollY =
+      Platform.OS === 'android'
+        ? showTaskPanel
+          ? androidTaskScrollYRef.current
+          : androidPinScrollYRef.current
+        : iosScrollYRef.current;
+    const contentPaddingTop =
+      Platform.OS === 'android'
+        ? showTaskPanel
+          ? androidTaskPaddingTop
+          : androidPinPaddingTop
+        : businessListPaddingTop;
+    const rowLayout = showTaskPanel
+      ? taskSectionRowLayoutRef.current
+      : showPinHeader
+        ? pinHeaderRowLayoutRef.current
+        : null;
+    const filterRect =
+      rowLayout && rowLayout.height > 0
+        ? { top: contentPaddingTop + rowLayout.y, height: rowLayout.height }
+        : null;
+    const visibleTopY = topBarHeightRef.current > 0 ? topBarHeightRef.current : headerHeight;
+    const visibleBottomY = viewportHeightRef.current > 0 ? viewportHeightRef.current : undefined;
+    const next = isInlineFilterOutOfView({
+      hasInlineFilter,
+      scrollY: activeScrollY,
+      filterRect,
+      visibleTopY,
+      visibleBottomY,
+    });
+    setHeaderFilterVisible((prev) => (prev === next ? prev : next));
+  }, [
+    androidPinPaddingTop,
+    androidTaskPaddingTop,
+    businessListPaddingTop,
+    headerHeight,
+    searchActive,
+    showPinHeader,
+    showTaskPanel,
+  ]);
+  syncHeaderFilterVisibilityRef.current = syncHeaderFilterVisibility;
+
+  useEffect(() => {
+    if (!hasPins) pinHeaderRowLayoutRef.current = null;
+    syncHeaderFilterVisibility();
+  }, [hasPins, syncHeaderFilterVisibility]);
+
+  const handleTopBarLayout = useCallback((e: LayoutChangeEvent) => {
+    const h = e.nativeEvent.layout.height;
+    if (h > 0 && h !== topBarHeightRef.current) {
+      topBarHeightRef.current = h;
+      syncHeaderFilterVisibilityRef.current();
+    }
+  }, []);
+
+  const handlePinHeaderLayout = useCallback((e: LayoutChangeEvent) => {
+    const { y, height } = e.nativeEvent.layout;
+    pinHeaderRowLayoutRef.current = { y, height };
+    syncHeaderFilterVisibilityRef.current();
+  }, []);
+
+  const handleTaskSectionRowLayout = useCallback((e: LayoutChangeEvent) => {
+    const { y, height } = e.nativeEvent.layout;
+    taskSectionRowLayoutRef.current = { y, height };
+    syncHeaderFilterVisibilityRef.current();
+  }, []);
+
+  const showHeaderFilterButton = !searchActive && headerFilterVisible && (showTaskPanel || showPinHeader);
+  const taskFilterActive = statusLevel !== 3;
+  const titleBalancePaddingLeft = useMemo(
+    () =>
+      computeCenteredTitleBalancePadding({
+        hasExtraRightButton: showHeaderFilterButton,
+        containerWidth: layoutWidth,
+        leftSlotWidth: HEADER_CIRCLE_BTN_SIZE,
+        rightSlotWidthWithExtra: HEADER_CIRCLE_BTN_SIZE * 2 + HEADER_RIGHT_GAP,
+        extraRightWidth: HEADER_CIRCLE_BTN_SIZE + HEADER_RIGHT_GAP,
+        horizontalMargin: 16,
+        baseCenterHorizontalPadding: 8,
+        measuredTitleWidth,
+      }),
+    [layoutWidth, measuredTitleWidth, showHeaderFilterButton],
+  );
+
+  const headerFilterControl = useMemo(() => {
+    if (!showHeaderFilterButton) return null;
+    if (showTaskPanel) {
+      const iconColor = taskFilterActive ? colors.primary : colors.textSecondary;
+      return (
+        <AnimatedCircleButton
+          style={styles.headerCircleBtn}
+          onPress={() => setFilterVisible(true)}
+          iosSfSymbol={{ name: 'line.3.horizontal.decrease', size: 16, color: iconColor }}
+        >
+          <View
+            testID="today-header-filter-button"
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel="任务筛选"
+            accessibilityHint="打开今日任务筛选面板"
+          >
+            <Ionicons name="filter-outline" size={20} color={iconColor} />
+          </View>
+        </AnimatedCircleButton>
+      );
+    }
+    if (!showPinHeader) return null;
+    if (showCollapsedPins) {
+      return (
+        <AnimatedCircleButton
+          style={styles.headerCircleBtn}
+          onPress={() => {
+            setShowCollapsedPins(false);
+            pinFilterMenuOpenSV.value = 0;
+          }}
+          iosSfSymbol={{ name: 'xmark.circle.fill', size: 17, color: colors.primary }}
+        >
+          <View
+            testID="today-header-filter-clear-button"
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel="恢复 Pin 对话正常显示"
+            accessibilityHint="当前包含折叠，点按恢复正常显示"
+          >
+            <Ionicons name="close-circle" size={22} color={colors.primary} />
+          </View>
+        </AnimatedCircleButton>
+      );
+    }
+    if (IS_IOS_LIQUID_GLASS) {
+      return (
+        <AnimatedCircleButton
+          style={styles.headerCircleBtn}
+          menuActions={pinFilterMenuActions}
+          onMenuAction={onPinFilterSelect}
+          onMenuWillShow={onPinFilterMenuOpen}
+          onMenuDidDismiss={onPinFilterMenuClose}
+          iosSfSymbol={{ name: 'line.3.horizontal.decrease', size: 16, color: colors.textSecondary }}
+        >
+          <View
+            testID="today-header-filter-button"
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel="筛选 Pin 对话"
+            accessibilityHint="选择正常显示或包含折叠"
+          >
+            <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+          </View>
+        </AnimatedCircleButton>
+      );
+    }
+    if (Platform.OS === 'ios') {
+      return (
+        <MenuView
+          testID="today-header-filter-button"
+          title=""
+          actions={pinFilterMenuActions as unknown as any[]}
+          onPressAction={onPinFilterMenuView}
+          onOpenMenu={onPinFilterMenuOpen}
+          onCloseMenu={onPinFilterMenuClose}
+          shouldOpenOnLongPress={false}
+        >
+          <View
+            style={styles.headerCircleBtn}
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel="筛选 Pin 对话"
+            accessibilityHint="选择正常显示或包含折叠"
+          >
+            <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+          </View>
+        </MenuView>
+      );
+    }
+    return (
+      <View ref={headerPinFilterBtnRef} collapsable={false}>
+        <AnimatedCircleButton
+          style={styles.headerCircleBtn}
+          onPress={openAndroidHeaderPinFilterMenu}
+        >
+          <View
+            testID="today-header-filter-button"
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel="筛选 Pin 对话"
+            accessibilityHint="选择正常显示或包含折叠"
+          >
+            <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
+          </View>
+        </AnimatedCircleButton>
+      </View>
+    );
+  }, [
+    colors.primary,
+    colors.textSecondary,
+    onPinFilterMenuClose,
+    onPinFilterMenuOpen,
+    onPinFilterMenuView,
+    onPinFilterSelect,
+    openAndroidHeaderPinFilterMenu,
+    pinFilterMenuActions,
+    pinFilterMenuOpenSV,
+    showCollapsedPins,
+    showHeaderFilterButton,
+    showPinHeader,
+    showTaskPanel,
+    styles.headerCircleBtn,
+    taskFilterActive,
+  ]);
   const pinSectionHeaderStyle = useMemo(
     () => [styles.sectionRow, styles.pinSectionRow],
     [styles.pinSectionRow, styles.sectionRow],
@@ -1288,7 +1548,7 @@ export function TodayScreen() {
           <Text style={styles.aheadHint}>预览明日 · 点取消</Text>
         </TouchableOpacity>
       ) : null}
-      <View style={styles.sectionRow}>
+      <View style={styles.sectionRow} onLayout={handleTaskSectionRowLayout} testID="today-task-section-row">
         <Text style={styles.sectionTitle}>进行中 · {filteredTodayTasks.length} 个任务</Text>
         <View style={styles.taskSectionActions}>
           <TouchableOpacity accessibilityRole="button" accessibilityLabel="任务日历" onPress={onCalendarPress} style={styles.filterBtn}>
@@ -1324,6 +1584,7 @@ export function TodayScreen() {
             headerStyle={pinSectionHeaderStyle}
             titleStyle={styles.sectionTitle}
             headerRight={pinFilterControl}
+            onHeaderLayout={handlePinHeaderLayout}
             showWhenEmpty
             emptyHint={null}
           />
@@ -1336,7 +1597,7 @@ export function TodayScreen() {
               <Text style={styles.aheadHint}>预览明日 · 点取消</Text>
             </TouchableOpacity>
           ) : null}
-          <View style={styles.sectionRow}>
+          <View style={styles.sectionRow} onLayout={handleTaskSectionRowLayout} testID="today-task-section-row">
             <Text style={styles.sectionTitle}>进行中 · {filteredTodayTasks.length} 个任务</Text>
             <View style={styles.taskSectionActions}>
               <TouchableOpacity accessibilityRole="button" accessibilityLabel="任务日历" onPress={onCalendarPress} style={styles.filterBtn}>
@@ -1724,12 +1985,19 @@ export function TodayScreen() {
       /* iPad 侧栏模式下筛选菜单按主区 pane 宽定位。 */
       onLayout={(e) => {
         const w = e.nativeEvent.layout.width;
+        const h = e.nativeEvent.layout.height;
         if (w > 0 && w !== containerWidth) setContainerWidth(w);
+        if (h > 0 && h !== viewportHeightRef.current) {
+          viewportHeightRef.current = h;
+          syncHeaderFilterVisibilityRef.current();
+        }
       }}
     >
     <View style={styles.kavInner} pointerEvents="box-none">
       {/* 顶部 header（绝对定位，blur 背景） */}
       <Animated.View
+        testID="today-top-bar"
+        onLayout={handleTopBarLayout}
         style={[styles.topBar, { paddingTop: insets.top + 8 }, businessContentTransition]}
         pointerEvents={showHeader ? 'box-none' : 'none'}
         accessibilityElementsHidden={!showHeader}
@@ -1741,42 +2009,65 @@ export function TodayScreen() {
           gradientBaseHex={colors.chatScreenBackground}
         />
         <HamburgerButton />
-        <View style={styles.topBarCenter} pointerEvents="box-none">
-          <Text style={styles.todayTitle} numberOfLines={1}>{formatTodayDate(todayDate, timeZone)}</Text>
+        <View
+          testID="today-top-bar-center"
+          style={[
+            styles.topBarCenter,
+            titleBalancePaddingLeft > 0 ? { paddingLeft: 8 + titleBalancePaddingLeft } : null,
+          ]}
+          pointerEvents="box-none"
+        >
+          <Text
+            testID="today-top-bar-title"
+            style={styles.todayTitle}
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            onLayout={(e) => {
+              const w = Math.ceil(e.nativeEvent.layout.width);
+              if (!showHeaderFilterButton && w > 0 && w !== measuredTitleWidth) {
+                setMeasuredTitleWidth(w);
+              }
+            }}
+          >
+            {formatTodayDate(todayDate, timeZone)}
+          </Text>
         </View>
-        {IS_IOS_LIQUID_GLASS ? (
-          <AnimatedCircleButton
-            style={styles.headerCircleBtn}
-            menuActions={headerMenuActions}
-            onMenuAction={onHeaderMenuAction}
-            onMenuWillShow={openNativeAnchoredMenu}
-            onMenuDidDismiss={onNativeMenuClose}
-            iosSfSymbol={{ name: 'ellipsis', size: 16, color: colors.textSecondary }}
-          >
-            <View accessible accessibilityRole="button" accessibilityLabel="今日菜单">
-              <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
-            </View>
-          </AnimatedCircleButton>
-        ) : Platform.OS === 'ios' ? (
-          <MenuView
-            actions={headerMenuActions}
-            onPressAction={event => onHeaderMenuAction(event.nativeEvent.event)}
-            onOpenMenu={openNativeAnchoredMenu}
-            onCloseMenu={onNativeMenuClose}
-          >
-            <View style={styles.headerCircleBtn} accessible accessibilityRole="button" accessibilityLabel="今日菜单">
-              <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
-            </View>
-          </MenuView>
-        ) : (
-          <Animated.View style={androidHeaderMenuTriggerAnimStyle}>
-            <AnimatedCircleButton style={styles.headerCircleBtn} onPress={openHeaderPopover}>
+        <View style={styles.topBarRightSlot} testID="today-header-right-actions">
+          {headerFilterControl}
+          {IS_IOS_LIQUID_GLASS ? (
+            <AnimatedCircleButton
+              style={styles.headerCircleBtn}
+              menuActions={headerMenuActions}
+              onMenuAction={onHeaderMenuAction}
+              onMenuWillShow={openNativeAnchoredMenu}
+              onMenuDidDismiss={onNativeMenuClose}
+              iosSfSymbol={{ name: 'ellipsis', size: 16, color: colors.textSecondary }}
+            >
               <View accessible accessibilityRole="button" accessibilityLabel="今日菜单">
                 <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
               </View>
             </AnimatedCircleButton>
-          </Animated.View>
-        )}
+          ) : Platform.OS === 'ios' ? (
+            <MenuView
+              actions={headerMenuActions}
+              onPressAction={event => onHeaderMenuAction(event.nativeEvent.event)}
+              onOpenMenu={openNativeAnchoredMenu}
+              onCloseMenu={onNativeMenuClose}
+            >
+              <View style={styles.headerCircleBtn} accessible accessibilityRole="button" accessibilityLabel="今日菜单">
+                <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
+              </View>
+            </MenuView>
+          ) : (
+            <Animated.View style={androidHeaderMenuTriggerAnimStyle}>
+              <AnimatedCircleButton style={styles.headerCircleBtn} onPress={openHeaderPopover}>
+                <View accessible accessibilityRole="button" accessibilityLabel="今日菜单">
+                  <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
+                </View>
+              </AnimatedCircleButton>
+            </Animated.View>
+          )}
+        </View>
       </Animated.View>
 
       {/* Keep the business list and its scroll state underneath the search surface. */}
@@ -1803,11 +2094,14 @@ export function TodayScreen() {
             >
               <ScrollView
                 ref={androidPinScrollRef}
+                testID="today-android-pins-scroll"
                 style={styles.kavInner}
                 showsVerticalScrollIndicator={false}
                 keyboardDismissMode="on-drag"
                 onTouchStart={handleListTouchStart}
                 onScrollBeginDrag={handleListScrollBeginDrag}
+                onScroll={handleAndroidPinScroll}
+                scrollEventThrottle={16}
                 refreshControl={
                   <RefreshControl
                     refreshing={refreshing}
@@ -1832,6 +2126,7 @@ export function TodayScreen() {
                       headerStyle={pinSectionHeaderStyle}
                       titleStyle={styles.sectionTitle}
                       headerRight={pinFilterControl}
+                      onHeaderLayout={handlePinHeaderLayout}
                       showWhenEmpty
                       emptyHint={null}
                     />
@@ -1860,6 +2155,8 @@ export function TodayScreen() {
                 onDragEnd={handleTaskDragEnd}
                 onTouchStart={handleListTouchStart}
                 onScrollBeginDrag={handleListScrollBeginDrag}
+                onScroll={handleAndroidTaskScroll}
+                scrollEventThrottle={16}
                 keyboardDismissMode="on-drag"
                 ListHeaderComponent={taskSectionHeader}
                 ListFooterComponent={showEndToday ? (
@@ -2508,7 +2805,13 @@ function createStyles(c: AppColors) {
       paddingBottom: 12,
     },
     todayTitle: { fontSize: TASK_FONT_SIZE_TITLE, fontWeight: '700', color: c.textHeader },
-    topBarCenter: { alignItems: 'center', flex: 1 },
+    topBarCenter: { alignItems: 'center', flex: 1, minWidth: 0, paddingHorizontal: 8 },
+    topBarRightSlot: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: HEADER_RIGHT_GAP,
+      flexShrink: 0,
+    },
     taskSectionActions: { flexDirection: 'row', alignItems: 'center' },
     panelLink: { minHeight: 44, alignSelf: 'flex-start', justifyContent: 'center' },
     menuLabel: { flexGrow: 1 },
