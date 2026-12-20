@@ -597,16 +597,18 @@ export function TodayScreen() {
     pullDistanceShared.value = pull;
   });
 
-  const handleScroll = useCallback(
-    (e: { nativeEvent: { contentOffset: { y: number } } }) => {
-      const y = e.nativeEvent.contentOffset.y;
+  /** DraggableFlatList 4.0.3 内部会覆盖传给 FlatList 的 onScroll，故 iOS 列表与 Android 任务列表
+   *  均走真实支持的 onScrollOffsetChange(offset)；原生 ScrollView（Android Pin）保留 onScroll。 */
+  const handleIosScrollOffsetChange = useCallback(
+    (offset: number) => {
+      const y = Number.isFinite(offset) ? offset : 0;
       iosScrollYRef.current = y;
       syncHeaderFilterVisibilityRef.current();
       if (Platform.OS !== 'ios') return;
       const pull = y <= 0 ? Math.min(-y, 120) : 0;
       updatePullDistance(pull);
     },
-    [updatePullDistance]
+    [updatePullDistance],
   );
 
   const handleAndroidPinScroll = useCallback(
@@ -617,13 +619,10 @@ export function TodayScreen() {
     [],
   );
 
-  const handleAndroidTaskScroll = useCallback(
-    (e: { nativeEvent: { contentOffset: { y: number } } }) => {
-      androidTaskScrollYRef.current = e.nativeEvent.contentOffset.y;
-      syncHeaderFilterVisibilityRef.current();
-    },
-    [],
-  );
+  const handleAndroidTaskScrollOffsetChange = useCallback((offset: number) => {
+    androidTaskScrollYRef.current = Number.isFinite(offset) ? offset : 0;
+    syncHeaderFilterVisibilityRef.current();
+  }, []);
 
   const handleSearchScroll = useAnimatedScrollHandler(event => {
     pullDistanceShared.value = Math.max(0, Math.min(-event.contentOffset.y, 120));
@@ -1217,13 +1216,16 @@ export function TodayScreen() {
   const headerHeight = insets.top + 8 + 12 + HEADER_CIRCLE_BTN_SIZE;
   const [headerFilterVisible, setHeaderFilterVisible] = useState(false);
   const [measuredTitleWidth, setMeasuredTitleWidth] = useState(0);
-  const topBarHeightRef = useRef(0);
+  const topBarLayoutRef = useRef<{ height: number; insetsTop: number } | null>(null);
   const viewportHeightRef = useRef(0);
   const iosScrollYRef = useRef(0);
   const androidPinScrollYRef = useRef(0);
   const androidTaskScrollYRef = useRef(0);
   const pinHeaderRowLayoutRef = useRef<{ y: number; height: number } | null>(null);
+  const pinInlineFilterLayoutRef = useRef<{ y: number; height: number } | null>(null);
   const taskSectionRowLayoutRef = useRef<{ y: number; height: number } | null>(null);
+  const taskSectionActionsLayoutRef = useRef<{ y: number; height: number } | null>(null);
+  const taskInlineFilterLayoutRef = useRef<{ y: number; height: number } | null>(null);
   const syncHeaderFilterVisibilityRef = useRef<() => void>(() => {});
   const showSearchBar = searchActive;
   const searchBarInteractive = searchActive && !searchClosing;
@@ -1339,17 +1341,42 @@ export function TodayScreen() {
           ? androidTaskPaddingTop
           : androidPinPaddingTop
         : businessListPaddingTop;
-    const rowLayout = showTaskPanel
-      ? taskSectionRowLayoutRef.current
-      : showPinHeader
-        ? pinHeaderRowLayoutRef.current
-        : null;
-    const filterRect =
-      rowLayout && rowLayout.height > 0
-        ? { top: contentPaddingTop + rowLayout.y, height: rowLayout.height }
-        : null;
-    const visibleTopY = topBarHeightRef.current > 0 ? topBarHeightRef.current : headerHeight;
-    const visibleBottomY = viewportHeightRef.current > 0 ? viewportHeightRef.current : undefined;
+
+    let filterRect: { top: number; height: number } | null = null;
+    if (showTaskPanel) {
+      const row = taskSectionRowLayoutRef.current;
+      const actions = taskSectionActionsLayoutRef.current;
+      const btn = taskInlineFilterLayoutRef.current;
+      if (row && btn && btn.height > 0) {
+        filterRect = {
+          top: contentPaddingTop + row.y + (actions?.y ?? 0) + btn.y,
+          height: btn.height,
+        };
+      } else if (row && row.height > 0) {
+        filterRect = { top: contentPaddingTop + row.y, height: row.height };
+      }
+    } else if (showPinHeader) {
+      const row = pinHeaderRowLayoutRef.current;
+      const btn = pinInlineFilterLayoutRef.current;
+      if (row && btn && btn.height > 0) {
+        filterRect = {
+          top: contentPaddingTop + row.y + btn.y,
+          height: btn.height,
+        };
+      } else if (row && row.height > 0) {
+        filterRect = { top: contentPaddingTop + row.y, height: row.height };
+      }
+    }
+
+    const measuredTopBar = topBarLayoutRef.current;
+    const visibleTopY =
+      measuredTopBar && measuredTopBar.height > 0 && measuredTopBar.insetsTop === insets.top
+        ? measuredTopBar.height
+        : headerHeight;
+    const visibleBottomY =
+      viewportHeightRef.current > 0
+        ? Math.max(visibleTopY + 1, viewportHeightRef.current - bottomInset)
+        : undefined;
     const next = isInlineFilterOutOfView({
       hasInlineFilter,
       scrollY: activeScrollY,
@@ -1361,8 +1388,10 @@ export function TodayScreen() {
   }, [
     androidPinPaddingTop,
     androidTaskPaddingTop,
+    bottomInset,
     businessListPaddingTop,
     headerHeight,
+    insets.top,
     searchActive,
     showPinHeader,
     showTaskPanel,
@@ -1370,17 +1399,23 @@ export function TodayScreen() {
   syncHeaderFilterVisibilityRef.current = syncHeaderFilterVisibility;
 
   useEffect(() => {
-    if (!hasPins) pinHeaderRowLayoutRef.current = null;
+    if (!hasPins) {
+      pinHeaderRowLayoutRef.current = null;
+      pinInlineFilterLayoutRef.current = null;
+    }
     syncHeaderFilterVisibility();
   }, [hasPins, syncHeaderFilterVisibility]);
 
-  const handleTopBarLayout = useCallback((e: LayoutChangeEvent) => {
-    const h = e.nativeEvent.layout.height;
-    if (h > 0 && h !== topBarHeightRef.current) {
-      topBarHeightRef.current = h;
-      syncHeaderFilterVisibilityRef.current();
-    }
-  }, []);
+  const handleTopBarLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const h = e.nativeEvent.layout.height;
+      if (h > 0) {
+        topBarLayoutRef.current = { height: h, insetsTop: insets.top };
+        syncHeaderFilterVisibilityRef.current();
+      }
+    },
+    [insets.top],
+  );
 
   const handlePinHeaderLayout = useCallback((e: LayoutChangeEvent) => {
     const { y, height } = e.nativeEvent.layout;
@@ -1388,9 +1423,27 @@ export function TodayScreen() {
     syncHeaderFilterVisibilityRef.current();
   }, []);
 
+  const handlePinInlineFilterLayout = useCallback((e: LayoutChangeEvent) => {
+    const { y, height } = e.nativeEvent.layout;
+    pinInlineFilterLayoutRef.current = { y, height };
+    syncHeaderFilterVisibilityRef.current();
+  }, []);
+
   const handleTaskSectionRowLayout = useCallback((e: LayoutChangeEvent) => {
     const { y, height } = e.nativeEvent.layout;
     taskSectionRowLayoutRef.current = { y, height };
+    syncHeaderFilterVisibilityRef.current();
+  }, []);
+
+  const handleTaskSectionActionsLayout = useCallback((e: LayoutChangeEvent) => {
+    const { y, height } = e.nativeEvent.layout;
+    taskSectionActionsLayoutRef.current = { y, height };
+    syncHeaderFilterVisibilityRef.current();
+  }, []);
+
+  const handleTaskInlineFilterLayout = useCallback((e: LayoutChangeEvent) => {
+    const { y, height } = e.nativeEvent.layout;
+    taskInlineFilterLayoutRef.current = { y, height };
     syncHeaderFilterVisibilityRef.current();
   }, []);
 
@@ -1550,11 +1603,18 @@ export function TodayScreen() {
       ) : null}
       <View style={styles.sectionRow} onLayout={handleTaskSectionRowLayout} testID="today-task-section-row">
         <Text style={styles.sectionTitle}>进行中 · {filteredTodayTasks.length} 个任务</Text>
-        <View style={styles.taskSectionActions}>
+        <View style={styles.taskSectionActions} onLayout={handleTaskSectionActionsLayout} testID="today-task-section-actions">
           <TouchableOpacity accessibilityRole="button" accessibilityLabel="任务日历" onPress={onCalendarPress} style={styles.filterBtn}>
             <Ionicons name="calendar-outline" size={20} color={colors.textSecondary} />
           </TouchableOpacity>
-          <TouchableOpacity accessibilityRole="button" accessibilityLabel="任务筛选" onPress={() => setFilterVisible(true)} style={styles.filterBtn}>
+          <TouchableOpacity
+            testID="today-inline-task-filter-button"
+            onLayout={handleTaskInlineFilterLayout}
+            accessibilityRole="button"
+            accessibilityLabel="任务筛选"
+            onPress={() => setFilterVisible(true)}
+            style={styles.filterBtn}
+          >
             <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
           </TouchableOpacity>
         </View>
@@ -1585,6 +1645,7 @@ export function TodayScreen() {
             titleStyle={styles.sectionTitle}
             headerRight={pinFilterControl}
             onHeaderLayout={handlePinHeaderLayout}
+            onHeaderRightLayout={handlePinInlineFilterLayout}
             showWhenEmpty
             emptyHint={null}
           />
@@ -1599,11 +1660,18 @@ export function TodayScreen() {
           ) : null}
           <View style={styles.sectionRow} onLayout={handleTaskSectionRowLayout} testID="today-task-section-row">
             <Text style={styles.sectionTitle}>进行中 · {filteredTodayTasks.length} 个任务</Text>
-            <View style={styles.taskSectionActions}>
+            <View style={styles.taskSectionActions} onLayout={handleTaskSectionActionsLayout} testID="today-task-section-actions">
               <TouchableOpacity accessibilityRole="button" accessibilityLabel="任务日历" onPress={onCalendarPress} style={styles.filterBtn}>
                 <Ionicons name="calendar-outline" size={20} color={colors.textSecondary} />
               </TouchableOpacity>
-              <TouchableOpacity accessibilityRole="button" accessibilityLabel="任务筛选" onPress={() => setFilterVisible(true)} style={styles.filterBtn}>
+              <TouchableOpacity
+                testID="today-inline-task-filter-button"
+                onLayout={handleTaskInlineFilterLayout}
+                accessibilityRole="button"
+                accessibilityLabel="任务筛选"
+                onPress={() => setFilterVisible(true)}
+                style={styles.filterBtn}
+              >
                 <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
               </TouchableOpacity>
             </View>
@@ -2127,6 +2195,7 @@ export function TodayScreen() {
                       titleStyle={styles.sectionTitle}
                       headerRight={pinFilterControl}
                       onHeaderLayout={handlePinHeaderLayout}
+                      onHeaderRightLayout={handlePinInlineFilterLayout}
                       showWhenEmpty
                       emptyHint={null}
                     />
@@ -2155,8 +2224,7 @@ export function TodayScreen() {
                 onDragEnd={handleTaskDragEnd}
                 onTouchStart={handleListTouchStart}
                 onScrollBeginDrag={handleListScrollBeginDrag}
-                onScroll={handleAndroidTaskScroll}
-                scrollEventThrottle={16}
+                onScrollOffsetChange={handleAndroidTaskScrollOffsetChange}
                 keyboardDismissMode="on-drag"
                 ListHeaderComponent={taskSectionHeader}
                 ListFooterComponent={showEndToday ? (
@@ -2210,8 +2278,7 @@ export function TodayScreen() {
             ) : null}
             ListEmptyComponent={businessEmptyComponent}
             renderItem={renderTaskItem}
-            onScroll={Platform.OS === 'ios' ? handleScroll : undefined}
-            scrollEventThrottle={16}
+            onScrollOffsetChange={handleIosScrollOffsetChange}
             showsVerticalScrollIndicator={false}
             refreshControl={
               <RefreshControl

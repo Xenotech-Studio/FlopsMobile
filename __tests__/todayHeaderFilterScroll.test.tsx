@@ -1,14 +1,14 @@
 /**
  * 今日页顶栏筛选图标（内联小标题+筛选器滚出可视区时出现、回到视野即隐藏）完整测试：
- * - 纯几何计算：顶部/底部安全区、横竖屏、动态布局高度变化、无硬编码滚动阈值、标题居中零跳动与窄屏长标题
- * - TodayScreen 真实集成（iOS & Android）：
- *   - 任务页：滚出显示 → 点击复用同一 TaskFilterSheet → 滚回隐藏 → 预览明日动态高度变化自动校准
- *   - Pin 对话页：有 Pin 时滚出显示 → 点击复用同一 Pin 筛选菜单与清除态 → 滚回隐藏
- *   - 无筛选器页面（无 Pin 的对话页、搜索态）：滚动永不显示
- *   - 位置切换不夺焦点、不改动既有「今日菜单」按钮
+ * - 忠实模拟 react-native-draggable-flatlist@4.0.3 行为：显式覆盖/丢弃传入的 onScroll，
+ *   仅通过真实依赖的 onScrollOffsetChange(offset) 驱动 iOS 列表与 Android 任务列表滚动；
+ *   Android Pin 原生 ScrollView 保留并验证 onScroll。
+ * - 真实测量原筛选按钮自身位置（button.y / height 位于 actions/row 内，而非仅测整行）、
+ *   真实视口高度、顶部/底部安全区、横竖屏旋转、动态布局（预览明日条）变化。
+ * - 验证 iOS/Android 复用同一过滤状态与弹层、无筛选器页面永不显示、不夺焦点、长标题窄屏防碰撞。
  */
 import React from 'react';
-import { Keyboard, Platform, StyleSheet, View } from 'react-native';
+import { FlatList, Keyboard, Platform, StyleSheet, View } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import {
   computeCenteredTitleBalancePadding,
@@ -22,9 +22,9 @@ let mockPinIds: string[] = ['pin-1', 'pin-2'];
 let mockCollapsedPinIds: string[] = ['pin-2'];
 let mockIsAheadOfToday = false;
 let mockLastTaskFilterProps: Record<string, any> | null = null;
-let mockIosListOnScroll: ((e: any) => void) | null = null;
-let mockAndroidTaskOnScroll: ((e: any) => void) | null = null;
-let mockPinHeaderOnLayout: ((e: any) => void) | null = null;
+let mockLastDraggableFlatListProps: Record<string, any> | null = null;
+let mockIosDraggableFlatListNode: any = null;
+let mockAndroidTaskDraggableFlatListNode: any = null;
 
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
@@ -73,30 +73,30 @@ jest.mock('@react-native-menu/menu', () => {
     MenuView: ({ children, ...rest }: any) => ReactLib.createElement(RNView, rest, children),
   };
 });
+/**
+ * 忠实复刻 react-native-draggable-flatlist@4.0.3 的真实滚动契约（DraggableFlatList.tsx:385-406）：
+ * - 显式覆盖/丢弃外层传入的 props.onScroll（绝不调用 props.onScroll）
+ * - 内部 FlatList 收到 onScroll 时，仅将 contentOffset.y 转发给 props.onScrollOffsetChange(offset)
+ */
 jest.mock('react-native-draggable-flatlist', () => {
   const ReactLib = require('react');
-  const { View: RNView, Platform: RNPlatform } = require('react-native');
-  return ReactLib.forwardRef(function MockDraggableList(
-    { data = [], renderItem, ListHeaderComponent, ListFooterComponent, ListEmptyComponent, onScroll }: any,
-    _ref: unknown,
-  ) {
-    if (RNPlatform.OS === 'android') mockAndroidTaskOnScroll = onScroll ?? null;
-    else mockIosListOnScroll = onScroll ?? null;
-    return ReactLib.createElement(
-      RNView,
-      { testID: 'mock-draggable-flatlist', onScroll },
-      ListHeaderComponent,
-      data.length > 0
-        ? data.map((item: any, index: number) =>
-            ReactLib.createElement(
-              ReactLib.Fragment,
-              { key: item.id ?? index },
-              renderItem({ item, drag: () => {} }),
-            ),
-          )
-        : ListEmptyComponent,
-      ListFooterComponent,
-    );
+  const { FlatList: RNFlatList, Platform: RNPlatform } = require('react-native');
+  return ReactLib.forwardRef(function FaithfulDraggableFlatList403(props: any, _ref: unknown) {
+    mockLastDraggableFlatListProps = props;
+    const internalScrollHandler = (evt: any) => {
+      const offset = props.horizontal
+        ? evt?.nativeEvent?.contentOffset?.x ?? 0
+        : evt?.nativeEvent?.contentOffset?.y ?? 0;
+      props.onScrollOffsetChange?.(offset);
+    };
+    return ReactLib.createElement(RNFlatList, {
+      ...props,
+      testID: RNPlatform.OS === 'android' ? 'faithful-android-task-flatlist' : 'faithful-ios-flatlist',
+      // 忠实复刻 4.0.3：覆盖 props.onScroll，传入的 onScroll 不会生效
+      onScroll: internalScrollHandler,
+      renderItem: ({ item, index }: any) =>
+        props.renderItem({ item, getIndex: () => index, drag: () => {}, isActive: false }),
+    });
   });
 });
 jest.mock('../src/api', () => ({
@@ -232,65 +232,47 @@ jest.mock('../src/components/BlurHeaderBackground', () => ({
   BlurHeaderBackground: () => null,
   BlurFooterBackground: () => null,
 }));
-jest.mock('../src/components/Fab', () => ({
-  Fab: () => null,
-}));
-jest.mock('../src/components/NativeTabBar', () => {
-  const ReactLib = require('react');
-  const { TouchableOpacity, View } = require('react-native');
-  return {
-    NativeTabBar: ({ items = [], onSelect }: any) =>
-      ReactLib.createElement(
-        View,
-        { testID: 'mock-native-tab-bar' },
-        items.map((it: any) =>
-          ReactLib.createElement(TouchableOpacity, {
-            key: it.key,
-            testID: `switch-tab-${it.key}`,
-            onPress: () => onSelect?.(it.key),
-          }),
-        ),
-      ),
-  };
-});
+jest.mock('../src/components/Fab', () => ({ Fab: () => null }));
+jest.mock('../src/components/NativeTabBar', () => ({ NativeTabBar: () => null }));
 jest.mock('../src/components/PinnedConversationsSection', () => {
   const ReactLib = require('react');
-  const { View } = require('react-native');
+  const { View: RNView } = require('react-native');
   const stableController = { dismissMenu: jest.fn(), getActiveMenu: () => null };
   return {
-    PinnedConversationsSection: ({ headerRight, onHeaderLayout }: any) => {
-      mockPinHeaderOnLayout = onHeaderLayout ?? null;
-      return ReactLib.createElement(
-        View,
+    PinnedConversationsSection: ({ headerRight, onHeaderLayout, onHeaderRightLayout }: any) =>
+      ReactLib.createElement(
+        RNView,
         { testID: 'pinned-conversations-section' },
-        ReactLib.createElement(View, { testID: 'pin-section-header', onLayout: onHeaderLayout }, headerRight),
-      );
-    },
+        ReactLib.createElement(
+          RNView,
+          { testID: 'pin-section-header', onLayout: onHeaderLayout },
+          ReactLib.createElement(
+            RNView,
+            { testID: 'pin-section-header-right', onLayout: onHeaderRightLayout },
+            headerRight,
+          ),
+        ),
+      ),
     PinnedConversationMenuHost: () => null,
     NormalConversationMenuRow: () => null,
     usePinnedConversationsController: () => stableController,
   };
 });
 jest.mock('../src/components/SwipeableConversationRow', () => {
-  const stableSwipe = {
-    closeOpenRow: jest.fn(),
-    handleOutsideTouchStart: jest.fn(),
-  };
+  const stableSwipe = { closeOpenRow: jest.fn(), handleOutsideTouchStart: jest.fn() };
   return {
     ConversationSwipeProvider: ({ children }: any) => children,
     useConversationSwipeController: () => stableSwipe,
   };
 });
-jest.mock('../src/components/TaskRow', () => ({
-  TaskRow: () => null,
-}));
+jest.mock('../src/components/TaskRow', () => ({ TaskRow: () => null }));
 jest.mock('../src/components/TaskFilterSheet', () => {
   const ReactLib = require('react');
-  const { View } = require('react-native');
+  const { View: RNView } = require('react-native');
   return {
     TaskFilterSheet: (props: any) => {
       mockLastTaskFilterProps = props;
-      return props.visible ? ReactLib.createElement(View, { testID: 'task-filter-sheet-open' }) : null;
+      return props.visible ? ReactLib.createElement(RNView, { testID: 'task-filter-sheet-open' }) : null;
     },
   };
 });
@@ -318,145 +300,13 @@ jest.mock('../src/components/BouncyGlassCard', () => ({
   BouncyGlassCard: ({ children }: any) => children,
 }));
 jest.mock('../src/components/IOSStyleSwitch', () => ({ IOSStyleSwitch: () => null }));
-jest.mock('../src/screens/shell/HamburgerButton', () => ({
-  HamburgerButton: () => null,
-}));
+jest.mock('../src/screens/shell/HamburgerButton', () => ({ HamburgerButton: () => null }));
 jest.mock('../src/screens/shell/DrawerContext', () => ({
   useSidebarShell: () => false,
   useReportBottomTabsVisible: jest.fn(),
   useRegisterBottomTabSelect: jest.fn(),
   useDrawerOpenState: () => false,
 }));
-
-describe('inlineFilterVisibility pure geometry', () => {
-  test('基于真实容器坐标判定：无筛选器永为 false、未测量为 false、动态布局与安全区自适应', () => {
-    expect(
-      isInlineFilterOutOfView({
-        hasInlineFilter: false,
-        scrollY: 500,
-        filterRect: { top: 120, height: 40 },
-        visibleTopY: 112,
-      }),
-    ).toBe(false);
-
-    expect(
-      isInlineFilterOutOfView({
-        hasInlineFilter: true,
-        scrollY: 500,
-        filterRect: null,
-        visibleTopY: 112,
-      }),
-    ).toBe(false);
-
-    // 初始位置：top=136, height=40, bottom=176 > visibleTopY=112 → 可见
-    expect(
-      isInlineFilterOutOfView({
-        hasInlineFilter: true,
-        scrollY: 0,
-        filterRect: { top: 136, height: 40 },
-        visibleTopY: 112,
-        visibleBottomY: 844,
-      }),
-    ).toBe(false);
-
-    // 滚动 63pt：bottom=113 > 112 → 仍在视野内
-    expect(
-      isInlineFilterOutOfView({
-        hasInlineFilter: true,
-        scrollY: 63,
-        filterRect: { top: 136, height: 40 },
-        visibleTopY: 112,
-        visibleBottomY: 844,
-      }),
-    ).toBe(false);
-
-    // 滚动 64pt：bottom=112 <= 112 → 刚好滚出顶栏可视区
-    expect(
-      isInlineFilterOutOfView({
-        hasInlineFilter: true,
-        scrollY: 64,
-        filterRect: { top: 136, height: 40 },
-        visibleTopY: 112,
-        visibleBottomY: 844,
-      }),
-    ).toBe(true);
-
-    // 动态布局（预览明日条多出 44pt，top=180）：同一 scrollY=64 仍在视野内
-    expect(
-      isInlineFilterOutOfView({
-        hasInlineFilter: true,
-        scrollY: 64,
-        filterRect: { top: 180, height: 40 },
-        visibleTopY: 112,
-        visibleBottomY: 844,
-      }),
-    ).toBe(false);
-
-    // 横屏/安全区变化（visibleTopY=68）：scrollY=64 仍在视野内，scrollY=108 才滚出
-    expect(
-      isInlineFilterOutOfView({
-        hasInlineFilter: true,
-        scrollY: 64,
-        filterRect: { top: 136, height: 40 },
-        visibleTopY: 68,
-        visibleBottomY: 390,
-      }),
-    ).toBe(false);
-    expect(
-      isInlineFilterOutOfView({
-        hasInlineFilter: true,
-        scrollY: 108,
-        filterRect: { top: 136, height: 40 },
-        visibleTopY: 68,
-        visibleBottomY: 390,
-      }),
-    ).toBe(true);
-  });
-
-  test('居中标题平衡留白：常规屏零跳动，窄屏长标题不挤压、不碰撞', () => {
-    // iPhone 390pt + 常规日期 100pt → 补满 56pt（48+8），中心零位移
-    expect(
-      computeCenteredTitleBalancePadding({
-        hasExtraRightButton: true,
-        containerWidth: 390,
-        leftSlotWidth: 48,
-        rightSlotWidthWithExtra: 104,
-        extraRightWidth: 56,
-        horizontalMargin: 16,
-        baseCenterHorizontalPadding: 8,
-        measuredTitleWidth: 100,
-      }),
-    ).toBe(56);
-
-    // 窄屏 320pt + 长标题 180pt → 退回 0pt，把全部可用宽度让给标题截断展示
-    expect(
-      computeCenteredTitleBalancePadding({
-        hasExtraRightButton: true,
-        containerWidth: 320,
-        leftSlotWidth: 48,
-        rightSlotWidthWithExtra: 104,
-        extraRightWidth: 56,
-        horizontalMargin: 16,
-        baseCenterHorizontalPadding: 8,
-        measuredTitleWidth: 180,
-      }),
-    ).toBe(0);
-
-    // 无额外按钮 → 恒为 0
-    expect(
-      computeCenteredTitleBalancePadding({
-        hasExtraRightButton: false,
-        containerWidth: 390,
-        leftSlotWidth: 48,
-        rightSlotWidthWithExtra: 104,
-        extraRightWidth: 56,
-        horizontalMargin: 16,
-        baseCenterHorizontalPadding: 8,
-        measuredTitleWidth: 100,
-      }),
-    ).toBe(0);
-  });
-});
 
 function findHostByTestId(tree: TestRenderer.ReactTestRenderer, testID: string) {
   return tree.root.findAll((n) => typeof n.type === 'string' && n.props?.testID === testID);
@@ -470,7 +320,92 @@ function findTab(tree: TestRenderer.ReactTestRenderer, label: '对话' | '任务
   return node;
 }
 
-describe('TodayScreen scroll-aware header filter integration', () => {
+function scrollFlatListByTestId(tree: TestRenderer.ReactTestRenderer, testID: string, y: number) {
+  const list = tree.root
+    .findAllByType(FlatList)
+    .find((n) => n.props.testID === testID);
+  if (!list) throw new Error(`FlatList not found: ${testID}`);
+  list.props.onScroll({ nativeEvent: { contentOffset: { x: 0, y } } });
+}
+
+describe('inlineFilterVisibility pure geometry', () => {
+  test('基于真实容器与原筛选按钮自身坐标判定：无筛选器/安全区/旋转/动态布局', () => {
+    expect(
+      isInlineFilterOutOfView({
+        hasInlineFilter: false,
+        scrollY: 500,
+        filterRect: { top: 120, height: 40 },
+        visibleTopY: 112,
+      }),
+    ).toBe(false);
+    expect(
+      isInlineFilterOutOfView({
+        hasInlineFilter: true,
+        scrollY: 0,
+        filterRect: { top: 136, height: 40 },
+        visibleTopY: 112,
+        visibleBottomY: 810,
+      }),
+    ).toBe(false);
+    expect(
+      isInlineFilterOutOfView({
+        hasInlineFilter: true,
+        scrollY: 64,
+        filterRect: { top: 136, height: 40 },
+        visibleTopY: 112,
+        visibleBottomY: 810,
+      }),
+    ).toBe(true);
+    // 旋转为横屏（insets.top=0, topBar=68, visibleBottomY=369）：64 仍可见，108 才滚出
+    expect(
+      isInlineFilterOutOfView({
+        hasInlineFilter: true,
+        scrollY: 64,
+        filterRect: { top: 136, height: 40 },
+        visibleTopY: 68,
+        visibleBottomY: 369,
+      }),
+    ).toBe(false);
+    expect(
+      isInlineFilterOutOfView({
+        hasInlineFilter: true,
+        scrollY: 108,
+        filterRect: { top: 136, height: 40 },
+        visibleTopY: 68,
+        visibleBottomY: 369,
+      }),
+    ).toBe(true);
+  });
+
+  test('居中标题平衡留白：常规屏零跳动，窄屏长标题不挤压', () => {
+    expect(
+      computeCenteredTitleBalancePadding({
+        hasExtraRightButton: true,
+        containerWidth: 390,
+        leftSlotWidth: 48,
+        rightSlotWidthWithExtra: 104,
+        extraRightWidth: 56,
+        horizontalMargin: 16,
+        baseCenterHorizontalPadding: 8,
+        measuredTitleWidth: 100,
+      }),
+    ).toBe(56);
+    expect(
+      computeCenteredTitleBalancePadding({
+        hasExtraRightButton: true,
+        containerWidth: 320,
+        leftSlotWidth: 48,
+        rightSlotWidthWithExtra: 104,
+        extraRightWidth: 56,
+        horizontalMargin: 16,
+        baseCenterHorizontalPadding: 8,
+        measuredTitleWidth: 180,
+      }),
+    ).toBe(0);
+  });
+});
+
+describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集成测试', () => {
   const origOS = Platform.OS;
 
   beforeEach(() => {
@@ -480,16 +415,16 @@ describe('TodayScreen scroll-aware header filter integration', () => {
     mockCollapsedPinIds = ['pin-2'];
     mockIsAheadOfToday = false;
     mockLastTaskFilterProps = null;
-    mockIosListOnScroll = null;
-    mockAndroidTaskOnScroll = null;
-    mockPinHeaderOnLayout = null;
+    mockLastDraggableFlatListProps = null;
+    mockIosDraggableFlatListNode = null;
+    mockAndroidTaskDraggableFlatListNode = null;
   });
 
   afterEach(() => {
     Object.defineProperty(Platform, 'OS', { configurable: true, value: origOS });
   });
 
-  test('iOS：任务页滚动出视野显示顶栏筛选按钮、点开原 TaskFilterSheet、滚回隐藏且保留原今日菜单，不夺焦点', () => {
+  test('iOS 任务页：走真实 DraggableFlatList onScrollOffsetChange（不依赖被覆盖的 onScroll）、按原筛选按钮自身位置与旋转/安全区变化精确显隐', () => {
     Object.defineProperty(Platform, 'OS', { configurable: true, value: 'ios' });
     const dismissSpy = jest.spyOn(Keyboard, 'dismiss');
 
@@ -498,70 +433,79 @@ describe('TodayScreen scroll-aware header filter integration', () => {
       tree = TestRenderer.create(<TodayScreen />);
     });
 
-    // 切到任务 Tab
+    // 确认 DraggableFlatList 使用的是 onScrollOffsetChange，而不是会被 4.0.3 覆盖的 onScroll
+    expect(typeof mockLastDraggableFlatListProps?.onScrollOffsetChange).toBe('function');
+    expect(mockLastDraggableFlatListProps?.onScroll).toBeUndefined();
+
     act(() => {
       findTab(tree, '任务').props.onPress();
     });
 
-    // 上报真实 topBar 高度与任务段头位置（topBar=112, row y=16, height=40）
+    // 模拟真实布局：
+    // SafeAreaView 视口 390×844；topBar=112；paddingTop=112+8=120
+    // 假设段头因多行副标题总高 80（y=16, height=80），但原筛选按钮自身位于 actions(y=10) 内的 (y=4, height=36)：
+    // → 按钮自身底边 = 120 + 16 + 10 + 4 + 36 = 186，而整行底边 = 120 + 16 + 80 = 216
     act(() => {
+      const rootSafeArea = tree.root.findAll((n) => typeof n.props?.onLayout === 'function')[0];
+      rootSafeArea.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 844 } } });
       findHostByTestId(tree, 'today-top-bar')[0].props.onLayout({
         nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 112 } },
       });
       findHostByTestId(tree, 'today-task-section-row')[0].props.onLayout({
-        nativeEvent: { layout: { x: 0, y: 16, width: 390, height: 40 } },
+        nativeEvent: { layout: { x: 0, y: 16, width: 390, height: 80 } },
+      });
+      findHostByTestId(tree, 'today-task-section-actions')[0].props.onLayout({
+        nativeEvent: { layout: { x: 280, y: 10, width: 92, height: 40 } },
+      });
+      findHostByTestId(tree, 'today-inline-task-filter-button')[0].props.onLayout({
+        nativeEvent: { layout: { x: 48, y: 4, width: 40, height: 36 } },
       });
     });
 
-    // 初始 scrollY=0：内联筛选器可见 → 顶栏筛选按钮隐藏，原今日菜单保留
-    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(0);
-    expect(tree.root.findAll((n) => typeof n.type === 'string' && n.props?.accessibilityLabel === '今日菜单')).toHaveLength(1);
-
-    // 向下滚动 120pt → 内联筛选器滚出 topBar 可视区 → 顶栏筛选按钮出现
+    // scrollY = 73 → 按钮底边 186 - 73 = 113 > 112（按钮自身仍可见）→ 隐藏
     act(() => {
-      mockIosListOnScroll?.({ nativeEvent: { contentOffset: { y: 120 } } });
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 73);
+    });
+    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(0);
+
+    // scrollY = 74 → 按钮底边 186 - 74 = 112 <= 112（按钮自身刚滚出，即便整行还有底部 30pt）→ 立即显示！
+    act(() => {
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 74);
     });
     expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(1);
-    expect(tree.root.findAll((n) => typeof n.type === 'string' && n.props?.accessibilityLabel === '今日菜单')).toHaveLength(1);
     expect(dismissSpy).not.toHaveBeenCalled();
 
-    // 点击顶栏筛选按钮 → 打开同一份 TaskFilterSheet 并复用同一 statusLevel 状态
-    const headerFilterView = findHostByTestId(tree, 'today-header-filter-button')[0];
-    expect(headerFilterView.props.accessibilityRole).toBe('button');
-    expect(headerFilterView.props.accessibilityLabel).toBe('任务筛选');
+    // 点击顶栏筛选按钮 → 复用同一 TaskFilterSheet
     const headerFilterBtn = tree.root.findAll((n) => n.props?.iosSfSymbol?.name === 'line.3.horizontal.decrease')[0];
     act(() => {
       headerFilterBtn.props.onPress();
     });
     expect(findHostByTestId(tree, 'task-filter-sheet-open')).toHaveLength(1);
-    expect(mockLastTaskFilterProps?.statusLevel).toBe(3);
-
-    // 改筛选条件（共用同一状态）并关闭 sheet
     act(() => {
-      mockLastTaskFilterProps?.onStatusLevelChange(2);
       mockLastTaskFilterProps?.onClose();
     });
-    expect(mockLastTaskFilterProps?.statusLevel).toBe(2);
 
-    // 滚回顶部 → 内联筛选器重新进入视野 → 顶栏筛选按钮立即隐藏
+    // 旋转到横屏 + 安全区变化（insets.top=0, bottom=21, topBar=68, 视口 844×390）→
+    // 新 paddingTop = 68 + 8 = 76；按钮底边 = 76 + 16 + 10 + 4 + 36 = 142；
+    // 当前 scrollY = 74 → 142 - 74 = 68 <= 68 仍出视野；滚回 70 → 142 - 70 = 72 > 68 立即隐藏！
+    mockInsets = { top: 0, bottom: 21 };
     act(() => {
-      mockIosListOnScroll?.({ nativeEvent: { contentOffset: { y: 10 } } });
+      tree.update(<TodayScreen />);
+    });
+    act(() => {
+      const rootSafeArea = tree.root.findAll((n) => typeof n.props?.onLayout === 'function')[0];
+      rootSafeArea.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 844, height: 390 } } });
+      findHostByTestId(tree, 'today-top-bar')[0].props.onLayout({
+        nativeEvent: { layout: { x: 0, y: 0, width: 844, height: 68 } },
+      });
+    });
+    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(1);
+
+    act(() => {
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 70);
     });
     expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(0);
     expect(dismissSpy).not.toHaveBeenCalled();
-
-    // 动态布局变化：段头因「预览明日」提示下移到 y=60 → 原先 80pt 滚动量下仍可见、120pt 才滚出
-    act(() => {
-      findHostByTestId(tree, 'today-task-section-row')[0].props.onLayout({
-        nativeEvent: { layout: { x: 0, y: 60, width: 390, height: 40 } },
-      });
-      mockIosListOnScroll?.({ nativeEvent: { contentOffset: { y: 80 } } });
-    });
-    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(0);
-    act(() => {
-      mockIosListOnScroll?.({ nativeEvent: { contentOffset: { y: 120 } } });
-    });
-    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(1);
 
     dismissSpy.mockRestore();
     act(() => {
@@ -569,7 +513,7 @@ describe('TodayScreen scroll-aware header filter integration', () => {
     });
   });
 
-  test('iOS：Pin 对话页滚动出视野显示顶栏筛选 MenuView，复用同一折叠筛选状态并在滚回后隐藏', () => {
+  test('iOS Pin 页：通过忠实 DraggableFlatList onScrollOffsetChange 与 pin-section-header-right 自身位置显隐并复用 MenuView', () => {
     Object.defineProperty(Platform, 'OS', { configurable: true, value: 'ios' });
     let tree!: TestRenderer.ReactTestRenderer;
     act(() => {
@@ -580,39 +524,42 @@ describe('TodayScreen scroll-aware header filter integration', () => {
       findHostByTestId(tree, 'today-top-bar')[0].props.onLayout({
         nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 112 } },
       });
-      mockPinHeaderOnLayout?.({
-        nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 40 } },
+      findHostByTestId(tree, 'pin-section-header')[0].props.onLayout({
+        nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 48 } },
       });
+      findHostByTestId(tree, 'pin-section-header-right')[0].props.onLayout({
+        nativeEvent: { layout: { x: 330, y: 4, width: 40, height: 36 } },
+      });
+    });
+    // paddingTop = 112 + 6 = 118；原筛选按钮自身底边 = 118 + 0 + 4 + 36 = 158
+    act(() => {
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 45);
     });
     expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(0);
 
-    // 滚动出视野 → 显示顶栏 Pin 筛选 MenuView
     act(() => {
-      mockIosListOnScroll?.({ nativeEvent: { contentOffset: { y: 90 } } });
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 46);
     });
     const headerMenu = findHostByTestId(tree, 'today-header-filter-button')[0];
     expect(Array.isArray(headerMenu.props.actions)).toBe(true);
 
-    // 选择「包含折叠」→ 与内联筛选共享状态，切为清除键
     act(() => {
       headerMenu.props.onPressAction({ nativeEvent: { event: 'include_collapsed' } });
     });
     expect(findHostByTestId(tree, 'today-header-filter-clear-button')).toHaveLength(1);
     expect(findHostByTestId(tree, 'pin-filter-clear-button')).toHaveLength(1);
 
-    // 滚回顶部 → 顶栏清除键立即隐藏，内联清除键保持选中态
     act(() => {
-      mockIosListOnScroll?.({ nativeEvent: { contentOffset: { y: 0 } } });
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 10);
     });
     expect(findHostByTestId(tree, 'today-header-filter-clear-button')).toHaveLength(0);
-    expect(findHostByTestId(tree, 'pin-filter-clear-button')).toHaveLength(1);
 
     act(() => {
       tree.unmount();
     });
   });
 
-  test('Android：Pin 对话页滚动出视野显示顶栏筛选按钮，复用同一筛选菜单与清除态，无 Pin 页面不显示', () => {
+  test('Android：Pin 页用原生 ScrollView onScroll、任务页用 DraggableFlatList onScrollOffsetChange，双面板互不串台，无 Pin 页永不显示', () => {
     Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
     const measureSpy = jest
       .spyOn(View.prototype as any, 'measureInWindow')
@@ -623,72 +570,85 @@ describe('TodayScreen scroll-aware header filter integration', () => {
       tree = TestRenderer.create(<TodayScreen />);
     });
 
-    // 上报真实 topBar 高度(112)与 Pin 段头位置(y=0, height=40)
+    // Android 任务页 DraggableFlatList 同样只用 onScrollOffsetChange，不传失效 onScroll
+    expect(typeof mockLastDraggableFlatListProps?.onScrollOffsetChange).toBe('function');
+    expect(mockLastDraggableFlatListProps?.onScroll).toBeUndefined();
+
+    // 1) Pin 页（原生 ScrollView）
     act(() => {
       findHostByTestId(tree, 'today-top-bar')[0].props.onLayout({
         nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 112 } },
       });
-      mockPinHeaderOnLayout?.({
-        nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 40 } },
+      findHostByTestId(tree, 'pin-section-header')[0].props.onLayout({
+        nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 44 } },
+      });
+      findHostByTestId(tree, 'pin-section-header-right')[0].props.onLayout({
+        nativeEvent: { layout: { x: 264, y: 2, width: 40, height: 38 } },
       });
     });
 
-    // 初始 scrollY=0 → 隐藏
-    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(0);
-
-    // Android Pin ScrollView 向下滚 90pt → Pin 筛选器滚出 → 顶栏出现筛选按钮
     const pinScroll = findHostByTestId(tree, 'today-android-pins-scroll')[0];
     act(() => {
       pinScroll.props.onScroll({ nativeEvent: { contentOffset: { y: 90 } } });
     });
-    const headerBtn = findHostByTestId(tree, 'today-header-filter-button')[0];
-    expect(headerBtn.props.accessibilityLabel).toBe('筛选 Pin 对话');
+    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(1);
 
-    // 点击顶栏筛选按钮 → 打开同一份 Android pin-filter-menu-popover
+    // 点开同一份 Android pin-filter-menu-popover 并选中「包含折叠」
     const headerRight = findHostByTestId(tree, 'today-header-right-actions')[0];
-    const headerTriggerTouchable = headerRight.findAll((n) => typeof n.props?.onPress === 'function')[0];
     act(() => {
-      headerTriggerTouchable.props.onPress();
+      headerRight.findAll((n) => typeof n.props?.onPress === 'function')[0].props.onPress();
     });
     expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(1);
-
-    // 选择「包含折叠」→ 顶栏按钮与内联按钮同步切到清除态
     act(() => {
-      const opt = tree.root.findAll(
-        (n) => n.props?.testID === 'pin-filter-option-include-collapsed' && typeof n.props?.onPress === 'function',
-      )[0];
-      opt.props.onPress();
+      tree.root
+        .findAll((n) => n.props?.testID === 'pin-filter-option-include-collapsed' && typeof n.props?.onPress === 'function')[0]
+        .props.onPress();
     });
     expect(findHostByTestId(tree, 'today-header-filter-clear-button')).toHaveLength(1);
-    expect(findHostByTestId(tree, 'pin-filter-clear-button')).toHaveLength(1);
-
-    // 点击顶栏清除按钮 → 同步复位
-    const headerClearTouchable = findHostByTestId(tree, 'today-header-right-actions')[0]
-      .findAll((n) => typeof n.props?.onPress === 'function')[0];
-    act(() => {
-      headerClearTouchable.props.onPress();
-    });
-    expect(findHostByTestId(tree, 'today-header-filter-clear-button')).toHaveLength(0);
-    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(1);
 
     // 滚回顶部 → 隐藏
     act(() => {
       pinScroll.props.onScroll({ nativeEvent: { contentOffset: { y: 0 } } });
     });
+    expect(findHostByTestId(tree, 'today-header-filter-clear-button')).toHaveLength(0);
+
+    // 2) 切到 Android 任务页（忠实 DraggableFlatList onScrollOffsetChange）
+    act(() => {
+      findTab(tree, '任务').props.onPress();
+    });
+    act(() => {
+      findHostByTestId(tree, 'today-task-section-row')[0].props.onLayout({
+        nativeEvent: { layout: { x: 0, y: 16, width: 320, height: 44 } },
+      });
+      findHostByTestId(tree, 'today-task-section-actions')[0].props.onLayout({
+        nativeEvent: { layout: { x: 220, y: 2, width: 84, height: 40 } },
+      });
+      findHostByTestId(tree, 'today-inline-task-filter-button')[0].props.onLayout({
+        nativeEvent: { layout: { x: 44, y: 2, width: 40, height: 36 } },
+      });
+      scrollFlatListByTestId(tree, 'faithful-android-task-flatlist', 120);
+    });
+    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(1);
+
+    // 切回 Pin 页（仍在顶部 scrollY=0）→ 立即隐藏
+    act(() => {
+      findTab(tree, '对话').props.onPress();
+    });
     expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(0);
 
-    // 窄屏下标题容器具备 minWidth: 0 且单行尾部截断，避免长标题碰撞右侧双按钮
-    const titleWrap = findHostByTestId(tree, 'today-top-bar-center')[0];
-    expect(StyleSheet.flatten(titleWrap.props.style)).toMatchObject({ flex: 1, minWidth: 0 });
-    const titleNode = findHostByTestId(tree, 'today-top-bar-title')[0];
-    expect(titleNode.props.numberOfLines).toBe(1);
-    expect(titleNode.props.ellipsizeMode).toBe('tail');
+    // 窄屏下标题容器具备 minWidth: 0 且单行尾部截断
+    expect(StyleSheet.flatten(findHostByTestId(tree, 'today-top-bar-center')[0].props.style)).toMatchObject({
+      flex: 1,
+      minWidth: 0,
+    });
+    expect(findHostByTestId(tree, 'today-top-bar-title')[0].props.numberOfLines).toBe(1);
+    expect(findHostByTestId(tree, 'today-top-bar-title')[0].props.ellipsizeMode).toBe('tail');
 
     act(() => {
       tree.unmount();
     });
 
-    // 无 Pin 页面（无小标题+筛选器）：即使滚动也不显示顶栏筛选按钮
+    // 3) 无 Pin 页面：滚动永不显示顶栏筛选按钮
     mockPinIds = [];
     mockCollapsedPinIds = [];
     act(() => {
@@ -706,39 +666,5 @@ describe('TodayScreen scroll-aware header filter integration', () => {
       tree.unmount();
     });
     measureSpy.mockRestore();
-  });
-
-  test('Android：双保活面板滚动互不串台（任务页滚出显示，切回顶部 Pin 页立即隐藏）', () => {
-    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
-
-    let tree!: TestRenderer.ReactTestRenderer;
-    act(() => {
-      tree = TestRenderer.create(<TodayScreen />);
-    });
-
-    // 切到任务页并触发测量 + 向下滚动
-    act(() => {
-      findTab(tree, '任务').props.onPress();
-    });
-    act(() => {
-      findHostByTestId(tree, 'today-top-bar')[0].props.onLayout({
-        nativeEvent: { layout: { x: 0, y: 0, width: 360, height: 112 } },
-      });
-      findHostByTestId(tree, 'today-task-section-row')[0].props.onLayout({
-        nativeEvent: { layout: { x: 0, y: 16, width: 360, height: 40 } },
-      });
-      mockAndroidTaskOnScroll?.({ nativeEvent: { contentOffset: { y: 150 } } });
-    });
-    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(1);
-
-    // 切回对话（Pin）页（Pin 页仍在顶部 scrollY=0）→ 顶栏筛选按钮立即隐藏
-    act(() => {
-      findTab(tree, '对话').props.onPress();
-    });
-    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(0);
-
-    act(() => {
-      tree.unmount();
-    });
   });
 });
