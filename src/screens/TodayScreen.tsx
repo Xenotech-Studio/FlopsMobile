@@ -163,7 +163,7 @@ const TODAY_LIST_TOP_GAP = 8;
  *  原总空隙（顶栏圆钮底 → 段头文字/筛选图标视觉顶）= 12(topBar paddingBottom) + 8(list) + 8(headerWrap) + 8(sectionRow marginTop) + 10(filterBtn padding) = 46pt；
  *  此处收紧为 12 + 6 + 0 + 0 + 10 = 28pt（约原空隙的 60%），不缩顶部安全区、不与顶栏渐变重叠。 */
 const TODAY_PIN_HEADER_TOP_GAP = 6;
-const HEADER_RIGHT_GAP = 8;
+const HEADER_CAPSULE_WIDTH = HEADER_CIRCLE_BTN_SIZE * 2 + StyleSheet.hairlineWidth;
 const EMPTY_TASK_ROWS: TaskItem[] = [];
 const EMPTY_CONVERSATION_ROWS: ConversationListItem[] = [];
 const STATUS_KEY = 'statusLevel_todayTasks';
@@ -766,6 +766,27 @@ export function TodayScreen() {
     { id: 'tts', title: '本机朗读', image: 'speaker.wave.2', state: ttsAutoplay ? 'on' : 'off', sectionBreakBefore: true },
     { id: 'broadcast', title: '开启播报模式', image: 'dot.radiowaves.left.and.right' },
   ], [ttsAutoplay]);
+  /** 胶囊态内 iOS 原生 MenuView 使用 displayInline 分组，与独立圆钮的 sectionBreakBefore 分隔线一致。 */
+  const headerMenuViewActions = useMemo(
+    () => [
+      { id: 'search', title: '搜索对话', image: 'magnifyingglass' },
+      {
+        id: 'voice',
+        title: '',
+        displayInline: true,
+        subactions: [
+          {
+            id: 'tts',
+            title: '本机朗读',
+            image: 'speaker.wave.2',
+            state: (ttsAutoplay ? 'on' : 'off') as 'on' | 'off',
+          },
+          { id: 'broadcast', title: '开启播报模式', image: 'dot.radiowaves.left.and.right' },
+        ],
+      },
+    ],
+    [ttsAutoplay],
+  );
   const onCreateMenuAction = (id: string) => {
     cancelAnimation(createMenuShow);
     createMenuShow.value = 0;
@@ -1448,6 +1469,8 @@ export function TodayScreen() {
   }, []);
 
   const showHeaderFilterButton = !searchActive && headerFilterVisible && (showTaskPanel || showPinHeader);
+  const headerCapsuleMode = showHeaderFilterButton;
+  const capsuleUsesSystemPress = IS_IOS_LIQUID_GLASS && headerCapsuleMode;
   const taskFilterActive = statusLevel !== 3;
   const titleBalancePaddingLeft = useMemo(
     () =>
@@ -1455,8 +1478,8 @@ export function TodayScreen() {
         hasExtraRightButton: showHeaderFilterButton,
         containerWidth: layoutWidth,
         leftSlotWidth: HEADER_CIRCLE_BTN_SIZE,
-        rightSlotWidthWithExtra: HEADER_CIRCLE_BTN_SIZE * 2 + HEADER_RIGHT_GAP,
-        extraRightWidth: HEADER_CIRCLE_BTN_SIZE + HEADER_RIGHT_GAP,
+        rightSlotWidthWithExtra: HEADER_CAPSULE_WIDTH,
+        extraRightWidth: HEADER_CIRCLE_BTN_SIZE + StyleSheet.hairlineWidth,
         horizontalMargin: 16,
         baseCenterHorizontalPadding: 8,
         measuredTitleWidth,
@@ -1464,18 +1487,35 @@ export function TodayScreen() {
     [layoutWidth, measuredTitleWidth, showHeaderFilterButton],
   );
 
+  /** 顶栏筛选图标按钮：始终作为右上角胶囊内的独立一格（无单独圆圈底色/阴影），复用原有筛选状态与弹层/菜单。 */
   const headerFilterControl = useMemo(() => {
     if (!showHeaderFilterButton) return null;
     if (showTaskPanel) {
       const iconColor = taskFilterActive ? colors.primary : colors.textSecondary;
+      if (capsuleUsesSystemPress) {
+        return (
+          <Pressable
+            testID="today-header-filter-button"
+            style={styles.headerCapsuleSegment}
+            onPress={() => setFilterVisible(true)}
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel="任务筛选"
+            accessibilityHint="打开今日任务筛选面板"
+          >
+            <Ionicons name="filter-outline" size={20} color={iconColor} />
+          </Pressable>
+        );
+      }
       return (
         <AnimatedCircleButton
-          style={styles.headerCircleBtn}
+          style={styles.headerCapsuleSegment}
           onPress={() => setFilterVisible(true)}
-          iosSfSymbol={{ name: 'line.3.horizontal.decrease', size: 16, color: iconColor }}
+          iosForceWorklet
         >
           <View
             testID="today-header-filter-button"
+            style={styles.headerCapsuleSegment}
             accessible
             accessibilityRole="button"
             accessibilityLabel="任务筛选"
@@ -1488,17 +1528,34 @@ export function TodayScreen() {
     }
     if (!showPinHeader) return null;
     if (showCollapsedPins) {
+      const clearCollapsed = () => {
+        setShowCollapsedPins(false);
+        pinFilterMenuOpenSV.value = 0;
+      };
+      if (capsuleUsesSystemPress) {
+        return (
+          <Pressable
+            testID="today-header-filter-clear-button"
+            style={styles.headerCapsuleSegment}
+            onPress={clearCollapsed}
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel="恢复 Pin 对话正常显示"
+            accessibilityHint="当前包含折叠，点按恢复正常显示"
+          >
+            <Ionicons name="close-circle" size={22} color={colors.primary} />
+          </Pressable>
+        );
+      }
       return (
         <AnimatedCircleButton
-          style={styles.headerCircleBtn}
-          onPress={() => {
-            setShowCollapsedPins(false);
-            pinFilterMenuOpenSV.value = 0;
-          }}
-          iosSfSymbol={{ name: 'xmark.circle.fill', size: 17, color: colors.primary }}
+          style={styles.headerCapsuleSegment}
+          onPress={clearCollapsed}
+          iosForceWorklet
         >
           <View
             testID="today-header-filter-clear-button"
+            style={styles.headerCapsuleSegment}
             accessible
             accessibilityRole="button"
             accessibilityLabel="恢复 Pin 对话正常显示"
@@ -1509,29 +1566,9 @@ export function TodayScreen() {
         </AnimatedCircleButton>
       );
     }
-    if (IS_IOS_LIQUID_GLASS) {
-      return (
-        <AnimatedCircleButton
-          style={styles.headerCircleBtn}
-          menuActions={pinFilterMenuActions}
-          onMenuAction={onPinFilterSelect}
-          onMenuWillShow={onPinFilterMenuOpen}
-          onMenuDidDismiss={onPinFilterMenuClose}
-          iosSfSymbol={{ name: 'line.3.horizontal.decrease', size: 16, color: colors.textSecondary }}
-        >
-          <View
-            testID="today-header-filter-button"
-            accessible
-            accessibilityRole="button"
-            accessibilityLabel="筛选 Pin 对话"
-            accessibilityHint="选择正常显示或包含折叠"
-          >
-            <Ionicons name="filter-outline" size={20} color={colors.textSecondary} />
-          </View>
-        </AnimatedCircleButton>
-      );
-    }
     if (Platform.OS === 'ios') {
+      /* iOS（含 iOS 26 玻璃胶囊与 iOS<26 自绘胶囊）：均使用原生 MenuView 锚定在该格上，
+       * 避免在 BouncyGlassCard 内套一层 BouncyButtonNative 画出多余玻璃圆圈。 */
       return (
         <MenuView
           testID="today-header-filter-button"
@@ -1543,7 +1580,7 @@ export function TodayScreen() {
           shouldOpenOnLongPress={false}
         >
           <View
-            style={styles.headerCircleBtn}
+            style={styles.headerCapsuleSegment}
             accessible
             accessibilityRole="button"
             accessibilityLabel="筛选 Pin 对话"
@@ -1555,13 +1592,14 @@ export function TodayScreen() {
       );
     }
     return (
-      <View ref={headerPinFilterBtnRef} collapsable={false}>
+      <View ref={headerPinFilterBtnRef} collapsable={false} style={styles.headerCapsuleSegment}>
         <AnimatedCircleButton
-          style={styles.headerCircleBtn}
+          style={styles.headerCapsuleSegment}
           onPress={openAndroidHeaderPinFilterMenu}
         >
           <View
             testID="today-header-filter-button"
+            style={styles.headerCapsuleSegment}
             accessible
             accessibilityRole="button"
             accessibilityLabel="筛选 Pin 对话"
@@ -1573,12 +1611,12 @@ export function TodayScreen() {
       </View>
     );
   }, [
+    capsuleUsesSystemPress,
     colors.primary,
     colors.textSecondary,
     onPinFilterMenuClose,
     onPinFilterMenuOpen,
     onPinFilterMenuView,
-    onPinFilterSelect,
     openAndroidHeaderPinFilterMenu,
     pinFilterMenuActions,
     pinFilterMenuOpenSV,
@@ -1586,7 +1624,7 @@ export function TodayScreen() {
     showHeaderFilterButton,
     showPinHeader,
     showTaskPanel,
-    styles.headerCircleBtn,
+    styles.headerCapsuleSegment,
     taskFilterActive,
   ]);
   const pinSectionHeaderStyle = useMemo(
@@ -2101,40 +2139,97 @@ export function TodayScreen() {
           </Text>
         </View>
         <View style={styles.topBarRightSlot} testID="today-header-right-actions">
-          {headerFilterControl}
-          {IS_IOS_LIQUID_GLASS ? (
-            <AnimatedCircleButton
-              style={styles.headerCircleBtn}
-              menuActions={headerMenuActions}
-              onMenuAction={onHeaderMenuAction}
-              onMenuWillShow={openNativeAnchoredMenu}
-              onMenuDidDismiss={onNativeMenuClose}
-              iosSfSymbol={{ name: 'ellipsis', size: 16, color: colors.textSecondary }}
-            >
-              <View accessible accessibilityRole="button" accessibilityLabel="今日菜单">
-                <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
-              </View>
-            </AnimatedCircleButton>
-          ) : Platform.OS === 'ios' ? (
-            <MenuView
-              actions={headerMenuActions}
-              onPressAction={event => onHeaderMenuAction(event.nativeEvent.event)}
-              onOpenMenu={openNativeAnchoredMenu}
-              onCloseMenu={onNativeMenuClose}
-            >
-              <View style={styles.headerCircleBtn} accessible accessibilityRole="button" accessibilityLabel="今日菜单">
-                <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
-              </View>
-            </MenuView>
-          ) : (
-            <Animated.View style={androidHeaderMenuTriggerAnimStyle}>
-              <AnimatedCircleButton style={styles.headerCircleBtn} onPress={openHeaderPopover}>
+          {!headerCapsuleMode ? (
+            IS_IOS_LIQUID_GLASS ? (
+              <AnimatedCircleButton
+                style={styles.headerCircleBtn}
+                menuActions={headerMenuActions}
+                onMenuAction={onHeaderMenuAction}
+                onMenuWillShow={openNativeAnchoredMenu}
+                onMenuDidDismiss={onNativeMenuClose}
+                iosSfSymbol={{ name: 'ellipsis', size: 16, color: colors.textSecondary }}
+              >
                 <View accessible accessibilityRole="button" accessibilityLabel="今日菜单">
                   <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
                 </View>
               </AnimatedCircleButton>
-            </Animated.View>
-          )}
+            ) : Platform.OS === 'ios' ? (
+              <MenuView
+                actions={headerMenuActions}
+                onPressAction={event => onHeaderMenuAction(event.nativeEvent.event)}
+                onOpenMenu={openNativeAnchoredMenu}
+                onCloseMenu={onNativeMenuClose}
+              >
+                <View style={styles.headerCircleBtn} accessible accessibilityRole="button" accessibilityLabel="今日菜单">
+                  <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
+                </View>
+              </MenuView>
+            ) : (
+              <Animated.View style={androidHeaderMenuTriggerAnimStyle}>
+                <AnimatedCircleButton style={styles.headerCircleBtn} onPress={openHeaderPopover}>
+                  <View accessible accessibilityRole="button" accessibilityLabel="今日菜单">
+                    <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
+                  </View>
+                </AnimatedCircleButton>
+              </Animated.View>
+            )
+          ) : (() => {
+            const capsuleMenuTrigger = Platform.OS === 'ios' ? (
+              <MenuView
+                testID="today-header-menu-button"
+                title=""
+                actions={headerMenuViewActions as unknown as any[]}
+                onPressAction={event => onHeaderMenuAction(event.nativeEvent.event)}
+                onOpenMenu={openNativeAnchoredMenu}
+                onCloseMenu={onNativeMenuClose}
+                shouldOpenOnLongPress={false}
+              >
+                <View
+                  style={styles.headerCapsuleSegment}
+                  accessible
+                  accessibilityRole="button"
+                  accessibilityLabel="今日菜单"
+                >
+                  <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
+                </View>
+              </MenuView>
+            ) : (
+              <Animated.View style={androidHeaderMenuTriggerAnimStyle}>
+                <AnimatedCircleButton style={styles.headerCapsuleSegment} onPress={openHeaderPopover}>
+                  <View
+                    testID="today-header-menu-button"
+                    style={styles.headerCapsuleSegment}
+                    accessible
+                    accessibilityRole="button"
+                    accessibilityLabel="今日菜单"
+                  >
+                    <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
+                  </View>
+                </AnimatedCircleButton>
+              </Animated.View>
+            );
+            const capsuleChildren = (
+              <>
+                {headerFilterControl}
+                <View style={styles.headerCapsuleDivider} />
+                {capsuleMenuTrigger}
+              </>
+            );
+            return IS_IOS_LIQUID_GLASS ? (
+              <BouncyGlassCard
+                testID="today-header-capsule"
+                style={styles.headerGlassCapsule}
+                cornerRadius={HEADER_CIRCLE_BTN_SIZE / 2}
+                interactive
+              >
+                {capsuleChildren}
+              </BouncyGlassCard>
+            ) : (
+              <View testID="today-header-capsule" style={styles.headerCapsule}>
+                {capsuleChildren}
+              </View>
+            );
+          })()}
         </View>
       </Animated.View>
 
@@ -2876,8 +2971,41 @@ function createStyles(c: AppColors) {
     topBarRightSlot: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: HEADER_RIGHT_GAP,
       flexShrink: 0,
+    },
+    /** 右上角双格胶囊（筛选 + ⋯，与 ChatScreen headerCapsule 视觉一致）。 */
+    headerCapsule: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'flex-end',
+      height: HEADER_CIRCLE_BTN_SIZE,
+      width: HEADER_CAPSULE_WIDTH,
+      borderRadius: HEADER_CIRCLE_BTN_SIZE / 2,
+      backgroundColor: c.surface,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+      overflow: 'hidden',
+      ...shadowCircleButtonThemed(c),
+    },
+    /** iOS 26 玻璃胶囊（本体 BouncyGlassCard，圆角走 cornerRadius prop）。 */
+    headerGlassCapsule: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'flex-end',
+      height: HEADER_CIRCLE_BTN_SIZE,
+      width: HEADER_CAPSULE_WIDTH,
+    },
+    headerCapsuleSegment: {
+      width: HEADER_CIRCLE_BTN_SIZE,
+      height: HEADER_CIRCLE_BTN_SIZE,
+      alignItems: 'center',
+      justifyContent: 'center',
+      flexShrink: 0,
+    },
+    headerCapsuleDivider: {
+      width: StyleSheet.hairlineWidth,
+      height: 18,
+      backgroundColor: c.border,
     },
     taskSectionActions: { flexDirection: 'row', alignItems: 'center' },
     panelLink: { minHeight: 44, alignSelf: 'flex-start', justifyContent: 'center' },

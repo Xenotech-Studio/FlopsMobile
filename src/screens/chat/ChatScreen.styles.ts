@@ -414,11 +414,10 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   circleBtnDisabled: { opacity: 0.4 },
   /** 左上角按钮槽：相对定位容器，让未读 badge 绝对锚在按钮右上角。宽高交给内部按钮撑。 */
   headerLeftSlot: { position: 'relative' },
-  /** 右上角操作簇：后台任务入口（有运行中任务时显示）+ 既有 ⋯ / 协同胶囊，右缘锚定不挤占标题伸缩。 */
+  /** 右上角操作簇：仅 ⋯ 时为单圆钮；存在后台任务或协同入口时统一收进同一颗胶囊，右缘锚定不挤占标题伸缩。 */
   headerRightSlot: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
     flexShrink: 0,
   },
   /**
@@ -452,7 +451,7 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
      *  ⋯ 始终待在原处；靠左排的话会反过来把 ⋯ 裁掉。满宽时两者等价。 */
     justifyContent: 'flex-end',
   },
-  /** 胶囊里的一格：比圆钮窄，两格并排才不至于太胖；不带底色，底色归胶囊。 */
+  /** 胶囊里的一格：宽 = 胶囊高，图标中心落在端头半圆圆心上；不带底色，底色归胶囊。 */
   headerCapsuleSegment: {
     /**
      * 宽度 = 胶囊高度，不是拍脑袋的数：胶囊两端是半圆，半径 = 高/2 = 24，**末端半圆的圆心
@@ -464,6 +463,16 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
     height: HEADER_CIRCLE_BTN_SIZE,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
+  },
+  /** 胶囊内可伸缩格（协同入口 + 紧随其后的分隔线）：宽度 0→(48+hairline) 随溶解进度平滑显隐。 */
+  headerCapsuleAnimatedSlot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    overflow: 'hidden',
+    height: HEADER_CIRCLE_BTN_SIZE,
+    flexShrink: 0,
   },
   /** 两格之间的分隔：只占中段高度，不顶到胶囊上下边。 */
   headerCapsuleDivider: {

@@ -465,9 +465,11 @@ const COLLAB_SHEET_DISMISS_TRAVEL = 20;
  */
 const COLLAB_SHEET_DISMISS_COMMIT = 0.5;
 
-/** 关闭态胶囊的满宽 = 两格（各取胶囊高，图标才落在末端半圆圆心上）+ 中缝那条 hairline。
- *  展开动画从「一格宽」（= 只剩 ⋯ 那颗，跟原来的圆钮同宽）长到这个数。 */
-const HEADER_CAPSULE_WIDTH = HEADER_CIRCLE_BTN_SIZE * 2 + StyleSheet.hairlineWidth;
+/** 单格步进宽 = 一格宽 + 分隔线（用于 1→2 格与 2→3 格胶囊平滑伸缩）。 */
+const HEADER_CAPSULE_SEGMENT_STEP = HEADER_CIRCLE_BTN_SIZE + StyleSheet.hairlineWidth;
+/** 双格胶囊宽 = 两格（各取胶囊高，图标才落在末端半圆圆心上）+ 中缝那条 hairline。
+ *  展开动画从「基础宽」（无后台任务=1格，有后台任务=2格）平滑长出协同入口那一格。 */
+const HEADER_CAPSULE_WIDTH = HEADER_CIRCLE_BTN_SIZE + HEADER_CAPSULE_SEGMENT_STEP;
 
 /** 三档 [peek, mid, max] 里的下标。max 是溶解的起点档；mid 才是常态驻留档 ——
  *  mid = 0.58×容器 ≈ 半个屏幕（max = 0.92×容器 ≈ 屏幕的八成，那是「对话占大半屏」，
@@ -2535,28 +2537,49 @@ export function ChatScreen({
     ),
     [styles, collabSheetChromeStyle],
   );
+  const conversationBgTasks = useConversationBackgroundTasks(conversationId);
+  const bgTaskCount = Object.keys(conversationBgTasks).length;
+  const hasBgTasks = Boolean(conversationId && bgTaskCount > 0);
+  const [bgTasksSheetVisible, setBgTasksSheetVisible] = useState(false);
+  const [mentionedDeviceIds, setMentionedDeviceIds] = useState<string[]>([]);
+  useEffect(() => {
+    setBgTasksSheetVisible(false);
+    setMentionedDeviceIds([]);
+  }, [conversationId]);
   /**
    * 右上角胶囊的形变**直接挂在溶解进度上**（collabDismissProgress，UI 线程），
    * 跟卡片阴影那类参数一样跟手：手指往上拖一点，胶囊就长一点；往回拖就缩回去；
-   * 松手不够 COMMIT 时 gorhom 把 sheet 弹回档位、进度连续退到 0，胶囊也一路缩回一格。
-   * 反方向（点入口重新打开）同理 —— openCollabWorkspace 把进度拨回 0，胶囊跟着收，
-   * 上一版「打开是瞬时切换」的遗留一并解决。
+   * 松手不够 COMMIT 时 gorhom 把 sheet 弹回档位、进度连续退到 0，胶囊也一路缩回基础宽。
+   * 反方向（点入口重新打开）同理 —— openCollabWorkspace 把进度拨回 0，胶囊跟着收。
    *
-   * 同一个量派生两件事：
-   *  - 胶囊宽度：一格 → 两格。右缘被 header 的 space-between 钉住不动，所以是「向左长出来」；
-   *    内容靠右排 + contentView 自带圆角裁剪（BouncyGlassCard 的 applyCornerShape），
-   *    于是左边那格是被**逐渐揭开**的，不是凭空出现。
-   *  - 协同入口那格的图标/角标：宽度先走 35% 再淡入，免得图标悬在还没长到位的胶囊外面。
+   * 后台任务图标与协同入口、⋯ 共用同一颗右上角胶囊（左→右：后台任务 | 协同 | ⋯）：
+   *  - 无后台任务 + 有协同：1 格(48) ↔ 2 格(96+hairline)
+   *  - 有后台任务 + 无协同：固定 2 格(96+hairline)
+   *  - 有后台任务 + 有协同：2 格(96+hairline，协同展开态仍保留后台任务与 ⋯) ↔ 3 格(144+2*hairline)
+   *  - 协同格自身宽度 0→(48+hairline) + overflow:hidden，保证后台任务在左侧始终可见不裁切。
    */
-  const collabCapsuleGrowStyle = useAnimatedStyle(() => ({
+  const collabCapsuleGrowStyle = useAnimatedStyle(() => {
+    const baseWidth = hasBgTasks ? HEADER_CAPSULE_WIDTH : HEADER_CIRCLE_BTN_SIZE;
+    if (!collabPresumedAvailable) {
+      return { width: baseWidth };
+    }
+    const expandedWidth = baseWidth + HEADER_CAPSULE_SEGMENT_STEP;
+    return {
+      width: interpolate(
+        collabDismissProgress.value,
+        [0, 1],
+        [baseWidth, expandedWidth],
+        Extrapolation.CLAMP,
+      ),
+    };
+  }, [hasBgTasks, collabPresumedAvailable]);
+  const collabEntryStyle = useAnimatedStyle(() => ({
     width: interpolate(
       collabDismissProgress.value,
       [0, 1],
-      [HEADER_CIRCLE_BTN_SIZE, HEADER_CAPSULE_WIDTH],
+      [0, HEADER_CAPSULE_SEGMENT_STEP],
       Extrapolation.CLAMP,
     ),
-  }));
-  const collabEntryStyle = useAnimatedStyle(() => ({
     opacity: interpolate(collabDismissProgress.value, [0.35, 1], [0, 1], Extrapolation.CLAMP),
   }));
   /* 进/出协同模式时消息区换了容器 → React 必然重挂一次（跨父节点没法保留实例），
@@ -2944,14 +2967,6 @@ export function ChatScreen({
      用 ref 读 unreadMap 只为聚焦时的判空，不进依赖——否则聚焦期间未读态每变一次就会重跑、
      误触发失焦分支的 GET。GET 结果丢弃（messagesLimit=1，纯为服务端副作用，不动本页 state）。 */
   const unreadMap = useUnreadConvMap();
-  const conversationBgTasks = useConversationBackgroundTasks(conversationId);
-  const bgTaskCount = Object.keys(conversationBgTasks).length;
-  const [bgTasksSheetVisible, setBgTasksSheetVisible] = useState(false);
-  const [mentionedDeviceIds, setMentionedDeviceIds] = useState<string[]>([]);
-  useEffect(() => {
-    setBgTasksSheetVisible(false);
-    setMentionedDeviceIds([]);
-  }, [conversationId]);
   const { isManualUnreadHeld, clearConversationOnBlur } = useManualUnreadHold();
   const unreadMapRef = useRef(unreadMap);
   unreadMapRef.current = unreadMap;
@@ -7554,7 +7569,7 @@ export function ChatScreen({
    * 挂载条件若还挂在 collabDismissed 上，胶囊只会在状态翻转那一刻才挂出来，而那时
    * progress 已经是 1 —— 只能补一段定时动画，跟手是做不到的。
    */
-  const headerCapsuleMode = collabPresumedAvailable;
+  const headerCapsuleMode = collabPresumedAvailable || hasBgTasks;
   /** 玻璃胶囊那条路：按压反馈交给整颗胶囊（系统 interactive glass 带着 children 一起形变），
    *  各格因此**不再自己缩**。自绘胶囊没有这个整体动画，仍由各格自己做 bouncy。 */
   const capsuleUsesSystemPress = IS_IOS_LIQUID_GLASS && headerCapsuleMode;
@@ -7660,10 +7675,22 @@ export function ChatScreen({
    *  将来若真要回填数量，诚实的口径是「文档数 + 项目数」（排除那两个占位），而且该放进工作区
    *  里的走马灯指示器 —— 东西在那儿，计数就该长在那儿。
    */
-  const collabEntryNode = headerCapsuleMode ? (
-    <Reanimated.View style={collabEntryStyle}>
+  const collabEntryNode = collabPresumedAvailable ? (
+    <Reanimated.View
+      testID="chat-header-collab-slot"
+      style={[styles.headerCapsuleAnimatedSlot, collabEntryStyle]}
+      pointerEvents={collabDismissed ? 'auto' : 'none'}
+      accessibilityElementsHidden={!collabDismissed}
+      importantForAccessibility={collabDismissed ? 'auto' : 'no-hide-descendants'}
+    >
       {capsuleUsesSystemPress ? (
-        <Pressable style={styles.headerCapsuleSegment} onPress={openCollabWorkspace}>
+        <Pressable
+          testID="chat-header-collab-button"
+          style={styles.headerCapsuleSegment}
+          onPress={openCollabWorkspace}
+          accessibilityRole="button"
+          accessibilityLabel="打开协同工作区"
+        >
           <Ionicons name="layers-outline" size={21} color={colors.textSecondary} />
         </Pressable>
       ) : (
@@ -7672,16 +7699,36 @@ export function ChatScreen({
           onPress={openCollabWorkspace}
           iosForceWorklet
         >
-          <Ionicons name="layers-outline" size={21} color={colors.textSecondary} />
+          <View
+            testID="chat-header-collab-button"
+            style={styles.headerCapsuleSegment}
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel="打开协同工作区"
+          >
+            <Ionicons name="layers-outline" size={21} color={colors.textSecondary} />
+          </View>
         </AnimatedCircleButton>
       )}
+      <View style={styles.headerCapsuleDivider} />
     </Reanimated.View>
   ) : null;
-  /* 胶囊里的两格 + 中缝，两条路共用。 */
+  const bgTasksEntryNode = hasBgTasks ? (
+    <>
+      <ChatBackgroundTasksButton
+        count={bgTaskCount}
+        onPress={() => setBgTasksSheetVisible(true)}
+        variant="capsuleSegment"
+        useSystemPress={capsuleUsesSystemPress}
+      />
+      <View style={styles.headerCapsuleDivider} />
+    </>
+  ) : null;
+  /* 胶囊内所有按钮（左→右：后台任务（有才现）| 协同入口（有且收起时现）| ⋯），两条路共用。 */
   const headerCapsuleContent = (
     <>
+      {bgTasksEntryNode}
       {collabEntryNode}
-      <View style={styles.headerCapsuleDivider} />
       {convMenuTrigger}
     </>
   );
@@ -7698,6 +7745,7 @@ export function ChatScreen({
        它自带的 tap recognizer 是 cancelsTouchesInView=NO + simultaneous，不挡各格的点击；
        卡片级 onGlassPress 我们不接，落在格子上的 tap 各格自己处理。 */
     <AnimatedBouncyGlassCard
+      testID="chat-header-capsule"
       style={[styles.headerGlassCapsule, collabCapsuleGrowStyle]}
       cornerRadius={HEADER_CIRCLE_BTN_SIZE / 2}
       interactive
@@ -7707,7 +7755,10 @@ export function ChatScreen({
   ) : (
     /* 自绘胶囊（Android / iOS<26）同样跟着进度伸缩 —— 它是普通 View，包成 Reanimated.View
        就能接同一条 width 动画。收到一格宽（48）时圆角 24 正好画成一颗圆钮。 */
-    <Reanimated.View style={[styles.headerCapsule, collabCapsuleGrowStyle]}>
+    <Reanimated.View
+      testID="chat-header-capsule"
+      style={[styles.headerCapsule, collabCapsuleGrowStyle]}
+    >
       {headerCapsuleContent}
     </Reanimated.View>
   );
@@ -7806,12 +7857,6 @@ export function ChatScreen({
           </View>
         ) : null}
         <View style={styles.headerRightSlot} testID="chat-header-right-actions">
-          {conversationId && bgTaskCount > 0 ? (
-            <ChatBackgroundTasksButton
-              count={bgTaskCount}
-              onPress={() => setBgTasksSheetVisible(true)}
-            />
-          ) : null}
           {headerActions}
         </View>
       </View>
