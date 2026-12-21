@@ -15,6 +15,7 @@ import {
   isInlineFilterOutOfView,
 } from '../src/utils/inlineFilterVisibility';
 import { TodayScreen } from '../src/screens/TodayScreen';
+import { HEADER_CAPSULE_ICON_PRESS_OPACITY } from '../src/theme/layout';
 
 let mockIsIosLiquidGlass = false;
 let mockInsets = { top: 44, bottom: 34 };
@@ -579,22 +580,26 @@ describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集
     expect(StyleSheet.flatten(pinFilterIcon().props.style).opacity).toBeUndefined();
     expect(StyleSheet.flatten(headerMenuIcon().props.style).opacity).toBeUndefined();
 
-    // 打开筛选 MenuView：仅筛选图标轻微变浅至 0.68，右侧 ⋯ 不受影响；关闭立即恢复
+    // 打开筛选 MenuView：仅筛选图标变浅至 HEADER_CAPSULE_ICON_PRESS_OPACITY(0.52)，右侧 ⋯ 不受影响；关闭立即恢复
     act(() => {
       pinFilterMenu.props.onOpenMenu();
     });
-    expect(StyleSheet.flatten(pinFilterIcon().props.style).opacity).toBe(0.68);
+    expect(StyleSheet.flatten(pinFilterIcon().props.style).opacity).toBe(
+      HEADER_CAPSULE_ICON_PRESS_OPACITY,
+    );
     expect(StyleSheet.flatten(headerMenuIcon().props.style).opacity).toBeUndefined();
     act(() => {
       pinFilterMenu.props.onCloseMenu();
     });
     expect(StyleSheet.flatten(pinFilterIcon().props.style).opacity).toBeUndefined();
 
-    // 打开右侧 ⋯ MenuView：仅 ⋯ 轻微变浅至 0.68，左侧筛选图标不受影响；关闭立即恢复
+    // 打开右侧 ⋯ MenuView：仅 ⋯ 变浅至 HEADER_CAPSULE_ICON_PRESS_OPACITY(0.52)，左侧筛选图标不受影响；关闭立即恢复
     act(() => {
       headerMenuInCapsule.props.onOpenMenu();
     });
-    expect(StyleSheet.flatten(headerMenuIcon().props.style).opacity).toBe(0.68);
+    expect(StyleSheet.flatten(headerMenuIcon().props.style).opacity).toBe(
+      HEADER_CAPSULE_ICON_PRESS_OPACITY,
+    );
     expect(StyleSheet.flatten(pinFilterIcon().props.style).opacity).toBeUndefined();
     act(() => {
       headerMenuInCapsule.props.onCloseMenu();
@@ -609,14 +614,16 @@ describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集
     )[0];
     expect(clearPressable).toBeDefined();
     expect(StyleSheet.flatten(clearPressable.props.style({ pressed: false })).opacity).toBeUndefined();
-    expect(StyleSheet.flatten(clearPressable.props.style({ pressed: true })).opacity).toBe(0.68);
+    expect(StyleSheet.flatten(clearPressable.props.style({ pressed: true })).opacity).toBe(
+      HEADER_CAPSULE_ICON_PRESS_OPACITY,
+    );
     expect(StyleSheet.flatten(clearPressable.props.style({ pressed: true })).backgroundColor).toBeUndefined();
     act(() => {
       clearPressable.props.onPress();
     });
     expect(findHostByTestId(tree, 'today-header-filter-clear-button')).toHaveLength(0);
 
-    // 2) 切到任务页并滚出 → 同款 BouncyGlassCard 胶囊，筛选格为 Pressable（按压仅自身 0.68、无底色圆圈），点开复用 TaskFilterSheet
+    // 2) 切到任务页并滚出 → 同款 BouncyGlassCard 胶囊，筛选格为 Pressable（按压仅自身 0.52、无底色圆圈），点开复用 TaskFilterSheet
     act(() => {
       findHostByTestId(tree, 'mock-native-tab-bar')[0].props.onChange('tasks');
     });
@@ -640,7 +647,9 @@ describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集
     )[0];
     expect(taskFilterPressable).toBeDefined();
     expect(StyleSheet.flatten(taskFilterPressable.props.style({ pressed: false })).opacity).toBeUndefined();
-    expect(StyleSheet.flatten(taskFilterPressable.props.style({ pressed: true })).opacity).toBe(0.68);
+    expect(StyleSheet.flatten(taskFilterPressable.props.style({ pressed: true })).opacity).toBe(
+      HEADER_CAPSULE_ICON_PRESS_OPACITY,
+    );
     expect(StyleSheet.flatten(taskFilterPressable.props.style({ pressed: true })).backgroundColor).toBeUndefined();
     act(() => {
       taskFilterPressable.props.onPress();
@@ -744,8 +753,10 @@ describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集
     expect(androidCapsuleStyle.borderRadius).toBe(24);
     expect(androidCapsuleStyle.overflow).toBe('hidden');
     expect(findHostByTestId(tree, 'today-header-right-actions')[0].children).toHaveLength(1);
-    // Android 胶囊内两颗 AnimatedCircleButton（筛选 & ⋯）各自独立接线 pressOpacity=0.68
-    const androidCapsuleBtns = androidCapsule.findAll((n) => n.props?.pressOpacity === 0.68);
+    // Android 胶囊内两颗 AnimatedCircleButton（筛选 & ⋯）各自独立接线 pressOpacity=0.52
+    const androidCapsuleBtns = androidCapsule.findAll(
+      (n) => n.props?.pressOpacity === HEADER_CAPSULE_ICON_PRESS_OPACITY,
+    );
     expect(androidCapsuleBtns.length).toBeGreaterThanOrEqual(2);
 
     // 点开同一份 Android pin-filter-menu-popover 并选中「包含折叠」

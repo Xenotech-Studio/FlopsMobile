@@ -239,9 +239,10 @@ describe('ChatBackgroundTasksButton', () => {
     mockIsDark = false;
   });
 
-  test('胶囊内默认形态：中性顶栏图标色+紧贴时钟右下纯文字数量（1位/2位/99+）+单图标按压变浅，覆盖浅/暗主题与 iOS26/旧iOS/Android', () => {
+  test('胶囊内默认形态：统一 44×48 触摸区+左补 4pt 圆心对齐+中性纯文字数量（1位/2位/99+）+按压变浅(0.52)，覆盖浅/暗主题与 iOS26/旧iOS/Android', () => {
     const appColors = require('../src/theme/appColors');
     const { HEADER_CAPSULE_ICON_PRESS_OPACITY } = require('../src/theme/layout');
+    expect(HEADER_CAPSULE_ICON_PRESS_OPACITY).toBe(0.52);
     const onPress = jest.fn();
     let tree!: TestRenderer.ReactTestRenderer;
     act(() => {
@@ -249,7 +250,7 @@ describe('ChatBackgroundTasksButton', () => {
     });
     expect(tree.toJSON()).toBeNull();
 
-    // 1) 浅色主题 + 旧 iOS / Android 胶囊内格（1 位数 3，48×48，传 pressOpacity 给 AnimatedCircleButton）
+    // 1) 浅色主题 + 旧 iOS / Android 胶囊内格（统一 44×48，外层无 paddingLeft 避免与内层双倍叠加，传 pressOpacity=0.52）
     act(() => {
       tree.update(<ChatBackgroundTasksButton count={3} onPress={onPress} />);
     });
@@ -265,11 +266,15 @@ describe('ChatBackgroundTasksButton', () => {
     expect(circleBtn.props.iosForceWorklet).toBe(true);
     expect(circleBtn.props.pressOpacity).toBe(HEADER_CAPSULE_ICON_PRESS_OPACITY);
     const segStyle = StyleSheet.flatten(circleBtn.props.style);
-    expect(segStyle.width).toBe(48);
+    expect(segStyle.width).toBe(44);
     expect(segStyle.height).toBe(48);
+    expect(segStyle.paddingLeft).toBeUndefined();
     expect(segStyle.backgroundColor).toBeUndefined();
     expect(segStyle.shadowOpacity).toBeUndefined();
     expect(segStyle.borderRadius).toBeUndefined();
+    const innerBtnStyle = StyleSheet.flatten(btn.props.style);
+    expect(innerBtnStyle.width).toBe(44);
+    expect(innerBtnStyle.paddingLeft).toBe(4);
 
     // 数量锚定在 20×20 图标定位盒内部（紧贴时钟右下外沿，随图标同步按压变浅与缩放，且无圆圈背景/描边）
     const cluster = tree.root.findByProps({ testID: 'chat-bg-tasks-icon-cluster' });
@@ -303,9 +308,7 @@ describe('ChatBackgroundTasksButton', () => {
 
     // 2) 两位数（12）：left=16, bottom=-5，保持在 44×48 格内且不压时钟笔画
     act(() => {
-      tree.update(
-        <ChatBackgroundTasksButton count={12} onPress={onPress} useSystemPress compactAdjacent />,
-      );
+      tree.update(<ChatBackgroundTasksButton count={12} onPress={onPress} useSystemPress />);
     });
     const twoDigitStyle = StyleSheet.flatten(
       tree.root.findByProps({ testID: 'chat-bg-tasks-badge' }).props.style,
@@ -314,24 +317,16 @@ describe('ChatBackgroundTasksButton', () => {
     expect(twoDigitStyle.bottom).toBe(-5);
     expect(collectAllText(tree)).toContain('12');
 
-    // 3) 暗色主题 + iOS 26 Liquid Glass + 99+ 封顶（Pressable 按下轻微变浅至 0.68，松开恢复，时钟与数量同步）
+    // 3) 暗色主题 + iOS 26 Liquid Glass + 99+ 封顶（Pressable 按下变浅至 0.52，松开恢复，时钟与数量同步）
     mockIsDark = true;
     act(() => {
-      tree.update(
-        <ChatBackgroundTasksButton
-          count={120}
-          onPress={onPress}
-          useSystemPress
-          compactAdjacent
-        />,
-      );
+      tree.update(<ChatBackgroundTasksButton count={120} onPress={onPress} useSystemPress />);
     });
     expect(tree.root.findAllByProps({ testID: 'mock-animated-circle-btn' })).toHaveLength(0);
     const glassBtn = tree.root.findByProps({ testID: 'chat-bg-tasks-button' });
     expect(glassBtn.props.accessibilityRole).toBe('button');
     expect(glassBtn.props.accessibilityLabel).toBe('后台任务，120 个运行中');
     expect(glassBtn.props.accessibilityValue).toEqual({ text: '120' });
-    // 验证 Pressable 静息态与按压态（函数式 style + 宿主 View 实测样式）
     const pressableInst = tree.root.findAll(
       (n) => n.props?.testID === 'chat-bg-tasks-button' && typeof n.props?.style === 'function',
     )[0];
@@ -369,35 +364,13 @@ describe('ChatBackgroundTasksButton', () => {
     });
     expect(onPress).toHaveBeenCalledTimes(2);
 
-    // 4) Android / 旧 iOS 紧凑相邻态：外层 AnimatedCircleButton 传 pressOpacity 且无 paddingLeft（避免与内层双重叠加）
-    act(() => {
-      tree.update(
-        <ChatBackgroundTasksButton
-          count={5}
-          onPress={onPress}
-          useSystemPress={false}
-          compactAdjacent
-        />,
-      );
-    });
-    const androidCircleNode = tree.root.findByProps({ testID: 'mock-animated-circle-btn' });
-    expect(androidCircleNode.props.pressOpacity).toBe(HEADER_CAPSULE_ICON_PRESS_OPACITY);
-    const androidPairedOuter = StyleSheet.flatten(androidCircleNode.props.style);
-    const androidPairedInner = StyleSheet.flatten(
-      tree.root.findByProps({ testID: 'chat-bg-tasks-button' }).props.style,
-    );
-    expect(androidPairedOuter.width).toBe(44);
-    expect(androidPairedOuter.paddingLeft).toBeUndefined();
-    expect(androidPairedInner.width).toBe(44);
-    expect(androidPairedInner.paddingLeft).toBe(4);
-
-    // 5) 独立圆钮变体（variant="circle"）不启用胶囊 pressOpacity
+    // 4) 独立圆钮变体（variant="circle"）维持 48×48 且不启用胶囊 pressOpacity
     act(() => {
       tree.update(<ChatBackgroundTasksButton count={2} onPress={onPress} variant="circle" />);
     });
-    expect(
-      tree.root.findByProps({ testID: 'mock-animated-circle-btn' }).props.pressOpacity,
-    ).toBeUndefined();
+    const standaloneCircle = tree.root.findByProps({ testID: 'mock-animated-circle-btn' });
+    expect(standaloneCircle.props.pressOpacity).toBeUndefined();
+    expect(StyleSheet.flatten(standaloneCircle.props.style).width).toBe(48);
 
     act(() => {
       tree.update(<ChatBackgroundTasksButton count={0} onPress={onPress} useSystemPress />);
@@ -405,9 +378,10 @@ describe('ChatBackgroundTasksButton', () => {
     expect(tree.toJSON()).toBeNull();
   });
 
-  test('ChatScreen 右上角胶囊结构契约：全部按钮组合无竖线分界，且各图标独立接线按压轻微变浅（单独圆钮不变），今日页不受影响', () => {
+  test('ChatScreen 右上角胶囊视觉等距与交互契约：3格严格等距(42/42)、2格对称(24/64)、折叠态居中(24)、全44×48热区、无竖线、今日页不变', () => {
     const fs = require('fs');
     const path = require('path');
+    const { HEADER_CIRCLE_BTN_SIZE } = require('../src/theme/layout');
     const chatSrc = fs.readFileSync(
       path.resolve(__dirname, '../src/screens/ChatScreen.tsx'),
       'utf8',
@@ -421,13 +395,46 @@ describe('ChatBackgroundTasksButton', () => {
       'utf8',
     );
 
-    // 1) headerCapsuleMode 同时覆盖协同与后台任务，0 任务且无协同时仍为单圆钮
+    // 1) 几何等距验证（与 ChatScreen.tsx / ChatScreen.styles.ts 常量完全一致）
+    const slotW = HEADER_CIRCLE_BTN_SIZE - 4; // 44
+    const endPad = 4;
+    const capRadius = HEADER_CIRCLE_BTN_SIZE / 2; // 24
+    expect(slotW).toBeGreaterThanOrEqual(44);
+
+    // 3 格（时钟 + 编辑器 + ⋯）：总宽 132，中心 24 / 66 / 108，间距 42 === 42
+    const w3 = slotW * 3;
+    const cClock3 = endPad + (slotW - endPad) / 2;
+    const cCollab3 = slotW + slotW / 2;
+    const cMore3 = slotW * 2 + (slotW - endPad) / 2;
+    expect(cClock3).toBe(capRadius);
+    expect(w3 - cMore3).toBe(capRadius);
+    expect(cCollab3 - cClock3).toBe(cMore3 - cCollab3);
+    expect(cCollab3 - cClock3).toBe(42);
+
+    // 2 格（时钟 + ⋯ 或 编辑器 + ⋯）：总宽 88，中心 24 / 64，两端距边缘严格对称 24 / 24
+    const w2 = slotW * 2;
+    const cLeft2 = endPad + (slotW - endPad) / 2;
+    const cMore2 = slotW + (slotW - endPad) / 2;
+    expect(cLeft2).toBe(capRadius);
+    expect(w2 - cMore2).toBe(capRadius);
+    expect(cMore2 - cLeft2).toBe(40);
+
+    // 1 格折叠态（collab open, progress=0, 总宽 48, justifyContent: flex-end）：⋯ 格在 x=4..48，中心 24 精准居中
+    const w1 = HEADER_CIRCLE_BTN_SIZE;
+    const cMore1 = (w1 - slotW) + (slotW - endPad) / 2;
+    expect(cMore1).toBe(capRadius);
+
+    // 2) ChatScreen.tsx 与 ChatScreen.styles.ts 源码契约一致
+    expect(chatSrc).toContain('const HEADER_CAPSULE_SLOT_WIDTH = HEADER_CIRCLE_BTN_SIZE - 4;');
+    expect(chatSrc).toContain('const HEADER_CAPSULE_TWO_BTN_WIDTH = HEADER_CAPSULE_SLOT_WIDTH * 2;');
+    expect(chatSrc).toContain('const HEADER_CAPSULE_THREE_BTN_WIDTH = HEADER_CAPSULE_SLOT_WIDTH * 3;');
+    expect(chatSrc).toContain('styles.headerCapsuleSegmentStartPad');
+    expect(chatSrc).toContain('styles.headerCapsuleSegmentEndPad');
     expect(chatSrc).toContain('const headerCapsuleMode = collabPresumedAvailable || hasBgTasks;');
     expect(chatSrc).toContain(
       'const headerMultiButtonCapsule = hasBgTasks || (collabPresumedAvailable && collabDismissed);',
     );
 
-    // 2) ChatBackgroundTasksButton 必须以 capsuleSegment 形态放在 headerCapsuleContent 内，而非 headerRightSlot 的独立圆钮兄弟
     const rightSlotMatch = chatSrc.match(
       /testID="chat-header-right-actions"[\s\S]*?<\/View>/,
     );
@@ -435,10 +442,10 @@ describe('ChatBackgroundTasksButton', () => {
     expect(rightSlotMatch?.[0]).toContain('{headerActions}');
     expect(rightSlotMatch?.[0]).not.toContain('ChatBackgroundTasksButton');
 
-    // 3) 对话页胶囊内彻底去掉竖线分界（时钟+更多 / 时钟+编辑器+更多 / 编辑器+更多 均无分界线）
+    // 3) 对话页胶囊无竖线分界，且今日页原分隔线不变
     expect(chatSrc).not.toContain('headerCapsuleDivider');
     expect(stylesSrc).not.toContain('headerCapsuleDivider');
-    expect(chatSrc).toContain('const HEADER_CAPSULE_SEGMENT_STEP = HEADER_CIRCLE_BTN_SIZE;');
+    expect(todaySrc).toContain('headerCapsuleDivider');
 
     const capsuleContentMatch = chatSrc.match(
       /const headerCapsuleContent = \([\s\S]*?\);/,
@@ -451,7 +458,7 @@ describe('ChatBackgroundTasksButton', () => {
     expect(collabIdx).toBeGreaterThan(bgIdx);
     expect(menuIdx).toBeGreaterThan(collabIdx);
 
-    // 4) 多按钮胶囊内各入口独立按压变浅：协同(Pressable/AnimatedCircleButton)、⋯(iOS MenuView / Android AnimatedCircleButton 仅多按钮态)
+    // 4) 多按钮胶囊内各入口独立按压变浅（单独圆钮不变）
     expect(chatSrc).toContain('pressed && styles.headerCapsuleIconPressed');
     expect(chatSrc).toContain('pressOpacity={HEADER_CAPSULE_ICON_PRESS_OPACITY}');
     expect(chatSrc).toContain(
@@ -460,14 +467,10 @@ describe('ChatBackgroundTasksButton', () => {
     expect(chatSrc).toContain(
       'headerMultiButtonCapsule && conversationId && convMenuCapsulePressed',
     );
+    expect(stylesSrc).toContain('headerCapsuleSegmentStartPad');
+    expect(stylesSrc).toContain('headerCapsuleSegmentEndPad');
     expect(stylesSrc).toContain('headerCapsuleIconPressed');
-
-    // 5) 胶囊样式确保紧凑相邻格与协同伸缩槽就位，且今日页原有分隔线保持不变
-    expect(stylesSrc).toContain('headerCapsuleAnimatedSlot');
-    expect(stylesSrc).toContain('headerCapsulePairedSegmentSize');
-    expect(stylesSrc).toContain('headerCapsulePairedCollabSegment');
     expect(stylesSrc).not.toMatch(/headerRightSlot:\s*\{[^}]*gap:/);
-    expect(todaySrc).toContain('headerCapsuleDivider');
   });
 
   test('顶栏组合：有编辑器(3 按钮) / 无编辑器(2 按钮) / 0 任务(原按钮) 及长标题窄屏', () => {

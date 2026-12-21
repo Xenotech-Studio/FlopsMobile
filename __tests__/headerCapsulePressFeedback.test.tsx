@@ -128,7 +128,8 @@ describe('AnimatedCircleButton per-icon capsule pressOpacity (real Android / ios
     expect(StyleSheet.flatten(viewA.props.style).opacity).toBe(1);
     expect(StyleSheet.flatten(viewB.props.style).opacity).toBe(1);
 
-    // 按下 A：仅 A 变浅至 0.68，B 仍为 1
+    // 按下 A：仅 A 变浅至 0.52，B 仍为 1
+    expect(HEADER_CAPSULE_ICON_PRESS_OPACITY).toBe(0.52);
     act(() => {
       capturedGestures[0].onBegin?.();
     });

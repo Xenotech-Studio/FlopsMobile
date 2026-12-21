@@ -25,12 +25,10 @@ import { AnimatedCircleButton } from './AnimatedCircleButton';
 type Props = {
   count: number;
   onPress: () => void;
-  /** 视觉形态：默认作为胶囊内独立格（无独立圆圈底色/阴影），兼容保留 circle 形态 */
+  /** 视觉形态：默认作为胶囊内独立格（44×48，左补 4pt 使时钟中心对齐胶囊左半圆圆心 24pt，无独立圆圈底色/阴影），兼容保留 circle 形态 */
   variant?: 'capsuleSegment' | 'circle';
   /** iOS 26+ 玻璃胶囊内由整颗 BouncyGlassCard interactive 提供按压缩放，各格使用 Pressable 不重复缩放 */
   useSystemPress?: boolean;
-  /** 紧邻协同编辑器图标（中间无竖线）时适度收紧右侧视觉空隙，同时保持 44×48 独立触摸区与角标不裁切 */
-  compactAdjacent?: boolean;
 };
 
 export function ChatBackgroundTasksButton({
@@ -38,13 +36,9 @@ export function ChatBackgroundTasksButton({
   onPress,
   variant = 'capsuleSegment',
   useSystemPress = false,
-  compactAdjacent = false,
 }: Props) {
   const { colors } = useAppTheme();
-  const styles = useMemo(
-    () => createStyles(colors, compactAdjacent),
-    [colors, compactAdjacent],
-  );
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const badgeText = formatBackgroundTaskBadgeCount(count);
   if (!badgeText) return null;
 
@@ -91,13 +85,13 @@ export function ChatBackgroundTasksButton({
 
   if (isSegment) {
     return (
-      <View style={styles.slot} testID="chat-bg-tasks-button-slot">
+      <View style={styles.segmentSlot} testID="chat-bg-tasks-button-slot">
         {useSystemPress ? (
           <Pressable
             testID="chat-bg-tasks-button"
             style={({ pressed }) => [
               styles.segmentBtn,
-              compactAdjacent ? styles.segmentBtnAdjacentPad : null,
+              styles.segmentStartPad,
               pressed ? styles.pressedFeedback : null,
             ]}
             onPress={onPress}
@@ -118,7 +112,7 @@ export function ChatBackgroundTasksButton({
           >
             <View
               testID="chat-bg-tasks-button"
-              style={[styles.segmentBtn, compactAdjacent ? styles.segmentBtnAdjacentPad : null]}
+              style={[styles.segmentBtn, styles.segmentStartPad]}
               accessible
               accessibilityRole="button"
               accessibilityLabel={a11yLabel}
@@ -134,7 +128,7 @@ export function ChatBackgroundTasksButton({
   }
 
   return (
-    <View style={styles.slot} testID="chat-bg-tasks-button-slot">
+    <View style={styles.circleSlot} testID="chat-bg-tasks-button-slot">
       <AnimatedCircleButton
         style={styles.circleBtn}
         onPress={onPress}
@@ -146,7 +140,7 @@ export function ChatBackgroundTasksButton({
       >
         <View
           testID="chat-bg-tasks-button"
-          style={styles.segmentBtn}
+          style={styles.circleInner}
           accessible
           accessibilityRole="button"
           accessibilityLabel={a11yLabel}
@@ -160,12 +154,18 @@ export function ChatBackgroundTasksButton({
   );
 }
 
-function createStyles(c: AppColors, compactAdjacent: boolean) {
-  const segmentWidth = compactAdjacent ? HEADER_CIRCLE_BTN_SIZE - 4 : HEADER_CIRCLE_BTN_SIZE;
+function createStyles(c: AppColors) {
+  const segmentWidth = HEADER_CIRCLE_BTN_SIZE - 4;
   return StyleSheet.create({
-    slot: {
+    segmentSlot: {
       position: 'relative',
       width: segmentWidth,
+      height: HEADER_CIRCLE_BTN_SIZE,
+      flexShrink: 0,
+    },
+    circleSlot: {
+      position: 'relative',
+      width: HEADER_CIRCLE_BTN_SIZE,
       height: HEADER_CIRCLE_BTN_SIZE,
       flexShrink: 0,
     },
@@ -175,8 +175,8 @@ function createStyles(c: AppColors, compactAdjacent: boolean) {
       justifyContent: 'center',
       alignItems: 'center',
     },
-    /** 紧邻协同图标时左补 4pt：时钟中心仍落在距胶囊左端 24pt 的半圆圆心上，仅收紧右侧向协同图标的空隙 */
-    segmentBtnAdjacentPad: {
+    /** 胶囊最左格左补 4pt：时钟视觉中心精准落在距胶囊左端 24pt 的半圆圆心上，与中/右格形成等距分布 */
+    segmentStartPad: {
       paddingLeft: 4,
     },
     pressedFeedback: {
@@ -190,6 +190,12 @@ function createStyles(c: AppColors, compactAdjacent: boolean) {
       alignItems: 'center',
       backgroundColor: c.surface,
       ...shadowCircleButtonThemed(c),
+    },
+    circleInner: {
+      width: HEADER_CIRCLE_BTN_SIZE,
+      height: HEADER_CIRCLE_BTN_SIZE,
+      justifyContent: 'center',
+      alignItems: 'center',
     },
     /** 20×20 图标定位盒：将纯文字数量直接锚定在时钟右下角外沿，随图标同步按压变浅与缩放且不偏到格边角 */
     iconCluster: {

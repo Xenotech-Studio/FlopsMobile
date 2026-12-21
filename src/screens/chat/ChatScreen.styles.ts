@@ -452,34 +452,29 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
      *  ⋯ 始终待在原处；靠左排的话会反过来把 ⋯ 裁掉。满宽时两者等价。 */
     justifyContent: 'flex-end',
   },
-  /** 胶囊里的一格：宽 = 胶囊高，图标中心落在端头半圆圆心上；不带底色，底色归胶囊。 */
+  /** 胶囊内统一格宽（44×48 独立触摸热区）：
+   *  左端格叠 headerCapsuleSegmentStartPad（paddingLeft: 4）→ 中心 24pt（左半圆圆心）
+   *  中间格不补偏置 → 中心 66pt
+   *  右端格（⋯）叠 headerCapsuleSegmentEndPad（paddingRight: 4）→ 中心距右端 24pt（右半圆圆心）
+   *  3 格(132pt) 视觉中心 24 / 66 / 108，相邻间距严格 42pt / 42pt 等距；2 格(88pt) 中心 24 / 64 对称。 */
   headerCapsuleSegment: {
-    /**
-     * 宽度 = 胶囊高度，不是拍脑袋的数：胶囊两端是半圆，半径 = 高/2 = 24，**末端半圆的圆心
-     * 就在距端点 24pt 处**。格子铺满胶囊、图标在格内居中，所以格宽取 48 时图标中心正好
-     * 落在 24 —— 跟半圆圆心重合，视觉上图标是"坐在端头那个圆里"的。
-     * 之前 40：图标中心落在 20 / 距右端 20，两颗都比圆心外偏 4pt，看着往两头挤。
-     */
-    width: HEADER_CIRCLE_BTN_SIZE,
+    width: HEADER_CIRCLE_BTN_SIZE - 4,
     height: HEADER_CIRCLE_BTN_SIZE,
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,
   },
-  /** 时钟与协同相邻时的紧凑格尺寸（44×48 独立触摸区）。 */
-  headerCapsulePairedSegmentSize: {
-    width: HEADER_CIRCLE_BTN_SIZE - 4,
+  headerCapsuleSegmentStartPad: {
+    paddingLeft: 4,
   },
-  /** 时钟与协同相邻时的协同格：右留 2pt 保持与时钟紧凑且与右侧 ⋯ 节奏均衡。 */
-  headerCapsulePairedCollabSegment: {
-    width: HEADER_CIRCLE_BTN_SIZE - 4,
-    paddingRight: 2,
+  headerCapsuleSegmentEndPad: {
+    paddingRight: 4,
   },
   /** 多按钮胶囊内单个图标按下时的轻微变浅（仅作用于被按图标本身，不加圆圈底色）。 */
   headerCapsuleIconPressed: {
     opacity: HEADER_CAPSULE_ICON_PRESS_OPACITY,
   },
-  /** 胶囊内可伸缩格（协同入口）：宽度 0→(48 或 44) 随溶解进度平滑显隐。 */
+  /** 胶囊内可伸缩格（协同入口）：宽度 0→44 随溶解进度平滑显隐。 */
   headerCapsuleAnimatedSlot: {
     flexDirection: 'row',
     alignItems: 'center',
