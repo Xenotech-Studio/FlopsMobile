@@ -465,11 +465,12 @@ const COLLAB_SHEET_DISMISS_TRAVEL = 20;
  */
 const COLLAB_SHEET_DISMISS_COMMIT = 0.5;
 
-/** 单格步进宽 = 一格宽 + 分隔线（用于 1→2 格与 2→3 格胶囊平滑伸缩）。 */
+/** 单格步进宽 = 一格宽 + 分隔线（无后台任务时的协同 1→2 格平滑伸缩）。 */
 const HEADER_CAPSULE_SEGMENT_STEP = HEADER_CIRCLE_BTN_SIZE + StyleSheet.hairlineWidth;
-/** 双格胶囊宽 = 两格（各取胶囊高，图标才落在末端半圆圆心上）+ 中缝那条 hairline。
- *  展开动画从「基础宽」（无后台任务=1格，有后台任务=2格）平滑长出协同入口那一格。 */
+/** 双格胶囊宽 = 两格（各取胶囊高，图标才落在末端半圆圆心上）+ 中缝那条 hairline。 */
 const HEADER_CAPSULE_WIDTH = HEADER_CIRCLE_BTN_SIZE + HEADER_CAPSULE_SEGMENT_STEP;
+/** 时钟（后台任务）与协同编辑器相邻时各自的紧凑格宽（44×48 满足独立触摸热区，两者间无竖线且视觉更紧凑）。 */
+const HEADER_CAPSULE_PAIRED_SEGMENT_WIDTH = HEADER_CIRCLE_BTN_SIZE - 4;
 
 /** 三档 [peek, mid, max] 里的下标。max 是溶解的起点档；mid 才是常态驻留档 ——
  *  mid = 0.58×容器 ≈ 半个屏幕（max = 0.92×容器 ≈ 屏幕的八成，那是「对话占大半屏」，
@@ -2552,18 +2553,23 @@ export function ChatScreen({
    * 松手不够 COMMIT 时 gorhom 把 sheet 弹回档位、进度连续退到 0，胶囊也一路缩回基础宽。
    * 反方向（点入口重新打开）同理 —— openCollabWorkspace 把进度拨回 0，胶囊跟着收。
    *
-   * 后台任务图标与协同入口、⋯ 共用同一颗右上角胶囊（左→右：后台任务 | 协同 | ⋯）：
-   *  - 无后台任务 + 有协同：1 格(48) ↔ 2 格(96+hairline)
-   *  - 有后台任务 + 无协同：固定 2 格(96+hairline)
-   *  - 有后台任务 + 有协同：2 格(96+hairline，协同展开态仍保留后台任务与 ⋯) ↔ 3 格(144+2*hairline)
-   *  - 协同格自身宽度 0→(48+hairline) + overflow:hidden，保证后台任务在左侧始终可见不裁切。
+   * 后台任务图标与协同入口、⋯ 共用同一颗右上角胶囊（左→右：后台任务 [无竖线] 协同 | ⋯）：
+   *  - 无后台任务 + 有协同：1 格(48) ↔ 2 格(96+hairline)（原样不变）
+   *  - 有后台任务 + 无协同：固定 2 格(96+hairline)（后台任务 | ⋯）
+   *  - 有后台任务 + 有协同：协同展开态(44+hairline+48) ↔ 协同收起态(44+44+hairline+48)，
+   *    时钟与协同图标之间无竖线且紧凑分组，仅在右侧 ⋯ 前保留一道分隔线。
    */
   const collabCapsuleGrowStyle = useAnimatedStyle(() => {
-    const baseWidth = hasBgTasks ? HEADER_CAPSULE_WIDTH : HEADER_CIRCLE_BTN_SIZE;
     if (!collabPresumedAvailable) {
-      return { width: baseWidth };
+      return { width: hasBgTasks ? HEADER_CAPSULE_WIDTH : HEADER_CIRCLE_BTN_SIZE };
     }
-    const expandedWidth = baseWidth + HEADER_CAPSULE_SEGMENT_STEP;
+    const baseWidth = hasBgTasks
+      ? HEADER_CAPSULE_PAIRED_SEGMENT_WIDTH + StyleSheet.hairlineWidth + HEADER_CIRCLE_BTN_SIZE
+      : HEADER_CIRCLE_BTN_SIZE;
+    const collabStep = hasBgTasks
+      ? HEADER_CAPSULE_PAIRED_SEGMENT_WIDTH
+      : HEADER_CAPSULE_SEGMENT_STEP;
+    const expandedWidth = baseWidth + collabStep;
     return {
       width: interpolate(
         collabDismissProgress.value,
@@ -2577,11 +2583,11 @@ export function ChatScreen({
     width: interpolate(
       collabDismissProgress.value,
       [0, 1],
-      [0, HEADER_CAPSULE_SEGMENT_STEP],
+      [0, hasBgTasks ? HEADER_CAPSULE_PAIRED_SEGMENT_WIDTH : HEADER_CAPSULE_SEGMENT_STEP],
       Extrapolation.CLAMP,
     ),
     opacity: interpolate(collabDismissProgress.value, [0.35, 1], [0, 1], Extrapolation.CLAMP),
-  }));
+  }), [hasBgTasks]);
   /* 进/出协同模式时消息区换了容器 → React 必然重挂一次（跨父节点没法保留实例），
      滚动位置随之回到顶部。重新武装钉底窗口，让内容量完高度后自己贴回底部
      （armForOpen 是时间窗口式的，图片/附件慢慢量出高度也能跟上）。 */
@@ -7675,6 +7681,7 @@ export function ChatScreen({
    *  将来若真要回填数量，诚实的口径是「文档数 + 项目数」（排除那两个占位），而且该放进工作区
    *  里的走马灯指示器 —— 东西在那儿，计数就该长在那儿。
    */
+  const collabPairedWithBgTasks = hasBgTasks && collabPresumedAvailable;
   const collabEntryNode = collabPresumedAvailable ? (
     <Reanimated.View
       testID="chat-header-collab-slot"
@@ -7686,7 +7693,10 @@ export function ChatScreen({
       {capsuleUsesSystemPress ? (
         <Pressable
           testID="chat-header-collab-button"
-          style={styles.headerCapsuleSegment}
+          style={[
+            styles.headerCapsuleSegment,
+            collabPairedWithBgTasks && styles.headerCapsulePairedCollabSegment,
+          ]}
           onPress={openCollabWorkspace}
           accessibilityRole="button"
           accessibilityLabel="打开协同工作区"
@@ -7695,13 +7705,19 @@ export function ChatScreen({
         </Pressable>
       ) : (
         <AnimatedCircleButton
-          style={styles.headerCapsuleSegment}
+          style={[
+            styles.headerCapsuleSegment,
+            collabPairedWithBgTasks && styles.headerCapsulePairedSegmentSize,
+          ]}
           onPress={openCollabWorkspace}
           iosForceWorklet
         >
           <View
             testID="chat-header-collab-button"
-            style={styles.headerCapsuleSegment}
+            style={[
+              styles.headerCapsuleSegment,
+              collabPairedWithBgTasks && styles.headerCapsulePairedCollabSegment,
+            ]}
             accessible
             accessibilityRole="button"
             accessibilityLabel="打开协同工作区"
@@ -7710,25 +7726,26 @@ export function ChatScreen({
           </View>
         </AnimatedCircleButton>
       )}
-      <View style={styles.headerCapsuleDivider} />
+      {!hasBgTasks ? <View style={styles.headerCapsuleDivider} /> : null}
     </Reanimated.View>
   ) : null;
   const bgTasksEntryNode = hasBgTasks ? (
-    <>
-      <ChatBackgroundTasksButton
-        count={bgTaskCount}
-        onPress={() => setBgTasksSheetVisible(true)}
-        variant="capsuleSegment"
-        useSystemPress={capsuleUsesSystemPress}
-      />
-      <View style={styles.headerCapsuleDivider} />
-    </>
+    <ChatBackgroundTasksButton
+      count={bgTaskCount}
+      onPress={() => setBgTasksSheetVisible(true)}
+      variant="capsuleSegment"
+      useSystemPress={capsuleUsesSystemPress}
+      compactAdjacent={collabPairedWithBgTasks}
+    />
   ) : null;
-  /* 胶囊内所有按钮（左→右：后台任务（有才现）| 协同入口（有且收起时现）| ⋯），两条路共用。 */
+  /* 胶囊内所有按钮（左→右：后台任务 [无竖线] 协同入口 | ⋯）：
+   * - 有后台任务时，仅在右侧 ⋯ 菜单前保留一道分隔线，时钟与协同图标相邻时无竖线且收紧距离；
+   * - 无后台任务仅有协同时，分隔线随 collabEntryNode 一起收放（progress=0 时零分隔线）。 */
   const headerCapsuleContent = (
     <>
       {bgTasksEntryNode}
       {collabEntryNode}
+      {hasBgTasks ? <View style={styles.headerCapsuleDivider} /> : null}
       {convMenuTrigger}
     </>
   );

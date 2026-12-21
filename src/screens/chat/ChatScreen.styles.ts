@@ -465,6 +465,15 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
     justifyContent: 'center',
     flexShrink: 0,
   },
+  /** 时钟与协同相邻时的紧凑格尺寸（44×48 独立触摸区）。 */
+  headerCapsulePairedSegmentSize: {
+    width: HEADER_CIRCLE_BTN_SIZE - 4,
+  },
+  /** 时钟与协同相邻时的协同格：右留 6pt 让图层图标适度靠向左侧时钟（无竖线），与右侧 ⋯ 分隔线保持呼吸。 */
+  headerCapsulePairedCollabSegment: {
+    width: HEADER_CIRCLE_BTN_SIZE - 4,
+    paddingRight: 6,
+  },
   /** 胶囊内可伸缩格（协同入口 + 紧随其后的分隔线）：宽度 0→(48+hairline) 随溶解进度平滑显隐。 */
   headerCapsuleAnimatedSlot: {
     flexDirection: 'row',

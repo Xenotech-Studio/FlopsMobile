@@ -2,7 +2,8 @@
  * 对话页右上角「后台任务」入口按钮：
  * - count <= 0 时返回 null（无后台任务不占位、不干扰标题宽度与既有布局）；
  * - 默认作为右上角既有胶囊内的独立 icon button（variant="capsuleSegment"，不套额外圆圈/底色/阴影），
- *   图标右下角挂清晰数字角标（>99 封顶 99+），角标完全位于 48x48 格内，避免被胶囊圆角/overflow 裁切；
+ *   图标与右下角数量文字均沿用顶栏普通图标的中性色（随暗色/浅色主题自动适配），数量为纯文字无圆圈底色，
+ *   且完全位于格内，避免被胶囊圆角/overflow 裁切；
  * - iOS 26 玻璃胶囊态（useSystemPress=true）由外层 BouncyGlassCard interactive 统一负责按压形变，
  *   内部用 Pressable 避免嵌套玻璃圆圈或双重缩放；Android / iOS<26 走 AnimatedCircleButton iosForceWorklet。
  */
@@ -27,6 +28,8 @@ type Props = {
   variant?: 'capsuleSegment' | 'circle';
   /** iOS 26+ 玻璃胶囊内由整颗 BouncyGlassCard interactive 提供按压缩放，各格使用 Pressable 不重复缩放 */
   useSystemPress?: boolean;
+  /** 紧邻协同编辑器图标（中间无竖线）时适度收紧右侧视觉空隙，同时保持 44×48 独立触摸区与角标不裁切 */
+  compactAdjacent?: boolean;
 };
 
 export function ChatBackgroundTasksButton({
@@ -34,16 +37,17 @@ export function ChatBackgroundTasksButton({
   onPress,
   variant = 'capsuleSegment',
   useSystemPress = false,
+  compactAdjacent = false,
 }: Props) {
-  const { colors, isDark } = useAppTheme();
+  const { colors } = useAppTheme();
   const styles = useMemo(
-    () => createStyles(colors, isDark, useSystemPress),
-    [colors, isDark, useSystemPress],
+    () => createStyles(colors, compactAdjacent),
+    [colors, compactAdjacent],
   );
   const badgeText = formatBackgroundTaskBadgeCount(count);
   if (!badgeText) return null;
 
-  const iconColor = isDark ? '#93c5fd' : '#2563eb';
+  const iconColor = colors.textSecondary;
   const a11yLabel = `后台任务，${count} 个运行中`;
   const a11yHint = '点按查看当前对话的后台任务';
   const a11yValue = { text: String(count) };
@@ -58,7 +62,8 @@ export function ChatBackgroundTasksButton({
       importantForAccessibility="no-hide-descendants"
     >
       <Text
-        style={isSegment ? styles.segmentBadgeText : styles.circleBadgeText}
+        testID="chat-bg-tasks-badge-text"
+        style={styles.badgeText}
         numberOfLines={1}
       >
         {badgeText}
@@ -72,7 +77,7 @@ export function ChatBackgroundTasksButton({
         {useSystemPress ? (
           <Pressable
             testID="chat-bg-tasks-button"
-            style={styles.segmentBtn}
+            style={[styles.segmentBtn, compactAdjacent ? styles.segmentBtnAdjacentPad : null]}
             onPress={onPress}
             accessible
             accessibilityRole="button"
@@ -86,7 +91,7 @@ export function ChatBackgroundTasksButton({
           <AnimatedCircleButton style={styles.segmentBtn} onPress={onPress} iosForceWorklet>
             <View
               testID="chat-bg-tasks-button"
-              style={styles.segmentBtn}
+              style={[styles.segmentBtn, compactAdjacent ? styles.segmentBtnAdjacentPad : null]}
               accessible
               accessibilityRole="button"
               accessibilityLabel={a11yLabel}
@@ -130,19 +135,24 @@ export function ChatBackgroundTasksButton({
   );
 }
 
-function createStyles(c: AppColors, isDark: boolean, useSystemPress: boolean) {
+function createStyles(c: AppColors, compactAdjacent: boolean) {
+  const segmentWidth = compactAdjacent ? HEADER_CIRCLE_BTN_SIZE - 4 : HEADER_CIRCLE_BTN_SIZE;
   return StyleSheet.create({
     slot: {
       position: 'relative',
-      width: HEADER_CIRCLE_BTN_SIZE,
+      width: segmentWidth,
       height: HEADER_CIRCLE_BTN_SIZE,
       flexShrink: 0,
     },
     segmentBtn: {
-      width: HEADER_CIRCLE_BTN_SIZE,
+      width: segmentWidth,
       height: HEADER_CIRCLE_BTN_SIZE,
       justifyContent: 'center',
       alignItems: 'center',
+    },
+    /** 紧邻协同图标时左补 4pt：时钟中心仍落在距胶囊左端 24pt 的半圆圆心上，仅收紧右侧向协同图标的空隙 */
+    segmentBtnAdjacentPad: {
+      paddingLeft: 4,
     },
     circleBtn: {
       width: HEADER_CIRCLE_BTN_SIZE,
@@ -153,54 +163,25 @@ function createStyles(c: AppColors, isDark: boolean, useSystemPress: boolean) {
       backgroundColor: c.surface,
       ...shadowCircleButtonThemed(c),
     },
-    /** 胶囊内角标：紧贴时钟图标右下角且完全位于 48×48 格内，不被胶囊圆角/overflow 裁切 */
+    /** 胶囊内纯文字数量：无圆圈底色/描边，贴时钟图标右下角且完全位于格内，不被胶囊裁剪也不压邻格图标 */
     segmentBadge: {
       position: 'absolute',
       bottom: 5,
-      right: 4,
-      minWidth: 16,
-      height: 16,
-      borderRadius: 8,
-      paddingHorizontal: 3.5,
-      backgroundColor: isDark ? '#3b82f6' : '#2563eb',
-      borderWidth: 1.5,
-      borderColor: useSystemPress
-        ? isDark
-          ? 'rgba(28, 28, 30, 0.65)'
-          : 'rgba(255, 255, 255, 0.85)'
-        : c.surface,
-      justifyContent: 'center',
-      alignItems: 'center',
-    },
-    segmentBadgeText: {
-      color: '#ffffff',
-      fontSize: 10,
-      lineHeight: 12,
-      fontWeight: '700',
-      fontVariant: ['tabular-nums'],
-      textAlign: 'center',
+      right: compactAdjacent ? 2 : 5,
     },
     circleBadge: {
       position: 'absolute',
-      bottom: -2,
-      right: -4,
-      minWidth: 18,
-      height: 18,
-      borderRadius: 9,
-      paddingHorizontal: 4,
-      backgroundColor: isDark ? '#3b82f6' : '#2563eb',
-      borderWidth: 1.5,
-      borderColor: c.surface,
-      justifyContent: 'center',
-      alignItems: 'center',
+      bottom: 5,
+      right: 5,
     },
-    circleBadgeText: {
-      color: '#ffffff',
-      fontSize: 11,
-      lineHeight: 13,
+    badgeText: {
+      color: c.textSecondary,
+      fontSize: 10,
+      lineHeight: 11,
       fontWeight: '700',
       fontVariant: ['tabular-nums'],
-      textAlign: 'center',
+      includeFontPadding: false,
+      textAlign: 'right',
     },
   });
 }
