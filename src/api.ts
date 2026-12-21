@@ -2180,6 +2180,78 @@ async function requireDurableProtocol(session: Session, conversationId: string):
   }
 }
 
+export type BgTasksApiErrorCode =
+  | 'device_not_found'
+  | 'route_not_found'
+  | 'unauthorized'
+  | 'forbidden'
+  | 'http_error';
+
+export class BgTasksApiError extends Error {
+  status: number;
+  code: BgTasksApiErrorCode;
+  detail?: string;
+  constructor(
+    message: string,
+    opts: { status: number; code: BgTasksApiErrorCode; detail?: string },
+  ) {
+    super(message);
+    this.name = 'BgTasksApiError';
+    this.status = opts.status;
+    this.code = opts.code;
+    this.detail = opts.detail;
+  }
+}
+
+async function parseBgTasksApiError(res: Response, fallbackPrefix: string): Promise<BgTasksApiError> {
+  const status = typeof res.status === 'number' ? res.status : 0;
+  let safeDetail = '';
+  try {
+    if (typeof res.json === 'function') {
+      const parsed = (await res.json()) as { detail?: unknown } | null;
+      if (parsed && typeof parsed.detail === 'string') {
+        safeDetail = parsed.detail.trim().slice(0, 120);
+      }
+    }
+  } catch {
+    // 非 JSON 响应体或 mock 响应无正文时静默忽略，绝不记录原始正文。
+  }
+  const detailLower = safeDetail.toLowerCase();
+  if (status === 401) {
+    return new BgTasksApiError('登录状态已失效 (401)', {
+      status,
+      code: 'unauthorized',
+      detail: safeDetail || undefined,
+    });
+  }
+  if (status === 403) {
+    return new BgTasksApiError('无权访问该执行端 (403)', {
+      status,
+      code: 'forbidden',
+      detail: safeDetail || undefined,
+    });
+  }
+  if (status === 404) {
+    if (detailLower === 'device not found') {
+      return new BgTasksApiError('执行端未注册、已过期或无访问权限 (404)', {
+        status,
+        code: 'device_not_found',
+        detail: safeDetail,
+      });
+    }
+    return new BgTasksApiError('后台任务接口不存在或服务端暂不支持 (404)', {
+      status,
+      code: 'route_not_found',
+      detail: safeDetail || undefined,
+    });
+  }
+  return new BgTasksApiError(`${fallbackPrefix}: ${status}`, {
+    status,
+    code: 'http_error',
+    detail: safeDetail || undefined,
+  });
+}
+
 export async function getLocalExecutorDevices(
   session: Session,
   opts?: { signal?: AbortSignal },
@@ -2194,7 +2266,7 @@ export async function getLocalExecutorDevices(
     },
     { omitResponseBody: true, omitRequestBody: true, redactUrl: true },
   );
-  if (!res.ok) throw new Error(`获取设备列表失败: ${res.status}`);
+  if (!res.ok) throw await parseBgTasksApiError(res, '获取设备列表失败');
   return (await res.json()) as { devices: Array<Record<string, unknown>> };
 }
 
@@ -2215,7 +2287,7 @@ export async function getLocalExecutorBgTasks(
     },
     { omitResponseBody: true, omitRequestBody: true, redactUrl: true },
   );
-  if (!res.ok) throw new Error(`获取后台任务失败: ${res.status}`);
+  if (!res.ok) throw await parseBgTasksApiError(res, '获取后台任务失败');
   return (await res.json()) as Record<string, unknown>;
 }
 
@@ -2237,7 +2309,7 @@ export async function getLocalExecutorBgTaskDetail(
     },
     { omitResponseBody: true, omitRequestBody: true, redactUrl: true },
   );
-  if (!res.ok) throw new Error(`获取任务详情失败: ${res.status}`);
+  if (!res.ok) throw await parseBgTasksApiError(res, '获取任务详情失败');
   return (await res.json()) as Record<string, unknown>;
 }
 

@@ -18,6 +18,13 @@ import { TodayScreen } from '../src/screens/TodayScreen';
 import { HEADER_CAPSULE_ICON_PRESS_OPACITY } from '../src/theme/layout';
 
 let mockIsIosLiquidGlass = false;
+let mockReduceMotion = false;
+let mockDeferWithTiming = false;
+let mockPendingTimings: Array<{
+  toValue: number;
+  config?: { duration?: number };
+  callback?: (finished: boolean) => void;
+}> = [];
 let mockInsets = { top: 44, bottom: 34 };
 let mockPinIds: string[] = ['pin-1', 'pin-2'];
 let mockCollapsedPinIds: string[] = ['pin-2'];
@@ -47,7 +54,11 @@ jest.mock('react-native-reanimated', () => {
   const animation = { duration: () => animation, reduceMotion: () => animation };
   return {
     __esModule: true,
-    default: { View: require('react-native').View, FlatList: require('react-native').FlatList },
+    default: {
+      View: require('react-native').View,
+      FlatList: require('react-native').FlatList,
+      createAnimatedComponent: (Comp: unknown) => Comp,
+    },
     FadeIn: animation,
     FadeOut: animation,
     ReduceMotion: { System: 'system' },
@@ -57,12 +68,23 @@ jest.mock('react-native-reanimated', () => {
     useAnimatedScrollHandler: (handler: unknown) => handler,
     useSharedValue: (value: unknown) => require('react').useRef({ value }).current,
     withSpring: (value: unknown) => value,
-    useReducedMotion: () => false,
+    useReducedMotion: () => mockReduceMotion,
     cancelAnimation: jest.fn(),
-    withTiming: (value: unknown) => value,
+    withTiming: (
+      value: number,
+      config?: { duration?: number },
+      callback?: (finished: boolean) => void,
+    ) => {
+      if (mockDeferWithTiming) {
+        mockPendingTimings.push({ toValue: value, config, callback });
+        return value;
+      }
+      callback?.(true);
+      return value;
+    },
     withDelay: (_delay: number, value: number) => value,
-    runOnJS: (fn: () => void) => fn,
-    runOnUI: (fn: () => void) => fn,
+    runOnJS: (fn: (...args: any[]) => void) => fn,
+    runOnUI: (fn: (...args: any[]) => void) => fn,
   };
 });
 jest.mock('react-native-haptic-feedback', () => ({ trigger: jest.fn() }));
@@ -840,5 +862,123 @@ describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集
       tree.unmount();
     });
     measureSpy.mockRestore();
+  });
+
+  test('平滑过渡：关闭动画结束前保持挂载但立即禁用触摸/无障碍、快速滚动反转取消关闭、reduceMotion 即时切换', () => {
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'ios' });
+    mockIsIosLiquidGlass = true;
+    mockReduceMotion = false;
+    mockDeferWithTiming = true;
+    mockPendingTimings = [];
+
+    const setupIosTaskLayouts = (t: TestRenderer.ReactTestRenderer) => {
+      act(() => {
+        findHostByTestId(t, 'mock-native-tab-bar')[0].props.onChange('tasks');
+      });
+      act(() => {
+        const rootSafeArea = t.root.findAll((n) => typeof n.props?.onLayout === 'function')[0];
+        rootSafeArea.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 844 } } });
+        findHostByTestId(t, 'today-top-bar')[0].props.onLayout({
+          nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 112 } },
+        });
+        findHostByTestId(t, 'today-task-section-row')[0].props.onLayout({
+          nativeEvent: { layout: { x: 0, y: 16, width: 390, height: 80 } },
+        });
+        findHostByTestId(t, 'today-task-section-actions')[0].props.onLayout({
+          nativeEvent: { layout: { x: 280, y: 10, width: 92, height: 40 } },
+        });
+        findHostByTestId(t, 'today-inline-task-filter-button')[0].props.onLayout({
+          nativeEvent: { layout: { x: 48, y: 4, width: 40, height: 36 } },
+        });
+      });
+    };
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      tree = TestRenderer.create(<TodayScreen />);
+    });
+    setupIosTaskLayouts(tree);
+    // 初始状态：未滚出时不挂载胶囊，也不触发筛选胶囊入场/退场动画（过滤掉切 Tab 本身的 160ms 动画）
+    expect(findHostByTestId(tree, 'today-header-capsule')).toHaveLength(0);
+    expect(
+      mockPendingTimings.filter((t) => t.config?.duration === 240 || t.config?.duration === 200),
+    ).toHaveLength(0);
+    mockPendingTimings = [];
+
+    // 1) 滚出可视区 → 挂载平滑伸缩胶囊与槽位，发起 withTiming(1, duration=240)
+    act(() => {
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 180);
+    });
+    expect(findHostByTestId(tree, 'today-header-capsule')).toHaveLength(1);
+    const slotOpen = findHostByTestId(tree, 'today-header-filter-slot')[0];
+    expect(slotOpen.props.pointerEvents).toBe('auto');
+    expect(slotOpen.props.accessibilityElementsHidden).toBe(false);
+    expect(slotOpen.props.importantForAccessibility).toBe('auto');
+    expect(mockPendingTimings.some((t) => t.toValue === 1 && t.config?.duration === 240)).toBe(true);
+
+    // 2) 滚回视野 → 关闭动画未完成前保持胶囊挂载，但立即禁用触摸与无障碍，避免误触与读屏幽灵焦点
+    mockPendingTimings = [];
+    act(() => {
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 40);
+    });
+    expect(findHostByTestId(tree, 'today-header-capsule')).toHaveLength(1);
+    const slotClosing = findHostByTestId(tree, 'today-header-filter-slot')[0];
+    expect(slotClosing.props.pointerEvents).toBe('none');
+    expect(slotClosing.props.accessibilityElementsHidden).toBe(true);
+    expect(slotClosing.props.importantForAccessibility).toBe('no-hide-descendants');
+    const closeTiming = mockPendingTimings.find((t) => t.toValue === 0 && t.config?.duration === 200);
+    expect(closeTiming).toBeDefined();
+
+    // 3) 快速滚动反转（在关闭动画完成前再次滚出）→ 旧关闭回调即使迟到也不得卸载，触摸立刻恢复
+    act(() => {
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 190);
+    });
+    act(() => {
+      closeTiming?.callback?.(true);
+    });
+    expect(findHostByTestId(tree, 'today-header-capsule')).toHaveLength(1);
+    expect(findHostByTestId(tree, 'today-header-filter-slot')[0].props.pointerEvents).toBe('auto');
+
+    // 4) 再次滚回视野并完成关闭动画 → 动画结束后干净卸载胶囊并恢复单圆钮
+    mockPendingTimings = [];
+    act(() => {
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 30);
+    });
+    expect(findHostByTestId(tree, 'today-header-capsule')).toHaveLength(1);
+    const finalCloseTiming = mockPendingTimings.find((t) => t.toValue === 0);
+    act(() => {
+      finalCloseTiming?.callback?.(true);
+    });
+    expect(findHostByTestId(tree, 'today-header-capsule')).toHaveLength(0);
+    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(0);
+
+    // 5) 低动态偏好（reduceMotion=true）→ 无定时动画，显隐即时完成
+    act(() => {
+      tree.unmount();
+    });
+    mockReduceMotion = true;
+    mockPendingTimings = [];
+    act(() => {
+      tree = TestRenderer.create(<TodayScreen />);
+    });
+    setupIosTaskLayouts(tree);
+    mockPendingTimings = [];
+    act(() => {
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 180);
+    });
+    expect(findHostByTestId(tree, 'today-header-capsule')).toHaveLength(1);
+    expect(mockPendingTimings).toHaveLength(0);
+    act(() => {
+      scrollFlatListByTestId(tree, 'faithful-ios-flatlist', 20);
+    });
+    expect(findHostByTestId(tree, 'today-header-capsule')).toHaveLength(0);
+    expect(mockPendingTimings).toHaveLength(0);
+
+    mockDeferWithTiming = false;
+    mockReduceMotion = false;
+    mockIsIosLiquidGlass = false;
+    act(() => {
+      tree.unmount();
+    });
   });
 });

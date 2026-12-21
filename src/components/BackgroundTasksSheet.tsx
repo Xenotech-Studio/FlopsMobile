@@ -14,7 +14,7 @@
  *  - selectedTask 绑定所属 scopeKey（user_id + access_token + convId），切换账号/会话首帧即失效，
  *    绝不会用新 session 向旧选中任务发请求；关闭、退出、切会话/切号或卸载时立即 abort 并清全部定时器。
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Platform,
@@ -23,6 +23,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import {
   BottomSheetBackdrop,
   BottomSheetModal,
@@ -31,6 +32,7 @@ import {
 import type { BottomSheetBackdropProps } from '@gorhom/bottom-sheet';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import {
+  BgTasksApiError,
   getLocalExecutorBgTaskDetail,
   getLocalExecutorBgTasks,
   getLocalExecutorDevices,
@@ -38,7 +40,7 @@ import {
 } from '../api';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
-import { shadowCardThemed, shadowSheet } from '../theme/shadows';
+import { shadowSheet } from '../theme/shadows';
 import { TASK_FONT_SIZE_BODY, TASK_FONT_SIZE_SMALL } from '../theme/typography';
 import {
   CLOUD_KIND,
@@ -228,6 +230,8 @@ export function BackgroundTasksSheet({
   mentionedDeviceIds = EMPTY_DEVICE_IDS,
 }: Props) {
   const { colors, isDark } = useAppTheme();
+  const safeInsets = useContext(SafeAreaInsetsContext);
+  const bottomInset = Math.max(safeInsets?.bottom ?? 0, 12);
   const styles = useMemo(() => createStyles(colors, isDark), [colors, isDark]);
   const modalRef = useRef<BottomSheetModal>(null);
   const aliveRef = useRef(true);
@@ -319,23 +323,35 @@ export function BackgroundTasksSheet({
     resetAllSheetState();
   }, [scopeKey, resetAllSheetState]);
 
-  const hintDeviceIdsKey = useMemo(() => {
+  /** 当前 inbox 运行中任务明确声明的执行端（必须核查；即便设备已离线/被撤销，也需如实报错或标离线）。 */
+  const runningTaskDeviceIdsKey = useMemo(() => {
     const set = new Set<string>();
-    for (const id of mentionedDeviceIds) {
-      const s = String(id || '').trim();
-      if (s) set.add(s);
-    }
     for (const meta of Object.values(runningTasks || {})) {
       if (meta?.kind === CLOUD_KIND) continue;
       const s = String(meta?.deviceId || '').trim();
       if (s) set.add(s);
     }
     return [...set].sort().join('\0');
-  }, [mentionedDeviceIds, runningTasks]);
+  }, [runningTasks]);
 
-  const hintDeviceIds = useMemo(
-    () => (hintDeviceIdsKey ? hintDeviceIdsKey.split('\0') : EMPTY_DEVICE_IDS),
-    [hintDeviceIdsKey],
+  const runningTaskDeviceIds = useMemo(
+    () => (runningTaskDeviceIdsKey ? runningTaskDeviceIdsKey.split('\0') : EMPTY_DEVICE_IDS),
+    [runningTaskDeviceIdsKey],
+  );
+
+  /** 会话历史 mentioned_devices（持久化字段，可能含已过期/删除/撤销共享的旧设备，仅在设备列表不可用时作兜底）。 */
+  const historicalMentionedDeviceIdsKey = useMemo(() => {
+    const set = new Set<string>();
+    for (const id of mentionedDeviceIds) {
+      const s = String(id || '').trim();
+      if (s) set.add(s);
+    }
+    return [...set].sort().join('\0');
+  }, [mentionedDeviceIds]);
+
+  const historicalMentionedDeviceIds = useMemo(
+    () => (historicalMentionedDeviceIdsKey ? historicalMentionedDeviceIdsKey.split('\0') : EMPTY_DEVICE_IDS),
+    [historicalMentionedDeviceIdsKey],
   );
 
   /** 单一列表轮询链：同时用于自动轮询与手动刷新；每次启动先中止旧链，完成后按退避续订下一次。 */
@@ -361,7 +377,7 @@ export function BackgroundTasksSheet({
       try {
         let devices: OnlineDeviceInfo[] = [];
         let devErr: string | null = null;
-        let devicesTimedOut = false;
+        let skipBgTaskPolling = false;
         try {
           const res = await runWithTimeout(
             (sig) => getLocalExecutorDevices(session, { signal: sig }),
@@ -379,14 +395,17 @@ export function BackgroundTasksSheet({
         } catch (err) {
           if (isStale() || isAbortError(err)) return;
           devErr = err instanceof Error ? err.message : String(err);
-          devicesTimedOut = err instanceof RequestTimeoutError;
+          skipBgTaskPolling =
+            err instanceof RequestTimeoutError ||
+            (err instanceof BgTasksApiError &&
+              (err.code === 'unauthorized' || err.code === 'forbidden'));
           hadFailure = true;
         }
 
         if (isStale()) return;
         setOnlineDevices(devices);
         setDevicesError(devErr);
-        if (devicesTimedOut) {
+        if (skipBgTaskPolling) {
           setStateByDev({});
           return;
         }
@@ -394,7 +413,16 @@ export function BackgroundTasksSheet({
         const onlineDeviceIds = devices
           .filter((d) => d.online && d.device_id)
           .map((d) => String(d.device_id));
-        const targetIds = [...new Set([...hintDeviceIds, ...onlineDeviceIds])];
+        /**
+         * 设备列表请求成功时，以 `/api/local_executor/devices` 返回的可访问在线设备 +
+         * 本对话运行中任务明确指向的 `runningTaskDeviceIds` 作为轮询集合：
+         * - 避免盲目轮询 `conversation.mentioned_devices` 中已过期/删除/撤销共享的历史设备导致 404 误报；
+         * - 若运行中任务指向的设备确实被移除/无权限，仍会真实发起请求并如实提示错误（不隐瞒、不伪造运行中）。
+         */
+        const targetIds =
+          devErr === null
+            ? [...new Set([...onlineDeviceIds, ...runningTaskDeviceIds])]
+            : [...new Set([...runningTaskDeviceIds, ...historicalMentionedDeviceIds])];
         if (targetIds.length === 0) {
           setStateByDev({});
           return;
@@ -460,7 +488,7 @@ export function BackgroundTasksSheet({
     };
 
     void runCycle(0);
-  }, [session, visible, convId, hintDeviceIds, cancelListRequest]);
+  }, [session, visible, convId, runningTaskDeviceIds, historicalMentionedDeviceIds, cancelListRequest]);
 
   const runningIdsSignature = useMemo(
     () => Object.keys(runningTasks || {}).sort().join(','),
@@ -602,9 +630,22 @@ export function BackgroundTasksSheet({
   );
 
   const displayedDeviceIds = useMemo(
-    () => [...new Set([...hintDeviceIds, ...onlineIds])],
-    [hintDeviceIds, onlineIds],
+    () =>
+      devicesError
+        ? [...new Set([...onlineIds, ...runningTaskDeviceIds, ...historicalMentionedDeviceIds])]
+        : [...new Set([...onlineIds, ...runningTaskDeviceIds])],
+    [devicesError, onlineIds, runningTaskDeviceIds, historicalMentionedDeviceIds],
   );
+
+  const deviceNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const d of onlineDevices) {
+      const id = String(d?.device_id || '').trim();
+      const name = String(d?.device_name || '').trim();
+      if (id && name) map.set(id, name);
+    }
+    return map;
+  }, [onlineDevices]);
 
   const executorEntries = useMemo<ExecutorTaskEntry[]>(() => {
     const out: ExecutorTaskEntry[] = [];
@@ -643,15 +684,27 @@ export function BackgroundTasksSheet({
   );
 
   const listErrorBanner = useMemo(() => {
-    if (devicesError) return `读取执行端失败：${devicesError}（状态未知）`;
+    if (devicesError) return `读取执行端列表失败：${devicesError}（状态未知）`;
     const failed = displayedDeviceIds
-      .map((did) => ({ did, err: stateByDev[did]?.error }))
-      .filter((x) => Boolean(x.err));
+      .map((did) => ({
+        did,
+        name: deviceNameById.get(did) || '',
+        err: stateByDev[did]?.error || null,
+      }))
+      .filter((x): x is { did: string; name: string; err: string } => Boolean(x.err));
     if (failed.length > 0) {
-      return `执行端状态读取失败（${failed.map((f) => f.err).join('；')}）`;
+      const summary = failed
+        .map((f) => (f.name ? `${f.name}：${f.err}` : f.err))
+        .join('；');
+      const hasHealthyDevice = displayedDeviceIds.some(
+        (did) => Boolean(stateByDev[did]?.data) && !stateByDev[did]?.error,
+      );
+      return hasHealthyDevice
+        ? `部分执行端读取失败（${summary}）`
+        : `执行端状态读取失败（${summary}）`;
     }
     return null;
-  }, [devicesError, displayedDeviceIds, stateByDev]);
+  }, [devicesError, displayedDeviceIds, deviceNameById, stateByDev]);
 
   const handleSheetChanges = useCallback(
     (index: number) => {
@@ -717,7 +770,7 @@ export function BackgroundTasksSheet({
                   setSelectedTask(null);
                 }}
                 style={styles.headerIconBtn}
-                activeOpacity={0.7}
+                activeOpacity={0.6}
                 hitSlop={8}
               >
                 <Ionicons name="chevron-back" size={20} color={colors.textPrimary} />
@@ -737,13 +790,13 @@ export function BackgroundTasksSheet({
                 else if (runningTaskCount > 0) startListPollingChain();
               }}
               style={styles.headerIconBtn}
-              activeOpacity={0.7}
+              activeOpacity={0.6}
               hitSlop={8}
             >
               {refreshing || detailLoading ? (
-                <ActivityIndicator size="small" color={colors.textSecondary} />
+                <ActivityIndicator size="small" color={colors.textMuted} />
               ) : (
-                <Ionicons name="refresh-outline" size={19} color={colors.textSecondary} />
+                <Ionicons name="refresh-outline" size={18} color={colors.textMuted} />
               )}
             </TouchableOpacity>
             <TouchableOpacity
@@ -751,27 +804,64 @@ export function BackgroundTasksSheet({
               accessibilityRole="button"
               accessibilityLabel="关闭后台任务面板"
               onPress={onClose}
-              style={styles.doneBtnWrap}
-              activeOpacity={0.7}
+              style={styles.closeBtnWrap}
+              activeOpacity={0.6}
+              hitSlop={6}
             >
-              <Text style={styles.doneBtn}>{Platform.OS === 'android' ? '关闭' : '完成'}</Text>
+              <Text style={styles.closeBtnText}>{Platform.OS === 'android' ? '关闭' : '完成'}</Text>
             </TouchableOpacity>
           </View>
         </View>
+        <View style={styles.headerBorder} />
 
-        <BottomSheetScrollView contentContainerStyle={styles.scrollContent}>
+        <BottomSheetScrollView
+          contentContainerStyle={[
+            styles.scrollContent,
+            { paddingBottom: bottomInset + 20 },
+          ]}
+          showsVerticalScrollIndicator={false}
+        >
           {activeSelectedTask && detailTask ? (
             <View testID="background-task-detail-view" style={styles.detailWrap}>
-              <View style={styles.card}>
+              {detailError ? (
+                <View testID="background-task-detail-error" style={styles.noticeRow}>
+                  <Ionicons
+                    name="alert-circle-outline"
+                    size={16}
+                    color={colors.danger}
+                    style={styles.noticeIcon}
+                  />
+                  <Text style={styles.noticeText}>读取失败：{detailError}</Text>
+                  <TouchableOpacity
+                    testID="background-task-detail-retry-button"
+                    accessibilityRole="button"
+                    accessibilityLabel="重试读取任务详情"
+                    onPress={() => startDetailPollingChain(activeSelectedTask)}
+                    style={styles.noticeRetryBtn}
+                    activeOpacity={0.6}
+                    hitSlop={8}
+                  >
+                    <Text style={styles.noticeRetryText}>重试</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : null}
+
+              <View style={styles.detailMetaList}>
                 <View style={styles.detailMetaRow}>
                   <Text style={styles.metaLabel}>状态</Text>
                   <View style={styles.statusRow}>
-                    <Ionicons
-                      name={detailStatus?.icon || 'time-outline'}
-                      size={14}
-                      color={detailStatus?.color || colors.textSecondary}
+                    <View
+                      style={[
+                        styles.statusDot,
+                        { backgroundColor: detailStatus?.color || colors.textMuted },
+                      ]}
                     />
-                    <Text style={[styles.statusText, { color: detailStatus?.color || colors.textSecondary }]}>
+                    <Text
+                      style={[
+                        styles.statusText,
+                        { color: detailStatus?.color || colors.textSecondary },
+                      ]}
+                    >
                       {detailStatus?.label || '状态未知'}
                     </Text>
                   </View>
@@ -811,7 +901,7 @@ export function BackgroundTasksSheet({
               {detailTask.command ? (
                 <View style={styles.section}>
                   <Text style={styles.sectionHeader}>命令</Text>
-                  <View style={styles.codeCard}>
+                  <View style={styles.codeBlock}>
                     <Text style={styles.codeText} selectable>
                       {String(detailTask.command)}
                     </Text>
@@ -819,45 +909,60 @@ export function BackgroundTasksSheet({
                 </View>
               ) : null}
 
-              {detailError ? (
-                <View testID="background-task-detail-error" style={styles.errorBox}>
-                  <Text style={styles.errorText}>读取失败：{detailError}</Text>
-                </View>
-              ) : null}
-
               <View style={styles.section}>
                 <Text style={styles.sectionHeader}>最近输出</Text>
-                <View style={styles.codeCard}>
+                <View style={styles.codeBlock}>
                   {detailError ? (
-                    <Text style={styles.emptySubText}>实时输出读取失败，请点击右上角刷新重试</Text>
+                    <Text style={styles.codeEmptyText}>实时输出读取失败，请点击重试或刷新</Text>
                   ) : !detailLogSupported ? (
-                    <Text style={styles.emptySubText}>当前执行端版本暂不支持实时日志尾部查看</Text>
+                    <Text style={styles.codeEmptyText}>当前执行端版本暂不支持实时日志尾部查看</Text>
                   ) : detailLogPreview ? (
                     <Text style={styles.codeText} selectable>
                       {detailLogPreview}
                     </Text>
                   ) : detailLoading ? (
-                    <Text style={styles.emptySubText}>正在读取最近输出…</Text>
+                    <Text style={styles.codeEmptyText}>正在读取最近输出…</Text>
                   ) : (
-                    <Text style={styles.emptySubText}>暂无日志输出</Text>
+                    <Text style={styles.codeEmptyText}>暂无日志输出</Text>
                   )}
                 </View>
               </View>
             </View>
           ) : items.length === 0 ? (
             <View testID="background-tasks-empty" style={styles.emptyWrap}>
-              <Ionicons name="checkmark-circle-outline" size={28} color={colors.textMuted} />
+              <View style={styles.emptyIconCircle}>
+                <Ionicons name="checkmark-outline" size={22} color={colors.textMuted} />
+              </View>
               <Text style={styles.emptyTitle}>当前对话暂无运行中的后台任务</Text>
               <Text style={styles.emptySubText}>任务完成后会自动通知并在此消失</Text>
             </View>
           ) : (
             <View style={styles.listWrap}>
               {listErrorBanner ? (
-                <View testID="background-tasks-error-banner" style={styles.errorBox}>
-                  <Text style={styles.errorText}>{listErrorBanner}</Text>
+                <View testID="background-tasks-error-banner" style={styles.noticeRow}>
+                  <Ionicons
+                    name="alert-circle-outline"
+                    size={16}
+                    color={colors.danger}
+                    style={styles.noticeIcon}
+                  />
+                  <Text style={styles.noticeText}>{listErrorBanner}</Text>
+                  <TouchableOpacity
+                    testID="background-tasks-retry-button"
+                    accessibilityRole="button"
+                    accessibilityLabel="重试读取后台任务"
+                    onPress={() => {
+                      if (runningTaskCount > 0) startListPollingChain();
+                    }}
+                    style={styles.noticeRetryBtn}
+                    activeOpacity={0.6}
+                    hitSlop={8}
+                  >
+                    <Text style={styles.noticeRetryText}>重试</Text>
+                  </TouchableOpacity>
                 </View>
               ) : null}
-              <View style={styles.card}>
+              <View style={styles.listBody}>
                 {items.map((item, idx) => {
                   const isCloud = item.kind === CLOUD_KIND;
                   const isFallback = item.kind === INBOX_FALLBACK_KIND;
@@ -891,42 +996,58 @@ export function BackgroundTasksSheet({
                         }
                       : statusMeta(t, colors, isDark);
 
+                  const metaParts: Array<{ key: string; text: string; mono?: boolean }> = [];
+                  if (isCloud && (item as CloudTaskEntry).groupName) {
+                    metaParts.push({ key: 'group', text: (item as CloudTaskEntry).groupName });
+                  }
+                  if (isFallback && (item as UnmatchedInboxTaskEntry).tagLabel) {
+                    metaParts.push({ key: 'tag', text: (item as UnmatchedInboxTaskEntry).tagLabel });
+                  }
+                  if (!isCloud && item.deviceName) {
+                    metaParts.push({ key: 'dev', text: item.deviceName });
+                  }
+                  if (rt) {
+                    metaParts.push({ key: 'rt', text: `已跑 ${rt}` });
+                  }
+                  if (!nonInteractive && shortId) {
+                    metaParts.push({ key: 'id', text: shortId, mono: true });
+                  }
+
                   const rowContent = (
-                    <View style={[styles.taskRow, idx > 0 && styles.rowBorder]}>
-                      <View style={styles.taskRowMain}>
-                        <Text style={styles.taskDesc} numberOfLines={2}>
-                          {desc}
-                        </Text>
-                        <View style={styles.taskMetaLine}>
-                          <View style={styles.statusRow}>
-                            <Ionicons name={st.icon} size={13} color={st.color} />
-                            <Text style={[styles.statusText, { color: st.color }]}>{st.label}</Text>
+                    <View>
+                      {idx > 0 ? <View style={styles.listSeparator} /> : null}
+                      <View style={styles.taskRow}>
+                        <View style={styles.taskRowMain}>
+                          <Text style={styles.taskDesc} numberOfLines={2}>
+                            {desc}
+                          </Text>
+                          <View style={styles.taskMetaLine}>
+                            <View style={styles.statusRow}>
+                              <View style={[styles.statusDot, { backgroundColor: st.color }]} />
+                              <Text style={[styles.statusText, { color: st.color }]}>{st.label}</Text>
+                            </View>
+                            {metaParts.map((part) => (
+                              <React.Fragment key={part.key}>
+                                <Text style={styles.metaSep}>·</Text>
+                                <Text
+                                  style={[styles.metaChip, part.mono && styles.monoText]}
+                                  numberOfLines={1}
+                                >
+                                  {part.text}
+                                </Text>
+                              </React.Fragment>
+                            ))}
                           </View>
-                          {isCloud ? (
-                            <Text style={styles.metaChip}>{(item as CloudTaskEntry).groupName}</Text>
-                          ) : null}
-                          {isFallback && (item as UnmatchedInboxTaskEntry).tagLabel ? (
-                            <Text style={styles.metaChip}>{(item as UnmatchedInboxTaskEntry).tagLabel}</Text>
-                          ) : null}
-                          {!isCloud && item.deviceName ? (
-                            <Text style={styles.metaChip} numberOfLines={1}>
-                              {item.deviceName}
+                          {isCloud && (item as CloudTaskEntry).cloudStatus.detail ? (
+                            <Text style={styles.cloudDetail}>
+                              {(item as CloudTaskEntry).cloudStatus.detail}
                             </Text>
                           ) : null}
-                          {rt ? <Text style={styles.metaChip}>已跑 {rt}</Text> : null}
-                          {!nonInteractive && shortId ? (
-                            <Text style={[styles.metaChip, styles.monoText]}>{shortId}</Text>
-                          ) : null}
                         </View>
-                        {isCloud && (item as CloudTaskEntry).cloudStatus.detail ? (
-                          <Text style={styles.cloudDetail}>
-                            {(item as CloudTaskEntry).cloudStatus.detail}
-                          </Text>
+                        {!nonInteractive ? (
+                          <Ionicons name="chevron-forward" size={16} color={colors.placeholder} />
                         ) : null}
                       </View>
-                      {!nonInteractive ? (
-                        <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
-                      ) : null}
                     </View>
                   );
 
@@ -945,7 +1066,7 @@ export function BackgroundTasksSheet({
                       accessibilityRole="button"
                       accessibilityLabel={`查看后台任务：${desc}`}
                       accessibilityHint="点按查看任务详情与最近输出"
-                      activeOpacity={0.65}
+                      activeOpacity={0.6}
                       onPress={() =>
                         setSelectedTask({
                           ...(item as ExecutorTaskEntry & { inboxTaskId: string }),
@@ -970,7 +1091,7 @@ function createStyles(c: AppColors, isDark: boolean) {
   return StyleSheet.create({
     container: { flex: 1 },
     sheetBg: {
-      backgroundColor: c.backgroundSecondary,
+      backgroundColor: c.surface,
       borderTopLeftRadius: 32,
       borderTopRightRadius: 32,
     },
@@ -980,31 +1101,34 @@ function createStyles(c: AppColors, isDark: boolean) {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
-      paddingHorizontal: 16,
-      paddingTop: 8,
-      paddingBottom: 10,
+      paddingHorizontal: 18,
+      paddingTop: 6,
+      paddingBottom: 12,
       gap: 8,
+    },
+    headerBorder: {
+      height: c.headerBarBottomBorderWidth,
+      backgroundColor: c.headerBarBottomBorderColor,
     },
     headerLeft: {
       flex: 1,
       minWidth: 0,
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 6,
+      gap: 4,
     },
     headerActions: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 8,
+      gap: 6,
       flexShrink: 0,
     },
     headerIconBtn: {
-      width: 34,
-      height: 34,
-      borderRadius: 17,
+      width: 32,
+      height: 32,
+      borderRadius: 16,
       alignItems: 'center',
       justifyContent: 'center',
-      backgroundColor: c.surfaceMuted,
     },
     title: {
       flex: 1,
@@ -1013,62 +1137,75 @@ function createStyles(c: AppColors, isDark: boolean) {
       fontWeight: '600',
       color: c.textPrimary,
     },
-    doneBtnWrap: {
-      paddingVertical: 8,
-      paddingHorizontal: 16,
-      backgroundColor: c.surfaceMuted,
-      borderRadius: 22,
+    closeBtnWrap: {
+      paddingVertical: 6,
+      paddingHorizontal: 6,
     },
-    doneBtn: { fontSize: 15, fontWeight: '600', color: c.textPrimary },
+    closeBtnText: {
+      fontSize: 15,
+      fontWeight: '500',
+      color: c.textSecondary,
+    },
     scrollContent: {
-      paddingHorizontal: 16,
       paddingTop: 6,
-      paddingBottom: 48,
-      backgroundColor: c.backgroundSecondary,
-    },
-    listWrap: { gap: 12 },
-    card: {
       backgroundColor: c.surface,
-      borderRadius: 24,
-      overflow: 'hidden',
-      ...shadowCardThemed(c),
+    },
+    listWrap: {
+      paddingTop: 2,
+    },
+    listBody: {
+      backgroundColor: c.surface,
+    },
+    listSeparator: {
+      marginLeft: 18,
+      height: StyleSheet.hairlineWidth,
+      backgroundColor: c.borderSubtle,
     },
     rowBorder: {
       borderTopWidth: StyleSheet.hairlineWidth,
-      borderTopColor: c.border,
+      borderTopColor: c.borderSubtle,
     },
     taskRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      paddingVertical: 14,
-      paddingHorizontal: 16,
+      paddingVertical: 13,
+      paddingHorizontal: 18,
       gap: 10,
     },
-    taskRowMain: { flex: 1, minWidth: 0, gap: 6 },
+    taskRowMain: { flex: 1, minWidth: 0, gap: 5 },
     taskDesc: {
       fontSize: 15,
       fontWeight: '500',
       color: c.textPrimary,
-      lineHeight: 20,
+      lineHeight: 21,
     },
     taskMetaLine: {
       flexDirection: 'row',
       flexWrap: 'wrap',
       alignItems: 'center',
-      gap: 8,
+      gap: 6,
     },
     statusRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 4,
+      gap: 5,
+    },
+    statusDot: {
+      width: 6,
+      height: 6,
+      borderRadius: 3,
     },
     statusText: {
       fontSize: 12,
-      fontWeight: '600',
+      fontWeight: '500',
+    },
+    metaSep: {
+      fontSize: 12,
+      color: c.textDisabled,
     },
     metaChip: {
       fontSize: 12,
-      color: c.textSecondary,
+      color: c.textMuted,
       maxWidth: 160,
     },
     cloudDetail: {
@@ -1077,10 +1214,19 @@ function createStyles(c: AppColors, isDark: boolean) {
       lineHeight: 17,
     },
     emptyWrap: {
-      paddingVertical: 44,
-      paddingHorizontal: 20,
+      paddingVertical: 48,
+      paddingHorizontal: 24,
       alignItems: 'center',
       gap: 8,
+    },
+    emptyIconCircle: {
+      width: 44,
+      height: 44,
+      borderRadius: 22,
+      backgroundColor: c.surfaceMuted,
+      alignItems: 'center',
+      justifyContent: 'center',
+      marginBottom: 2,
     },
     emptyTitle: {
       fontSize: 15,
@@ -1093,29 +1239,37 @@ function createStyles(c: AppColors, isDark: boolean) {
       color: c.textMuted,
       textAlign: 'center',
     },
-    detailWrap: { gap: 14 },
+    detailWrap: {
+      paddingTop: 4,
+      gap: 16,
+    },
+    detailMetaList: {
+      paddingHorizontal: 18,
+    },
     detailMetaRow: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
-      paddingVertical: 12,
-      paddingHorizontal: 16,
+      paddingVertical: 11,
       gap: 12,
     },
-    metaLabel: { fontSize: 13, color: c.textSecondary, flexShrink: 0 },
+    metaLabel: { fontSize: 13, color: c.textMuted, flexShrink: 0 },
     metaValue: { fontSize: 13, color: c.textPrimary, flex: 1, textAlign: 'right' },
-    section: { gap: 8 },
-    sectionHeader: {
-      fontSize: TASK_FONT_SIZE_SMALL,
-      color: c.textMuted,
-      paddingHorizontal: 4,
+    section: {
+      paddingHorizontal: 18,
+      gap: 8,
     },
-    codeCard: {
-      backgroundColor: isDark ? c.surfaceMuted : c.surface,
-      borderRadius: 16,
+    sectionHeader: {
+      fontSize: 12,
+      fontWeight: '500',
+      color: c.textMuted,
+    },
+    codeBlock: {
+      backgroundColor: isDark ? c.surfaceMuted : c.toolCardBg,
+      borderRadius: 12,
       padding: 12,
       borderWidth: StyleSheet.hairlineWidth,
-      borderColor: c.border,
+      borderColor: c.borderSubtle,
     },
     codeText: {
       fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
@@ -1123,16 +1277,46 @@ function createStyles(c: AppColors, isDark: boolean) {
       lineHeight: 18,
       color: c.textPrimary,
     },
+    codeEmptyText: {
+      fontSize: TASK_FONT_SIZE_SMALL,
+      color: c.textMuted,
+    },
     monoText: {
       fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
     },
-    errorBox: {
-      backgroundColor: c.errorBg,
+    noticeRow: {
+      flexDirection: 'row',
+      alignItems: 'flex-start',
+      marginHorizontal: 16,
+      marginTop: 10,
+      marginBottom: 4,
+      paddingVertical: 10,
+      paddingHorizontal: 12,
       borderRadius: 12,
-      padding: 12,
+      backgroundColor: isDark ? 'rgba(248, 113, 113, 0.10)' : c.errorBg,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: isDark ? 'rgba(248, 113, 113, 0.24)' : c.roseBorderStrong,
+      gap: 8,
     },
-    errorText: {
+    noticeIcon: {
+      marginTop: 1,
+      flexShrink: 0,
+    },
+    noticeText: {
+      flex: 1,
+      minWidth: 0,
       fontSize: 13,
+      lineHeight: 18,
+      color: isDark ? c.dangerDark : c.dangerTextDark,
+    },
+    noticeRetryBtn: {
+      paddingVertical: 1,
+      paddingHorizontal: 4,
+      flexShrink: 0,
+    },
+    noticeRetryText: {
+      fontSize: 13,
+      fontWeight: '600',
       color: c.danger,
     },
   });

@@ -9,6 +9,7 @@
  * - 普通非 redactUrl 接口保持既有日志行为不受误伤。
  */
 import {
+  BgTasksApiError,
   getLocalExecutorBgTaskDetail,
   getLocalExecutorBgTasks,
   getLocalExecutorDevices,
@@ -353,5 +354,46 @@ describe('Background tasks HTTP debug log privacy with real deviceAttribution (_
     expect(combined).toContain('normal-api-failure-detail');
     expect(combined).toContain('Bearer ***');
     expect(combined).not.toContain('normal-token-keep-masked');
+  });
+
+  test('BgTasksApiError 精确区分 404(device not found vs route not found)/401/403，且调试日志保持零泄露', async () => {
+    const consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const responses = [
+      makeJsonResponse({ detail: 'device not found' }, 404),
+      makeJsonResponse({ detail: 'Not Found' }, 404),
+      makeJsonResponse({ detail: 'Authorization header or SSO cookie is required' }, 401),
+      makeJsonResponse({ detail: 'forbidden' }, 403),
+    ];
+    let idx = 0;
+    global.fetch = jest.fn(async () => responses[idx++]) as unknown as typeof fetch;
+
+    const errDev404 = await getLocalExecutorBgTasks(SESSION, DEVICE_ID).catch((e) => e);
+    expect(errDev404).toBeInstanceOf(BgTasksApiError);
+    expect((errDev404 as BgTasksApiError).code).toBe('device_not_found');
+    expect((errDev404 as BgTasksApiError).status).toBe(404);
+
+    const errRoute404 = await getLocalExecutorBgTaskDetail(SESSION, DEVICE_ID, TASK_ID).catch((e) => e);
+    expect(errRoute404).toBeInstanceOf(BgTasksApiError);
+    expect((errRoute404 as BgTasksApiError).code).toBe('route_not_found');
+    expect((errRoute404 as BgTasksApiError).status).toBe(404);
+
+    const err401 = await getLocalExecutorDevices(SESSION).catch((e) => e);
+    expect(err401).toBeInstanceOf(BgTasksApiError);
+    expect((err401 as BgTasksApiError).code).toBe('unauthorized');
+
+    const err403 = await getLocalExecutorBgTasks(SESSION, DEVICE_ID).catch((e) => e);
+    expect(err403).toBeInstanceOf(BgTasksApiError);
+    expect((err403 as BgTasksApiError).code).toBe('forbidden');
+
+    const combined = [
+      ...getHttpDebugLogLines(),
+      ...consoleLogSpy.mock.calls.flat().map(String),
+      ...consoleWarnSpy.mock.calls.flat().map(String),
+    ].join('\n');
+    for (const secret of [ATTRIBUTION_ID, PRIVATE_HOST, DEVICE_ID, TASK_ID, 'secret-token-xyz']) {
+      expect(combined).not.toContain(secret);
+    }
   });
 });

@@ -82,6 +82,7 @@ import {
 } from 'react-native-keyboard-controller';
 import LinearGradient from 'react-native-linear-gradient';
 import Reanimated, {
+  cancelAnimation,
   Easing,
   Extrapolation,
   interpolate,
@@ -91,6 +92,7 @@ import Reanimated, {
   useAnimatedProps,
   useAnimatedStyle,
   useDerivedValue,
+  useReducedMotion,
   useSharedValue,
   withSpring,
   withTiming,
@@ -269,6 +271,13 @@ import {
 } from '../utils/toolCardParsers';
 import { ReadPagesDetailSheet } from '../components/ReadPagesDetailSheet';
 import { BackgroundTasksSheet } from '../components/BackgroundTasksSheet';
+import {
+  HEADER_CAPSULE_REVEAL_IN_MS,
+  HEADER_CAPSULE_REVEAL_OUT_MS,
+  computeCapsuleSlotOpacity,
+  computeCapsuleSlotWidth,
+  computeChatHeaderCapsuleWidth,
+} from '../utils/headerCapsuleReveal';
 import { ChatBackgroundTasksButton } from '../components/ChatBackgroundTasksButton';
 import { ModelSelectSheet } from '../components/ModelSelectSheet';
 import type { ModelSelectOption } from '../components/ModelSelectSheet';
@@ -2545,43 +2554,105 @@ export function ChatScreen({
     ),
     [styles, collabSheetChromeStyle],
   );
+  const reduceMotion = useReducedMotion();
   const conversationBgTasks = useConversationBackgroundTasks(conversationId);
   const bgTaskCount = Object.keys(conversationBgTasks).length;
   const hasBgTasks = Boolean(conversationId && bgTaskCount > 0);
   const [bgTasksSheetVisible, setBgTasksSheetVisible] = useState(false);
   const [mentionedDeviceIds, setMentionedDeviceIds] = useState<string[]>([]);
+  /** 后台任务入口平滑显隐：复用与协同入口一致的胶囊宽度 + 图标淡入/收起过渡；关闭动画结束后才卸载。 */
+  const [bgTasksMounted, setBgTasksMounted] = useState(hasBgTasks);
+  const [lastBgTaskCount, setLastBgTaskCount] = useState(bgTaskCount);
+  const bgTasksRevealProgress = useSharedValue(hasBgTasks ? 1 : 0);
+  const bgTasksActiveRef = useRef(hasBgTasks);
+  bgTasksActiveRef.current = hasBgTasks;
+  const prevBgTasksActiveRef = useRef(hasBgTasks);
+  const prevBgTasksConvIdRef = useRef(conversationId);
+  const bgTasksAnimSeqRef = useRef(0);
+  const finishBgTasksDismiss = useCallback((seq: number) => {
+    if (seq === bgTasksAnimSeqRef.current && !bgTasksActiveRef.current) {
+      setBgTasksMounted(false);
+    }
+  }, []);
+  useEffect(() => {
+    if (bgTaskCount > 0) {
+      setLastBgTaskCount(bgTaskCount);
+    }
+  }, [bgTaskCount]);
+  useEffect(() => {
+    const convChanged = prevBgTasksConvIdRef.current !== conversationId;
+    prevBgTasksConvIdRef.current = conversationId;
+    if (convChanged) {
+      bgTasksAnimSeqRef.current += 1;
+      prevBgTasksActiveRef.current = hasBgTasks;
+      cancelAnimation(bgTasksRevealProgress);
+      bgTasksRevealProgress.value = hasBgTasks ? 1 : 0;
+      setBgTasksMounted(hasBgTasks);
+      setLastBgTaskCount(bgTaskCount);
+      return;
+    }
+    if (prevBgTasksActiveRef.current === hasBgTasks) return;
+    prevBgTasksActiveRef.current = hasBgTasks;
+    bgTasksAnimSeqRef.current += 1;
+    const seq = bgTasksAnimSeqRef.current;
+    cancelAnimation(bgTasksRevealProgress);
+    if (hasBgTasks) {
+      setBgTasksMounted(true);
+      if (reduceMotion) {
+        bgTasksRevealProgress.value = 1;
+      } else {
+        bgTasksRevealProgress.value = withTiming(1, {
+          duration: HEADER_CAPSULE_REVEAL_IN_MS,
+          easing: Easing.out(Easing.cubic),
+        });
+      }
+      return;
+    }
+    if (reduceMotion) {
+      bgTasksRevealProgress.value = 0;
+      setBgTasksMounted(false);
+      return;
+    }
+    bgTasksRevealProgress.value = withTiming(
+      0,
+      {
+        duration: HEADER_CAPSULE_REVEAL_OUT_MS,
+        easing: Easing.inOut(Easing.cubic),
+      },
+      (finished) => {
+        'worklet';
+        if (finished) runOnJS(finishBgTasksDismiss)(seq);
+      },
+    );
+  }, [bgTaskCount, bgTasksRevealProgress, conversationId, finishBgTasksDismiss, hasBgTasks, reduceMotion]);
   useEffect(() => {
     setBgTasksSheetVisible(false);
     setMentionedDeviceIds([]);
   }, [conversationId]);
   /**
-   * 右上角胶囊的形变**直接挂在溶解进度上**（collabDismissProgress，UI 线程），
-   * 跟卡片阴影那类参数一样跟手：手指往上拖一点，胶囊就长一点；往回拖就缩回去；
-   * 松手不够 COMMIT 时 gorhom 把 sheet 弹回档位、进度连续退到 0，胶囊也一路缩回基础宽。
-   * 反方向（点入口重新打开）同理 —— openCollabWorkspace 把进度拨回 0，胶囊跟着收。
-   *
-   * 胶囊内所有按钮共用统一玻璃/圆角背景、彼此无竖线分界、均采用 44×48 触摸区且图标视觉中心严格等距：
-   *  - 无后台任务 + 有协同：1 格(48, ⋯居中24) ↔ 2 格(88, 中心 24 / 64)
-   *  - 有后台任务 + 无协同：固定 2 格(88, 中心 24 / 64)
-   *  - 有后台任务 + 有协同：协同展开态(88, 中心 24 / 64) ↔ 协同收起态(132, 中心 24 / 66 / 108, 间距 42 / 42 等距)
+   * 右上角胶囊的形变**直接挂在溶解进度（collabDismissProgress）与后台任务显隐进度（bgTasksRevealProgress）上**（UI 线程）：
+   * - 协同手势拖拽跟手变形，同时后台任务出现/归零也通过同一视觉语言平滑伸缩胶囊宽度与图标淡入淡出；
+   * - 胶囊内所有按钮共用统一玻璃/圆角背景、彼此无竖线分界、均采用 44×48 触摸区且图标视觉中心严格等距：
+   *   - 无后台任务 + 有协同：1 格(48, ⋯居中24) ↔ 2 格(88, 中心 24 / 64)
+   *   - 有后台任务 + 无协同：1 格(48) ↔ 2 格(88, 中心 24 / 64)
+   *   - 有后台任务 + 有协同：协同展开态(88, 中心 24 / 64) ↔ 协同收起态(132, 中心 24 / 66 / 108, 间距 42 / 42 等距)
    */
   const collabCapsuleGrowStyle = useAnimatedStyle(() => {
-    if (!collabPresumedAvailable) {
-      return { width: hasBgTasks ? HEADER_CAPSULE_TWO_BTN_WIDTH : HEADER_CIRCLE_BTN_SIZE };
-    }
-    const baseWidth = hasBgTasks ? HEADER_CAPSULE_TWO_BTN_WIDTH : HEADER_CIRCLE_BTN_SIZE;
-    const expandedWidth = hasBgTasks
-      ? HEADER_CAPSULE_THREE_BTN_WIDTH
-      : HEADER_CAPSULE_TWO_BTN_WIDTH;
+    const collabProgress = collabPresumedAvailable ? collabDismissProgress.value : 0;
     return {
-      width: interpolate(
-        collabDismissProgress.value,
-        [0, 1],
-        [baseWidth, expandedWidth],
-        Extrapolation.CLAMP,
+      width: computeChatHeaderCapsuleWidth(
+        bgTasksRevealProgress.value,
+        collabProgress,
+        HEADER_CIRCLE_BTN_SIZE,
+        HEADER_CAPSULE_TWO_BTN_WIDTH,
+        HEADER_CAPSULE_THREE_BTN_WIDTH,
       ),
     };
-  }, [hasBgTasks, collabPresumedAvailable]);
+  }, [collabPresumedAvailable]);
+  const bgTasksEntryStyle = useAnimatedStyle(() => ({
+    width: computeCapsuleSlotWidth(bgTasksRevealProgress.value, HEADER_CAPSULE_SLOT_WIDTH),
+    opacity: computeCapsuleSlotOpacity(bgTasksRevealProgress.value),
+  }));
   const collabEntryStyle = useAnimatedStyle(() => ({
     width: interpolate(
       collabDismissProgress.value,
@@ -7586,7 +7657,7 @@ export function ChatScreen({
    * 挂载条件若还挂在 collabDismissed 上，胶囊只会在状态翻转那一刻才挂出来，而那时
    * progress 已经是 1 —— 只能补一段定时动画，跟手是做不到的。
    */
-  const headerCapsuleMode = collabPresumedAvailable || hasBgTasks;
+  const headerCapsuleMode = collabPresumedAvailable || bgTasksMounted;
   /** 当前胶囊是否实际包含多个可见按钮（仅多按钮胶囊启用单图标按下轻微变浅；单圆钮与折叠态单 ⋯ 不变）。 */
   const headerMultiButtonCapsule = hasBgTasks || (collabPresumedAvailable && collabDismissed);
   headerMultiButtonCapsuleRef.current = headerMultiButtonCapsule;
@@ -7762,13 +7833,24 @@ export function ChatScreen({
       )}
     </Reanimated.View>
   ) : null;
-  const bgTasksEntryNode = hasBgTasks ? (
-    <ChatBackgroundTasksButton
-      count={bgTaskCount}
-      onPress={() => setBgTasksSheetVisible(true)}
-      variant="capsuleSegment"
-      useSystemPress={capsuleUsesSystemPress}
-    />
+  const displayedBgTaskCount = hasBgTasks ? bgTaskCount : lastBgTaskCount;
+  const bgTasksEntryNode = bgTasksMounted && displayedBgTaskCount > 0 ? (
+    <Reanimated.View
+      testID="chat-header-bg-tasks-slot"
+      style={[styles.headerCapsuleAnimatedSlot, bgTasksEntryStyle]}
+      pointerEvents={hasBgTasks ? 'auto' : 'none'}
+      accessibilityElementsHidden={!hasBgTasks}
+      importantForAccessibility={hasBgTasks ? 'auto' : 'no-hide-descendants'}
+    >
+      <ChatBackgroundTasksButton
+        count={displayedBgTaskCount}
+        onPress={() => {
+          if (hasBgTasks) setBgTasksSheetVisible(true);
+        }}
+        variant="capsuleSegment"
+        useSystemPress={capsuleUsesSystemPress}
+      />
+    </Reanimated.View>
   ) : null;
   /* 胶囊内所有按钮（左→右：后台任务 / 协同入口 / ⋯），统一无竖线分界。 */
   const headerCapsuleContent = (

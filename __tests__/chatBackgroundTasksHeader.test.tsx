@@ -430,7 +430,10 @@ describe('ChatBackgroundTasksButton', () => {
     expect(chatSrc).toContain('const HEADER_CAPSULE_THREE_BTN_WIDTH = HEADER_CAPSULE_SLOT_WIDTH * 3;');
     expect(chatSrc).toContain('styles.headerCapsuleSegmentStartPad');
     expect(chatSrc).toContain('styles.headerCapsuleSegmentEndPad');
-    expect(chatSrc).toContain('const headerCapsuleMode = collabPresumedAvailable || hasBgTasks;');
+    expect(chatSrc).toContain('const headerCapsuleMode = collabPresumedAvailable || bgTasksMounted;');
+    expect(chatSrc).toContain('testID="chat-header-bg-tasks-slot"');
+    expect(chatSrc).toContain('computeChatHeaderCapsuleWidth');
+    expect(chatSrc).toContain('useReducedMotion()');
     expect(chatSrc).toContain(
       'const headerMultiButtonCapsule = hasBgTasks || (collabPresumedAvailable && collabDismissed);',
     );
@@ -1220,6 +1223,236 @@ describe('BackgroundTasksSheet 假时钟轮询生命周期、连续失败恢复�
     expect(activePollingTimers.size).toBe(1);
 
     // 退出卸载 → 计时器归零
+    await act(async () => {
+      tree.unmount();
+    });
+    expect(activePollingTimers.size).toBe(0);
+  });
+
+  test('404 根因修复：跳过已过期/删除的历史 mentioned_devices 不再误报 404，同时如实暴露运行中任务设备 404/权限错误并支持重试恢复', async () => {
+    // 场景 A：会话 mentioned_devices 残留已过期旧设备 stale-old-dev，但 /devices 仅返回在线 FlopsServer，
+    // 且运行中任务在 FlopsServer 上 → 不应向 stale-old-dev 发 /bg_tasks，界面干净无红条，任务正常可点开
+    mockGetDevices.mockResolvedValue({
+      devices: [{ device_id: 'dev-flops-server', device_name: 'FlopsServer', online: true }],
+    });
+    mockGetBgTasks.mockImplementation(async (_s: unknown, deviceId: string) => {
+      if (deviceId === 'dev-flops-server') {
+        return {
+          ok: true,
+          device_id: 'dev-flops-server',
+          device_name: 'FlopsServer',
+          online: true,
+          tasks: [
+            {
+              task_id: '1fcd8b24-full-id',
+              conversation_id: 'conv-1',
+              description: '对齐 Flops 输入交互',
+              status: 'running',
+              runtime_seconds: 1181,
+            },
+          ],
+        };
+      }
+      throw new Error('unexpected poll to stale device: ' + deviceId);
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BackgroundTasksSheet
+          visible
+          onClose={jest.fn()}
+          session={SESSION_U1}
+          conversationId="conv-1"
+          mentionedDeviceIds={['stale-old-dev', 'dev-flops-server']}
+          runningTasks={{
+            '1fcd8b24-full-id': {
+              kind: 'executor_task',
+              deviceId: 'dev-flops-server',
+              description: '对齐 Flops 输入交互',
+            },
+          }}
+        />,
+      );
+      await flushMicrotasks();
+    });
+
+    expect(mockGetBgTasks).toHaveBeenCalledTimes(1);
+    expect(mockGetBgTasks).toHaveBeenCalledWith(
+      SESSION_U1,
+      'dev-flops-server',
+      expect.objectContaining({ runningOnly: true }),
+    );
+    expect(findHostByTestId(tree, 'background-tasks-error-banner')).toHaveLength(0);
+    const healthyText = collectAllText(tree);
+    expect(healthyText).toContain('对齐 Flops 输入交互');
+    expect(healthyText).toContain('FlopsServer');
+    expect(healthyText).toContain('1fcd8b24');
+    expect(EMOJI_RE.test(healthyText)).toBe(false);
+
+    // 场景 B：运行中任务指向的设备确实被移除/撤销权限（404 device not found）→ 绝不隐瞒错误也不伪造运行中，
+    // 展示精炼内联错误提示 + “重试”按钮，点重试后恢复正常
+    mockGetDevices.mockResolvedValue({
+      devices: [{ device_id: 'dev-flops-server', device_name: 'FlopsServer', online: true }],
+    });
+    let revokedAttempt = 0;
+    mockGetBgTasks.mockImplementation(async (_s: unknown, deviceId: string) => {
+      if (deviceId === 'dev-revoked') {
+        revokedAttempt += 1;
+        if (revokedAttempt === 1) {
+          throw new Error('执行端未注册、已过期或无访问权限 (404)');
+        }
+        return {
+          ok: true,
+          device_id: 'dev-revoked',
+          device_name: 'SharedMac',
+          online: true,
+          tasks: [
+            {
+              task_id: 'task-revoked',
+              conversation_id: 'conv-2',
+              description: '共享设备构建',
+              status: 'running',
+            },
+          ],
+        };
+      }
+      return { ok: true, device_id: deviceId, device_name: 'FlopsServer', online: true, tasks: [] };
+    });
+
+    await act(async () => {
+      tree.update(
+        <BackgroundTasksSheet
+          visible
+          onClose={jest.fn()}
+          session={SESSION_U1}
+          conversationId="conv-2"
+          mentionedDeviceIds={['dev-revoked']}
+          runningTasks={{
+            'task-revoked': {
+              kind: 'executor_task',
+              deviceId: 'dev-revoked',
+              description: '共享设备构建',
+            },
+          }}
+        />,
+      );
+      await flushMicrotasks();
+    });
+
+    expect(findHostByTestId(tree, 'background-tasks-error-banner')).toHaveLength(1);
+    expect(findHostByTestId(tree, 'background-tasks-retry-button')).toHaveLength(1);
+    const errText = collectAllText(tree);
+    expect(errText).toContain('执行端未注册、已过期或无访问权限 (404)');
+    expect(errText).toContain('读取失败');
+    expect(errText).toContain('状态未知');
+    expect(errText).not.toContain('运行中');
+
+    // 点击内联“重试”按钮 → 重新拉取并恢复为真实运行中任务，错误条消失
+    await act(async () => {
+      pressByTestId(tree, 'background-tasks-retry-button');
+      await flushMicrotasks();
+    });
+    expect(findHostByTestId(tree, 'background-tasks-error-banner')).toHaveLength(0);
+    const recoveredText = collectAllText(tree);
+    expect(recoveredText).toContain('共享设备构建');
+    expect(recoveredText).toContain('运行中');
+
+    await act(async () => {
+      tree.unmount();
+    });
+    expect(activePollingTimers.size).toBe(0);
+  });
+
+  test('新版 BottomSheet UI：浅/深色主题、安全区底边距、详情错误重试与无 emoji 契约', async () => {
+    const { SafeAreaInsetsContext } = require('react-native-safe-area-context');
+    const appColors = require('../src/theme/appColors');
+
+    mockGetDevices.mockResolvedValue({
+      devices: [{ device_id: 'dev-1', device_name: 'MacStudio', online: true }],
+    });
+    mockGetBgTasks.mockResolvedValue({
+      ok: true,
+      device_id: 'dev-1',
+      device_name: 'MacStudio',
+      online: true,
+      tasks: [
+        {
+          task_id: 't-ui-1',
+          conversation_id: 'conv-ui',
+          description: '运行单元测试',
+          command: 'npm test',
+          cwd: '/work/flops',
+          status: 'running',
+        },
+      ],
+    });
+    let detailCall = 0;
+    mockGetBgTaskDetail.mockImplementation(async () => {
+      detailCall += 1;
+      if (detailCall === 1) {
+        throw new Error('后台任务接口不存在或服务端暂不支持 (404)');
+      }
+      return {
+        ok: true,
+        device_id: 'dev-1',
+        device_name: 'MacStudio',
+        online: true,
+        log_tail_supported: true,
+        task: {
+          task_id: 't-ui-1',
+          conversation_id: 'conv-ui',
+          description: '运行单元测试',
+          command: 'npm test',
+          cwd: '/work/flops',
+          status: 'running',
+          log_tail: 'PASS all suites',
+        },
+      };
+    });
+
+    mockIsDark = true;
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <SafeAreaInsetsContext.Provider value={{ top: 47, bottom: 34, left: 0, right: 0 }}>
+          <BackgroundTasksSheet
+            visible
+            onClose={jest.fn()}
+            session={SESSION_U1}
+            conversationId="conv-ui"
+            runningTasks={{
+              't-ui-1': { kind: 'executor_task', deviceId: 'dev-1', description: '运行单元测试' },
+            }}
+          />
+        </SafeAreaInsetsContext.Provider>,
+      );
+      await flushMicrotasks();
+    });
+
+    const scroll = tree.root.findByType(require('react-native').ScrollView);
+    const contentStyle = StyleSheet.flatten(scroll.props.contentContainerStyle);
+    expect(contentStyle.backgroundColor).toBe(appColors.darkColors.surface);
+    expect(contentStyle.paddingBottom).toBe(54); // bottomInset(34) + 20
+    expect(EMOJI_RE.test(collectAllText(tree))).toBe(false);
+
+    // 点开详情 → 首次 404 显示内联错误与重试按钮 → 点重试恢复日志展示
+    await act(async () => {
+      pressByTestId(tree, 'background-task-row-t-ui-1');
+      await flushMicrotasks();
+    });
+    expect(findHostByTestId(tree, 'background-task-detail-error')).toHaveLength(1);
+    expect(findHostByTestId(tree, 'background-task-detail-retry-button')).toHaveLength(1);
+    expect(collectAllText(tree)).toContain('后台任务接口不存在或服务端暂不支持 (404)');
+
+    await act(async () => {
+      pressByTestId(tree, 'background-task-detail-retry-button');
+      await flushMicrotasks();
+    });
+    expect(findHostByTestId(tree, 'background-task-detail-error')).toHaveLength(0);
+    expect(collectAllText(tree)).toContain('PASS all suites');
+
+    mockIsDark = false;
     await act(async () => {
       tree.unmount();
     });

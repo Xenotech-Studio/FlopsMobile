@@ -52,6 +52,7 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import Animated, {
   cancelAnimation,
   interpolate,
+  runOnJS,
   useAnimatedStyle,
   useAnimatedScrollHandler,
   useReducedMotion,
@@ -133,7 +134,14 @@ import { ProjectStyleTabButton } from '../components/ProjectStyleTabButton';
 import { getProjectTabBarColors } from '../theme/projectTabBarColors';
 import { setTtsDeviceEnabled, useTtsDeviceEnabled } from '../audio/ttsRealtime';
 import { confirmEnableBroadcastMode } from '../audio/confirmEnableBroadcastMode';
-import { BouncyGlassCard } from '../components/BouncyGlassCard';
+import { AnimatedBouncyGlassCard, BouncyGlassCard } from '../components/BouncyGlassCard';
+import {
+  HEADER_CAPSULE_REVEAL_IN_MS,
+  HEADER_CAPSULE_REVEAL_OUT_MS,
+  computeCapsuleSlotOpacity,
+  computeCapsuleSlotWidth,
+  computeTwoStateCapsuleWidth,
+} from '../utils/headerCapsuleReveal';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
 import { shadowCircleButtonThemed, shadowMenu, shadowSoft } from '../theme/shadows';
@@ -164,7 +172,13 @@ const TODAY_LIST_TOP_GAP = 8;
  *  原总空隙（顶栏圆钮底 → 段头文字/筛选图标视觉顶）= 12(topBar paddingBottom) + 8(list) + 8(headerWrap) + 8(sectionRow marginTop) + 10(filterBtn padding) = 46pt；
  *  此处收紧为 12 + 6 + 0 + 0 + 10 = 28pt（约原空隙的 60%），不缩顶部安全区、不与顶栏渐变重叠。 */
 const TODAY_PIN_HEADER_TOP_GAP = 6;
+const HEADER_CAPSULE_FILTER_SLOT_WIDTH = HEADER_CIRCLE_BTN_SIZE + StyleSheet.hairlineWidth;
 const HEADER_CAPSULE_WIDTH = HEADER_CIRCLE_BTN_SIZE * 2 + StyleSheet.hairlineWidth;
+const TodayAnimatedGlassCard =
+  AnimatedBouncyGlassCard ??
+  (typeof Animated.createAnimatedComponent === 'function'
+    ? Animated.createAnimatedComponent(BouncyGlassCard)
+    : BouncyGlassCard);
 const EMPTY_TASK_ROWS: TaskItem[] = [];
 const EMPTY_CONVERSATION_ROWS: ConversationListItem[] = [];
 const STATUS_KEY = 'statusLevel_todayTasks';
@@ -1470,17 +1484,97 @@ export function TodayScreen() {
   }, []);
 
   const showHeaderFilterButton = !searchActive && headerFilterVisible && (showTaskPanel || showPinHeader);
-  const headerCapsuleMode = showHeaderFilterButton;
+  const currentFilterKind: 'task' | 'pinClear' | 'pinMenu' | null = showTaskPanel
+    ? 'task'
+    : showPinHeader
+      ? showCollapsedPins
+        ? 'pinClear'
+        : 'pinMenu'
+      : null;
+  /** 顶栏筛选图标平滑显隐：复用与 ChatScreen 协同入口一致的胶囊宽度伸缩 + 图标淡入淡出过渡；关闭动画结束后才卸载。 */
+  const [filterCapsuleMounted, setFilterCapsuleMounted] = useState(showHeaderFilterButton);
+  const [lastFilterKind, setLastFilterKind] = useState<'task' | 'pinClear' | 'pinMenu' | null>(
+    currentFilterKind,
+  );
+  const filterRevealProgress = useSharedValue(showHeaderFilterButton ? 1 : 0);
+  const showHeaderFilterRef = useRef(showHeaderFilterButton);
+  showHeaderFilterRef.current = showHeaderFilterButton;
+  const prevShowHeaderFilterRef = useRef(showHeaderFilterButton);
+  const filterAnimSeqRef = useRef(0);
+  const finishFilterCapsuleDismiss = useCallback((seq: number) => {
+    if (seq === filterAnimSeqRef.current && !showHeaderFilterRef.current) {
+      setFilterCapsuleMounted(false);
+    }
+  }, []);
+  useEffect(() => {
+    if (showHeaderFilterButton && currentFilterKind) {
+      setLastFilterKind(currentFilterKind);
+    }
+  }, [currentFilterKind, showHeaderFilterButton]);
+  useEffect(() => {
+    if (searchActive) {
+      filterAnimSeqRef.current += 1;
+      prevShowHeaderFilterRef.current = false;
+      cancelAnimation(filterRevealProgress);
+      filterRevealProgress.value = 0;
+      setFilterCapsuleMounted(false);
+      return;
+    }
+    if (prevShowHeaderFilterRef.current === showHeaderFilterButton) return;
+    prevShowHeaderFilterRef.current = showHeaderFilterButton;
+    filterAnimSeqRef.current += 1;
+    const seq = filterAnimSeqRef.current;
+    cancelAnimation(filterRevealProgress);
+    if (showHeaderFilterButton) {
+      setFilterCapsuleMounted(true);
+      if (reduceMotion) {
+        filterRevealProgress.value = 1;
+      } else {
+        filterRevealProgress.value = withTiming(1, {
+          duration: HEADER_CAPSULE_REVEAL_IN_MS,
+        });
+      }
+      return;
+    }
+    if (reduceMotion) {
+      filterRevealProgress.value = 0;
+      setFilterCapsuleMounted(false);
+      return;
+    }
+    filterRevealProgress.value = withTiming(
+      0,
+      { duration: HEADER_CAPSULE_REVEAL_OUT_MS },
+      (finished) => {
+        'worklet';
+        if (finished) runOnJS(finishFilterCapsuleDismiss)(seq);
+      },
+    );
+  }, [filterRevealProgress, finishFilterCapsuleDismiss, reduceMotion, searchActive, showHeaderFilterButton]);
+
+  const headerCapsuleMode = filterCapsuleMounted;
   const capsuleUsesSystemPress = IS_IOS_LIQUID_GLASS && headerCapsuleMode;
+  const filterCapsuleGrowStyle = useAnimatedStyle(() => ({
+    width: computeTwoStateCapsuleWidth(
+      filterRevealProgress.value,
+      HEADER_CIRCLE_BTN_SIZE,
+      HEADER_CAPSULE_WIDTH,
+    ),
+  }));
+  const filterSlotAnimStyle = useAnimatedStyle(() => ({
+    width: computeCapsuleSlotWidth(filterRevealProgress.value, HEADER_CAPSULE_FILTER_SLOT_WIDTH),
+    opacity: computeCapsuleSlotOpacity(filterRevealProgress.value),
+  }));
   /** 胶囊内两个 iOS MenuView 各自独立的按下/展开反馈状态（互不干扰，关闭/选中/退胶囊即复位）。 */
   const [headerPinFilterMenuPressed, setHeaderPinFilterMenuPressed] = useState(false);
   const [headerCapsuleMenuPressed, setHeaderCapsuleMenuPressed] = useState(false);
   useEffect(() => {
-    if (!headerCapsuleMode) {
+    if (!showHeaderFilterButton) {
       setHeaderPinFilterMenuPressed(false);
+    }
+    if (!headerCapsuleMode) {
       setHeaderCapsuleMenuPressed(false);
     }
-  }, [headerCapsuleMode]);
+  }, [headerCapsuleMode, showHeaderFilterButton]);
   useEffect(() => {
     if (showTaskPanel || showCollapsedPins || !showPinHeader) {
       setHeaderPinFilterMenuPressed(false);
@@ -1510,10 +1604,10 @@ export function TodayScreen() {
     onNativeMenuClose();
   }, [onNativeMenuClose]);
   const taskFilterActive = statusLevel !== 3;
-  const titleBalancePaddingLeft = useMemo(
+  const titleBalanceTargetPadding = useMemo(
     () =>
       computeCenteredTitleBalancePadding({
-        hasExtraRightButton: showHeaderFilterButton,
+        hasExtraRightButton: true,
         containerWidth: layoutWidth,
         leftSlotWidth: HEADER_CIRCLE_BTN_SIZE,
         rightSlotWidthWithExtra: HEADER_CAPSULE_WIDTH,
@@ -1522,13 +1616,19 @@ export function TodayScreen() {
         baseCenterHorizontalPadding: 8,
         measuredTitleWidth,
       }),
-    [layoutWidth, measuredTitleWidth, showHeaderFilterButton],
+    [layoutWidth, measuredTitleWidth],
   );
+  /** 标题左侧视觉居中补偿与胶囊伸缩进度严格同步，过渡全程居中不跳动。 */
+  const topBarCenterBalanceStyle = useAnimatedStyle(() => {
+    const pad = interpolate(filterRevealProgress.value, [0, 1], [0, titleBalanceTargetPadding], 'clamp');
+    return pad > 0 ? { paddingLeft: 8 + pad } : { paddingLeft: 8 };
+  }, [titleBalanceTargetPadding]);
 
   /** 顶栏筛选图标按钮：始终作为右上角胶囊内的独立一格（无单独圆圈底色/阴影），复用原有筛选状态与弹层/菜单。 */
+  const displayedFilterKind = showHeaderFilterButton ? currentFilterKind : lastFilterKind;
   const headerFilterControl = useMemo(() => {
-    if (!showHeaderFilterButton) return null;
-    if (showTaskPanel) {
+    if (!filterCapsuleMounted || !displayedFilterKind) return null;
+    if (displayedFilterKind === 'task') {
       const iconColor = taskFilterActive ? colors.primary : colors.textSecondary;
       if (capsuleUsesSystemPress) {
         return (
@@ -1538,7 +1638,9 @@ export function TodayScreen() {
               styles.headerCapsuleSegment,
               pressed && styles.headerCapsuleIconPressed,
             ]}
-            onPress={() => setFilterVisible(true)}
+            onPress={() => {
+              if (showHeaderFilterRef.current) setFilterVisible(true);
+            }}
             accessible
             accessibilityRole="button"
             accessibilityLabel="任务筛选"
@@ -1551,7 +1653,9 @@ export function TodayScreen() {
       return (
         <AnimatedCircleButton
           style={styles.headerCapsuleSegment}
-          onPress={() => setFilterVisible(true)}
+          onPress={() => {
+            if (showHeaderFilterRef.current) setFilterVisible(true);
+          }}
           iosForceWorklet
           pressOpacity={HEADER_CAPSULE_ICON_PRESS_OPACITY}
         >
@@ -1568,9 +1672,9 @@ export function TodayScreen() {
         </AnimatedCircleButton>
       );
     }
-    if (!showPinHeader) return null;
-    if (showCollapsedPins) {
+    if (displayedFilterKind === 'pinClear') {
       const clearCollapsed = () => {
+        if (!showHeaderFilterRef.current) return;
         setShowCollapsedPins(false);
         pinFilterMenuOpenSV.value = 0;
       };
@@ -1645,7 +1749,9 @@ export function TodayScreen() {
       <View ref={headerPinFilterBtnRef} collapsable={false} style={styles.headerCapsuleSegment}>
         <AnimatedCircleButton
           style={styles.headerCapsuleSegment}
-          onPress={openAndroidHeaderPinFilterMenu}
+          onPress={() => {
+            if (showHeaderFilterRef.current) openAndroidHeaderPinFilterMenu();
+          }}
           pressOpacity={HEADER_CAPSULE_ICON_PRESS_OPACITY}
         >
           <View
@@ -1665,6 +1771,8 @@ export function TodayScreen() {
     capsuleUsesSystemPress,
     colors.primary,
     colors.textSecondary,
+    displayedFilterKind,
+    filterCapsuleMounted,
     headerPinFilterMenuPressed,
     onHeaderPinFilterMenuAction,
     onHeaderPinFilterMenuClose,
@@ -1672,10 +1780,6 @@ export function TodayScreen() {
     openAndroidHeaderPinFilterMenu,
     pinFilterMenuActions,
     pinFilterMenuOpenSV,
-    showCollapsedPins,
-    showHeaderFilterButton,
-    showPinHeader,
-    showTaskPanel,
     styles.headerCapsuleIconPressed,
     styles.headerCapsuleSegment,
     taskFilterActive,
@@ -2168,12 +2272,9 @@ export function TodayScreen() {
           gradientBaseHex={colors.chatScreenBackground}
         />
         <HamburgerButton />
-        <View
+        <Animated.View
           testID="today-top-bar-center"
-          style={[
-            styles.topBarCenter,
-            titleBalancePaddingLeft > 0 ? { paddingLeft: 8 + titleBalancePaddingLeft } : null,
-          ]}
+          style={[styles.topBarCenter, topBarCenterBalanceStyle]}
           pointerEvents="box-none"
         >
           <Text
@@ -2190,7 +2291,7 @@ export function TodayScreen() {
           >
             {formatTodayDate(todayDate, timeZone)}
           </Text>
-        </View>
+        </Animated.View>
         <View style={styles.topBarRightSlot} testID="today-header-right-actions">
           {!headerCapsuleMode ? (
             IS_IOS_LIQUID_GLASS ? (
@@ -2274,24 +2375,35 @@ export function TodayScreen() {
             );
             const capsuleChildren = (
               <>
-                {headerFilterControl}
-                <View style={styles.headerCapsuleDivider} />
+                <Animated.View
+                  testID="today-header-filter-slot"
+                  style={[styles.headerCapsuleAnimatedSlot, filterSlotAnimStyle]}
+                  pointerEvents={showHeaderFilterButton ? 'auto' : 'none'}
+                  accessibilityElementsHidden={!showHeaderFilterButton}
+                  importantForAccessibility={showHeaderFilterButton ? 'auto' : 'no-hide-descendants'}
+                >
+                  {headerFilterControl}
+                  <View style={styles.headerCapsuleDivider} />
+                </Animated.View>
                 {capsuleMenuTrigger}
               </>
             );
             return IS_IOS_LIQUID_GLASS ? (
-              <BouncyGlassCard
+              <TodayAnimatedGlassCard
                 testID="today-header-capsule"
-                style={styles.headerGlassCapsule}
+                style={[styles.headerGlassCapsule, filterCapsuleGrowStyle]}
                 cornerRadius={HEADER_CIRCLE_BTN_SIZE / 2}
                 interactive
               >
                 {capsuleChildren}
-              </BouncyGlassCard>
+              </TodayAnimatedGlassCard>
             ) : (
-              <View testID="today-header-capsule" style={styles.headerCapsule}>
+              <Animated.View
+                testID="today-header-capsule"
+                style={[styles.headerCapsule, filterCapsuleGrowStyle]}
+              >
                 {capsuleChildren}
-              </View>
+              </Animated.View>
             );
           })()}
         </View>
@@ -3064,6 +3176,15 @@ function createStyles(c: AppColors) {
       height: HEADER_CIRCLE_BTN_SIZE,
       alignItems: 'center',
       justifyContent: 'center',
+      flexShrink: 0,
+    },
+    /** 筛选入口与分割线共同收纳在平滑伸缩槽位内（与 ChatScreen headerCapsuleAnimatedSlot 同构）。 */
+    headerCapsuleAnimatedSlot: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'flex-end',
+      overflow: 'hidden',
+      height: HEADER_CIRCLE_BTN_SIZE,
       flexShrink: 0,
     },
     headerCapsuleIconPressed: {
