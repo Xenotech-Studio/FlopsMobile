@@ -228,7 +228,7 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     mockReadPins.mockResolvedValue({ conversation_ids: [], collapsed_ids: [], seq: 0, initialized: true });
   });
 
-  it('InboxAwaitingUserIcon renders dark-gray icon on white circular backing in light mode and preserves white transparent style in dark mode', () => {
+  it('InboxAwaitingUserIcon renders FlowTask-aligned yellow icon on transparent backing in light (#b45309) and dark (#f59e0b) themes', () => {
     (useAppTheme as jest.Mock).mockReturnValue({ isDark: false, colors: {} });
     let tree!: renderer.ReactTestRenderer;
     act(() => {
@@ -236,11 +236,11 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     });
     const wrapLight = tree.root.findByProps({ testID: 'inbox-awaiting-user-icon' });
     const flatLight = Object.assign({}, ...(Array.isArray(wrapLight.props.style) ? wrapLight.props.style : [wrapLight.props.style]));
-    expect(flatLight.backgroundColor).toBe('#ffffff');
-    expect(flatLight.borderColor).toBe('#e5e7eb');
+    expect(flatLight.backgroundColor).toBe('transparent');
+    expect(flatLight.borderColor).toBeUndefined();
     const iconLight = tree.root.findByProps({ testID: 'ionicon-chatbubble-ellipses-outline' });
-    expect(iconLight.props.color).toBe('#404040');
-    expect(iconLight.props.size).toBe(13);
+    expect(iconLight.props.color).toBe('#b45309');
+    expect(iconLight.props.size).toBe(15);
     expect(tree.root.findAllByProps({ testID: 'ionicon-help-circle-outline' }).length).toBe(0);
 
     (useAppTheme as jest.Mock).mockReturnValue({ isDark: true, colors: {} });
@@ -252,7 +252,7 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     expect(flatDark.backgroundColor).toBe('transparent');
     expect(flatDark.borderColor).toBeUndefined();
     const iconDark = tree.root.findByProps({ testID: 'ionicon-chatbubble-ellipses-outline' });
-    expect(iconDark.props.color).toBe('#ffffff');
+    expect(iconDark.props.color).toBe('#f59e0b');
     expect(iconDark.props.size).toBe(15);
   });
 
@@ -298,7 +298,7 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
         />,
       );
     });
-    assertThemePalette(tree.root, '#ffffff', '#404040');
+    assertThemePalette(tree.root, 'transparent', '#b45309');
 
     (useAppTheme as jest.Mock).mockReturnValue({
       isDark: true,
@@ -326,7 +326,7 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
         />,
       );
     });
-    assertThemePalette(tree.root, 'transparent', '#ffffff');
+    assertThemePalette(tree.root, 'transparent', '#f59e0b');
     act(() => tree.unmount());
   });
 
