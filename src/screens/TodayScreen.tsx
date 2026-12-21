@@ -138,6 +138,7 @@ import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
 import { shadowCircleButtonThemed, shadowMenu, shadowSoft } from '../theme/shadows';
 import {
+  HEADER_CAPSULE_ICON_PRESS_OPACITY,
   HEADER_CIRCLE_BTN_SIZE,
   COMPOSER_PILL_SIZE,
   COMPOSER_CARD_RADIUS,
@@ -1471,6 +1472,43 @@ export function TodayScreen() {
   const showHeaderFilterButton = !searchActive && headerFilterVisible && (showTaskPanel || showPinHeader);
   const headerCapsuleMode = showHeaderFilterButton;
   const capsuleUsesSystemPress = IS_IOS_LIQUID_GLASS && headerCapsuleMode;
+  /** 胶囊内两个 iOS MenuView 各自独立的按下/展开反馈状态（互不干扰，关闭/选中/退胶囊即复位）。 */
+  const [headerPinFilterMenuPressed, setHeaderPinFilterMenuPressed] = useState(false);
+  const [headerCapsuleMenuPressed, setHeaderCapsuleMenuPressed] = useState(false);
+  useEffect(() => {
+    if (!headerCapsuleMode) {
+      setHeaderPinFilterMenuPressed(false);
+      setHeaderCapsuleMenuPressed(false);
+    }
+  }, [headerCapsuleMode]);
+  useEffect(() => {
+    if (showTaskPanel || showCollapsedPins || !showPinHeader) {
+      setHeaderPinFilterMenuPressed(false);
+    }
+  }, [showCollapsedPins, showPinHeader, showTaskPanel]);
+  const onHeaderPinFilterMenuOpen = useCallback(() => {
+    setHeaderPinFilterMenuPressed(true);
+    onPinFilterMenuOpen();
+  }, [onPinFilterMenuOpen]);
+  const onHeaderPinFilterMenuClose = useCallback(() => {
+    setHeaderPinFilterMenuPressed(false);
+    onPinFilterMenuClose();
+  }, [onPinFilterMenuClose]);
+  const onHeaderPinFilterMenuAction = useCallback(
+    (e: { nativeEvent: { event: string } }) => {
+      setHeaderPinFilterMenuPressed(false);
+      onPinFilterMenuView(e);
+    },
+    [onPinFilterMenuView],
+  );
+  const onHeaderCapsuleMenuOpen = useCallback(() => {
+    setHeaderCapsuleMenuPressed(true);
+    openNativeAnchoredMenu();
+  }, [openNativeAnchoredMenu]);
+  const onHeaderCapsuleMenuClose = useCallback(() => {
+    setHeaderCapsuleMenuPressed(false);
+    onNativeMenuClose();
+  }, [onNativeMenuClose]);
   const taskFilterActive = statusLevel !== 3;
   const titleBalancePaddingLeft = useMemo(
     () =>
@@ -1496,7 +1534,10 @@ export function TodayScreen() {
         return (
           <Pressable
             testID="today-header-filter-button"
-            style={styles.headerCapsuleSegment}
+            style={({ pressed }) => [
+              styles.headerCapsuleSegment,
+              pressed && styles.headerCapsuleIconPressed,
+            ]}
             onPress={() => setFilterVisible(true)}
             accessible
             accessibilityRole="button"
@@ -1512,6 +1553,7 @@ export function TodayScreen() {
           style={styles.headerCapsuleSegment}
           onPress={() => setFilterVisible(true)}
           iosForceWorklet
+          pressOpacity={HEADER_CAPSULE_ICON_PRESS_OPACITY}
         >
           <View
             testID="today-header-filter-button"
@@ -1536,7 +1578,10 @@ export function TodayScreen() {
         return (
           <Pressable
             testID="today-header-filter-clear-button"
-            style={styles.headerCapsuleSegment}
+            style={({ pressed }) => [
+              styles.headerCapsuleSegment,
+              pressed && styles.headerCapsuleIconPressed,
+            ]}
             onPress={clearCollapsed}
             accessible
             accessibilityRole="button"
@@ -1552,6 +1597,7 @@ export function TodayScreen() {
           style={styles.headerCapsuleSegment}
           onPress={clearCollapsed}
           iosForceWorklet
+          pressOpacity={HEADER_CAPSULE_ICON_PRESS_OPACITY}
         >
           <View
             testID="today-header-filter-clear-button"
@@ -1574,13 +1620,17 @@ export function TodayScreen() {
           testID="today-header-filter-button"
           title=""
           actions={pinFilterMenuActions as unknown as any[]}
-          onPressAction={onPinFilterMenuView}
-          onOpenMenu={onPinFilterMenuOpen}
-          onCloseMenu={onPinFilterMenuClose}
+          onPressAction={onHeaderPinFilterMenuAction}
+          onOpenMenu={onHeaderPinFilterMenuOpen}
+          onCloseMenu={onHeaderPinFilterMenuClose}
           shouldOpenOnLongPress={false}
         >
           <View
-            style={styles.headerCapsuleSegment}
+            testID="today-header-filter-icon"
+            style={[
+              styles.headerCapsuleSegment,
+              headerPinFilterMenuPressed && styles.headerCapsuleIconPressed,
+            ]}
             accessible
             accessibilityRole="button"
             accessibilityLabel="筛选 Pin 对话"
@@ -1596,6 +1646,7 @@ export function TodayScreen() {
         <AnimatedCircleButton
           style={styles.headerCapsuleSegment}
           onPress={openAndroidHeaderPinFilterMenu}
+          pressOpacity={HEADER_CAPSULE_ICON_PRESS_OPACITY}
         >
           <View
             testID="today-header-filter-button"
@@ -1614,9 +1665,10 @@ export function TodayScreen() {
     capsuleUsesSystemPress,
     colors.primary,
     colors.textSecondary,
-    onPinFilterMenuClose,
-    onPinFilterMenuOpen,
-    onPinFilterMenuView,
+    headerPinFilterMenuPressed,
+    onHeaderPinFilterMenuAction,
+    onHeaderPinFilterMenuClose,
+    onHeaderPinFilterMenuOpen,
     openAndroidHeaderPinFilterMenu,
     pinFilterMenuActions,
     pinFilterMenuOpenSV,
@@ -1624,6 +1676,7 @@ export function TodayScreen() {
     showHeaderFilterButton,
     showPinHeader,
     showTaskPanel,
+    styles.headerCapsuleIconPressed,
     styles.headerCapsuleSegment,
     taskFilterActive,
   ]);
@@ -2179,13 +2232,20 @@ export function TodayScreen() {
                 testID="today-header-menu-button"
                 title=""
                 actions={headerMenuViewActions as unknown as any[]}
-                onPressAction={event => onHeaderMenuAction(event.nativeEvent.event)}
-                onOpenMenu={openNativeAnchoredMenu}
-                onCloseMenu={onNativeMenuClose}
+                onPressAction={event => {
+                  setHeaderCapsuleMenuPressed(false);
+                  onHeaderMenuAction(event.nativeEvent.event);
+                }}
+                onOpenMenu={onHeaderCapsuleMenuOpen}
+                onCloseMenu={onHeaderCapsuleMenuClose}
                 shouldOpenOnLongPress={false}
               >
                 <View
-                  style={styles.headerCapsuleSegment}
+                  testID="today-header-menu-icon"
+                  style={[
+                    styles.headerCapsuleSegment,
+                    headerCapsuleMenuPressed && styles.headerCapsuleIconPressed,
+                  ]}
                   accessible
                   accessibilityRole="button"
                   accessibilityLabel="今日菜单"
@@ -2195,7 +2255,11 @@ export function TodayScreen() {
               </MenuView>
             ) : (
               <Animated.View style={androidHeaderMenuTriggerAnimStyle}>
-                <AnimatedCircleButton style={styles.headerCapsuleSegment} onPress={openHeaderPopover}>
+                <AnimatedCircleButton
+                  style={styles.headerCapsuleSegment}
+                  onPress={openHeaderPopover}
+                  pressOpacity={HEADER_CAPSULE_ICON_PRESS_OPACITY}
+                >
                   <View
                     testID="today-header-menu-button"
                     style={styles.headerCapsuleSegment}
@@ -3001,6 +3065,9 @@ function createStyles(c: AppColors) {
       alignItems: 'center',
       justifyContent: 'center',
       flexShrink: 0,
+    },
+    headerCapsuleIconPressed: {
+      opacity: HEADER_CAPSULE_ICON_PRESS_OPACITY,
     },
     headerCapsuleDivider: {
       width: StyleSheet.hairlineWidth,

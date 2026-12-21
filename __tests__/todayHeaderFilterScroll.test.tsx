@@ -220,10 +220,10 @@ jest.mock('../src/components/AnimatedCircleButton', () => {
     get IS_IOS_LIQUID_GLASS() {
       return mockIsIosLiquidGlass;
     },
-    AnimatedCircleButton: ({ children, onPress, style, menuActions, onMenuAction, iosSfSymbol, iosForceWorklet }: any) =>
+    AnimatedCircleButton: ({ children, onPress, style, menuActions, onMenuAction, iosSfSymbol, iosForceWorklet, pressOpacity }: any) =>
       ReactLib.createElement(
         TouchableOpacity,
-        { onPress, style, menuActions, onMenuAction, iosSfSymbol, iosForceWorklet },
+        { onPress, style, menuActions, onMenuAction, iosSfSymbol, iosForceWorklet, pressOpacity },
         children,
       ),
   };
@@ -573,20 +573,50 @@ describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集
     const headerMenuInCapsule = pinCapsule.findAll((n) => n.props?.testID === 'today-header-menu-button')[0];
     expect(Array.isArray(headerMenuInCapsule.props.actions)).toBe(true);
 
-    // 选中「包含折叠」→ 胶囊内切换为 Pressable 清除钮，再点清除恢复
+    // 选中「包含折叠」→ 胶囊内切换为 Pressable 清除钮，再点清除恢复；先验证两个 MenuView 按压/展开态互不干扰
+    const pinFilterIcon = () => findHostByTestId(tree, 'today-header-filter-icon')[0];
+    const headerMenuIcon = () => findHostByTestId(tree, 'today-header-menu-icon')[0];
+    expect(StyleSheet.flatten(pinFilterIcon().props.style).opacity).toBeUndefined();
+    expect(StyleSheet.flatten(headerMenuIcon().props.style).opacity).toBeUndefined();
+
+    // 打开筛选 MenuView：仅筛选图标轻微变浅至 0.68，右侧 ⋯ 不受影响；关闭立即恢复
+    act(() => {
+      pinFilterMenu.props.onOpenMenu();
+    });
+    expect(StyleSheet.flatten(pinFilterIcon().props.style).opacity).toBe(0.68);
+    expect(StyleSheet.flatten(headerMenuIcon().props.style).opacity).toBeUndefined();
+    act(() => {
+      pinFilterMenu.props.onCloseMenu();
+    });
+    expect(StyleSheet.flatten(pinFilterIcon().props.style).opacity).toBeUndefined();
+
+    // 打开右侧 ⋯ MenuView：仅 ⋯ 轻微变浅至 0.68，左侧筛选图标不受影响；关闭立即恢复
+    act(() => {
+      headerMenuInCapsule.props.onOpenMenu();
+    });
+    expect(StyleSheet.flatten(headerMenuIcon().props.style).opacity).toBe(0.68);
+    expect(StyleSheet.flatten(pinFilterIcon().props.style).opacity).toBeUndefined();
+    act(() => {
+      headerMenuInCapsule.props.onCloseMenu();
+    });
+    expect(StyleSheet.flatten(headerMenuIcon().props.style).opacity).toBeUndefined();
+
     act(() => {
       pinFilterMenu.props.onPressAction({ nativeEvent: { event: 'include_collapsed' } });
     });
     const clearPressable = pinCapsule.findAll(
-      (n) => n.props?.testID === 'today-header-filter-clear-button' && typeof n.props?.onPress === 'function',
+      (n) => n.props?.testID === 'today-header-filter-clear-button' && typeof n.props?.style === 'function',
     )[0];
     expect(clearPressable).toBeDefined();
+    expect(StyleSheet.flatten(clearPressable.props.style({ pressed: false })).opacity).toBeUndefined();
+    expect(StyleSheet.flatten(clearPressable.props.style({ pressed: true })).opacity).toBe(0.68);
+    expect(StyleSheet.flatten(clearPressable.props.style({ pressed: true })).backgroundColor).toBeUndefined();
     act(() => {
       clearPressable.props.onPress();
     });
     expect(findHostByTestId(tree, 'today-header-filter-clear-button')).toHaveLength(0);
 
-    // 2) 切到任务页并滚出 → 同款 BouncyGlassCard 胶囊，筛选格为 Pressable（48×48、无独立圆圈底色），点开复用 TaskFilterSheet
+    // 2) 切到任务页并滚出 → 同款 BouncyGlassCard 胶囊，筛选格为 Pressable（按压仅自身 0.68、无底色圆圈），点开复用 TaskFilterSheet
     act(() => {
       findHostByTestId(tree, 'mock-native-tab-bar')[0].props.onChange('tasks');
     });
@@ -606,9 +636,12 @@ describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集
     expect(taskCapsule.props.isBouncyGlassCard).toBe(true);
     expect(taskCapsule.findAll((n) => n.props?.iosSfSymbol != null)).toHaveLength(0);
     const taskFilterPressable = taskCapsule.findAll(
-      (n) => n.props?.testID === 'today-header-filter-button' && typeof n.props?.onPress === 'function',
+      (n) => n.props?.testID === 'today-header-filter-button' && typeof n.props?.style === 'function',
     )[0];
     expect(taskFilterPressable).toBeDefined();
+    expect(StyleSheet.flatten(taskFilterPressable.props.style({ pressed: false })).opacity).toBeUndefined();
+    expect(StyleSheet.flatten(taskFilterPressable.props.style({ pressed: true })).opacity).toBe(0.68);
+    expect(StyleSheet.flatten(taskFilterPressable.props.style({ pressed: true })).backgroundColor).toBeUndefined();
     act(() => {
       taskFilterPressable.props.onPress();
     });
@@ -693,6 +726,12 @@ describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集
       });
     });
 
+    // 未滚出时独立 ⋯ 圆钮不传 pressOpacity
+    const standaloneHeaderRight = findHostByTestId(tree, 'today-header-right-actions')[0];
+    expect(
+      standaloneHeaderRight.findAll((n) => n.props?.pressOpacity !== undefined),
+    ).toHaveLength(0);
+
     const pinScroll = findHostByTestId(tree, 'today-android-pins-scroll')[0];
     act(() => {
       pinScroll.props.onScroll({ nativeEvent: { contentOffset: { y: 90 } } });
@@ -705,6 +744,9 @@ describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集
     expect(androidCapsuleStyle.borderRadius).toBe(24);
     expect(androidCapsuleStyle.overflow).toBe('hidden');
     expect(findHostByTestId(tree, 'today-header-right-actions')[0].children).toHaveLength(1);
+    // Android 胶囊内两颗 AnimatedCircleButton（筛选 & ⋯）各自独立接线 pressOpacity=0.68
+    const androidCapsuleBtns = androidCapsule.findAll((n) => n.props?.pressOpacity === 0.68);
+    expect(androidCapsuleBtns.length).toBeGreaterThanOrEqual(2);
 
     // 点开同一份 Android pin-filter-menu-popover 并选中「包含折叠」
     const headerRight = findHostByTestId(tree, 'today-header-right-actions')[0];

@@ -192,7 +192,11 @@ import { MarkdownContent } from '../components/MarkdownContent';
 import { computeMessageBlocksCodeRefSuppression } from '../components/stableMarkdownTree';
 import { BlurHeaderBackground } from '../components/BlurHeaderBackground';
 import { AnimatedBouncyGlassCard } from '../components/BouncyGlassCard';
-import { HEADER_CIRCLE_BTN_SIZE, bottomInsetTotal } from '../theme/layout';
+import {
+  HEADER_CAPSULE_ICON_PRESS_OPACITY,
+  HEADER_CIRCLE_BTN_SIZE,
+  bottomInsetTotal,
+} from '../theme/layout';
 import { getBottomInsetSync } from '../utils/screenInfo';
 import {
   chatInputOverlayGradient,
@@ -465,11 +469,11 @@ const COLLAB_SHEET_DISMISS_TRAVEL = 20;
  */
 const COLLAB_SHEET_DISMISS_COMMIT = 0.5;
 
-/** 单格步进宽 = 一格宽 + 分隔线（无后台任务时的协同 1→2 格平滑伸缩）。 */
-const HEADER_CAPSULE_SEGMENT_STEP = HEADER_CIRCLE_BTN_SIZE + StyleSheet.hairlineWidth;
-/** 双格胶囊宽 = 两格（各取胶囊高，图标才落在末端半圆圆心上）+ 中缝那条 hairline。 */
+/** 单格步进宽（胶囊内按钮间无竖线）。 */
+const HEADER_CAPSULE_SEGMENT_STEP = HEADER_CIRCLE_BTN_SIZE;
+/** 双格胶囊宽 = 两格（各取胶囊高，图标落在末端半圆圆心上，无竖线）。 */
 const HEADER_CAPSULE_WIDTH = HEADER_CIRCLE_BTN_SIZE + HEADER_CAPSULE_SEGMENT_STEP;
-/** 时钟（后台任务）与协同编辑器相邻时各自的紧凑格宽（44×48 满足独立触摸热区，两者间无竖线且视觉更紧凑）。 */
+/** 时钟（后台任务）与协同编辑器相邻时各自的紧凑格宽（44×48 独立触摸热区，胶囊内无竖线且视觉更紧凑）。 */
 const HEADER_CAPSULE_PAIRED_SEGMENT_WIDTH = HEADER_CIRCLE_BTN_SIZE - 4;
 
 /** 三档 [peek, mid, max] 里的下标。max 是溶解的起点档；mid 才是常态驻留档 ——
@@ -2553,18 +2557,17 @@ export function ChatScreen({
    * 松手不够 COMMIT 时 gorhom 把 sheet 弹回档位、进度连续退到 0，胶囊也一路缩回基础宽。
    * 反方向（点入口重新打开）同理 —— openCollabWorkspace 把进度拨回 0，胶囊跟着收。
    *
-   * 后台任务图标与协同入口、⋯ 共用同一颗右上角胶囊（左→右：后台任务 [无竖线] 协同 | ⋯）：
-   *  - 无后台任务 + 有协同：1 格(48) ↔ 2 格(96+hairline)（原样不变）
-   *  - 有后台任务 + 无协同：固定 2 格(96+hairline)（后台任务 | ⋯）
-   *  - 有后台任务 + 有协同：协同展开态(44+hairline+48) ↔ 协同收起态(44+44+hairline+48)，
-   *    时钟与协同图标之间无竖线且紧凑分组，仅在右侧 ⋯ 前保留一道分隔线。
+   * 胶囊内所有按钮共用统一玻璃/圆角背景、彼此无竖线分界（左→右：后台任务 / 协同 / ⋯）：
+   *  - 无后台任务 + 有协同：1 格(48) ↔ 2 格(96)
+   *  - 有后台任务 + 无协同：固定 2 格(96)
+   *  - 有后台任务 + 有协同：协同展开态(44+48=92) ↔ 协同收起态(44+44+48=136)
    */
   const collabCapsuleGrowStyle = useAnimatedStyle(() => {
     if (!collabPresumedAvailable) {
       return { width: hasBgTasks ? HEADER_CAPSULE_WIDTH : HEADER_CIRCLE_BTN_SIZE };
     }
     const baseWidth = hasBgTasks
-      ? HEADER_CAPSULE_PAIRED_SEGMENT_WIDTH + StyleSheet.hairlineWidth + HEADER_CIRCLE_BTN_SIZE
+      ? HEADER_CAPSULE_PAIRED_SEGMENT_WIDTH + HEADER_CIRCLE_BTN_SIZE
       : HEADER_CIRCLE_BTN_SIZE;
     const collabStep = hasBgTasks
       ? HEADER_CAPSULE_PAIRED_SEGMENT_WIDTH
@@ -5315,8 +5318,12 @@ export function ChatScreen({
     onBackdropTouchEnd: onConvNativeMenuBackdropTouchEnd,
   } = convNativeMenuBackdrop;
 
+  /** 多按钮胶囊内 iOS MenuView ⋯ 按下/展开态：仅作用于 ⋯ 图标轻微变浅，不影响同胶囊其他按钮。 */
+  const [convMenuCapsulePressed, setConvMenuCapsulePressed] = useState(false);
+  const headerMultiButtonCapsuleRef = useRef(false);
   const onConvMenuAction = useCallback(
     (id: string) => {
+      setConvMenuCapsulePressed(false);
       consumeConvNativeMenuAction();
       if (id === 'info') handleConvInfo();
       else if (id === 'tts') persistTtsAutoplay(!ttsAutoplay);
@@ -5337,6 +5344,9 @@ export function ChatScreen({
    *  对齐：按下放大到 1.12（紧、无 overshoot），关闭时回 1（一次 overshoot 再静下来）。 */
   const convMenuBtnScale = useRef(new Animated.Value(1)).current;
   const animateConvMenuPressDown = useCallback(() => {
+    if (headerMultiButtonCapsuleRef.current) {
+      setConvMenuCapsulePressed(true);
+    }
     onConvNativeMenuOpen();
     try {
       ReactNativeHapticFeedback.trigger('impactLight', { enableVibrateFallback: true });
@@ -5351,6 +5361,7 @@ export function ChatScreen({
     }).start();
   }, [convMenuBtnScale, onConvNativeMenuOpen]);
   const animateConvMenuPressUp = useCallback(() => {
+    setConvMenuCapsulePressed(false);
     onConvNativeMenuClose();
     Animated.spring(convMenuBtnScale, {
       toValue: 1,
@@ -7576,6 +7587,14 @@ export function ChatScreen({
    * progress 已经是 1 —— 只能补一段定时动画，跟手是做不到的。
    */
   const headerCapsuleMode = collabPresumedAvailable || hasBgTasks;
+  /** 当前胶囊是否实际包含多个可见按钮（仅多按钮胶囊启用单图标按下轻微变浅；单圆钮与折叠态单 ⋯ 不变）。 */
+  const headerMultiButtonCapsule = hasBgTasks || (collabPresumedAvailable && collabDismissed);
+  headerMultiButtonCapsuleRef.current = headerMultiButtonCapsule;
+  useEffect(() => {
+    if (!headerMultiButtonCapsule || !conversationId) {
+      setConvMenuCapsulePressed(false);
+    }
+  }, [headerMultiButtonCapsule, conversationId]);
   /** 玻璃胶囊那条路：按压反馈交给整颗胶囊（系统 interactive glass 带着 children 一起形变），
    *  各格因此**不再自己缩**。自绘胶囊没有这个整体动画，仍由各格自己做 bouncy。 */
   const capsuleUsesSystemPress = IS_IOS_LIQUID_GLASS && headerCapsuleMode;
@@ -7603,6 +7622,7 @@ export function ChatScreen({
     </AnimatedCircleButton>
   ) : Platform.OS === 'ios' ? (
     <MenuView
+      testID="chat-header-menu-button"
       title=""
       actions={convMenuActions}
       onPressAction={onConvMenuPressAction}
@@ -7611,12 +7631,16 @@ export function ChatScreen({
       shouldOpenOnLongPress={false}
     >
       <Animated.View
+        testID="chat-header-menu-icon"
         style={[
           convMenuTriggerStyle,
           !conversationId && styles.circleBtnDisabled,
           /* 玻璃胶囊里不做单格缩放：按压反馈由整颗胶囊来（BouncyGlassCard interactive），
              两层叠一起会看到"胶囊缩一次、图标又自己缩一次"。 */
           capsuleUsesSystemPress ? null : { transform: [{ scale: convMenuBtnScale }] },
+          headerMultiButtonCapsule && conversationId && convMenuCapsulePressed
+            ? styles.headerCapsuleIconPressed
+            : null,
         ]}
         pointerEvents={conversationId ? 'auto' : 'none'}
       >
@@ -7629,6 +7653,7 @@ export function ChatScreen({
         style={[convMenuTriggerStyle, !conversationId && styles.circleBtnDisabled]}
         onPress={openConvMenu}
         disabled={!conversationId}
+        pressOpacity={headerMultiButtonCapsule ? HEADER_CAPSULE_ICON_PRESS_OPACITY : undefined}
       >
         <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
       </AnimatedCircleButton>
@@ -7693,9 +7718,10 @@ export function ChatScreen({
       {capsuleUsesSystemPress ? (
         <Pressable
           testID="chat-header-collab-button"
-          style={[
+          style={({ pressed }) => [
             styles.headerCapsuleSegment,
             collabPairedWithBgTasks && styles.headerCapsulePairedCollabSegment,
+            pressed && styles.headerCapsuleIconPressed,
           ]}
           onPress={openCollabWorkspace}
           accessibilityRole="button"
@@ -7711,6 +7737,7 @@ export function ChatScreen({
           ]}
           onPress={openCollabWorkspace}
           iosForceWorklet
+          pressOpacity={HEADER_CAPSULE_ICON_PRESS_OPACITY}
         >
           <View
             testID="chat-header-collab-button"
@@ -7726,7 +7753,6 @@ export function ChatScreen({
           </View>
         </AnimatedCircleButton>
       )}
-      {!hasBgTasks ? <View style={styles.headerCapsuleDivider} /> : null}
     </Reanimated.View>
   ) : null;
   const bgTasksEntryNode = hasBgTasks ? (
@@ -7738,14 +7764,11 @@ export function ChatScreen({
       compactAdjacent={collabPairedWithBgTasks}
     />
   ) : null;
-  /* 胶囊内所有按钮（左→右：后台任务 [无竖线] 协同入口 | ⋯）：
-   * - 有后台任务时，仅在右侧 ⋯ 菜单前保留一道分隔线，时钟与协同图标相邻时无竖线且收紧距离；
-   * - 无后台任务仅有协同时，分隔线随 collabEntryNode 一起收放（progress=0 时零分隔线）。 */
+  /* 胶囊内所有按钮（左→右：后台任务 / 协同入口 / ⋯），统一无竖线分界。 */
   const headerCapsuleContent = (
     <>
       {bgTasksEntryNode}
       {collabEntryNode}
-      {hasBgTasks ? <View style={styles.headerCapsuleDivider} /> : null}
       {convMenuTrigger}
     </>
   );

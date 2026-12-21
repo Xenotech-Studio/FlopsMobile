@@ -14,7 +14,7 @@
  *
  * 对外 API：onPress / disabled / hitSlop / style / pressScale。
  */
-import React, { useCallback, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo } from 'react';
 import {
   Platform,
   StyleSheet,
@@ -55,6 +55,9 @@ type Props = {
   style?: StyleProp<ViewStyle>;
   /** 按下放大到多少（默认 1.12）。iOS 26+ glass 路径下不生效（系统决定缩放幅度） */
   pressScale?: number;
+  /** 可选：Android / iosForceWorklet 路径按下时仅对自身图标内容做轻微变浅（松开或取消立即恢复 1），
+   *  供多按钮顶栏胶囊区分被按目标；缺省不改变 opacity（独立圆钮不受影响）。 */
+  pressOpacity?: number;
   onPress?: () => void;
   disabled?: boolean;
   /** Android 路径有效；iOS 原生路径不消费 hitSlop——touch 区域以 view bounds 为准 */
@@ -301,15 +304,29 @@ function AndroidWorkletBouncy({
    * 自己驱动，没有系统级触觉/glass scale 加成，倍率不调大体感偏弱。圆形 view scale
    * 各方向均匀放大不会失真；callsite 仍可覆盖。 */
   pressScale = 1.4,
+  pressOpacity,
   onPress,
   disabled,
   hitSlop,
 }: Props) {
   const scale = useSharedValue(1);
+  const pressProgress = useSharedValue(0);
 
-  const animatedStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: scale.value }],
-  }));
+  useEffect(() => {
+    if (disabled) {
+      pressProgress.value = 0;
+    }
+  }, [disabled, pressProgress]);
+
+  const animatedStyle = useAnimatedStyle(
+    () => ({
+      transform: [{ scale: scale.value }],
+      ...(pressOpacity !== undefined
+        ? { opacity: 1 - (1 - pressOpacity) * pressProgress.value }
+        : null),
+    }),
+    [pressOpacity],
+  );
 
   const gesture = useMemo(() => {
     let g = Gesture.Tap()
@@ -322,10 +339,12 @@ function AndroidWorkletBouncy({
       .onBegin(() => {
         'worklet';
         scale.value = withSpring(pressScale, PRESS_SPRING_CONFIG);
+        pressProgress.value = 1;
       })
       .onFinalize(() => {
         'worklet';
         scale.value = withSpring(1, RELEASE_SPRING);
+        pressProgress.value = 0;
       })
       .onEnd((_e, success) => {
         'worklet';
@@ -337,7 +356,7 @@ function AndroidWorkletBouncy({
       g = g.hitSlop(hitSlop as any);
     }
     return g;
-  }, [disabled, onPress, hitSlop, pressScale, scale]);
+  }, [disabled, onPress, hitSlop, pressProgress, pressScale, scale]);
 
   return (
     <GestureDetector gesture={gesture}>

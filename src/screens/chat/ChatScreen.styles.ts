@@ -1,6 +1,7 @@
 import { Dimensions, Platform, StyleSheet } from 'react-native';
 import { shadowCircleButtonThemed, shadowMenu, shadowSheet } from '../../theme/shadows';
 import {
+  HEADER_CAPSULE_ICON_PRESS_OPACITY,
   HEADER_CIRCLE_BTN_SIZE,
   CHAT_COMPOSER_SEND_BTN_SIZE,
   COMPOSER_PILL_SIZE,
@@ -469,12 +470,16 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   headerCapsulePairedSegmentSize: {
     width: HEADER_CIRCLE_BTN_SIZE - 4,
   },
-  /** 时钟与协同相邻时的协同格：右留 6pt 让图层图标适度靠向左侧时钟（无竖线），与右侧 ⋯ 分隔线保持呼吸。 */
+  /** 时钟与协同相邻时的协同格：右留 2pt 保持与时钟紧凑且与右侧 ⋯ 节奏均衡。 */
   headerCapsulePairedCollabSegment: {
     width: HEADER_CIRCLE_BTN_SIZE - 4,
-    paddingRight: 6,
+    paddingRight: 2,
   },
-  /** 胶囊内可伸缩格（协同入口 + 紧随其后的分隔线）：宽度 0→(48+hairline) 随溶解进度平滑显隐。 */
+  /** 多按钮胶囊内单个图标按下时的轻微变浅（仅作用于被按图标本身，不加圆圈底色）。 */
+  headerCapsuleIconPressed: {
+    opacity: HEADER_CAPSULE_ICON_PRESS_OPACITY,
+  },
+  /** 胶囊内可伸缩格（协同入口）：宽度 0→(48 或 44) 随溶解进度平滑显隐。 */
   headerCapsuleAnimatedSlot: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -482,12 +487,6 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
     overflow: 'hidden',
     height: HEADER_CIRCLE_BTN_SIZE,
     flexShrink: 0,
-  },
-  /** 两格之间的分隔：只占中段高度，不顶到胶囊上下边。 */
-  headerCapsuleDivider: {
-    width: StyleSheet.hairlineWidth,
-    height: 18,
-    backgroundColor: c.border,
   },
   /** 未读对话数 badge：锚在返回/汉堡按钮右上角。灰底白字，无描边。
    *  **这套形制是「计数/待办」专用**（实心药丸 + 白字数字）。协同入口那格曾经复用过它来显示

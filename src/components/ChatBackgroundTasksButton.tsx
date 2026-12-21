@@ -13,6 +13,7 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
 import {
+  HEADER_CAPSULE_ICON_PRESS_OPACITY,
   HEADER_CIRCLE_BTN_SIZE,
   HEADER_CIRCLE_IONICON_SIZE,
   HEADER_CIRCLE_SF_ICON_SIZE,
@@ -56,18 +57,35 @@ export function ChatBackgroundTasksButton({
   const badgeNode = (
     <View
       testID="chat-bg-tasks-badge"
-      style={isSegment ? styles.segmentBadge : styles.circleBadge}
+      style={[
+        styles.badgeBase,
+        badgeText.length === 1
+          ? styles.badgeOneDigit
+          : badgeText.length === 2
+            ? styles.badgeTwoDigits
+            : styles.badgeOverflow,
+      ]}
       pointerEvents="none"
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
     >
       <Text
         testID="chat-bg-tasks-badge-text"
-        style={styles.badgeText}
+        style={[
+          styles.badgeText,
+          badgeText.length >= 3 ? styles.badgeTextOverflow : null,
+        ]}
         numberOfLines={1}
       >
         {badgeText}
       </Text>
+    </View>
+  );
+
+  const iconWithCount = (
+    <View testID="chat-bg-tasks-icon-cluster" style={styles.iconCluster}>
+      <Ionicons name="time-outline" size={HEADER_CIRCLE_IONICON_SIZE} color={iconColor} />
+      {badgeNode}
     </View>
   );
 
@@ -77,7 +95,11 @@ export function ChatBackgroundTasksButton({
         {useSystemPress ? (
           <Pressable
             testID="chat-bg-tasks-button"
-            style={[styles.segmentBtn, compactAdjacent ? styles.segmentBtnAdjacentPad : null]}
+            style={({ pressed }) => [
+              styles.segmentBtn,
+              compactAdjacent ? styles.segmentBtnAdjacentPad : null,
+              pressed ? styles.pressedFeedback : null,
+            ]}
             onPress={onPress}
             accessible
             accessibilityRole="button"
@@ -85,10 +107,15 @@ export function ChatBackgroundTasksButton({
             accessibilityHint={a11yHint}
             accessibilityValue={a11yValue}
           >
-            <Ionicons name="time-outline" size={HEADER_CIRCLE_IONICON_SIZE} color={iconColor} />
+            {iconWithCount}
           </Pressable>
         ) : (
-          <AnimatedCircleButton style={styles.segmentBtn} onPress={onPress} iosForceWorklet>
+          <AnimatedCircleButton
+            style={styles.segmentBtn}
+            onPress={onPress}
+            iosForceWorklet
+            pressOpacity={HEADER_CAPSULE_ICON_PRESS_OPACITY}
+          >
             <View
               testID="chat-bg-tasks-button"
               style={[styles.segmentBtn, compactAdjacent ? styles.segmentBtnAdjacentPad : null]}
@@ -98,11 +125,10 @@ export function ChatBackgroundTasksButton({
               accessibilityHint={a11yHint}
               accessibilityValue={a11yValue}
             >
-              <Ionicons name="time-outline" size={HEADER_CIRCLE_IONICON_SIZE} color={iconColor} />
+              {iconWithCount}
             </View>
           </AnimatedCircleButton>
         )}
-        {badgeNode}
       </View>
     );
   }
@@ -127,10 +153,9 @@ export function ChatBackgroundTasksButton({
           accessibilityHint={a11yHint}
           accessibilityValue={a11yValue}
         >
-          <Ionicons name="time-outline" size={HEADER_CIRCLE_IONICON_SIZE} color={iconColor} />
+          {iconWithCount}
         </View>
       </AnimatedCircleButton>
-      {badgeNode}
     </View>
   );
 }
@@ -154,6 +179,9 @@ function createStyles(c: AppColors, compactAdjacent: boolean) {
     segmentBtnAdjacentPad: {
       paddingLeft: 4,
     },
+    pressedFeedback: {
+      opacity: HEADER_CAPSULE_ICON_PRESS_OPACITY,
+    },
     circleBtn: {
       width: HEADER_CIRCLE_BTN_SIZE,
       height: HEADER_CIRCLE_BTN_SIZE,
@@ -163,16 +191,29 @@ function createStyles(c: AppColors, compactAdjacent: boolean) {
       backgroundColor: c.surface,
       ...shadowCircleButtonThemed(c),
     },
-    /** 胶囊内纯文字数量：无圆圈底色/描边，贴时钟图标右下角且完全位于格内，不被胶囊裁剪也不压邻格图标 */
-    segmentBadge: {
-      position: 'absolute',
-      bottom: 5,
-      right: compactAdjacent ? 2 : 5,
+    /** 20×20 图标定位盒：将纯文字数量直接锚定在时钟右下角外沿，随图标同步按压变浅与缩放且不偏到格边角 */
+    iconCluster: {
+      position: 'relative',
+      width: HEADER_CIRCLE_IONICON_SIZE,
+      height: HEADER_CIRCLE_IONICON_SIZE,
+      justifyContent: 'center',
+      alignItems: 'center',
     },
-    circleBadge: {
+    /** 纯文字数量：无圆圈底色/描边，左对齐紧贴 20pt 时钟外环右下方（1/2 位与 99+ 均不压时钟笔画且不裁切） */
+    badgeBase: {
       position: 'absolute',
-      bottom: 5,
-      right: 5,
+    },
+    badgeOneDigit: {
+      left: 17,
+      bottom: -4,
+    },
+    badgeTwoDigits: {
+      left: 16,
+      bottom: -5,
+    },
+    badgeOverflow: {
+      left: 15,
+      bottom: -6,
     },
     badgeText: {
       color: c.textSecondary,
@@ -181,7 +222,11 @@ function createStyles(c: AppColors, compactAdjacent: boolean) {
       fontWeight: '700',
       fontVariant: ['tabular-nums'],
       includeFontPadding: false,
-      textAlign: 'right',
+      textAlign: 'left',
+    },
+    badgeTextOverflow: {
+      fontSize: 9.5,
+      lineHeight: 11,
     },
   });
 }
