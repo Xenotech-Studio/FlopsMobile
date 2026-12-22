@@ -3673,11 +3673,47 @@ export type FlowDocTreeItem = {
   meta?: Record<string, unknown>;
 };
 
-export async function getFlowDocTree(session: Session): Promise<FlowDocTreeItem[]> {
+export type GetFlowDocTreeOptions = {
+  /** 聊天视角传入当前对话 ID；服务端据此执行草稿区跨对话授权过滤。 */
+  conversationId?: string | null;
+  /**
+   * 显式视角：
+   * - `'session'`：聊天内文档选择器/侧栏视角（即使 `conversationId` 为空也传 `scope=session`，严格隐藏草稿不回退全量）。
+   * - `'all'`（或不传且无 `conversationId`）：普通 Docs 模式，返回用户全部草稿。
+   */
+  scope?: 'session' | 'all';
+};
+
+export async function getFlowDocTree(
+  session: Session,
+  opts?: GetFlowDocTreeOptions,
+): Promise<FlowDocTreeItem[]> {
   const base = session.server_base_url;
-  const res = await fetchWithDebugLog(`${base}api/flowdoc/tx/tree`, {
+  const cid = String(opts?.conversationId ?? '').trim();
+  const isSessionScope = opts?.scope === 'session' || Boolean(cid);
+
+  const params: string[] = [];
+  if (cid) params.push(`conversation_id=${encodeURIComponent(cid)}`);
+  if (opts?.scope === 'session') params.push('scope=session');
+  const qs = params.length > 0 ? `?${params.join('&')}` : '';
+
+  const headers: Record<string, string> = { ...authHeaders(session.access_token) };
+  if (isSessionScope && cid) {
+    // 加密对话：附带当前对话 X-Flops-K-Conv-Wire 供服务端实时校验跨对话完整正文授权（fail-closed：取不到则省略）。
+    const kConv = getCachedKConv(cid);
+    if (kConv) {
+      try {
+        const pub = await getTransportPubkeyMobile(session.server_base_url);
+        headers['X-Flops-K-Conv-Wire'] = wrapKConvForWire(kConv, pub);
+      } catch {
+        /* fail-closed: omit wire header on transport key error */
+      }
+    }
+  }
+
+  const res = await fetchWithDebugLog(`${base}api/flowdoc/tx/tree${qs}`, {
     method: 'GET',
-    headers: authHeaders(session.access_token),
+    headers,
   });
   if (!res.ok) {
     const err = await res.text().catch(() => '');

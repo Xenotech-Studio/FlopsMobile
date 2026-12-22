@@ -4,19 +4,31 @@ export const FLOPS_DRAFTS_SECTION_TITLE = 'Flops草稿区';
 export const DRAFT_ROOT_FOLDER_NAME = 'tmp';
 export const SESSION_DRAFT_PREFIX = 'session-drafts-';
 
+export type MobileDraftSectionMode = 'all' | 'session';
+
+export type MobileDraftPartitionOptions = {
+  mode?: MobileDraftSectionMode;
+  currentConversationId?: string | null;
+};
+
 export type MobileDraftGroup = {
   sessionId: string;
   folderId: string;
   label: string;
+  isCurrent: boolean;
+  readOnly: boolean;
   items: FlowDocTreeItem[];
   latestTs: number;
 };
 
 export type MobileDraftPartition = {
+  mode: MobileDraftSectionMode;
+  showSection: boolean;
   mainItems: FlowDocTreeItem[];
   groups: MobileDraftGroup[];
   totalItems: number;
   draftNodeIds: Set<string>;
+  protectedContainerIds: Set<string>;
 };
 
 function extractSessionDraftId(node: FlowDocTreeItem): string {
@@ -52,19 +64,39 @@ function isDraftRootFolder(
   if (ds?.role === 'root' || meta?.systemRole === 'session_drafts_root') return true;
   if (String(node.name ?? '').trim() !== DRAFT_ROOT_FOLDER_NAME) return false;
   const kids = childrenByParent.get(String(node.id)) ?? [];
-  if (kids.length === 0) return true;
+  // 空的普通用户 /tmp 目录（无 systemRole 且无 session-drafts-* 子节点）必须保留在正常目录中
   return kids.some((k) => Boolean(extractSessionDraftId(k)));
 }
 
 /**
- * Partition DFS-ordered FlowDocTreeItem[] into:
- * - `mainItems`: normal user directory (pure `/tmp` draft root and all `session-drafts-*` subtrees removed)
- * - `groups`: conversation-grouped draft items for the bottom collapsible 「Flops草稿区」 section
+ * Partition DFS-ordered FlowDocTreeItem[] across both perspectives:
+ * - `mode === 'all'` (Docs mode): always shows bottom 「Flops草稿区」 (collapsed by default in UI),
+ *   listing all user drafts organized by conversation.
+ * - `mode === 'session'` (Chat picker/sidebar):
+ *   - If `currentConversationId` is missing/empty: fail-closed, hide ALL drafts (`showSection: false`, `groups: []`),
+ *     NEVER fall back to all user drafts.
+ *   - Otherwise: show 「Flops草稿区」 ONLY when accessible draft items exist (`totalItems > 0`),
+ *     with current conversation first and other authorized conversations marked `readOnly`.
  */
-export function partitionMobileDocsDrafts(items: FlowDocTreeItem[]): MobileDraftPartition {
+export function partitionMobileDocsDrafts(
+  items: FlowDocTreeItem[],
+  options?: MobileDraftPartitionOptions,
+): MobileDraftPartition {
+  const mode: MobileDraftSectionMode = options?.mode === 'session' ? 'session' : 'all';
+  const currentCid = String(options?.currentConversationId ?? '').trim();
   const draftNodeIds = new Set<string>();
+  const protectedContainerIds = new Set<string>();
+
   if (!Array.isArray(items) || items.length === 0) {
-    return { mainItems: [], groups: [], totalItems: 0, draftNodeIds };
+    return {
+      mode,
+      showSection: mode === 'all',
+      mainItems: [],
+      groups: [],
+      totalItems: 0,
+      draftNodeIds,
+      protectedContainerIds,
+    };
   }
 
   const rootNode = items.find((it) => (it.level ?? 0) === 0 || it.parentId == null) ?? null;
@@ -83,25 +115,28 @@ export function partitionMobileDocsDrafts(items: FlowDocTreeItem[]): MobileDraft
 
   for (const it of items) {
     if (isDraftRootFolder(it, rootId, childrenByParent)) {
-      const kids = childrenByParent.get(String(it.id)) ?? [];
+      const nid = String(it.id);
+      protectedContainerIds.add(nid);
+      const kids = childrenByParent.get(nid) ?? [];
       const meta = it.meta && typeof it.meta === 'object' ? it.meta : null;
       const ds = meta && typeof meta._draftSection === 'object' && meta._draftSection !== null
         ? (meta._draftSection as Record<string, unknown>)
         : null;
       const hasLegacyFormal = Boolean(ds?.hasLegacyFormalChildren) || kids.some((k) => !extractSessionDraftId(k));
       if (!hasLegacyFormal) {
-        hiddenTmpRootIds.add(String(it.id));
+        hiddenTmpRootIds.add(nid);
       }
     }
     const sid = extractSessionDraftId(it);
     if (sid) {
+      const nid = String(it.id);
+      protectedContainerIds.add(nid);
       const arr = sessionFolderMap.get(sid);
       if (arr) arr.push(it);
       else sessionFolderMap.set(sid, [it]);
     }
   }
 
-  // Walk DFS array: collect each session-drafts-* subtree and exclude pure /tmp & session subtrees from mainItems
   const mainItems: FlowDocTreeItem[] = [];
   const groupItemsBySession = new Map<string, FlowDocTreeItem[]>();
   let activeSession: { sid: string; folderLevel: number } | null = null;
@@ -113,7 +148,6 @@ export function partitionMobileDocsDrafts(items: FlowDocTreeItem[]): MobileDraft
     if (activeSession != null) {
       if (level > activeSession.folderLevel) {
         draftNodeIds.add(nid);
-        // Rebase level so direct children of session-drafts-* start at level 1 inside the group
         const relLevel = Math.max(1, level - activeSession.folderLevel);
         const list = groupItemsBySession.get(activeSession.sid);
         const rebased = { ...it, level: relLevel };
@@ -138,6 +172,19 @@ export function partitionMobileDocsDrafts(items: FlowDocTreeItem[]): MobileDraft
     mainItems.push(it);
   }
 
+  // Missing conversation context in chat mode: strictly fail-closed and hide ALL drafts!
+  if (mode === 'session' && !currentCid) {
+    return {
+      mode,
+      showSection: false,
+      mainItems,
+      groups: [],
+      totalItems: 0,
+      draftNodeIds,
+      protectedContainerIds,
+    };
+  }
+
   const groups: MobileDraftGroup[] = [];
   let totalItems = 0;
 
@@ -150,8 +197,14 @@ export function partitionMobileDocsDrafts(items: FlowDocTreeItem[]): MobileDraft
     const ds = meta && typeof meta._draftSection === 'object' && meta._draftSection !== null
       ? (meta._draftSection as Record<string, unknown>)
       : null;
+
+    const isCurrent = mode === 'session' && (Boolean(ds?.isCurrent) || sessionId === currentCid);
+    const readOnly = mode === 'session'
+      ? (typeof ds?.readOnly === 'boolean' ? ds.readOnly : !isCurrent)
+      : false;
     const convTitle = typeof ds?.conversationTitle === 'string' ? ds.conversationTitle.trim() : '';
-    const label = convTitle || `对话 · ${sessionId.slice(0, 8)}`;
+    const label = convTitle || (isCurrent ? '当前对话' : `对话 · ${sessionId.slice(0, 8)}`);
+
     let latestTs = primary.updatedAt || primary.createdAt || 0;
     for (const d of desc) {
       const ts = d.updatedAt || d.createdAt || 0;
@@ -161,15 +214,53 @@ export function partitionMobileDocsDrafts(items: FlowDocTreeItem[]): MobileDraft
       sessionId,
       folderId: String(primary.id),
       label,
+      isCurrent,
+      readOnly,
       items: desc,
       latestTs,
     });
   }
 
   groups.sort((a, b) => {
+    if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
     if (a.latestTs !== b.latestTs) return b.latestTs - a.latestTs;
     return a.sessionId.localeCompare(b.sessionId);
   });
 
-  return { mainItems, groups, totalItems, draftNodeIds };
+  return {
+    mode,
+    showSection: mode === 'all' ? true : totalItems > 0,
+    mainItems,
+    groups,
+    totalItems,
+    draftNodeIds,
+    protectedContainerIds,
+  };
+}
+
+/**
+ * Search filter for Mobile chat FlowDocPickerModal:
+ * - Never matches `/tmp` or `session-drafts-*` system containers.
+ * - When `mode === 'session'` and `currentConversationId` is empty, excludes ALL draft items
+ *   (defense-in-depth fail-closed even if any draft node were present in memory).
+ */
+export function filterMobilePickerSearchItems(
+  items: FlowDocTreeItem[],
+  query: string,
+  selectableTypes: Set<string>,
+  options?: MobileDraftPartitionOptions,
+): FlowDocTreeItem[] {
+  const q = query.trim().toLowerCase();
+  if (!q || !Array.isArray(items) || items.length === 0) return [];
+  const partition = partitionMobileDocsDrafts(items, options);
+  const blockAllDrafts = partition.mode === 'session' && !partition.showSection;
+  return items
+    .filter((item) => {
+      if (!selectableTypes.has(item.type)) return false;
+      const nid = String(item.id);
+      if (partition.protectedContainerIds.has(nid)) return false;
+      if (blockAllDrafts && partition.draftNodeIds.has(nid)) return false;
+      return (item.name?.trim() || item.id).toLowerCase().includes(q);
+    })
+    .map((item) => ({ ...item, level: 1, children: [] }));
 }

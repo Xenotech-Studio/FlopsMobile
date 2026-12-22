@@ -9001,6 +9001,7 @@ export function ChatScreen({
       onDismiss={() => { if (pendingComposerFocusRef.current) { pendingComposerFocusRef.current = false; composerAdapterRef.current?.focus(); } }} />
     <FlowDocPickerModal
       visible={composerPickerOpen}
+      conversationId={conversationId || ''}
       onClose={() => setComposerPickerOpen(false)}
       onPickDoc={(docId, name, docType) => {
         const ref = buildFlowDocFullRef(docId, name, docType);
@@ -9021,6 +9022,7 @@ export function ChatScreen({
     />
     <FlowDocPickerModal
       visible={editPickerOpen}
+      conversationId={conversationId || ''}
       onClose={() => setEditPickerOpen(false)}
       onPickDoc={(docId, name, docType) => {
         const ref = buildFlowDocFullRef(docId, name, docType);

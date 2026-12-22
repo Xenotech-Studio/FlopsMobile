@@ -1,59 +1,130 @@
 import {
   FLOPS_DRAFTS_SECTION_TITLE,
+  filterMobilePickerSearchItems,
   partitionMobileDocsDrafts,
 } from '../src/screens/docs/flopsDraftSectionModel';
 import type { FlowDocTreeItem } from '../src/api';
 
-describe('partitionMobileDocsDrafts', () => {
-  it('separates pure /tmp draft root and session-drafts-* out of main tree into conversation groups', () => {
-    expect(FLOPS_DRAFTS_SECTION_TITLE).toBe('Flops草稿区');
-    const items: FlowDocTreeItem[] = [
-      { id: 'root', name: 'Root', type: 'folder', parentId: null, level: 0, children: ['f1', 'tmp'] },
-      { id: 'f1', name: '正式笔记', type: 'document', parentId: 'root', level: 1 },
-      {
-        id: 'tmp',
-        name: 'tmp',
-        type: 'folder',
-        parentId: 'root',
-        level: 1,
-        children: ['sf1', 'sf2'],
-        meta: { systemRole: 'session_drafts_root', _draftSection: { role: 'root', hasLegacyFormalChildren: false } },
-      },
-      {
-        id: 'sf1',
-        name: 'session-drafts-conv_m1',
-        type: 'folder',
-        parentId: 'tmp',
-        level: 2,
-        children: ['d1'],
-        createdAt: 10,
-        meta: {
-          systemRole: 'session_draft_area',
-          sessionId: 'conv_m1',
-          _draftSection: { role: 'session', sessionId: 'conv_m1', conversationTitle: '移动端方案' },
-        },
-      },
-      { id: 'd1', name: '草稿一', type: 'document', parentId: 'sf1', level: 3, createdAt: 12 },
-      {
-        id: 'sf2',
-        name: 'session-drafts-conv_m2',
-        type: 'folder',
-        parentId: 'tmp',
-        level: 2,
-        children: [],
-        createdAt: 20,
-      },
-    ];
+const SELECTABLE = new Set(['document', 'webpage', 'paper', 'transcription']);
 
-    const res = partitionMobileDocsDrafts(items);
+const DUAL_PERSPECTIVE_ITEMS: FlowDocTreeItem[] = [
+  { id: 'root', name: 'Root', type: 'folder', parentId: null, level: 0, children: ['f1', 'tmp'] },
+  { id: 'f1', name: '正式笔记', type: 'document', parentId: 'root', level: 1 },
+  {
+    id: 'tmp',
+    name: 'tmp',
+    type: 'folder',
+    parentId: 'root',
+    level: 1,
+    children: ['sf1', 'sf2', 'sf3'],
+    meta: { systemRole: 'session_drafts_root', _draftSection: { role: 'root', hasLegacyFormalChildren: false } },
+  },
+  {
+    id: 'sf1',
+    name: 'session-drafts-conv_m1',
+    type: 'folder',
+    parentId: 'tmp',
+    level: 2,
+    children: ['d1'],
+    createdAt: 10,
+    meta: {
+      systemRole: 'session_draft_area',
+      sessionId: 'conv_m1',
+      _draftSection: { role: 'session', sessionId: 'conv_m1', isCurrent: true, readOnly: false, conversationTitle: '移动端当前对话' },
+    },
+  },
+  { id: 'd1', name: '草稿一', type: 'document', parentId: 'sf1', level: 3, createdAt: 12 },
+  {
+    id: 'sf2',
+    name: 'session-drafts-conv_m2',
+    type: 'folder',
+    parentId: 'tmp',
+    level: 2,
+    children: ['d2'],
+    createdAt: 20,
+    meta: {
+      systemRole: 'session_draft_area',
+      sessionId: 'conv_m2',
+      _draftSection: { role: 'session', sessionId: 'conv_m2', isCurrent: false, readOnly: true, conversationTitle: '已授权对话B' },
+    },
+  },
+  { id: 'd2', name: '草稿二', type: 'document', parentId: 'sf2', level: 3, createdAt: 22 },
+  {
+    id: 'sf3',
+    name: 'session-drafts-conv_empty',
+    type: 'folder',
+    parentId: 'tmp',
+    level: 2,
+    children: [],
+    createdAt: 30,
+  },
+];
+
+describe('partitionMobileDocsDrafts & filterMobilePickerSearchItems', () => {
+  it('Docs mode (Perspective B) keeps all user drafts organized by conversation and always shows section', () => {
+    expect(FLOPS_DRAFTS_SECTION_TITLE).toBe('Flops草稿区');
+    const res = partitionMobileDocsDrafts(DUAL_PERSPECTIVE_ITEMS, { mode: 'all' });
+    expect(res.showSection).toBe(true);
     expect(res.mainItems.map((i) => i.id)).toEqual(['root', 'f1']);
-    expect(res.totalItems).toBe(1);
-    expect(res.groups).toHaveLength(1);
-    expect(res.groups[0].sessionId).toBe('conv_m1');
-    expect(res.groups[0].label).toBe('移动端方案');
-    expect(res.groups[0].items.map((i) => ({ id: i.id, level: i.level }))).toEqual([
-      { id: 'd1', level: 1 },
-    ]);
+    expect(res.totalItems).toBe(2);
+    expect(res.groups).toHaveLength(2);
+    expect(res.groups.every((g) => !g.isCurrent && !g.readOnly)).toBe(true);
+
+    // Even when empty, Docs mode still shows section (collapsed by default in UI)
+    const emptyDocs = partitionMobileDocsDrafts(
+      [
+        { id: 'root', name: 'Root', type: 'folder', parentId: null, level: 0, children: ['f1'] },
+        { id: 'f1', name: '正式笔记', type: 'document', parentId: 'root', level: 1 },
+      ],
+      { mode: 'all' },
+    );
+    expect(emptyDocs.showSection).toBe(true);
+    expect(emptyDocs.groups).toEqual([]);
+  });
+
+  it('Chat mode (Perspective A) shows current session first and marks authorized other sessions readOnly', () => {
+    const res = partitionMobileDocsDrafts(DUAL_PERSPECTIVE_ITEMS, {
+      mode: 'session',
+      currentConversationId: 'conv_m1',
+    });
+    expect(res.showSection).toBe(true);
+    expect(res.groups.map((g) => g.sessionId)).toEqual(['conv_m1', 'conv_m2']);
+    expect(res.groups[0].isCurrent).toBe(true);
+    expect(res.groups[0].readOnly).toBe(false);
+    expect(res.groups[1].isCurrent).toBe(false);
+    expect(res.groups[1].readOnly).toBe(true);
+  });
+
+  it('Chat mode hides ALL drafts when conversationId is missing/empty (fail-closed, never falls back to all)', () => {
+    const res = partitionMobileDocsDrafts(DUAL_PERSPECTIVE_ITEMS, {
+      mode: 'session',
+      currentConversationId: '',
+    });
+    expect(res.showSection).toBe(false);
+    expect(res.groups).toEqual([]);
+    expect(res.totalItems).toBe(0);
+    expect(res.mainItems.map((i) => i.id)).toEqual(['root', 'f1']);
+
+    // Search in a context-less chat must also exclude all drafts!
+    const hits = filterMobilePickerSearchItems(DUAL_PERSPECTIVE_ITEMS, '草稿', SELECTABLE, {
+      mode: 'session',
+      currentConversationId: '',
+    });
+    expect(hits).toEqual([]);
+
+    // Formal docs remain searchable in a context-less chat
+    const formalHits = filterMobilePickerSearchItems(DUAL_PERSPECTIVE_ITEMS, '正式', SELECTABLE, {
+      mode: 'session',
+      currentConversationId: '',
+    });
+    expect(formalHits.map((i) => i.id)).toEqual(['f1']);
+
+    // Search with valid conversation context returns accessible drafts
+    const draftHits = filterMobilePickerSearchItems(DUAL_PERSPECTIVE_ITEMS, '草稿', SELECTABLE, {
+      mode: 'session',
+      currentConversationId: 'conv_m1',
+    });
+    expect(draftHits.map((i) => i.id)).toEqual(['d1', 'd2']);
   });
 
   it('keeps legacy /tmp with formal docs in main tree while separating session-drafts-*', () => {
@@ -64,9 +135,20 @@ describe('partitionMobileDocsDrafts', () => {
       { id: 'sf1', name: 'session-drafts-conv_mix', type: 'folder', parentId: 'tmp', level: 2, children: ['dm'] },
       { id: 'dm', name: '会话草稿', type: 'document', parentId: 'sf1', level: 3 },
     ];
-    const res = partitionMobileDocsDrafts(items);
+    const res = partitionMobileDocsDrafts(items, { mode: 'all' });
     expect(res.mainItems.map((i) => i.id)).toEqual(['root', 'tmp', 'leg']);
     expect(res.groups).toHaveLength(1);
     expect(res.groups[0].items.map((i) => i.id)).toEqual(['dm']);
+  });
+
+  it('preserves an empty ordinary user /tmp folder (no systemRole, no session-drafts-* children) in main tree', () => {
+    const items: FlowDocTreeItem[] = [
+      { id: 'root', name: 'Root', type: 'folder', parentId: null, level: 0, children: ['plain_tmp'] },
+      { id: 'plain_tmp', name: 'tmp', type: 'folder', parentId: 'root', level: 1, children: [] },
+    ];
+    const res = partitionMobileDocsDrafts(items, { mode: 'all' });
+    expect(res.mainItems.map((i) => i.id)).toEqual(['root', 'plain_tmp']);
+    expect(res.protectedContainerIds.has('plain_tmp')).toBe(false);
+    expect(res.groups).toEqual([]);
   });
 });

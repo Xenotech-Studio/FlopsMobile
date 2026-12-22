@@ -28,6 +28,7 @@ import { DocTreeIcon, getDocTreeGlyph } from './DocTreeIcons';
 import {
   FLOPS_DRAFTS_SECTION_TITLE,
   partitionMobileDocsDrafts,
+  type MobileDraftSectionMode,
 } from './flopsDraftSectionModel';
 
 const INDENT_PX = 14;
@@ -246,6 +247,15 @@ export type DocsSidebarProps = {
   /** 列表内容上下额外内边距：手机端让内容延伸贯穿顶/底渐变遮罩，首尾项滚到遮罩下。 */
   contentTopInset?: number;
   contentBottomInset?: number;
+  /**
+   * 草稿区视角：
+   * - `'all'`（默认，Docs 模式）：正常用户目录后常驻「Flops草稿区」，默认折叠，列出用户全部草稿。
+   * - `'session'`（聊天内选择器/侧栏）：仅存在本对话可访问草稿时显示，空或无对话上下文时整段隐藏。
+   */
+  draftsSectionMode?: MobileDraftSectionMode;
+  currentConversationId?: string | null;
+  /** 隐藏底部草稿区（如平铺搜索结果态，避免重复渲染底部草稿区）。 */
+  hideDraftsSection?: boolean;
 };
 
 export function DocsSidebar({
@@ -263,6 +273,9 @@ export function DocsSidebar({
   dismissTo = 1,
   contentTopInset,
   contentBottomInset,
+  draftsSectionMode = 'all',
+  currentConversationId = null,
+  hideDraftsSection = false,
 }: DocsSidebarProps) {
   const { colors, isDark } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -272,8 +285,13 @@ export function DocsSidebar({
   const pressedBg = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)';
   /** 文件夹展开状态：默认全折叠（空 = 都没展开）。本地缓存，启动时读回。 */
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  /** 底部「Flops草稿区」默认折叠（Docs 全量视角）。 */
-  const [draftsSectionOpen, setDraftsSectionOpen] = useState(false);
+  /** 底部「Flops草稿区」：Docs 模式默认折叠；聊天模式有内容显示时默认展开（空/无上下文时整段隐藏）。 */
+  const [draftsSectionOpen, setDraftsSectionOpen] = useState(
+    () => draftsSectionMode !== 'all',
+  );
+  useEffect(() => {
+    setDraftsSectionOpen(draftsSectionMode !== 'all');
+  }, [draftsSectionMode]);
   const [collapsedDraftGroups, setCollapsedDraftGroups] = useState<Record<string, boolean>>({});
   const toggleDraftGroup = useCallback((sid: string) => {
     setCollapsedDraftGroups((prev) => ({ ...prev, [sid]: !prev[sid] }));
@@ -317,7 +335,14 @@ export function DocsSidebar({
     });
   }, []);
 
-  const draftPartition = useMemo(() => partitionMobileDocsDrafts(items), [items]);
+  const draftPartition = useMemo(
+    () =>
+      partitionMobileDocsDrafts(items, {
+        mode: draftsSectionMode,
+        currentConversationId,
+      }),
+    [items, draftsSectionMode, currentConversationId],
+  );
 
   useEffect(() => {
     if (selectedId && draftPartition.draftNodeIds.has(selectedId)) {
@@ -432,73 +457,84 @@ export function DocsSidebar({
             </View>
           }
           ListFooterComponent={
-            <View style={styles.draftsSection}>
-              <TouchableOpacity
-                activeOpacity={0.65}
-                style={styles.draftsHeader}
-                onPress={() => setDraftsSectionOpen((v) => !v)}
-              >
-                <Ionicons
-                  name={draftsSectionOpen ? 'chevron-down' : 'chevron-forward'}
-                  size={13}
-                  color={colors.textMuted}
-                  style={styles.draftsChevron}
-                />
-                <Text style={styles.draftsTitle} numberOfLines={1}>
-                  {FLOPS_DRAFTS_SECTION_TITLE}
-                </Text>
-                {draftPartition.totalItems > 0 ? (
-                  <Text style={styles.draftsCount}>{draftPartition.totalItems}</Text>
+            !hideDraftsSection && draftPartition.showSection ? (
+              <View style={styles.draftsSection}>
+                <TouchableOpacity
+                  activeOpacity={0.65}
+                  style={styles.draftsHeader}
+                  onPress={() => setDraftsSectionOpen((v) => !v)}
+                >
+                  <Ionicons
+                    name={draftsSectionOpen ? 'chevron-down' : 'chevron-forward'}
+                    size={13}
+                    color={colors.textMuted}
+                    style={styles.draftsChevron}
+                  />
+                  <Text style={styles.draftsTitle} numberOfLines={1}>
+                    {FLOPS_DRAFTS_SECTION_TITLE}
+                  </Text>
+                  {draftPartition.totalItems > 0 ? (
+                    <Text style={styles.draftsCount}>{draftPartition.totalItems}</Text>
+                  ) : null}
+                </TouchableOpacity>
+                {draftsSectionOpen ? (
+                  draftPartition.groups.length === 0 ? (
+                    <Text style={styles.draftsEmpty}>暂无对话草稿</Text>
+                  ) : (
+                    draftPartition.groups.map((group) => {
+                      const groupOpen = !collapsedDraftGroups[group.sessionId];
+                      return (
+                        <View key={group.sessionId} style={styles.draftsGroup}>
+                          <TouchableOpacity
+                            activeOpacity={0.65}
+                            style={styles.draftsGroupHeader}
+                            onPress={() => toggleDraftGroup(group.sessionId)}
+                          >
+                            <Ionicons
+                              name={groupOpen ? 'chevron-down' : 'chevron-forward'}
+                              size={12}
+                              color={colors.textMuted}
+                              style={styles.draftsChevron}
+                            />
+                            <Text style={styles.draftsGroupLabel} numberOfLines={1}>
+                              {group.label}
+                            </Text>
+                            {group.isCurrent ? (
+                              <View style={styles.draftsBadge}>
+                                <Text style={[styles.draftsBadgeText, styles.draftsBadgeTextCurrent]}>当前</Text>
+                              </View>
+                            ) : group.readOnly ? (
+                              <View style={styles.draftsBadge}>
+                                <Text style={styles.draftsBadgeText}>只读</Text>
+                              </View>
+                            ) : null}
+                          </TouchableOpacity>
+                          {groupOpen
+                            ? group.items.map((dItem) => (
+                                <DocTreeRow
+                                  key={dItem.id}
+                                  item={{ ...dItem, level: (dItem.level ?? 1) + 1 }}
+                                  isExpanded={isExpandedFor(dItem.id, (dItem.level ?? 1) + 1)}
+                                  isSelected={selectedId === dItem.id}
+                                  colors={colors}
+                                  styles={styles}
+                                  selectedBg={selectedBg}
+                                  pressedBg={pressedBg}
+                                  selectionTx={selectionTx}
+                                  dismissFrom={dismissFrom}
+                                  dismissTo={dismissTo}
+                                  onToggle={toggleExpanded}
+                                  onSelect={onSelect}
+                                />
+                              ))
+                            : null}
+                        </View>
+                      );
+                    })
+                  )
                 ) : null}
-              </TouchableOpacity>
-              {draftsSectionOpen ? (
-                draftPartition.groups.length === 0 ? (
-                  <Text style={styles.draftsEmpty}>暂无对话草稿</Text>
-                ) : (
-                  draftPartition.groups.map((group) => {
-                    const groupOpen = !collapsedDraftGroups[group.sessionId];
-                    return (
-                      <View key={group.sessionId} style={styles.draftsGroup}>
-                        <TouchableOpacity
-                          activeOpacity={0.65}
-                          style={styles.draftsGroupHeader}
-                          onPress={() => toggleDraftGroup(group.sessionId)}
-                        >
-                          <Ionicons
-                            name={groupOpen ? 'chevron-down' : 'chevron-forward'}
-                            size={12}
-                            color={colors.textMuted}
-                            style={styles.draftsChevron}
-                          />
-                          <Text style={styles.draftsGroupLabel} numberOfLines={1}>
-                            {group.label}
-                          </Text>
-                        </TouchableOpacity>
-                        {groupOpen
-                          ? group.items.map((dItem) => (
-                              <DocTreeRow
-                                key={dItem.id}
-                                item={{ ...dItem, level: (dItem.level ?? 1) + 1 }}
-                                isExpanded={isExpandedFor(dItem.id, (dItem.level ?? 1) + 1)}
-                                isSelected={selectedId === dItem.id}
-                                colors={colors}
-                                styles={styles}
-                                selectedBg={selectedBg}
-                                pressedBg={pressedBg}
-                                selectionTx={selectionTx}
-                                dismissFrom={dismissFrom}
-                                dismissTo={dismissTo}
-                                onToggle={toggleExpanded}
-                                onSelect={onSelect}
-                              />
-                            ))
-                          : null}
-                      </View>
-                    );
-                  })
-                )
-              ) : null}
-            </View>
+              </View>
+            ) : null
           }
         />
       )}
@@ -629,6 +665,21 @@ function createStyles(c: AppColors) {
       fontSize: 12,
       fontWeight: '500',
       color: c.textMuted,
+    },
+    draftsBadge: {
+      marginLeft: 6,
+      paddingHorizontal: 5,
+      paddingVertical: 1,
+      borderRadius: 4,
+      backgroundColor: c.surfaceMuted,
+    },
+    draftsBadgeText: {
+      fontSize: 10,
+      fontWeight: '500',
+      color: c.textMuted,
+    },
+    draftsBadgeTextCurrent: {
+      color: c.textPrimary,
     },
   });
 }

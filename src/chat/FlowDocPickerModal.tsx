@@ -20,11 +20,17 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useSession } from '../context/SessionContext';
 import { getFlowDocTree, type FlowDocTreeItem } from '../api';
 import { DocsSidebar } from '../screens/docs/DocsSidebar';
+import {
+  filterMobilePickerSearchItems,
+  partitionMobileDocsDrafts,
+} from '../screens/docs/flopsDraftSectionModel';
 import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
 
 export type FlowDocPickerModalProps = {
   visible: boolean;
+  /** 当前对话 ID（新建未落库对话为空字符串）：用于聊天视角服务端过滤，缺失时严格隐藏草稿不回退全量。 */
+  conversationId?: string | null;
   onClose: () => void;
   onPickDoc: (docId: string, name: string, docType?: string) => void;
   /** Modal dismiss 动画走完之后才 fire；iOS 走 Modal.onDismiss，Android 在 visible
@@ -43,6 +49,7 @@ const SELECTABLE_DOC_TYPES = new Set([
 
 export function FlowDocPickerModal({
   visible,
+  conversationId = null,
   onClose,
   onPickDoc,
   onAfterDismiss,
@@ -52,6 +59,11 @@ export function FlowDocPickerModal({
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
 
+  const cid = String(conversationId ?? '').trim();
+  const scopeKey = `${session?.user_id || ''}::${cid}`;
+  const lastScopeKeyRef = useRef<string>(scopeKey);
+  const reqSeqRef = useRef(0);
+
   const searchInputRef = useRef<TextInput>(null);
   const [query, setQuery] = useState('');
   const [tree, setTree] = useState<FlowDocTreeItem[]>([]);
@@ -60,15 +72,25 @@ export function FlowDocPickerModal({
   const [error, setError] = useState<string | null>(null);
 
   const normalizedQuery = query.trim().toLowerCase();
-  // 与桌面一致：在完整 /api/flowdoc/tx/tree 上本地按标题包含匹配。
-  // 搜索结果平铺，深层文档不受原树折叠状态影响。
+  // 聊天视角本地搜索：跳过系统容器；若无对话上下文则严格过滤所有草稿节点（fail-closed）。
   const searchResults = useMemo(
-    () => tree
-      .filter(item => SELECTABLE_DOC_TYPES.has(item.type)
-        && (item.name?.trim() || item.id).toLowerCase().includes(normalizedQuery))
-      .map(item => ({ ...item, level: 1, children: [] })),
-    [tree, normalizedQuery],
+    () =>
+      filterMobilePickerSearchItems(tree, normalizedQuery, SELECTABLE_DOC_TYPES, {
+        mode: 'session',
+        currentConversationId: cid,
+      }),
+    [tree, normalizedQuery, cid],
   );
+
+  // 切换对话或退出登录时立刻清空旧会话的树缓存，绝不把上一对话的草稿闪现到当前对话。
+  useEffect(() => {
+    if (lastScopeKeyRef.current !== scopeKey) {
+      lastScopeKeyRef.current = scopeKey;
+      reqSeqRef.current += 1;
+      setTree([]);
+      setError(null);
+    }
+  }, [scopeKey]);
 
   useEffect(() => {
     if (!visible) setQuery('');
@@ -77,26 +99,40 @@ export function FlowDocPickerModal({
   const load = useCallback(
     async (isRefresh: boolean) => {
       if (!session) return;
+      const mySeq = ++reqSeqRef.current;
       if (isRefresh) setRefreshing(true);
       else setLoading(true);
       setError(null);
       try {
-        const next = await getFlowDocTree(session);
+        // 聊天视角：始终传 scope='session' 与当前 conversationId（含加密对话 X-Flops-K-Conv-Wire），
+        // 无 conversationId 时服务端与本地双层 fail-closed 隐藏草稿，绝不回退全量用户草稿。
+        const next = await getFlowDocTree(session, {
+          conversationId: cid || undefined,
+          scope: 'session',
+        });
+        if (mySeq !== reqSeqRef.current) return;
         setTree(next);
       } catch (e) {
+        if (mySeq !== reqSeqRef.current) return;
+        // 刷新失败时清理草稿节点（防止撤权/切会话后旧草稿残留），仅保留非草稿目录或空态
+        setTree((prev) =>
+          partitionMobileDocsDrafts(prev, { mode: 'session', currentConversationId: '' }).mainItems,
+        );
         setError(e instanceof Error ? e.message : String(e));
       } finally {
-        if (isRefresh) setRefreshing(false);
-        else setLoading(false);
+        if (mySeq === reqSeqRef.current) {
+          if (isRefresh) setRefreshing(false);
+          else setLoading(false);
+        }
       }
     },
-    [session],
+    [session, cid],
   );
 
-  /* visible 切到 true 时拉一次；切到 false 时不清空，下次再开能秒显 */
+  /* 每次打开选择器都按当前对话上下文重新拉取，确保授权变更/撤权即时生效 */
   useEffect(() => {
-    if (visible && tree.length === 0) load(false);
-  }, [visible, tree.length, load]);
+    if (visible) load(false);
+  }, [visible, load]);
 
   /* Android 没有 Modal.onDismiss 回调；用 visible 状态从 true → false 的 useEffect
      模拟"动画结束后再 fire onAfterDismiss"。InteractionManager 帮忙等一帧。 */
@@ -182,6 +218,9 @@ export function FlowDocPickerModal({
           error={error}
           onRefresh={() => load(true)}
           onSelect={onSelect}
+          draftsSectionMode="session"
+          currentConversationId={cid}
+          hideDraftsSection={Boolean(normalizedQuery)}
         />
       </KeyboardAvoidingView>
     </Modal>
