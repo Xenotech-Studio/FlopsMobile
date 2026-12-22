@@ -25,6 +25,10 @@ import type { AppColors } from '../../theme/appColors';
 import type { FlowDocTreeItem } from '../../api';
 import { LIST_ROW_TITLE_SIZE } from '../../theme/typography';
 import { DocTreeIcon, getDocTreeGlyph } from './DocTreeIcons';
+import {
+  FLOPS_DRAFTS_SECTION_TITLE,
+  partitionMobileDocsDrafts,
+} from './flopsDraftSectionModel';
 
 const INDENT_PX = 14;
 /* 行内点击分界几何：箭头左缩进 + chevron 宽 + 「箭头→类型图标」空档(GAP)。
@@ -268,6 +272,12 @@ export function DocsSidebar({
   const pressedBg = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)';
   /** 文件夹展开状态：默认全折叠（空 = 都没展开）。本地缓存，启动时读回。 */
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  /** 底部「Flops草稿区」默认折叠（Docs 全量视角）。 */
+  const [draftsSectionOpen, setDraftsSectionOpen] = useState(false);
+  const [collapsedDraftGroups, setCollapsedDraftGroups] = useState<Record<string, boolean>>({});
+  const toggleDraftGroup = useCallback((sid: string) => {
+    setCollapsedDraftGroups((prev) => ({ ...prev, [sid]: !prev[sid] }));
+  }, []);
   /* 内容高度 / 可视高度：内容不到可视区 200% 时不显示滚动条（短列表不必要的进度条）。 */
   const [contentH, setContentH] = useState(0);
   const [layoutH, setLayoutH] = useState(0);
@@ -307,12 +317,20 @@ export function DocsSidebar({
     });
   }, []);
 
+  const draftPartition = useMemo(() => partitionMobileDocsDrafts(items), [items]);
+
+  useEffect(() => {
+    if (selectedId && draftPartition.draftNodeIds.has(selectedId)) {
+      setDraftsSectionOpen(true);
+    }
+  }, [selectedId, draftPartition.draftNodeIds]);
+
   /** 未展开的文件夹底下所有后代都不显示。后端给的是 DFS 顺序 + level，
    *  一遇到未展开 folder（level=L），跳过后续 level>L 的项；下一次 level<=L 时恢复显示。 */
   const visibleItems = useMemo(() => {
     const out: FlowDocTreeItem[] = [];
     let hideUntilLevelAtOrBelow: number | null = null;
-    for (const it of items) {
+    for (const it of draftPartition.mainItems) {
       const level = it.level ?? 0;
       if (hideUntilLevelAtOrBelow != null) {
         if (level > hideUntilLevelAtOrBelow) continue;
@@ -331,7 +349,7 @@ export function DocsSidebar({
       }
     }
     return out;
-  }, [items, isExpandedFor]);
+  }, [draftPartition.mainItems, isExpandedFor]);
 
   const renderItem = useCallback(
     ({ item }: { item: FlowDocTreeItem }) => {
@@ -411,6 +429,75 @@ export function DocsSidebar({
           ListEmptyComponent={
             <View style={styles.emptyBox}>
               <Text style={styles.emptyText}>{emptyText}</Text>
+            </View>
+          }
+          ListFooterComponent={
+            <View style={styles.draftsSection}>
+              <TouchableOpacity
+                activeOpacity={0.65}
+                style={styles.draftsHeader}
+                onPress={() => setDraftsSectionOpen((v) => !v)}
+              >
+                <Ionicons
+                  name={draftsSectionOpen ? 'chevron-down' : 'chevron-forward'}
+                  size={13}
+                  color={colors.textMuted}
+                  style={styles.draftsChevron}
+                />
+                <Text style={styles.draftsTitle} numberOfLines={1}>
+                  {FLOPS_DRAFTS_SECTION_TITLE}
+                </Text>
+                {draftPartition.totalItems > 0 ? (
+                  <Text style={styles.draftsCount}>{draftPartition.totalItems}</Text>
+                ) : null}
+              </TouchableOpacity>
+              {draftsSectionOpen ? (
+                draftPartition.groups.length === 0 ? (
+                  <Text style={styles.draftsEmpty}>暂无对话草稿</Text>
+                ) : (
+                  draftPartition.groups.map((group) => {
+                    const groupOpen = !collapsedDraftGroups[group.sessionId];
+                    return (
+                      <View key={group.sessionId} style={styles.draftsGroup}>
+                        <TouchableOpacity
+                          activeOpacity={0.65}
+                          style={styles.draftsGroupHeader}
+                          onPress={() => toggleDraftGroup(group.sessionId)}
+                        >
+                          <Ionicons
+                            name={groupOpen ? 'chevron-down' : 'chevron-forward'}
+                            size={12}
+                            color={colors.textMuted}
+                            style={styles.draftsChevron}
+                          />
+                          <Text style={styles.draftsGroupLabel} numberOfLines={1}>
+                            {group.label}
+                          </Text>
+                        </TouchableOpacity>
+                        {groupOpen
+                          ? group.items.map((dItem) => (
+                              <DocTreeRow
+                                key={dItem.id}
+                                item={{ ...dItem, level: (dItem.level ?? 1) + 1 }}
+                                isExpanded={isExpandedFor(dItem.id, (dItem.level ?? 1) + 1)}
+                                isSelected={selectedId === dItem.id}
+                                colors={colors}
+                                styles={styles}
+                                selectedBg={selectedBg}
+                                pressedBg={pressedBg}
+                                selectionTx={selectionTx}
+                                dismissFrom={dismissFrom}
+                                dismissTo={dismissTo}
+                                onToggle={toggleExpanded}
+                                onSelect={onSelect}
+                              />
+                            ))
+                          : null}
+                      </View>
+                    );
+                  })
+                )
+              ) : null}
             </View>
           }
         />
@@ -500,5 +587,48 @@ function createStyles(c: AppColors) {
       backgroundColor: c.surfaceMuted,
     },
     retryText: { fontSize: 12, color: c.textPrimary },
+    draftsSection: {
+      marginTop: 12,
+      paddingTop: 8,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: c.borderD4,
+    },
+    draftsHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingVertical: 8,
+      paddingHorizontal: 14,
+    },
+    draftsChevron: { marginRight: 6 },
+    draftsTitle: {
+      flex: 1,
+      fontSize: 12,
+      fontWeight: '600',
+      color: c.textMuted,
+    },
+    draftsCount: {
+      fontSize: 11,
+      color: c.textMuted,
+    },
+    draftsEmpty: {
+      fontSize: 12,
+      color: c.placeholder,
+      paddingLeft: 32,
+      paddingVertical: 6,
+    },
+    draftsGroup: { marginBottom: 2 },
+    draftsGroupHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingVertical: 6,
+      paddingLeft: 20,
+      paddingRight: 14,
+    },
+    draftsGroupLabel: {
+      flex: 1,
+      fontSize: 12,
+      fontWeight: '500',
+      color: c.textMuted,
+    },
   });
 }
