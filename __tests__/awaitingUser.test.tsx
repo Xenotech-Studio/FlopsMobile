@@ -228,7 +228,7 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     mockReadPins.mockResolvedValue({ conversation_ids: [], collapsed_ids: [], seq: 0, initialized: true });
   });
 
-  it('InboxAwaitingUserIcon renders FlowTask-aligned yellow icon on transparent backing in light (#b45309) and dark (#f59e0b) themes', () => {
+  it('InboxAwaitingUserIcon renders macOS-aligned yellow icon on transparent backing in light (#b08500) and dark (#fdc433) themes', () => {
     (useAppTheme as jest.Mock).mockReturnValue({ isDark: false, colors: {} });
     let tree!: renderer.ReactTestRenderer;
     act(() => {
@@ -239,7 +239,7 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     expect(flatLight.backgroundColor).toBe('transparent');
     expect(flatLight.borderColor).toBeUndefined();
     const iconLight = tree.root.findByProps({ testID: 'ionicon-chatbubble-ellipses-outline' });
-    expect(iconLight.props.color).toBe('#b45309');
+    expect(iconLight.props.color).toBe('#b08500');
     expect(iconLight.props.size).toBe(15);
     expect(tree.root.findAllByProps({ testID: 'ionicon-help-circle-outline' }).length).toBe(0);
 
@@ -252,7 +252,7 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
     expect(flatDark.backgroundColor).toBe('transparent');
     expect(flatDark.borderColor).toBeUndefined();
     const iconDark = tree.root.findByProps({ testID: 'ionicon-chatbubble-ellipses-outline' });
-    expect(iconDark.props.color).toBe('#f59e0b');
+    expect(iconDark.props.color).toBe('#fdc433');
     expect(iconDark.props.size).toBe(15);
   });
 
@@ -298,7 +298,7 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
         />,
       );
     });
-    assertThemePalette(tree.root, 'transparent', '#b45309');
+    assertThemePalette(tree.root, 'transparent', '#b08500');
 
     (useAppTheme as jest.Mock).mockReturnValue({
       isDark: true,
@@ -326,7 +326,7 @@ describe('Mobile awaiting_user status indicator & ConversationContext SSE', () =
         />,
       );
     });
-    assertThemePalette(tree.root, 'transparent', '#f59e0b');
+    assertThemePalette(tree.root, 'transparent', '#fdc433');
     act(() => tree.unmount());
   });
 

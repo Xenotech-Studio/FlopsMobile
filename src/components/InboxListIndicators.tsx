@@ -64,8 +64,8 @@ export function InboxBgTaskIcon() {
 }
 
 /**
- * 「等待用户回应」指示器：黄色说话气泡内三个点（透明底，参考 FlowTask 待完成配色）。
- * 浅/白底用深琥珀 #b45309，暗/黑底用亮琥珀 #f59e0b。
+ * 「等待用户回应」指示器：明黄说话气泡内三个点（透明底，接近 macOS 最小化黄按钮）。
+ * 浅/白底用纯金黄 #b08500（减少橙红感），暗/黑底用明黄 #fdc433。
  */
 export function InboxAwaitingUserIcon() {
   const { isDark } = useAppTheme();
@@ -79,7 +79,7 @@ export function InboxAwaitingUserIcon() {
       <Ionicons
         name="chatbubble-ellipses-outline"
         size={15}
-        color={isDark ? '#f59e0b' : '#b45309'}
+        color={isDark ? '#fdc433' : '#b08500'}
       />
     </View>
   );
