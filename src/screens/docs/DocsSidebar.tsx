@@ -28,6 +28,7 @@ import { DocTreeIcon, getDocTreeGlyph } from './DocTreeIcons';
 import {
   FLOPS_DRAFTS_SECTION_TITLE,
   partitionMobileDocsDrafts,
+  type ConversationTitleLookup,
   type MobileDraftSectionMode,
 } from './flopsDraftSectionModel';
 
@@ -254,6 +255,8 @@ export type DocsSidebarProps = {
    */
   draftsSectionMode?: MobileDraftSectionMode;
   currentConversationId?: string | null;
+  /** 客户端已解密的对话标题映射（用于 Docs 模式与聊天选择器展示友好标题）。 */
+  conversationTitleById?: ConversationTitleLookup;
   /** 隐藏底部草稿区（如平铺搜索结果态，避免重复渲染底部草稿区）。 */
   hideDraftsSection?: boolean;
 };
@@ -275,6 +278,7 @@ export function DocsSidebar({
   contentBottomInset,
   draftsSectionMode = 'all',
   currentConversationId = null,
+  conversationTitleById = null,
   hideDraftsSection = false,
 }: DocsSidebarProps) {
   const { colors, isDark } = useAppTheme();
@@ -340,8 +344,9 @@ export function DocsSidebar({
       partitionMobileDocsDrafts(items, {
         mode: draftsSectionMode,
         currentConversationId,
+        conversationTitleById,
       }),
-    [items, draftsSectionMode, currentConversationId],
+    [items, draftsSectionMode, currentConversationId, conversationTitleById],
   );
 
   useEffect(() => {

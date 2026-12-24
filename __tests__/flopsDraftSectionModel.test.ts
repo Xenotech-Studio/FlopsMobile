@@ -1,5 +1,6 @@
 import {
   FLOPS_DRAFTS_SECTION_TITLE,
+  buildMobileConversationTitleMap,
   filterMobilePickerSearchItems,
   partitionMobileDocsDrafts,
 } from '../src/screens/docs/flopsDraftSectionModel';
@@ -168,5 +169,86 @@ describe('partitionMobileDocsDrafts & filterMobilePickerSearchItems', () => {
     for (const g of res.groups) {
       expect(g.label).not.toMatch(/cafe1111|cafe2222|cafe3333|session-drafts|encrypted/i);
     }
+  });
+
+  it('resolves client-decrypted conversationTitleById in Docs and Chat modes, prevents duplicate collision, and strips short IDs', () => {
+    const titleMap = buildMobileConversationTitleMap([
+      { id: 'enc_1', title: '周报', locked_reason: null },
+      { id: 'enc_2', title: '周报', locked_reason: null },
+      { id: 'enc_3', title: '周报 (2)', locked_reason: null },
+      { id: 'enc_locked', title: '子对话 · 待解锁', locked_reason: 'need_parent' },
+      { id: 'enc_sent', title: '[encrypted title]', locked_reason: null },
+      { id: 'abc', title: '对话 · abc', locked_reason: null },
+    ]);
+    expect(titleMap.get('enc_1')).toBe('周报');
+    expect(titleMap.has('enc_locked')).toBe(false);
+    expect(titleMap.has('enc_sent')).toBe(false);
+    expect(titleMap.has('abc')).toBe(false);
+
+    const items: FlowDocTreeItem[] = [
+      { id: 'root', name: 'Root', type: 'folder', parentId: null, level: 0, children: ['tmp'] },
+      { id: 'tmp', name: 'tmp', type: 'folder', parentId: 'root', level: 1, meta: { systemRole: 'session_drafts_root' }, children: ['sf1', 'sf2', 'sf3', 'sf4', 'sf5'] },
+      { id: 'sf1', name: 'session-drafts-enc_1', type: 'folder', parentId: 'tmp', level: 2, meta: { systemRole: 'session_draft_area', sessionId: 'enc_1' }, children: ['d1'] },
+      { id: 'd1', name: '稿1', type: 'document', parentId: 'sf1', level: 3, updatedAt: 500 },
+      { id: 'sf2', name: 'session-drafts-enc_2', type: 'folder', parentId: 'tmp', level: 2, meta: { systemRole: 'session_draft_area', sessionId: 'enc_2' }, children: ['d2'] },
+      { id: 'd2', name: '稿2', type: 'document', parentId: 'sf2', level: 3, updatedAt: 400 },
+      { id: 'sf3', name: 'session-drafts-enc_3', type: 'folder', parentId: 'tmp', level: 2, meta: { systemRole: 'session_draft_area', sessionId: 'enc_3' }, children: ['d3'] },
+      { id: 'd3', name: '稿3', type: 'document', parentId: 'sf3', level: 3, updatedAt: 300 },
+      { id: 'sf4', name: 'session-drafts-enc_locked', type: 'folder', parentId: 'tmp', level: 2, meta: { systemRole: 'session_draft_area', sessionId: 'enc_locked' }, children: ['d4'] },
+      { id: 'd4', name: '稿4', type: 'document', parentId: 'sf4', level: 3, updatedAt: 200 },
+      { id: 'sf5', name: 'session-drafts-abc', type: 'folder', parentId: 'tmp', level: 2, meta: { systemRole: 'session_draft_area', sessionId: 'abc', _draftSection: { role: 'session', sessionId: 'abc', conversationTitle: '对话 · abc' } }, children: ['d5'] },
+      { id: 'd5', name: '稿5', type: 'document', parentId: 'sf5', level: 3, updatedAt: 100 },
+    ];
+
+    const docsRes = partitionMobileDocsDrafts(items, {
+      mode: 'all',
+      conversationTitleById: titleMap,
+    });
+    expect(docsRes.groups.map((g) => g.label)).toEqual([
+      '周报',
+      '周报 (3)',
+      '周报 (2)',
+      '未命名对话',
+      '未命名对话 (2)',
+    ]);
+    expect(new Set(docsRes.groups.map((g) => g.label)).size).toBe(docsRes.groups.length);
+
+    // Chat mode with missing currentConversationId STILL fail-closes even when conversationTitleById is supplied
+    const emptyCtxRes = partitionMobileDocsDrafts(items, {
+      mode: 'session',
+      currentConversationId: '',
+      conversationTitleById: titleMap,
+    });
+    expect(emptyCtxRes.showSection).toBe(false);
+    expect(emptyCtxRes.groups).toEqual([]);
+  });
+
+  it('DocsScreen, DocsDirectoryPane, DocsTreeSheet, DocsSidebar, and FlowDocPickerModal wire conversationTitleById from ConversationContext', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const read = (rel: string) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+
+    const docsScreen = read('src/screens/DocsScreen.tsx');
+    expect(docsScreen).toMatch(/useConversations/);
+    expect(docsScreen).toMatch(/buildMobileConversationTitleMap/);
+    const paneMounts = docsScreen.match(/<DocsDirectoryPane[\s\S]*?\/>/g) || [];
+    expect(paneMounts.length).toBe(2);
+    for (const m of paneMounts) {
+      expect(m).toMatch(/conversationTitleById=\{conversationTitleById\}/);
+    }
+
+    const dirPane = read('src/screens/docs/DocsDirectoryPane.tsx');
+    expect(dirPane).toMatch(/conversationTitleById=\{conversationTitleById\}/);
+
+    const treeSheet = read('src/components/DocsTreeSheet.tsx');
+    expect(treeSheet).toMatch(/conversationTitleById=\{conversationTitleById\}/);
+
+    const sidebar = read('src/screens/docs/DocsSidebar.tsx');
+    expect(sidebar).toMatch(/partitionMobileDocsDrafts\(items,\s*\{[\s\S]*?conversationTitleById/);
+
+    const picker = read('src/chat/FlowDocPickerModal.tsx');
+    expect(picker).toMatch(/useConversations/);
+    expect(picker).toMatch(/buildMobileConversationTitleMap/);
+    expect(picker).toMatch(/conversationTitleById=\{conversationTitleById\}/);
   });
 });

@@ -18,9 +18,11 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useSession } from '../context/SessionContext';
+import { useConversations, usePinnedConversations } from '../context/ConversationContext';
 import { getFlowDocTree, type FlowDocTreeItem } from '../api';
 import { DocsSidebar } from '../screens/docs/DocsSidebar';
 import {
+  buildMobileConversationTitleMap,
   filterMobilePickerSearchItems,
   partitionMobileDocsDrafts,
 } from '../screens/docs/flopsDraftSectionModel';
@@ -56,6 +58,12 @@ export function FlowDocPickerModal({
 }: FlowDocPickerModalProps) {
   const insets = useSafeAreaInsets();
   const { session } = useSession();
+  const convList = useConversations();
+  const { allPinnedConversations } = usePinnedConversations();
+  const conversationTitleById = useMemo(
+    () => buildMobileConversationTitleMap([...allPinnedConversations, ...convList]),
+    [allPinnedConversations, convList],
+  );
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
 
@@ -220,6 +228,7 @@ export function FlowDocPickerModal({
           onSelect={onSelect}
           draftsSectionMode="session"
           currentConversationId={cid}
+          conversationTitleById={conversationTitleById}
           hideDraftsSection={Boolean(normalizedQuery)}
         />
       </KeyboardAvoidingView>

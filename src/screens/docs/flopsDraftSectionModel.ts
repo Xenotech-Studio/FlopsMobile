@@ -12,13 +12,70 @@ export function sanitizeDraftConversationTitle(raw: unknown, sessionId = ''): st
   if (!s) return '';
   const lower = s.toLowerCase();
   if (lower.startsWith('[encrypted')) return '';
-  if (s === '（加密对话）' || s === '(加密对话)') return '';
+  if (s === '（加密对话）' || s === '(加密对话)' || s === '子对话 · 待解锁') return '';
   if (s.startsWith(SESSION_DRAFT_PREFIX)) return '';
   if (sessionId) {
     const sid = sessionId.trim();
-    if (s === sid || (sid.length >= 8 && s === `对话 · ${sid.slice(0, 8)}`)) return '';
+    if (s === sid || s === `对话 · ${sid.slice(0, 8)}`) return '';
   }
   return s;
+}
+
+export type ConversationTitleLookup = Map<string, string> | Record<string, string> | null;
+
+export function buildMobileConversationTitleMap(
+  conversations: ReadonlyArray<{
+    id?: string | null;
+    title?: string | null;
+    locked_reason?: string | null;
+  }> | null | undefined,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!Array.isArray(conversations) || conversations.length === 0) return map;
+  for (let i = 0; i < conversations.length; i += 1) {
+    const item = conversations[i];
+    if (!item || item.locked_reason) continue;
+    const cid = String(item.id ?? '').trim();
+    if (!cid) continue;
+    const clean = sanitizeDraftConversationTitle(item.title, cid);
+    if (clean) map.set(cid, clean);
+  }
+  return map;
+}
+
+function lookupConversationTitle(
+  conversationTitleById: ConversationTitleLookup | undefined,
+  sessionId: string,
+): string {
+  if (!conversationTitleById || !sessionId) return '';
+  if (conversationTitleById instanceof Map) {
+    const v = conversationTitleById.get(sessionId);
+    return typeof v === 'string' ? v.trim() : '';
+  }
+  const v = conversationTitleById[sessionId];
+  return typeof v === 'string' ? v.trim() : '';
+}
+
+function disambiguateDraftGroupLabels(groups: MobileDraftGroup[]): void {
+  const reserved = new Set(groups.map((g) => g.label));
+  const claimed = new Set<string>();
+  const nextIdxByBase = new Map<string, number>();
+  for (const g of groups) {
+    const base = g.label;
+    if (!claimed.has(base)) {
+      claimed.add(base);
+      continue;
+    }
+    let n = nextIdxByBase.get(base) || 2;
+    let candidate = `${base} (${n})`;
+    while (claimed.has(candidate) || reserved.has(candidate)) {
+      n += 1;
+      candidate = `${base} (${n})`;
+    }
+    nextIdxByBase.set(base, n + 1);
+    claimed.add(candidate);
+    g.label = candidate;
+  }
 }
 
 export type MobileDraftSectionMode = 'all' | 'session';
@@ -26,6 +83,8 @@ export type MobileDraftSectionMode = 'all' | 'session';
 export type MobileDraftPartitionOptions = {
   mode?: MobileDraftSectionMode;
   currentConversationId?: string | null;
+  /** 本机已解密的对话标题映射（仅用于本人已解锁/已授权可见分组的友好展示，绝不触发新授权）。 */
+  conversationTitleById?: ConversationTitleLookup;
 };
 
 export type MobileDraftGroup = {
@@ -101,6 +160,7 @@ export function partitionMobileDocsDrafts(
 ): MobileDraftPartition {
   const mode: MobileDraftSectionMode = options?.mode === 'session' ? 'session' : 'all';
   const currentCid = String(options?.currentConversationId ?? '').trim();
+  const titleLookup = options?.conversationTitleById ?? null;
   const draftNodeIds = new Set<string>();
   const protectedContainerIds = new Set<string>();
 
@@ -219,7 +279,12 @@ export function partitionMobileDocsDrafts(
     const readOnly = mode === 'session'
       ? (typeof ds?.readOnly === 'boolean' ? ds.readOnly : !isCurrent)
       : false;
-    const convTitle = sanitizeDraftConversationTitle(ds?.conversationTitle, sessionId);
+    const serverTitle = sanitizeDraftConversationTitle(ds?.conversationTitle, sessionId);
+    const clientTitle = sanitizeDraftConversationTitle(
+      lookupConversationTitle(titleLookup, sessionId),
+      sessionId,
+    );
+    const convTitle = mode === 'session' ? (serverTitle || clientTitle) : (clientTitle || serverTitle);
     const label = convTitle || (isCurrent ? CURRENT_DRAFT_CONVERSATION_TITLE : FALLBACK_DRAFT_CONVERSATION_TITLE);
 
     let latestTs = primary.updatedAt || primary.createdAt || 0;
@@ -244,19 +309,7 @@ export function partitionMobileDocsDrafts(
     return a.sessionId.localeCompare(b.sessionId);
   });
 
-  const counts = new Map<string, number>();
-  for (const g of groups) {
-    counts.set(g.label, (counts.get(g.label) || 0) + 1);
-  }
-  const seenLabels = new Map<string, number>();
-  for (const g of groups) {
-    if ((counts.get(g.label) || 0) <= 1) continue;
-    const idx = (seenLabels.get(g.label) || 0) + 1;
-    seenLabels.set(g.label, idx);
-    if (idx > 1) {
-      g.label = `${g.label} (${idx})`;
-    }
-  }
+  disambiguateDraftGroupLabels(groups);
 
   return {
     mode,
