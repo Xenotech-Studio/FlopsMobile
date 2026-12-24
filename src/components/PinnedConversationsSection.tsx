@@ -206,6 +206,7 @@ export type PinnedConversationItemData = {
   title: string;
   timeLabel?: string | null;
   awaitingUser?: boolean;
+  deleting?: boolean;
   running?: boolean;
   bgRunning?: boolean;
   unread?: boolean;
@@ -1399,6 +1400,7 @@ const PinnedConversationRow = React.memo(function PinnedConversationRow({
             title={item.title}
             timeLabel={item.timeLabel}
             awaitingUser={item.awaitingUser}
+            deleting={item.deleting}
             running={item.running}
             bgRunning={item.bgRunning}
             unread={item.unread}
@@ -1609,6 +1611,7 @@ export const NormalConversationMenuRow = React.memo(function NormalConversationM
         title={item.title}
         timeLabel={item.timeLabel}
         awaitingUser={item.awaitingUser}
+        deleting={item.deleting}
         running={item.running}
         bgRunning={item.bgRunning}
         unread={item.unread}

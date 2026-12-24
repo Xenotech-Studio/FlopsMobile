@@ -745,6 +745,11 @@ export type ConversationListItem = {
   locked_reason?: 'need_parent' | null;
   /** Search cannot use this encrypted title until local decryption succeeds. */
   search_title_unavailable?: boolean;
+  /** Phase 2 可恢复删除状态：后台正在清理草稿并完成终态删除，支持用户重试 */
+  deleting?: boolean;
+  deletion_state?: 'deleting' | string | null;
+  deletion_error?: string | null;
+  deletion_retryable?: boolean;
 };
 
 export type ConversationMessage = {

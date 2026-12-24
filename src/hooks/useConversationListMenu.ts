@@ -264,13 +264,27 @@ export function useConversationListMenu({
     if (!session || !deleteConvTarget) return;
     const conv = deleteConvTarget;
     setDeleteConvTarget(null);
-    try {
-      await deleteConversation(session, conv.id);
-      removeConversationOptimistic(conv.id);
-    } catch (e) {
-      Alert.alert('删除失败', e instanceof Error ? e.message : '请稍后重试');
-    }
-  }, [session, deleteConvTarget, removeConversationOptimistic]);
+    const runDelete = async () => {
+      try {
+        await deleteConversation(session, conv.id);
+        removeConversationOptimistic(conv.id);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : '请稍后重试';
+        const pendingRecovery =
+          msg.includes('删除中状态') || msg.includes('conversation_delete_pending_recovery');
+        if (pendingRecovery) {
+          void refreshConversations();
+          Alert.alert('对话正在删除', msg, [
+            { text: '稍后自动完成', style: 'cancel', onPress: () => { void refreshConversations(); } },
+            { text: '立即重试', onPress: () => { void runDelete(); } },
+          ]);
+        } else {
+          Alert.alert('删除失败', msg);
+        }
+      }
+    };
+    await runDelete();
+  }, [session, deleteConvTarget, removeConversationOptimistic, refreshConversations]);
 
   /* ---------- 重命名 ---------- */
   const closeRenameConvModal = useCallback(() => {
@@ -511,6 +525,7 @@ export function useConversationListMenu({
         title: (merged.title && merged.title.trim()) || '新对话',
         timeLabel: formatTimeLabel(merged.updated_at),
         awaitingUser: awaitingUserMap[merged.id],
+        deleting: Boolean(merged.deleting || merged.deletion_state === 'deleting'),
         running: runningMap[merged.id],
         bgRunning: bgRunningMap[merged.id],
         unread,
