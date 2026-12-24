@@ -3724,6 +3724,104 @@ export async function getFlowDocTree(
   return Array.isArray(data?.tree) ? data.tree : [];
 }
 
+export type DraftVisibilityGrantItem = {
+  conversation_id: string;
+  title: string | null;
+  encrypted: boolean;
+  source: 'explicit' | 'migrated' | string;
+};
+
+function resolveMobileApiRoot(baseUrl: string): string {
+  const trimmed = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (trimmed === '/api' || trimmed.endsWith('/api')) return trimmed;
+  return `${trimmed}/api`;
+}
+
+export async function listConversationDraftVisibility(
+  session: Session,
+  conversationId: string,
+): Promise<DraftVisibilityGrantItem[]> {
+  const cid = String(conversationId || '').trim();
+  const apiRoot = resolveMobileApiRoot(session.server_base_url);
+  if (!cid || !apiRoot) return [];
+
+  const headers: Record<string, string> = { ...authHeaders(session.access_token) };
+  const kConv = getCachedKConv(cid);
+  if (kConv) {
+    try {
+      const pub = await getTransportPubkeyMobile(session.server_base_url);
+      headers['X-Flops-K-Conv-Wire'] = wrapKConvForWire(kConv, pub);
+    } catch {
+      /* fail-closed: omit wire header on transport key error */
+    }
+  }
+
+  const res = await fetchWithDebugLog(
+    `${apiRoot}/conversations/${encodeURIComponent(cid)}/draft-visibility`,
+    { method: 'GET', headers },
+  );
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    throw new Error(`获取草稿区可见授权失败: ${res.status} ${err}`);
+  }
+  const data = (await res.json()) as { ok?: boolean; grants?: DraftVisibilityGrantItem[]; error?: string };
+  if (data?.ok === false) throw new Error(data.error || '获取草稿区可见授权失败');
+  return Array.isArray(data?.grants) ? data.grants : [];
+}
+
+export async function grantConversationDraftVisibility(
+  session: Session,
+  conversationId: string,
+  targetConversationId: string,
+): Promise<void> {
+  const cid = String(conversationId || '').trim();
+  const tid = String(targetConversationId || '').trim();
+  const apiRoot = resolveMobileApiRoot(session.server_base_url);
+  if (!cid || !tid || !apiRoot) throw new Error('无效的对话参数');
+
+  const res = await fetchWithDebugLog(
+    `${apiRoot}/conversations/${encodeURIComponent(cid)}/draft-visibility`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders(session.access_token) },
+      body: JSON.stringify({ target_conversation_id: tid }),
+    },
+  );
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    throw new Error(`添加草稿区可见授权失败: ${res.status} ${err}`);
+  }
+}
+
+export async function revokeConversationDraftVisibility(
+  session: Session,
+  conversationId: string,
+  targetConversationId: string,
+): Promise<{ ok: boolean; revoked: boolean; conversation_access_retained?: boolean }> {
+  const cid = String(conversationId || '').trim();
+  const tid = String(targetConversationId || '').trim();
+  const apiRoot = resolveMobileApiRoot(session.server_base_url);
+  if (!cid || !tid || !apiRoot) throw new Error('无效的对话参数');
+
+  const res = await fetchWithDebugLog(
+    `${apiRoot}/conversations/${encodeURIComponent(cid)}/draft-visibility/${encodeURIComponent(tid)}`,
+    {
+      method: 'DELETE',
+      headers: authHeaders(session.access_token),
+    },
+  );
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    throw new Error(`移除草稿区可见授权失败: ${res.status} ${err}`);
+  }
+  return (await res.json()) as {
+    ok: boolean;
+    revoked: boolean;
+    conversation_access_retained?: boolean;
+  };
+}
+
 /** paper 文档的 arXiv HTML（经 Flops 代理 flowdoc-server /api/paper/fetch-arxiv-html）。
  *  - variant='processed'：后处理正文（含合并 CSS、参考文献），适合阅读；'raw'：处理前快照
  *  - cacheOnly=true：只读服务端缓存，无缓存返回 {ok:true, cache_miss:true, html:''}，不触发爬取

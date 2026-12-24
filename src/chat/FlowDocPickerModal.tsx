@@ -19,7 +19,11 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useSession } from '../context/SessionContext';
 import { useConversations, usePinnedConversations } from '../context/ConversationContext';
-import { getFlowDocTree, type FlowDocTreeItem } from '../api';
+import {
+  getFlowDocTree,
+  revokeConversationDraftVisibility,
+  type FlowDocTreeItem,
+} from '../api';
 import { DocsSidebar } from '../screens/docs/DocsSidebar';
 import {
   buildMobileConversationTitleMap,
@@ -158,6 +162,19 @@ export function FlowDocPickerModal({
     prevVisibleRef.current = visible;
   }, [visible, onAfterDismiss]);
 
+  const handleRevokeDraftVisibility = useCallback(
+    async (targetSessionId: string) => {
+      if (!session || !cid || !targetSessionId) return;
+      try {
+        await revokeConversationDraftVisibility(session, cid, targetSessionId);
+        await load(true);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [session, cid, load],
+  );
+
   const onSelect = useCallback(
     (item: FlowDocTreeItem) => {
       if (SELECTABLE_DOC_TYPES.has(item.type)) {
@@ -230,6 +247,7 @@ export function FlowDocPickerModal({
           currentConversationId={cid}
           conversationTitleById={conversationTitleById}
           hideDraftsSection={Boolean(normalizedQuery)}
+          onRevokeDraftVisibility={cid ? handleRevokeDraftVisibility : undefined}
         />
       </KeyboardAvoidingView>
     </Modal>

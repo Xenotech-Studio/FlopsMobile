@@ -16,7 +16,13 @@ jest.mock('../src/lib/srp', () => ({
   wrapKAgentForWire: jest.fn(),
 }));
 
-import { getFlowDocTree, type Session } from '../src/api';
+import {
+  getFlowDocTree,
+  grantConversationDraftVisibility,
+  listConversationDraftVisibility,
+  revokeConversationDraftVisibility,
+  type Session,
+} from '../src/api';
 import { getCachedKConv, wrapKConvForWire } from '../src/lib/srp';
 
 const mockedGetCachedKConv = getCachedKConv as jest.MockedFunction<typeof getCachedKConv>;
@@ -133,5 +139,83 @@ describe('getFlowDocTree dual-perspective scope & X-Flops-K-Conv-Wire', () => {
       'https://flops.example.test/api/flowdoc/tx/tree?conversation_id=conv_plain_1&scope=session',
     );
     expect(calls[0].headers['X-Flops-K-Conv-Wire']).toBeUndefined();
+  });
+
+  it('list/grant/revoke draft visibility APIs hit canonical /api/conversations/{cid}/draft-visibility without /api/api', async () => {
+    mockedGetCachedKConv.mockReturnValue(new Uint8Array(32).fill(9));
+    const calls: Array<{ url: string; method: string; headers: Record<string, string>; body?: string }> = [];
+    global.fetch = jest.fn(async (url: any, init: any) => {
+      const u = String(url);
+      calls.push({
+        url: u,
+        method: String(init?.method || 'GET'),
+        headers: init?.headers || {},
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+      if (u.includes('/api/transport/pubkey')) {
+        return makeJsonResponse({
+          pubkey_pem: '-----BEGIN PUBLIC KEY-----\nMOCK\n-----END PUBLIC KEY-----',
+        });
+      }
+      if (init?.method === 'DELETE') {
+        return makeJsonResponse({
+          ok: true,
+          revoked: true,
+          conversation_access_retained: true,
+        });
+      }
+      if (init?.method === 'POST') {
+        return makeJsonResponse({ ok: true });
+      }
+      return makeJsonResponse({
+        ok: true,
+        grants: [
+          {
+            conversation_id: 'conv_target_1',
+            title: '目标加密对话',
+            encrypted: true,
+            source: 'explicit',
+          },
+        ],
+      });
+    });
+
+    // Trailing slash server_base_url
+    const grants = await listConversationDraftVisibility(SESSION, 'conv_cur_1');
+    expect(grants).toHaveLength(1);
+    expect(grants[0].conversation_id).toBe('conv_target_1');
+    const getCall = calls.find((c) => c.method === 'GET' && c.url.includes('/draft-visibility'));
+    expect(getCall?.url).toBe(
+      'https://flops.example.test/api/conversations/conv_cur_1/draft-visibility',
+    );
+    expect(getCall?.headers['X-Flops-K-Conv-Wire']).toBe('mock_wrapped_k_conv_wire');
+
+    // Already `/api`-suffixed server_base_url must NOT produce `/api/api`
+    const apiSuffixedSession: Session = {
+      ...SESSION,
+      server_base_url: 'https://flops.example.test/api/',
+    };
+    const delRes = await revokeConversationDraftVisibility(
+      apiSuffixedSession,
+      'conv_cur_1',
+      'conv_target_1',
+    );
+    expect(delRes.ok).toBe(true);
+    expect(delRes.revoked).toBe(true);
+    expect(delRes.conversation_access_retained).toBe(true);
+    const delCall = calls.find((c) => c.method === 'DELETE');
+    expect(delCall?.url).toBe(
+      'https://flops.example.test/api/conversations/conv_cur_1/draft-visibility/conv_target_1',
+    );
+    expect(delCall?.url).not.toContain('/api/api/');
+
+    await grantConversationDraftVisibility(apiSuffixedSession, 'conv_cur_1', 'conv_target_2');
+    const postCall = calls.find((c) => c.method === 'POST');
+    expect(postCall?.url).toBe(
+      'https://flops.example.test/api/conversations/conv_cur_1/draft-visibility',
+    );
+    expect(JSON.parse(postCall?.body || '{}')).toEqual({
+      target_conversation_id: 'conv_target_2',
+    });
   });
 });

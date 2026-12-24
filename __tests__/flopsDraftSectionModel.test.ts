@@ -250,5 +250,21 @@ describe('partitionMobileDocsDrafts & filterMobilePickerSearchItems', () => {
     expect(picker).toMatch(/useConversations/);
     expect(picker).toMatch(/buildMobileConversationTitleMap/);
     expect(picker).toMatch(/conversationTitleById=\{conversationTitleById\}/);
+    expect(picker).toMatch(/revokeConversationDraftVisibility/);
+    expect(picker).toMatch(/onRevokeDraftVisibility=/);
+
+    const chatScreen = read('src/screens/ChatScreen.tsx');
+    expect(chatScreen).toMatch(/ConversationDraftVisibilityModal/);
+    expect(chatScreen).toMatch(/id:\s*'draft_visibility'/);
+    expect(chatScreen).toMatch(/草稿区可见授权/);
+    expect(chatScreen).toMatch(/setDraftVisibilityModalOpen\(true\)/);
+
+    const modalSrc = read('src/components/ConversationDraftVisibilityModal.tsx');
+    expect(modalSrc).toMatch(/listConversationDraftVisibility/);
+    expect(modalSrc).toMatch(/revokeConversationDraftVisibility/);
+    expect(modalSrc).toMatch(/grantConversationDraftVisibility/);
+    expect(modalSrc).toMatch(/移除不会撤销对话内容访问授权/);
+
+    expect(sidebar).toMatch(/draftsSectionMode === 'session' && onRevokeDraftVisibility/);
   });
 });

@@ -276,9 +276,7 @@ export function partitionMobileDocsDrafts(
       : null;
 
     const isCurrent = mode === 'session' && (Boolean(ds?.isCurrent) || sessionId === currentCid);
-    const readOnly = mode === 'session'
-      ? (typeof ds?.readOnly === 'boolean' ? ds.readOnly : !isCurrent)
-      : false;
+    const readOnly = mode === 'session' ? ds?.readOnly === true : false;
     const serverTitle = sanitizeDraftConversationTitle(ds?.conversationTitle, sessionId);
     const clientTitle = sanitizeDraftConversationTitle(
       lookupConversationTitle(titleLookup, sessionId),

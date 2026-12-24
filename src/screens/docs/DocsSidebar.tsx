@@ -259,6 +259,8 @@ export type DocsSidebarProps = {
   conversationTitleById?: ConversationTitleLookup;
   /** 隐藏底部草稿区（如平铺搜索结果态，避免重复渲染底部草稿区）。 */
   hideDraftsSection?: boolean;
+  /** 聊天视角下手动移除某个他对话草稿区可见授权的回调（不撤销对话内容访问授权）。 */
+  onRevokeDraftVisibility?: (targetSessionId: string) => void | Promise<void>;
 };
 
 export function DocsSidebar({
@@ -280,6 +282,7 @@ export function DocsSidebar({
   currentConversationId = null,
   conversationTitleById = null,
   hideDraftsSection = false,
+  onRevokeDraftVisibility,
 }: DocsSidebarProps) {
   const { colors, isDark } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -297,9 +300,22 @@ export function DocsSidebar({
     setDraftsSectionOpen(draftsSectionMode !== 'all');
   }, [draftsSectionMode]);
   const [collapsedDraftGroups, setCollapsedDraftGroups] = useState<Record<string, boolean>>({});
+  const [revokingDraftSessionId, setRevokingDraftSessionId] = useState<string | null>(null);
   const toggleDraftGroup = useCallback((sid: string) => {
     setCollapsedDraftGroups((prev) => ({ ...prev, [sid]: !prev[sid] }));
   }, []);
+  const handleRevokeDraftGroup = useCallback(
+    async (sid: string) => {
+      if (!onRevokeDraftVisibility || !sid) return;
+      setRevokingDraftSessionId(sid);
+      try {
+        await onRevokeDraftVisibility(sid);
+      } finally {
+        setRevokingDraftSessionId((cur) => (cur === sid ? null : cur));
+      }
+    },
+    [onRevokeDraftVisibility],
+  );
   /* 内容高度 / 可视高度：内容不到可视区 200% 时不显示滚动条（短列表不必要的进度条）。 */
   const [contentH, setContentH] = useState(0);
   const [layoutH, setLayoutH] = useState(0);
@@ -508,11 +524,29 @@ export function DocsSidebar({
                               <View style={styles.draftsBadge}>
                                 <Text style={[styles.draftsBadgeText, styles.draftsBadgeTextCurrent]}>当前</Text>
                               </View>
-                            ) : group.readOnly ? (
-                              <View style={styles.draftsBadge}>
-                                <Text style={styles.draftsBadgeText}>只读</Text>
-                              </View>
-                            ) : null}
+                            ) : (
+                              <>
+                                {group.readOnly ? (
+                                  <View style={styles.draftsBadge}>
+                                    <Text style={styles.draftsBadgeText}>只读</Text>
+                                  </View>
+                                ) : null}
+                                {draftsSectionMode === 'session' && onRevokeDraftVisibility ? (
+                                  <TouchableOpacity
+                                    style={styles.draftsRevokeBtn}
+                                    disabled={revokingDraftSessionId === group.sessionId}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`移除 ${group.label} 草稿区可见性`}
+                                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                                    onPress={() => void handleRevokeDraftGroup(group.sessionId)}
+                                  >
+                                    <Text style={styles.draftsRevokeText}>
+                                      {revokingDraftSessionId === group.sessionId ? '移除中…' : '移除'}
+                                    </Text>
+                                  </TouchableOpacity>
+                                ) : null}
+                              </>
+                            )}
                           </TouchableOpacity>
                           {groupOpen
                             ? group.items.map((dItem) => (
@@ -685,6 +719,18 @@ function createStyles(c: AppColors) {
     },
     draftsBadgeTextCurrent: {
       color: c.textPrimary,
+    },
+    draftsRevokeBtn: {
+      marginLeft: 6,
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+      borderRadius: 4,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.borderD4,
+    },
+    draftsRevokeText: {
+      fontSize: 11,
+      color: c.textMuted,
     },
   });
 }
