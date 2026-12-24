@@ -18,6 +18,10 @@ import { TodayScreen } from '../src/screens/TodayScreen';
 import { HEADER_CAPSULE_ICON_PRESS_OPACITY } from '../src/theme/layout';
 
 let mockIsIosLiquidGlass = false;
+let mockSession: { user_id: string; access_token?: string } = {
+  user_id: 'u1',
+  access_token: 'tok-1',
+};
 let mockReduceMotion = false;
 let mockDeferWithTiming = false;
 let mockPendingTimings: Array<{
@@ -125,10 +129,9 @@ jest.mock('react-native-draggable-flatlist', () => {
 jest.mock('../src/api', () => ({
   createConversation: jest.fn().mockResolvedValue({ id: 'conv-new' }),
 }));
-jest.mock('../src/context/SessionContext', () => {
-  const session = { user_id: 'u1' };
-  return { useSession: () => ({ session }) };
-});
+jest.mock('../src/context/SessionContext', () => ({
+  useSession: () => ({ session: mockSession }),
+}));
 jest.mock('../src/context/TaskContext', () => {
   const projects = [{ id: 'p1', name: 'FlopsMobile' }];
   const tasks = Array.from({ length: 12 }, (_, i) => ({
@@ -445,6 +448,10 @@ describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集
 
   beforeEach(() => {
     mockIsIosLiquidGlass = false;
+    mockSession = { user_id: 'u1', access_token: 'tok-1' };
+    mockReduceMotion = false;
+    mockDeferWithTiming = false;
+    mockPendingTimings = [];
     mockInsets = { top: 44, bottom: 34 };
     mockPinIds = ['pin-1', 'pin-2'];
     mockCollapsedPinIds = ['pin-2'];
@@ -980,5 +987,231 @@ describe('TodayScreen 忠实 DraggableFlatList@4.0.3 与原筛选按钮位置集
     act(() => {
       tree.unmount();
     });
+  });
+
+  test('Android Pin 筛选 measureInWindow 异步竞态：滚回隐藏/切tab/切会话/卸载拦截晚到回调，快速重开不被旧回调覆盖，内联与正常点击完好', () => {
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+    const pendingMeasures: Array<(x: number, y: number, w: number, h: number) => void> = [];
+    const measureSpy = jest
+      .spyOn(View.prototype as any, 'measureInWindow')
+      .mockImplementation((cb: any) => {
+        pendingMeasures.push(cb);
+      });
+
+    const mountAndroidPin = () => {
+      let t!: TestRenderer.ReactTestRenderer;
+      act(() => {
+        t = TestRenderer.create(<TodayScreen />);
+      });
+      act(() => {
+        const rootSafeArea = t.root.findAll((n) => typeof n.props?.onLayout === 'function')[0];
+        rootSafeArea.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 640 } } });
+        findHostByTestId(t, 'today-top-bar')[0].props.onLayout({
+          nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 112 } },
+        });
+        findHostByTestId(t, 'pin-section-header')[0].props.onLayout({
+          nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 44 } },
+        });
+        findHostByTestId(t, 'pin-section-header-right')[0].props.onLayout({
+          nativeEvent: { layout: { x: 264, y: 2, width: 40, height: 38 } },
+        });
+      });
+      return t;
+    };
+
+    const scrollPin = (t: TestRenderer.ReactTestRenderer, y: number) => {
+      const pinScroll = findHostByTestId(t, 'today-android-pins-scroll')[0];
+      pinScroll.props.onScroll({ nativeEvent: { contentOffset: { y } } });
+    };
+
+    const tapAndroidHeaderFilter = (t: TestRenderer.ReactTestRenderer) => {
+      const headerRight = findHostByTestId(t, 'today-header-right-actions')[0];
+      headerRight.findAll((n) => typeof n.props?.onPress === 'function')[0].props.onPress();
+    };
+
+    const tapAndroidInlinePinFilter = (t: TestRenderer.ReactTestRenderer) => {
+      const inlineBtn = findHostByTestId(t, 'pin-section-header-right')[0].findAll(
+        (n) => typeof n.props?.onPress === 'function',
+      )[0];
+      inlineBtn.props.onPress();
+    };
+
+    // 1) 点击顶栏 Pin 筛选图标后立刻滚回（含关闭动画尚未结束的中间态）→ 晚到 measureInWindow 不得弹出菜单
+    mockDeferWithTiming = true;
+    const tree = mountAndroidPin();
+    act(() => {
+      scrollPin(tree, 100);
+    });
+    expect(findHostByTestId(tree, 'today-header-filter-button')).toHaveLength(1);
+    act(() => {
+      tapAndroidHeaderFilter(tree);
+    });
+    expect(pendingMeasures).toHaveLength(1);
+    const staleCbAfterScrollBack = pendingMeasures.shift()!;
+    // 立刻滚回顶部（胶囊尚在关闭动画中未卸载，但顶栏筛选已失效）
+    act(() => {
+      scrollPin(tree, 0);
+    });
+    expect(findHostByTestId(tree, 'today-header-capsule')).toHaveLength(1);
+    act(() => {
+      staleCbAfterScrollBack(200, 52, 48, 48);
+    });
+    expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(0);
+
+    // 结束关闭动画
+    act(() => {
+      mockPendingTimings.forEach((item) => item.callback?.(true));
+      mockPendingTimings = [];
+    });
+    mockDeferWithTiming = false;
+
+    // 2) 顶栏菜单已打开后滚回隐藏 → 自动关闭不再有效的菜单
+    act(() => {
+      scrollPin(tree, 100);
+    });
+    act(() => {
+      tapAndroidHeaderFilter(tree);
+    });
+    const openCb = pendingMeasures.shift()!;
+    act(() => {
+      openCb(200, 52, 48, 48);
+    });
+    expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(1);
+    act(() => {
+      scrollPin(tree, 0);
+    });
+    expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(0);
+
+    // 3) 点击顶栏图标后立刻切到「任务」tab → 晚到回调不得弹出
+    act(() => {
+      scrollPin(tree, 100);
+    });
+    act(() => {
+      tapAndroidHeaderFilter(tree);
+    });
+    const staleCbAfterTab = pendingMeasures.shift()!;
+    act(() => {
+      findTab(tree, '任务').props.onPress();
+    });
+    act(() => {
+      staleCbAfterTab(200, 52, 48, 48);
+    });
+    expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(0);
+
+    // 切回对话 tab 并验证切会话/账号拦截晚到回调
+    act(() => {
+      findTab(tree, '对话').props.onPress();
+    });
+    act(() => {
+      scrollPin(tree, 100);
+    });
+    act(() => {
+      tapAndroidHeaderFilter(tree);
+    });
+    const staleCbAfterSession = pendingMeasures.shift()!;
+    mockSession = { user_id: 'u2', access_token: 'tok-2' };
+    act(() => {
+      tree.update(<TodayScreen />);
+    });
+    act(() => {
+      staleCbAfterSession(200, 52, 48, 48);
+    });
+    expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(0);
+
+    // 4) 快速滚回再重新出现并再次点击：旧回调无论先到还是晚到都不得覆盖新锚点
+    act(() => {
+      tapAndroidHeaderFilter(tree);
+    });
+    const oldReqCb = pendingMeasures.shift()!;
+    act(() => {
+      scrollPin(tree, 0);
+    });
+    act(() => {
+      scrollPin(tree, 110);
+    });
+    act(() => {
+      tapAndroidHeaderFilter(tree);
+    });
+    const newReqCb = pendingMeasures.shift()!;
+    // 情况 A：旧回调先到达（在新回调之前）→ 仍保持关闭
+    act(() => {
+      oldReqCb(100, 40, 48, 48);
+    });
+    expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(0);
+    // 新回调到达 → 正常打开且使用新锚点 (top = 60 + 48 + 6 = 114, right = max(12, 320 - (220 + 48)) = 52)
+    act(() => {
+      newReqCb(220, 60, 48, 48);
+    });
+    expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(1);
+    expect(StyleSheet.flatten(findHostByTestId(tree, 'pin-filter-menu-popover')[0].props.style)).toMatchObject({
+      top: 114,
+      right: 52,
+    });
+
+    // 情况 B：再次连续两次点击，新回调先到、旧回调后到 → 旧回调绝不覆盖新锚点
+    act(() => {
+      tapAndroidHeaderFilter(tree);
+    });
+    const firstTapCb = pendingMeasures.shift()!;
+    act(() => {
+      tapAndroidHeaderFilter(tree);
+    });
+    const secondTapCb = pendingMeasures.shift()!;
+    act(() => {
+      secondTapCb(230, 70, 48, 48);
+    });
+    act(() => {
+      firstTapCb(90, 20, 48, 48);
+    });
+    expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(1);
+    expect(StyleSheet.flatten(findHostByTestId(tree, 'pin-filter-menu-popover')[0].props.style)).toMatchObject({
+      top: 124,
+      right: 42,
+    });
+
+    // 5) 保留内联筛选菜单与锚点正常行为：滚回顶部点击内联按钮 → 正常按内联锚点打开并可选择
+    act(() => {
+      scrollPin(tree, 0);
+    });
+    expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(0);
+    act(() => {
+      tapAndroidInlinePinFilter(tree);
+    });
+    const inlineCb = pendingMeasures.shift()!;
+    act(() => {
+      inlineCb(260, 140, 40, 38);
+    });
+    expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(1);
+    expect(StyleSheet.flatten(findHostByTestId(tree, 'pin-filter-menu-popover')[0].props.style)).toMatchObject({
+      top: 184,
+      right: 20,
+    });
+    act(() => {
+      tree.root
+        .findAll(
+          (n) => n.props?.testID === 'pin-filter-option-normal' && typeof n.props?.onPress === 'function',
+        )[0]
+        .props.onPress();
+    });
+    expect(findHostByTestId(tree, 'pin-filter-menu-popover')).toHaveLength(0);
+
+    // 6) 卸载后晚到 measureInWindow 回调静默忽略，无异常
+    act(() => {
+      scrollPin(tree, 100);
+    });
+    act(() => {
+      tapAndroidHeaderFilter(tree);
+    });
+    const unmountCb = pendingMeasures.shift()!;
+    act(() => {
+      tree.unmount();
+    });
+    expect(() => {
+      act(() => {
+        unmountCb(200, 52, 48, 48);
+      });
+    }).not.toThrow();
+
+    measureSpy.mockRestore();
   });
 });

@@ -698,7 +698,7 @@ export function TodayScreen() {
     pinController.dismissMenu();
     setCreateMenuOpen(false);
     setCreateMenuCollapsed(false);
-    setPinFilterMenuOpen(false);
+    cancelAndCloseAndroidPinFilterMenuRef.current();
     setMenuOpen(true);
     setHeaderMenuOpen(true);
   }, [createMenuShow, headerMenuShow, pinController, reduceMotion, setMenuOpen, setTabCollapsedAnimated, swipeController]);
@@ -720,7 +720,7 @@ export function TodayScreen() {
     swipeController.closeOpenRow();
     pinController.dismissMenu();
     setHeaderMenuOpen(false);
-    setPinFilterMenuOpen(false);
+    cancelAndCloseAndroidPinFilterMenuRef.current();
     setMenuOpen(true);
     setCreateMenuCollapsed(true);
     setCreateMenuOpen(true);
@@ -1144,11 +1144,33 @@ export function TodayScreen() {
     [visiblePinnedConversations, buildMenuItemData],
   );
   const { dismissMenu: dismissPinMenu } = pinController;
+  const pinFilterMountedRef = useRef(true);
+  const pinFilterMenuReqGenRef = useRef(0);
+  const pinFilterMenuSourceRef = useRef<'header' | 'inline' | null>(null);
+  const pinFilterMenuOpenRef = useRef(pinFilterMenuOpen);
+  pinFilterMenuOpenRef.current = pinFilterMenuOpen;
+  const headerFilterVisibleSyncRef = useRef(false);
+  const cancelAndCloseAndroidPinFilterMenuRef = useRef<(onlySource?: 'header' | 'inline') => void>(() => {});
+  const pinFilterSessionKey = `${session?.user_id ?? ''}\0${session?.access_token ?? ''}`;
+  const pinFilterContextRef = useRef({
+    sessionKey: pinFilterSessionKey,
+    todayTab,
+    searchActive,
+    showPinHeader: false,
+    showTaskPanel,
+    showCollapsedPins,
+    showHeaderFilterButton: false,
+    layoutWidth,
+  });
+
   useEffect(() => {
-    swipeController.closeOpenRow();
-    dismissPinMenu();
-    setPinFilterMenuOpen((prev) => (prev ? false : prev));
-  }, [todayTab, searchActive, searchQuery, showCollapsedPins, refreshing, swipeController, dismissPinMenu]);
+    pinFilterMountedRef.current = true;
+    return () => {
+      pinFilterMountedRef.current = false;
+      pinFilterMenuReqGenRef.current += 1;
+      pinFilterMenuSourceRef.current = null;
+    };
+  }, []);
 
   /** Pin 列表筛选菜单：两项互斥（正常显示 / 包含折叠），与下方普通对话筛选同款交互与无障碍 */
   const pinFilterMenuActions = useMemo<ReadonlyArray<AnimatedCircleButtonMenuAction>>(
@@ -1201,51 +1223,115 @@ export function TodayScreen() {
     pinFilterMenuOpenSV.value = withTiming(0, { duration: 150 });
   }, [onNativeMenuClose, pinFilterMenuOpenSV, setMenuOpen]);
 
+  /**
+   * 取消进行中的 Android Pin 筛选菜单异步测量（measureInWindow）并关闭已失效的菜单。
+   * - 传 `onlySource`（如 `'header'`）时仅影响该来源，不误伤内联筛选按钮的正常菜单；
+   * - 不传则全量取消并关闭（切 tab / 进入搜索 / 切账号 / Pin 头消失 / 卸载 / 点遮罩或返回键）。
+   */
+  const cancelAndCloseAndroidPinFilterMenu = useCallback(
+    (onlySource?: 'header' | 'inline') => {
+      if (onlySource && pinFilterMenuSourceRef.current !== onlySource) return;
+      pinFilterMenuReqGenRef.current += 1;
+      pinFilterMenuSourceRef.current = null;
+      if (pinFilterMountedRef.current && pinFilterMenuOpenRef.current) {
+        pinFilterMenuOpenRef.current = false;
+        setPinFilterMenuOpen(false);
+        onPinFilterMenuClose();
+      }
+    },
+    [onPinFilterMenuClose],
+  );
+  cancelAndCloseAndroidPinFilterMenuRef.current = cancelAndCloseAndroidPinFilterMenu;
+
+  useEffect(() => {
+    swipeController.closeOpenRow();
+    dismissPinMenu();
+    cancelAndCloseAndroidPinFilterMenuRef.current();
+  }, [
+    todayTab,
+    searchActive,
+    searchQuery,
+    showCollapsedPins,
+    pinFilterSessionKey,
+    refreshing,
+    swipeController,
+    dismissPinMenu,
+  ]);
+
   useFocusEffect(useCallback(() => {
     if (Platform.OS !== 'android' || (!createMenuOpen && !headerMenuOpen && !pinFilterMenuOpen && !searchActive)) return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
       if (createMenuOpen) closeCreatePopover();
       else if (headerMenuOpen) closeHeaderPopover();
       else if (pinFilterMenuOpen) {
-        setPinFilterMenuOpen(false);
-        onPinFilterMenuClose();
+        cancelAndCloseAndroidPinFilterMenu();
       } else if (searchActive) {
         onCloseFabPress();
       }
       return true;
     });
     return () => subscription.remove();
-  }, [createMenuOpen, headerMenuOpen, pinFilterMenuOpen, searchActive, closeCreatePopover, closeHeaderPopover, onPinFilterMenuClose, onCloseFabPress]));
+  }, [
+    createMenuOpen,
+    headerMenuOpen,
+    pinFilterMenuOpen,
+    searchActive,
+    closeCreatePopover,
+    closeHeaderPopover,
+    cancelAndCloseAndroidPinFilterMenu,
+    onCloseFabPress,
+  ]));
   const pinFilterIconAnimStyle = useAnimatedStyle(() => ({
     opacity: 1 - pinFilterMenuOpenSV.value,
   }));
   const pinFilterBtnRef = useRef<View>(null);
   const headerPinFilterBtnRef = useRef<View>(null);
   const [pinFilterMenuPos, setPinFilterMenuPos] = useState({ top: 0, right: 20 });
+  const isAndroidPinFilterSourceValid = useCallback((source: 'header' | 'inline') => {
+    if (!pinFilterMountedRef.current) return false;
+    const ctx = pinFilterContextRef.current;
+    if (ctx.searchActive || ctx.todayTab !== 'conversations' || ctx.showTaskPanel) return false;
+    if (!ctx.showPinHeader || ctx.showCollapsedPins) return false;
+    if (source === 'header') {
+      if (!ctx.showHeaderFilterButton || !headerFilterVisibleSyncRef.current) return false;
+    }
+    return true;
+  }, []);
   const openAndroidPinFilterMenuFrom = useCallback(
-    (anchorRef: React.RefObject<View | null>) => {
+    (anchorRef: React.RefObject<View | null>, source: 'header' | 'inline') => {
+      if (!isAndroidPinFilterSourceValid(source)) return;
+      const reqGen = ++pinFilterMenuReqGenRef.current;
+      const reqSessionKey = pinFilterContextRef.current.sessionKey;
+      pinFilterMenuSourceRef.current = source;
       const show = () => {
+        pinFilterMenuOpenRef.current = true;
         setPinFilterMenuOpen(true);
         onPinFilterMenuOpen();
       };
       const node = anchorRef.current;
       if (node?.measureInWindow) {
         node.measureInWindow((x, y, w, h) => {
-          setPinFilterMenuPos({ top: y + h + 6, right: Math.max(12, layoutWidth - (x + w)) });
+          if (reqGen !== pinFilterMenuReqGenRef.current) return;
+          if (!pinFilterMountedRef.current) return;
+          if (pinFilterContextRef.current.sessionKey !== reqSessionKey) return;
+          if (!isAndroidPinFilterSourceValid(source)) return;
+          if (anchorRef.current !== node) return;
+          const currentLayoutWidth = pinFilterContextRef.current.layoutWidth;
+          setPinFilterMenuPos({ top: y + h + 6, right: Math.max(12, currentLayoutWidth - (x + w)) });
           show();
         });
       } else {
         show();
       }
     },
-    [onPinFilterMenuOpen, layoutWidth],
+    [isAndroidPinFilterSourceValid, onPinFilterMenuOpen],
   );
   const openAndroidPinFilterMenu = useCallback(
-    () => openAndroidPinFilterMenuFrom(pinFilterBtnRef),
+    () => openAndroidPinFilterMenuFrom(pinFilterBtnRef, 'inline'),
     [openAndroidPinFilterMenuFrom],
   );
   const openAndroidHeaderPinFilterMenu = useCallback(
-    () => openAndroidPinFilterMenuFrom(headerPinFilterBtnRef),
+    () => openAndroidPinFilterMenuFrom(headerPinFilterBtnRef, 'header'),
     [openAndroidPinFilterMenuFrom],
   );
 
@@ -1420,6 +1506,10 @@ export function TodayScreen() {
       visibleTopY,
       visibleBottomY,
     });
+    headerFilterVisibleSyncRef.current = next;
+    if (!next) {
+      cancelAndCloseAndroidPinFilterMenuRef.current('header');
+    }
     setHeaderFilterVisible((prev) => (prev === next ? prev : next));
   }, [
     androidPinPaddingTop,
@@ -1484,6 +1574,23 @@ export function TodayScreen() {
   }, []);
 
   const showHeaderFilterButton = !searchActive && headerFilterVisible && (showTaskPanel || showPinHeader);
+  pinFilterContextRef.current = {
+    sessionKey: pinFilterSessionKey,
+    todayTab,
+    searchActive,
+    showPinHeader,
+    showTaskPanel,
+    showCollapsedPins,
+    showHeaderFilterButton,
+    layoutWidth,
+  };
+  useEffect(() => {
+    if (!showPinHeader) {
+      cancelAndCloseAndroidPinFilterMenuRef.current();
+    } else if (!showHeaderFilterButton) {
+      cancelAndCloseAndroidPinFilterMenuRef.current('header');
+    }
+  }, [showHeaderFilterButton, showPinHeader]);
   const currentFilterKind: 'task' | 'pinClear' | 'pinMenu' | null = showTaskPanel
     ? 'task'
     : showPinHeader
@@ -2959,8 +3066,7 @@ export function TodayScreen() {
             visible
             accessibilityLabel="关闭筛选菜单"
             onDismiss={() => {
-              setPinFilterMenuOpen(false);
-              onPinFilterMenuClose();
+              cancelAndCloseAndroidPinFilterMenu();
             }}
           />
           <View
@@ -2982,8 +3088,7 @@ export function TodayScreen() {
               style={styles.fabMenuItem}
               activeOpacity={0.6}
               onPress={() => {
-                setPinFilterMenuOpen(false);
-                onPinFilterMenuClose();
+                cancelAndCloseAndroidPinFilterMenu();
                 setShowCollapsedPins(false);
               }}
             >
@@ -3007,8 +3112,7 @@ export function TodayScreen() {
               style={styles.fabMenuItem}
               activeOpacity={0.6}
               onPress={() => {
-                setPinFilterMenuOpen(false);
-                onPinFilterMenuClose();
+                cancelAndCloseAndroidPinFilterMenu();
                 setShowCollapsedPins(true);
               }}
             >
