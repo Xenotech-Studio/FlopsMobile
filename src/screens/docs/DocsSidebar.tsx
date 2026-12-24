@@ -120,9 +120,10 @@ const DocTreeRow = React.memo(function DocTreeRow({
   const canExpand = isFolder || hasChildren;
   const iconColor = isFolder ? colors.textMuted : colors.textPrimary;
   /* 类型图标：有自定义 SVG 用 DocTreeIcon，否则（transcription/webpage/paper）回退 Ionicons。 */
-  const typeIcon = getDocTreeGlyph(item.type, hasChildren, isExpanded, isEmpty) ? (
+  const typeIcon = getDocTreeGlyph(item.type, hasChildren, isExpanded, isEmpty, item.id) ? (
     <DocTreeIcon
       type={item.type}
+      id={item.id}
       hasChildren={hasChildren}
       isExpanded={isExpanded}
       isEmpty={isEmpty}

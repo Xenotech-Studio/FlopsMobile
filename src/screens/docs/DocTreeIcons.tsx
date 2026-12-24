@@ -2,7 +2,8 @@
  * DocTreeIcons —— 文档树条目图标，移植自 web 版（FlowDoc src/icons/Icons.jsx）同款 SVG。
  *
  * 按 web DocTreeSidebar 的判定规则随状态切换：
- *  文件夹/收件箱：展开 → FolderOpen；折叠且有子项 → FolderClosed；折叠且空 → FolderEmpty。
+ *  收件箱（cooperateInbox）：统一使用 lucide Inbox 同款路径。
+ *  文件夹：展开 → FolderOpen；折叠且有子项 → FolderClosed；折叠且空 → FolderEmpty。
  *  文档：
  *    有子项 + 折叠：isEmpty? WithChildrenEmpty : WithChildren
  *    有子项 + 展开：isEmpty? WithChildrenEmptyOpened : WithChildrenOpened
@@ -93,7 +94,21 @@ const FILE_WC_OPEN: Glyph = {
   ],
 };
 
-const FOLDER_LIKE = new Set(['folder', 'cooperateInbox']);
+export const COOPERATE_INBOX_FOLDER_ID = '__flowdoc_coop_inbox__';
+
+/** 与 lucide-react Inbox 一致的 SVG path（24×24，strokeWidth=2）。 */
+const INBOX: Glyph = {
+  viewBox: '0 0 24 24',
+  paths: [
+    'M22 12h-6l-2 3h-4l-2-3H2',
+    'M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z',
+  ],
+};
+
+export function isCooperateInboxNode(type: string, id?: string | null): boolean {
+  return type === 'cooperateInbox' || (id != null && String(id) === COOPERATE_INBOX_FOLDER_ID);
+}
+
 /** 这几类不在自定义 SVG 集合里（web 用 lucide），调用方回退 Ionicons。 */
 const IONICON_TYPES = new Set(['transcription', 'webpage', 'paper']);
 
@@ -102,9 +117,13 @@ export function getDocTreeGlyph(
   type: string,
   hasChildren: boolean,
   isExpanded: boolean,
-  isEmpty: boolean
+  isEmpty: boolean,
+  id?: string | null
 ): Glyph | null {
-  if (FOLDER_LIKE.has(type)) {
+  if (isCooperateInboxNode(type, id)) {
+    return INBOX;
+  }
+  if (type === 'folder') {
     if (isExpanded) return FOLDER_OPEN;
     return hasChildren ? FOLDER_CLOSED : FOLDER_EMPTY;
   }
@@ -117,6 +136,7 @@ export function getDocTreeGlyph(
 
 export type DocTreeIconProps = {
   type: string;
+  id?: string | null;
   hasChildren: boolean;
   isExpanded: boolean;
   isEmpty: boolean;
@@ -128,6 +148,7 @@ export type DocTreeIconProps = {
 /** 渲染文档树图标；若该类型无自定义 SVG（transcription/webpage/paper）返回 null。 */
 export function DocTreeIcon({
   type,
+  id,
   hasChildren,
   isExpanded,
   isEmpty,
@@ -135,7 +156,7 @@ export function DocTreeIcon({
   color,
   style,
 }: DocTreeIconProps) {
-  const g = getDocTreeGlyph(type, hasChildren, isExpanded, isEmpty);
+  const g = getDocTreeGlyph(type, hasChildren, isExpanded, isEmpty, id);
   if (!g) return null;
   return (
     <Svg
