@@ -151,4 +151,22 @@ describe('partitionMobileDocsDrafts & filterMobilePickerSearchItems', () => {
     expect(res.protectedContainerIds.has('plain_tmp')).toBe(false);
     expect(res.groups).toEqual([]);
   });
+
+  it('uses friendly 未命名对话 fallback without IDs and disambiguates duplicate group titles', () => {
+    const items: FlowDocTreeItem[] = [
+      { id: 'root', name: 'Root', type: 'folder', parentId: null, level: 0, children: ['tmp'] },
+      { id: 'tmp', name: 'tmp', type: 'folder', parentId: 'root', level: 1, meta: { systemRole: 'session_drafts_root' }, children: ['sf1', 'sf2', 'sf3'] },
+      { id: 'sf1', name: 'session-drafts-cafe1111', type: 'folder', parentId: 'tmp', level: 2, meta: { systemRole: 'session_draft_area', sessionId: 'cafe1111', _draftSection: { role: 'session', sessionId: 'cafe1111', conversationTitle: '[encrypted title]' } }, children: ['d1'] },
+      { id: 'd1', name: '稿1', type: 'document', parentId: 'sf1', level: 3, updatedAt: 300 },
+      { id: 'sf2', name: 'session-drafts-cafe2222', type: 'folder', parentId: 'tmp', level: 2, meta: { systemRole: 'session_draft_area', sessionId: 'cafe2222' }, children: ['d2'] },
+      { id: 'd2', name: '稿2', type: 'document', parentId: 'sf2', level: 3, updatedAt: 200 },
+      { id: 'sf3', name: 'session-drafts-cafe3333', type: 'folder', parentId: 'tmp', level: 2, meta: { systemRole: 'session_draft_area', sessionId: 'cafe3333', _draftSection: { role: 'session', sessionId: 'cafe3333', conversationTitle: '产品会议' } }, children: ['d3'] },
+      { id: 'd3', name: '稿3', type: 'document', parentId: 'sf3', level: 3, updatedAt: 100 },
+    ];
+    const res = partitionMobileDocsDrafts(items, { mode: 'all' });
+    expect(res.groups.map((g) => g.label)).toEqual(['未命名对话', '未命名对话 (2)', '产品会议']);
+    for (const g of res.groups) {
+      expect(g.label).not.toMatch(/cafe1111|cafe2222|cafe3333|session-drafts|encrypted/i);
+    }
+  });
 });

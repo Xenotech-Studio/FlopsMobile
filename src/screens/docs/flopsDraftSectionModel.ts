@@ -3,6 +3,23 @@ import type { FlowDocTreeItem } from '../../api';
 export const FLOPS_DRAFTS_SECTION_TITLE = 'Flops草稿区';
 export const DRAFT_ROOT_FOLDER_NAME = 'tmp';
 export const SESSION_DRAFT_PREFIX = 'session-drafts-';
+export const FALLBACK_DRAFT_CONVERSATION_TITLE = '未命名对话';
+export const CURRENT_DRAFT_CONVERSATION_TITLE = '当前对话';
+
+export function sanitizeDraftConversationTitle(raw: unknown, sessionId = ''): string {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
+  if (!s) return '';
+  const lower = s.toLowerCase();
+  if (lower.startsWith('[encrypted')) return '';
+  if (s === '（加密对话）' || s === '(加密对话)') return '';
+  if (s.startsWith(SESSION_DRAFT_PREFIX)) return '';
+  if (sessionId) {
+    const sid = sessionId.trim();
+    if (s === sid || (sid.length >= 8 && s === `对话 · ${sid.slice(0, 8)}`)) return '';
+  }
+  return s;
+}
 
 export type MobileDraftSectionMode = 'all' | 'session';
 
@@ -202,8 +219,8 @@ export function partitionMobileDocsDrafts(
     const readOnly = mode === 'session'
       ? (typeof ds?.readOnly === 'boolean' ? ds.readOnly : !isCurrent)
       : false;
-    const convTitle = typeof ds?.conversationTitle === 'string' ? ds.conversationTitle.trim() : '';
-    const label = convTitle || (isCurrent ? '当前对话' : `对话 · ${sessionId.slice(0, 8)}`);
+    const convTitle = sanitizeDraftConversationTitle(ds?.conversationTitle, sessionId);
+    const label = convTitle || (isCurrent ? CURRENT_DRAFT_CONVERSATION_TITLE : FALLBACK_DRAFT_CONVERSATION_TITLE);
 
     let latestTs = primary.updatedAt || primary.createdAt || 0;
     for (const d of desc) {
@@ -226,6 +243,20 @@ export function partitionMobileDocsDrafts(
     if (a.latestTs !== b.latestTs) return b.latestTs - a.latestTs;
     return a.sessionId.localeCompare(b.sessionId);
   });
+
+  const counts = new Map<string, number>();
+  for (const g of groups) {
+    counts.set(g.label, (counts.get(g.label) || 0) + 1);
+  }
+  const seenLabels = new Map<string, number>();
+  for (const g of groups) {
+    if ((counts.get(g.label) || 0) <= 1) continue;
+    const idx = (seenLabels.get(g.label) || 0) + 1;
+    seenLabels.set(g.label, idx);
+    if (idx > 1) {
+      g.label = `${g.label} (${idx})`;
+    }
+  }
 
   return {
     mode,
