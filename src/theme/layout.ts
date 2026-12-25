@@ -22,6 +22,13 @@ export const HEADER_CIRCLE_BTN_SIZE = 48;
  */
 export const HEADER_CIRCLE_IONICON_SIZE = Math.round(HEADER_CIRCLE_BTN_SIZE * 0.42);
 export const HEADER_CIRCLE_SF_ICON_SIZE = Math.round(HEADER_CIRCLE_BTN_SIZE * 0.31);
+/**
+ * 多按钮顶栏胶囊内单个图标按下时的透明度反馈（对话页与今日页多按钮胶囊共用）：
+ * - 仅作用于被按下的那个图标（含时钟附带的纯文字数量），松开或取消立即恢复 1；
+ * - 0.52 兼顾浅色深灰与深色浅灰底下的清晰可感知反馈，且与禁用态（0.4）保持区分；
+ * - 不加背景圆圈，不干扰 iOS 26 胶囊系统玻璃原有按压形变，单独圆钮不使用。
+ */
+export const HEADER_CAPSULE_ICON_PRESS_OPACITY = 0.52;
 
 /**
  * 聊天发送钮直径：深色实心钮视觉更重故略放大一圈。

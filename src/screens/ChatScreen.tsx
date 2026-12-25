@@ -83,6 +83,7 @@ import {
 } from 'react-native-keyboard-controller';
 import LinearGradient from 'react-native-linear-gradient';
 import Reanimated, {
+  cancelAnimation,
   Easing,
   Extrapolation,
   interpolate,
@@ -92,6 +93,7 @@ import Reanimated, {
   useAnimatedProps,
   useAnimatedStyle,
   useDerivedValue,
+  useReducedMotion,
   useSharedValue,
   withSpring,
   withTiming,
@@ -102,7 +104,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { convProfileLog } from '../debug/conversationLoadProfile';
 import { PRESS_SPRING_CONFIG } from '../constants/animation';
 import { useSession } from '../context/SessionContext';
-import { useConversationsStatus, useManualUnreadHold, useSetActiveConversation, useSubscribeHistoryInvalidation, useUnreadConvMap } from '../context/ConversationContext';
+import { useConversationBackgroundTasks, useConversationsStatus, useManualUnreadHold, useSetActiveConversation, useSubscribeHistoryInvalidation, useUnreadConvMap } from '../context/ConversationContext';
 import { useTtsPlayback, togglePlayback, isTtsPlaybackSupported } from '../audio/ttsPlayer';
 import {
   setActiveConversation as setRealtimeActiveConversation,
@@ -190,9 +192,14 @@ import {
 } from 'react-native-image-picker';
 import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 import { MarkdownContent } from '../components/MarkdownContent';
+import { computeMessageBlocksCodeRefSuppression } from '../components/stableMarkdownTree';
 import { BlurHeaderBackground } from '../components/BlurHeaderBackground';
 import { AnimatedBouncyGlassCard } from '../components/BouncyGlassCard';
-import { HEADER_CIRCLE_BTN_SIZE, bottomInsetTotal } from '../theme/layout';
+import {
+  HEADER_CAPSULE_ICON_PRESS_OPACITY,
+  HEADER_CIRCLE_BTN_SIZE,
+  bottomInsetTotal,
+} from '../theme/layout';
 import { getBottomInsetSync } from '../utils/screenInfo';
 import {
   chatInputOverlayGradient,
@@ -264,6 +271,15 @@ import {
   formatWidgetEcho,
 } from '../utils/toolCardParsers';
 import { ReadPagesDetailSheet } from '../components/ReadPagesDetailSheet';
+import { BackgroundTasksSheet } from '../components/BackgroundTasksSheet';
+import {
+  HEADER_CAPSULE_REVEAL_IN_MS,
+  HEADER_CAPSULE_REVEAL_OUT_MS,
+  computeCapsuleSlotOpacity,
+  computeCapsuleSlotWidth,
+  computeChatHeaderCapsuleWidth,
+} from '../utils/headerCapsuleReveal';
+import { ChatBackgroundTasksButton } from '../components/ChatBackgroundTasksButton';
 import { ModelSelectSheet } from '../components/ModelSelectSheet';
 import type { ModelSelectOption } from '../components/ModelSelectSheet';
 import { BlurSelectSheet } from '../components/BlurSelectSheet';
@@ -463,9 +479,15 @@ const COLLAB_SHEET_DISMISS_TRAVEL = 20;
  */
 const COLLAB_SHEET_DISMISS_COMMIT = 0.5;
 
-/** 关闭态胶囊的满宽 = 两格（各取胶囊高，图标才落在末端半圆圆心上）+ 中缝那条 hairline。
- *  展开动画从「一格宽」（= 只剩 ⋯ 那颗，跟原来的圆钮同宽）长到这个数。 */
-const HEADER_CAPSULE_WIDTH = HEADER_CIRCLE_BTN_SIZE * 2 + StyleSheet.hairlineWidth;
+/** 对话页右上角胶囊统一格宽（44×48 独立触摸热区，满足 44pt 最小点击区且无竖线）。
+ *  - 最左格左补 4pt → 视觉中心落在距左端 24pt（半圆圆心）
+ *  - 中间格无偏置 → 视觉中心落在 44 + 22 = 66pt
+ *  - 最右格（⋯）右补 4pt → 视觉中心落在距右端 24pt（半圆圆心）
+ *  由此：3 格(132pt) 中心为 24 / 66 / 108（时钟↔编辑器 = 42pt，编辑器↔⋯ = 42pt 严格等距）；
+ *       2 格(88pt) 中心为 24 / 64（对称 40pt）；1 格折叠态(48pt) ⋯ 中心仍精确落在 24pt 圆心。 */
+const HEADER_CAPSULE_SLOT_WIDTH = HEADER_CIRCLE_BTN_SIZE - 4;
+const HEADER_CAPSULE_TWO_BTN_WIDTH = HEADER_CAPSULE_SLOT_WIDTH * 2;
+const HEADER_CAPSULE_THREE_BTN_WIDTH = HEADER_CAPSULE_SLOT_WIDTH * 3;
 
 /** 三档 [peek, mid, max] 里的下标。max 是溶解的起点档；mid 才是常态驻留档 ——
  *  mid = 0.58×容器 ≈ 半个屏幕（max = 0.92×容器 ≈ 屏幕的八成，那是「对话占大半屏」，
@@ -2533,28 +2555,112 @@ export function ChatScreen({
     ),
     [styles, collabSheetChromeStyle],
   );
+  const reduceMotion = useReducedMotion();
+  const conversationBgTasks = useConversationBackgroundTasks(conversationId);
+  const bgTaskCount = Object.keys(conversationBgTasks).length;
+  const hasBgTasks = Boolean(conversationId && bgTaskCount > 0);
+  const [bgTasksSheetVisible, setBgTasksSheetVisible] = useState(false);
+  const [mentionedDeviceIds, setMentionedDeviceIds] = useState<string[]>([]);
+  /** 后台任务入口平滑显隐：复用与协同入口一致的胶囊宽度 + 图标淡入/收起过渡；关闭动画结束后才卸载。 */
+  const [bgTasksMounted, setBgTasksMounted] = useState(hasBgTasks);
+  const [lastBgTaskCount, setLastBgTaskCount] = useState(bgTaskCount);
+  const bgTasksRevealProgress = useSharedValue(hasBgTasks ? 1 : 0);
+  const bgTasksActiveRef = useRef(hasBgTasks);
+  bgTasksActiveRef.current = hasBgTasks;
+  const prevBgTasksActiveRef = useRef(hasBgTasks);
+  const prevBgTasksConvIdRef = useRef(conversationId);
+  const bgTasksAnimSeqRef = useRef(0);
+  const finishBgTasksDismiss = useCallback((seq: number) => {
+    if (seq === bgTasksAnimSeqRef.current && !bgTasksActiveRef.current) {
+      setBgTasksMounted(false);
+    }
+  }, []);
+  useEffect(() => {
+    if (bgTaskCount > 0) {
+      setLastBgTaskCount(bgTaskCount);
+    }
+  }, [bgTaskCount]);
+  useEffect(() => {
+    const convChanged = prevBgTasksConvIdRef.current !== conversationId;
+    prevBgTasksConvIdRef.current = conversationId;
+    if (convChanged) {
+      bgTasksAnimSeqRef.current += 1;
+      prevBgTasksActiveRef.current = hasBgTasks;
+      cancelAnimation(bgTasksRevealProgress);
+      bgTasksRevealProgress.value = hasBgTasks ? 1 : 0;
+      setBgTasksMounted(hasBgTasks);
+      setLastBgTaskCount(bgTaskCount);
+      return;
+    }
+    if (prevBgTasksActiveRef.current === hasBgTasks) return;
+    prevBgTasksActiveRef.current = hasBgTasks;
+    bgTasksAnimSeqRef.current += 1;
+    const seq = bgTasksAnimSeqRef.current;
+    cancelAnimation(bgTasksRevealProgress);
+    if (hasBgTasks) {
+      setBgTasksMounted(true);
+      if (reduceMotion) {
+        bgTasksRevealProgress.value = 1;
+      } else {
+        bgTasksRevealProgress.value = withTiming(1, {
+          duration: HEADER_CAPSULE_REVEAL_IN_MS,
+          easing: Easing.out(Easing.cubic),
+        });
+      }
+      return;
+    }
+    if (reduceMotion) {
+      bgTasksRevealProgress.value = 0;
+      setBgTasksMounted(false);
+      return;
+    }
+    bgTasksRevealProgress.value = withTiming(
+      0,
+      {
+        duration: HEADER_CAPSULE_REVEAL_OUT_MS,
+        easing: Easing.inOut(Easing.cubic),
+      },
+      (finished) => {
+        'worklet';
+        if (finished) runOnJS(finishBgTasksDismiss)(seq);
+      },
+    );
+  }, [bgTaskCount, bgTasksRevealProgress, conversationId, finishBgTasksDismiss, hasBgTasks, reduceMotion]);
+  useEffect(() => {
+    setBgTasksSheetVisible(false);
+    setMentionedDeviceIds([]);
+  }, [conversationId]);
   /**
-   * 右上角胶囊的形变**直接挂在溶解进度上**（collabDismissProgress，UI 线程），
-   * 跟卡片阴影那类参数一样跟手：手指往上拖一点，胶囊就长一点；往回拖就缩回去；
-   * 松手不够 COMMIT 时 gorhom 把 sheet 弹回档位、进度连续退到 0，胶囊也一路缩回一格。
-   * 反方向（点入口重新打开）同理 —— openCollabWorkspace 把进度拨回 0，胶囊跟着收，
-   * 上一版「打开是瞬时切换」的遗留一并解决。
-   *
-   * 同一个量派生两件事：
-   *  - 胶囊宽度：一格 → 两格。右缘被 header 的 space-between 钉住不动，所以是「向左长出来」；
-   *    内容靠右排 + contentView 自带圆角裁剪（BouncyGlassCard 的 applyCornerShape），
-   *    于是左边那格是被**逐渐揭开**的，不是凭空出现。
-   *  - 协同入口那格的图标/角标：宽度先走 35% 再淡入，免得图标悬在还没长到位的胶囊外面。
+   * 右上角胶囊的形变**直接挂在溶解进度（collabDismissProgress）与后台任务显隐进度（bgTasksRevealProgress）上**（UI 线程）：
+   * - 协同手势拖拽跟手变形，同时后台任务出现/归零也通过同一视觉语言平滑伸缩胶囊宽度与图标淡入淡出；
+   * - 胶囊内所有按钮共用统一玻璃/圆角背景、彼此无竖线分界、均采用 44×48 触摸区且图标视觉中心严格等距：
+   *   - 无后台任务 + 有协同：1 格(48, ⋯居中24) ↔ 2 格(88, 中心 24 / 64)
+   *   - 有后台任务 + 无协同：1 格(48) ↔ 2 格(88, 中心 24 / 64)
+   *   - 有后台任务 + 有协同：协同展开态(88, 中心 24 / 64) ↔ 协同收起态(132, 中心 24 / 66 / 108, 间距 42 / 42 等距)
    */
-  const collabCapsuleGrowStyle = useAnimatedStyle(() => ({
+  const collabCapsuleGrowStyle = useAnimatedStyle(() => {
+    const collabProgress = collabPresumedAvailable ? collabDismissProgress.value : 0;
+    return {
+      width: computeChatHeaderCapsuleWidth(
+        bgTasksRevealProgress.value,
+        collabProgress,
+        HEADER_CIRCLE_BTN_SIZE,
+        HEADER_CAPSULE_TWO_BTN_WIDTH,
+        HEADER_CAPSULE_THREE_BTN_WIDTH,
+      ),
+    };
+  }, [collabPresumedAvailable]);
+  const bgTasksEntryStyle = useAnimatedStyle(() => ({
+    width: computeCapsuleSlotWidth(bgTasksRevealProgress.value, HEADER_CAPSULE_SLOT_WIDTH),
+    opacity: computeCapsuleSlotOpacity(bgTasksRevealProgress.value),
+  }));
+  const collabEntryStyle = useAnimatedStyle(() => ({
     width: interpolate(
       collabDismissProgress.value,
       [0, 1],
-      [HEADER_CIRCLE_BTN_SIZE, HEADER_CAPSULE_WIDTH],
+      [0, HEADER_CAPSULE_SLOT_WIDTH],
       Extrapolation.CLAMP,
     ),
-  }));
-  const collabEntryStyle = useAnimatedStyle(() => ({
     opacity: interpolate(collabDismissProgress.value, [0.35, 1], [0, 1], Extrapolation.CLAMP),
   }));
   /* 进/出协同模式时消息区换了容器 → React 必然重挂一次（跨父节点没法保留实例），
@@ -2617,6 +2723,10 @@ export function ChatScreen({
     setUsageRuns(Array.isArray(conversation.usage_runs) ? conversation.usage_runs : []);
     setConversationAttachments(
       Array.isArray(conversation.attachments) ? conversation.attachments : [],
+    );
+    const md = Array.isArray(conversation.mentioned_devices) ? conversation.mentioned_devices : [];
+    setMentionedDeviceIds(
+      md.map((d) => String(d?.device_id ?? '').trim()).filter(Boolean),
     );
     const sums = conversation.context_summaries;
     setContextSummaries(Array.isArray(sums) ? sums : []);
@@ -3750,6 +3860,7 @@ export function ChatScreen({
                   role: 'assistant',
                   content: assistantText.trim() || '(empty response)',
                   blocks: assistantBlocks.length ? assistantBlocks : undefined,
+                  incompleteStream: true,
                 },
               ]);
             }
@@ -4766,6 +4877,7 @@ export function ChatScreen({
               role: 'assistant',
               content: finalText.trim() || '(empty response)',
               blocks: localBlocks.length ? localBlocks : undefined,
+              incompleteStream: !streamDone,
             },
           ]);
         }
@@ -4791,6 +4903,7 @@ export function ChatScreen({
             role: 'assistant',
             content: text ? `${text}\n\n${stopNote}` : stopNote,
             blocks: bl.length ? [...bl, { type: 'text', content: stopNote }] : undefined,
+            incompleteStream: true,
           },
         ]);
       } else if (
@@ -4904,6 +5017,7 @@ export function ChatScreen({
           role: 'assistant',
           content: text ? `${text}\n\n${stopNote}` : stopNote,
           blocks: [...snapshotBlocks, { type: 'text', content: stopNote }],
+          incompleteStream: true,
         },
       ]);
     }
@@ -5067,6 +5181,7 @@ export function ChatScreen({
               role: 'assistant',
               content: finalText.trim() || '(empty response)',
               blocks: localBlocks.length ? localBlocks : undefined,
+              incompleteStream: !streamDone,
             },
           ]);
         }
@@ -5126,6 +5241,7 @@ export function ChatScreen({
             role: 'assistant',
             content: text ? `${text}\n\n${stopNote}` : stopNote,
             blocks: bl.length ? [...bl, { type: 'text', content: stopNote }] : undefined,
+            incompleteStream: true,
           },
         ]);
       } else if (!silentBackgroundAbort) {
@@ -5279,8 +5395,12 @@ export function ChatScreen({
     onBackdropTouchEnd: onConvNativeMenuBackdropTouchEnd,
   } = convNativeMenuBackdrop;
 
+  /** 多按钮胶囊内 iOS MenuView ⋯ 按下/展开态：仅作用于 ⋯ 图标轻微变浅，不影响同胶囊其他按钮。 */
+  const [convMenuCapsulePressed, setConvMenuCapsulePressed] = useState(false);
+  const headerMultiButtonCapsuleRef = useRef(false);
   const onConvMenuAction = useCallback(
     (id: string) => {
+      setConvMenuCapsulePressed(false);
       consumeConvNativeMenuAction();
       if (id === 'info') handleConvInfo();
       else if (id === 'draft_visibility') setDraftVisibilityModalOpen(true);
@@ -5302,6 +5422,9 @@ export function ChatScreen({
    *  对齐：按下放大到 1.12（紧、无 overshoot），关闭时回 1（一次 overshoot 再静下来）。 */
   const convMenuBtnScale = useRef(new Animated.Value(1)).current;
   const animateConvMenuPressDown = useCallback(() => {
+    if (headerMultiButtonCapsuleRef.current) {
+      setConvMenuCapsulePressed(true);
+    }
     onConvNativeMenuOpen();
     try {
       ReactNativeHapticFeedback.trigger('impactLight', { enableVibrateFallback: true });
@@ -5316,6 +5439,7 @@ export function ChatScreen({
     }).start();
   }, [convMenuBtnScale, onConvNativeMenuOpen]);
   const animateConvMenuPressUp = useCallback(() => {
+    setConvMenuCapsulePressed(false);
     onConvNativeMenuClose();
     Animated.spring(convMenuBtnScale, {
       toValue: 1,
@@ -5861,6 +5985,7 @@ export function ChatScreen({
                 role: 'assistant',
                 content: finalText.trim() || '(empty response)',
                 blocks: localBlocks.length ? localBlocks : undefined,
+                incompleteStream: !streamDone,
               },
             ]);
           }
@@ -7179,7 +7304,10 @@ export function ChatScreen({
           !msg.attachments?.some((a) => !messageImages.some((image) => image.url === a.url.trim()))) && (
         <View style={[styles.bubble, isUser ? styles.userBubble : styles.assistantBubble]}>
           {!isUser && <Text style={styles.bubbleRole}>{composerAgentLabel}</Text>}
-          {!isUser && msg.role === 'assistant' && assistantBlocks && assistantBlocks.length > 0 ? (
+          {!isUser && msg.role === 'assistant' && assistantBlocks && assistantBlocks.length > 0 ? (() => {
+            const msgIsIncomplete = Boolean(msg.incompleteStream);
+            const msgRefScope = computeMessageBlocksCodeRefSuppression(assistantBlocks, msgIsIncomplete);
+            return (
             <>
               {assistantBlocks.map((block, bi) => {
                 const blocks = assistantBlocks;
@@ -7231,6 +7359,9 @@ export function ChatScreen({
                     >
                       <MarkdownContent
                         text={block.content}
+                        isStreaming={msgIsIncomplete}
+                        suppressCodeRefs={msgRefScope.suppressByIndex[bi]}
+                        initialOpenFence={msgRefScope.initialOpenFenceByIndex[bi]}
                         // 回复结束操作栏（含右侧 token 用量）：挂起(awaiting/confirming 等 msgHasAwaitingTool)
                         // 或流式进行中(loading，含续起 run 流式恢复)都**整行隐藏**（左按钮 + 右 token 一起），
                         // 等流结束才显示——与 Desktop hideStreamToolbar 对齐。
@@ -7315,7 +7446,8 @@ export function ChatScreen({
                 </View>
               ) : null}
             </>
-          ) : (
+            );
+          })() : (
             isUser ? (
               <Pressable
                 onLongPress={() =>
@@ -7347,6 +7479,7 @@ export function ChatScreen({
                 ) : null}
                 <MarkdownContent
                   text={msg.content}
+                  isStreaming={msg.role === 'assistant' && Boolean(msg.incompleteStream)}
                   showCopyButton={isLastAssistant && !loading}
                   showRegenerateButton={!loading}
                   onRegenerate={regenerate}
@@ -7531,7 +7664,15 @@ export function ChatScreen({
    * 挂载条件若还挂在 collabDismissed 上，胶囊只会在状态翻转那一刻才挂出来，而那时
    * progress 已经是 1 —— 只能补一段定时动画，跟手是做不到的。
    */
-  const headerCapsuleMode = collabPresumedAvailable;
+  const headerCapsuleMode = collabPresumedAvailable || bgTasksMounted;
+  /** 当前胶囊是否实际包含多个可见按钮（仅多按钮胶囊启用单图标按下轻微变浅；单圆钮与折叠态单 ⋯ 不变）。 */
+  const headerMultiButtonCapsule = hasBgTasks || (collabPresumedAvailable && collabDismissed);
+  headerMultiButtonCapsuleRef.current = headerMultiButtonCapsule;
+  useEffect(() => {
+    if (!headerMultiButtonCapsule || !conversationId) {
+      setConvMenuCapsulePressed(false);
+    }
+  }, [headerMultiButtonCapsule, conversationId]);
   /** 玻璃胶囊那条路：按压反馈交给整颗胶囊（系统 interactive glass 带着 children 一起形变），
    *  各格因此**不再自己缩**。自绘胶囊没有这个整体动画，仍由各格自己做 bouncy。 */
   const capsuleUsesSystemPress = IS_IOS_LIQUID_GLASS && headerCapsuleMode;
@@ -7559,6 +7700,7 @@ export function ChatScreen({
     </AnimatedCircleButton>
   ) : Platform.OS === 'ios' ? (
     <MenuView
+      testID="chat-header-menu-button"
       title=""
       actions={convMenuActions}
       onPressAction={onConvMenuPressAction}
@@ -7567,12 +7709,17 @@ export function ChatScreen({
       shouldOpenOnLongPress={false}
     >
       <Animated.View
+        testID="chat-header-menu-icon"
         style={[
           convMenuTriggerStyle,
+          headerCapsuleMode ? styles.headerCapsuleSegmentEndPad : null,
           !conversationId && styles.circleBtnDisabled,
           /* 玻璃胶囊里不做单格缩放：按压反馈由整颗胶囊来（BouncyGlassCard interactive），
              两层叠一起会看到"胶囊缩一次、图标又自己缩一次"。 */
           capsuleUsesSystemPress ? null : { transform: [{ scale: convMenuBtnScale }] },
+          headerMultiButtonCapsule && conversationId && convMenuCapsulePressed
+            ? styles.headerCapsuleIconPressed
+            : null,
         ]}
         pointerEvents={conversationId ? 'auto' : 'none'}
       >
@@ -7585,8 +7732,18 @@ export function ChatScreen({
         style={[convMenuTriggerStyle, !conversationId && styles.circleBtnDisabled]}
         onPress={openConvMenu}
         disabled={!conversationId}
+        pressOpacity={headerMultiButtonCapsule ? HEADER_CAPSULE_ICON_PRESS_OPACITY : undefined}
       >
-        <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
+        {headerCapsuleMode ? (
+          <View
+            testID="chat-header-menu-icon"
+            style={[styles.headerCapsuleSegment, styles.headerCapsuleSegmentEndPad]}
+          >
+            <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
+          </View>
+        ) : (
+          <Ionicons name="ellipsis-horizontal" size={22} color={colors.textSecondary} />
+        )}
       </AnimatedCircleButton>
     </Reanimated.View>
   );
@@ -7637,10 +7794,27 @@ export function ChatScreen({
    *  将来若真要回填数量，诚实的口径是「文档数 + 项目数」（排除那两个占位），而且该放进工作区
    *  里的走马灯指示器 —— 东西在那儿，计数就该长在那儿。
    */
-  const collabEntryNode = headerCapsuleMode ? (
-    <Reanimated.View style={collabEntryStyle}>
+  const collabIsLeftmostInCapsule = !hasBgTasks;
+  const collabEntryNode = collabPresumedAvailable ? (
+    <Reanimated.View
+      testID="chat-header-collab-slot"
+      style={[styles.headerCapsuleAnimatedSlot, collabEntryStyle]}
+      pointerEvents={collabDismissed ? 'auto' : 'none'}
+      accessibilityElementsHidden={!collabDismissed}
+      importantForAccessibility={collabDismissed ? 'auto' : 'no-hide-descendants'}
+    >
       {capsuleUsesSystemPress ? (
-        <Pressable style={styles.headerCapsuleSegment} onPress={openCollabWorkspace}>
+        <Pressable
+          testID="chat-header-collab-button"
+          style={({ pressed }) => [
+            styles.headerCapsuleSegment,
+            collabIsLeftmostInCapsule && styles.headerCapsuleSegmentStartPad,
+            pressed && styles.headerCapsuleIconPressed,
+          ]}
+          onPress={openCollabWorkspace}
+          accessibilityRole="button"
+          accessibilityLabel="打开协同工作区"
+        >
           <Ionicons name="layers-outline" size={21} color={colors.textSecondary} />
         </Pressable>
       ) : (
@@ -7648,17 +7822,48 @@ export function ChatScreen({
           style={styles.headerCapsuleSegment}
           onPress={openCollabWorkspace}
           iosForceWorklet
+          pressOpacity={HEADER_CAPSULE_ICON_PRESS_OPACITY}
         >
-          <Ionicons name="layers-outline" size={21} color={colors.textSecondary} />
+          <View
+            testID="chat-header-collab-button"
+            style={[
+              styles.headerCapsuleSegment,
+              collabIsLeftmostInCapsule && styles.headerCapsuleSegmentStartPad,
+            ]}
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel="打开协同工作区"
+          >
+            <Ionicons name="layers-outline" size={21} color={colors.textSecondary} />
+          </View>
         </AnimatedCircleButton>
       )}
     </Reanimated.View>
   ) : null;
-  /* 胶囊里的两格 + 中缝，两条路共用。 */
+  const displayedBgTaskCount = hasBgTasks ? bgTaskCount : lastBgTaskCount;
+  const bgTasksEntryNode = bgTasksMounted && displayedBgTaskCount > 0 ? (
+    <Reanimated.View
+      testID="chat-header-bg-tasks-slot"
+      style={[styles.headerCapsuleAnimatedSlot, bgTasksEntryStyle]}
+      pointerEvents={hasBgTasks ? 'auto' : 'none'}
+      accessibilityElementsHidden={!hasBgTasks}
+      importantForAccessibility={hasBgTasks ? 'auto' : 'no-hide-descendants'}
+    >
+      <ChatBackgroundTasksButton
+        count={displayedBgTaskCount}
+        onPress={() => {
+          if (hasBgTasks) setBgTasksSheetVisible(true);
+        }}
+        variant="capsuleSegment"
+        useSystemPress={capsuleUsesSystemPress}
+      />
+    </Reanimated.View>
+  ) : null;
+  /* 胶囊内所有按钮（左→右：后台任务 / 协同入口 / ⋯），统一无竖线分界。 */
   const headerCapsuleContent = (
     <>
+      {bgTasksEntryNode}
       {collabEntryNode}
-      <View style={styles.headerCapsuleDivider} />
       {convMenuTrigger}
     </>
   );
@@ -7675,6 +7880,7 @@ export function ChatScreen({
        它自带的 tap recognizer 是 cancelsTouchesInView=NO + simultaneous，不挡各格的点击；
        卡片级 onGlassPress 我们不接，落在格子上的 tap 各格自己处理。 */
     <AnimatedBouncyGlassCard
+      testID="chat-header-capsule"
       style={[styles.headerGlassCapsule, collabCapsuleGrowStyle]}
       cornerRadius={HEADER_CIRCLE_BTN_SIZE / 2}
       interactive
@@ -7684,7 +7890,10 @@ export function ChatScreen({
   ) : (
     /* 自绘胶囊（Android / iOS<26）同样跟着进度伸缩 —— 它是普通 View，包成 Reanimated.View
        就能接同一条 width 动画。收到一格宽（48）时圆角 24 正好画成一颗圆钮。 */
-    <Reanimated.View style={[styles.headerCapsule, collabCapsuleGrowStyle]}>
+    <Reanimated.View
+      testID="chat-header-capsule"
+      style={[styles.headerCapsule, collabCapsuleGrowStyle]}
+    >
       {headerCapsuleContent}
     </Reanimated.View>
   );
@@ -7782,7 +7991,9 @@ export function ChatScreen({
             </Text>
           </View>
         ) : null}
-        {headerActions}
+        <View style={styles.headerRightSlot} testID="chat-header-right-actions">
+          {headerActions}
+        </View>
       </View>
 
       {/* ── 协同工作模式：工作区主体（最底层，被 sheet 与 composer 盖住的部分靠 inset 让位）── */}
@@ -8843,6 +9054,14 @@ export function ChatScreen({
           : ''
       }
       entry={readPagesModalEntry?.entry ?? null}
+    />
+    <BackgroundTasksSheet
+      visible={bgTasksSheetVisible}
+      onClose={() => setBgTasksSheetVisible(false)}
+      session={session}
+      conversationId={String(conversationId || '')}
+      runningTasks={conversationBgTasks}
+      mentionedDeviceIds={mentionedDeviceIds}
     />
     </SafeAreaView>
 

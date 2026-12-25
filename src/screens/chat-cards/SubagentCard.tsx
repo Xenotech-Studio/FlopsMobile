@@ -4,6 +4,7 @@ import Svg, { Path } from 'react-native-svg';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import LinearGradient from 'react-native-linear-gradient';
 import { MarkdownContent } from '../../components/MarkdownContent';
+import { computeMessageBlocksCodeRefSuppression } from '../../components/stableMarkdownTree';
 import { ToolCardFrame } from './ToolCardFrame';
 import { toolCardPropsEqual } from './toolCardMemo';
 import type { StreamBlock } from '../../utils/chatLocalMessages';
@@ -266,6 +267,7 @@ function AgentToolBlocks({
   styles,
   getToolStatusLabel,
   collapseRunningTail,
+  isStreaming,
 }: {
   blocks: AnyBlock[];
   cardKey: string;
@@ -273,8 +275,10 @@ function AgentToolBlocks({
   getToolStatusLabel: (status: string) => string;
   /** 是否启用「只渲尾部若干步」（= 子 agent 还在跑）。 */
   collapseRunningTail: boolean;
+  isStreaming: boolean;
 }) {
   const [showAll, setShowAll] = useState(false);
+  const blockRefScope = computeMessageBlocksCodeRefSuppression(blocks, isStreaming);
   const hiddenCount =
     collapseRunningTail && !showAll ? Math.max(0, blocks.length - RUNNING_STEP_WINDOW) : 0;
   const shown = hiddenCount > 0 ? blocks.slice(hiddenCount) : blocks;
@@ -306,7 +310,13 @@ function AgentToolBlocks({
         if (!t.trim()) return null;
         return (
           <View key={k} style={styles.subTextBlock}>
-            <MarkdownContent text={t} showCopyButton={false} />
+            <MarkdownContent
+              text={t}
+              showCopyButton={false}
+              isStreaming={isStreaming}
+              suppressCodeRefs={blockRefScope.suppressByIndex[i]}
+              initialOpenFence={blockRefScope.initialOpenFenceByIndex[i]}
+            />
           </View>
         );
       })}
@@ -436,15 +446,38 @@ function SubagentCardImpl({
   const hasError = Boolean(errorMsg || (res && res.success === false));
   const isRunning = block.status === 'running';
 
-  // 半展开预览：最后一条纯文本（无工具）消息
+  // 半展开预览：最后一条纯文本（无工具）消息；同步基于完整 agentBlocks 传播前置未闭合/歧义引用与未闭合围栏态；
+  // 失败态 result.error 诊断预览同样继承前序作用域（不同消息彼此隔离），无法可信判定时保守禁止点击。
   let lastText = '';
+  let lastTextIdx = -1;
   if (agentBlocks) {
-    for (const b of agentBlocks) {
-      if (b && b.type === 'text' && typeof b.content === 'string' && b.content.trim()) lastText = b.content;
+    for (let bi = 0; bi < agentBlocks.length; bi += 1) {
+      const b = agentBlocks[bi];
+      if (b && b.type === 'text' && typeof b.content === 'string' && b.content.trim()) {
+        lastText = b.content;
+        lastTextIdx = bi;
+      }
     }
   }
   if (!lastText && replyText) lastText = replyText;
-  const previewText = String((hasError && errorMsg ? errorMsg : lastText) || '').trim();
+  const previewRawText = String((hasError && errorMsg ? errorMsg : lastText) || '');
+  const previewText = previewRawText.trim();
+  const isWorking = ['running', 'pending', 'waiting'].includes(String(block.status || ''));
+  const agentBlocksRefScope = agentBlocks
+    ? computeMessageBlocksCodeRefSuppression(agentBlocks, isWorking)
+    : hasError && errorMsg && replyText
+      ? computeMessageBlocksCodeRefSuppression([{ type: 'text', content: replyText }], isWorking)
+      : null;
+  const previewSuppressCodeRefs =
+    hasError && errorMsg
+      ? Boolean(agentBlocksRefScope?.tailUnresolved || agentBlocksRefScope?.tailOpenFence)
+      : agentBlocks && agentBlocksRefScope && lastTextIdx >= 0
+        ? agentBlocksRefScope.suppressByIndex[lastTextIdx]
+        : false;
+  const previewInitialOpenFence =
+    !(hasError && errorMsg) && agentBlocks && agentBlocksRefScope && lastTextIdx >= 0
+      ? agentBlocksRefScope.initialOpenFenceByIndex[lastTextIdx]
+      : null;
 
   const stepCount = agentBlocks ? agentBlocks.filter((b) => b && b.type === 'tool').length : 0;
   const durationSec = res && typeof (res as any).duration_seconds === 'number' ? ((res as any).duration_seconds as number) : null;
@@ -459,7 +492,6 @@ function SubagentCardImpl({
             : String(block.status || '');
 
   // 三态：工作时 full、结束后自动 preview；点 header 折成单行（collapsed）
-  const isWorking = ['running', 'pending', 'waiting'].includes(String(block.status || ''));
   const view = viewOverride !== null ? viewOverride : isWorking ? 'full' : 'preview';
   const setView = (v: 'collapsed' | 'preview' | 'full') => {
     LayoutAnimation.configureNext(LayoutAnimation.create(200, LayoutAnimation.Types.easeInEaseOut, LayoutAnimation.Properties.opacity));
@@ -561,10 +593,11 @@ function SubagentCardImpl({
                   styles={styles}
                   getToolStatusLabel={getToolStatusLabel}
                   collapseRunningTail={isWorking}
+                  isStreaming={isWorking}
                 />
               ) : replyText ? (
                 <View style={styles.cursorAgentReplyBody}>
-                  <MarkdownContent text={replyText} showCopyButton />
+                  <MarkdownContent text={replyText} showCopyButton isStreaming={isWorking} />
                 </View>
               ) : isRunning ? (
                 <Text style={styles.cursorAgentReplyLoading}>{agentLabel} 正在分析并输出…</Text>
@@ -576,7 +609,13 @@ function SubagentCardImpl({
             <View style={styles.subPreviewZone}>
               <View style={[styles.subPreview, { maxHeight: previewMax }]}>
                 <View onLayout={(e) => setPreviewH(e.nativeEvent.layout.height)}>
-                  <MarkdownContent text={previewText} showCopyButton={false} />
+                  <MarkdownContent
+                    text={previewRawText}
+                    showCopyButton={false}
+                    isStreaming={isWorking}
+                    suppressCodeRefs={previewSuppressCodeRefs}
+                    initialOpenFence={previewInitialOpenFence}
+                  />
                 </View>
                 {previewClipped ? (
                   <LinearGradient

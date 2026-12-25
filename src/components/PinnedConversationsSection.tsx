@@ -1434,6 +1434,10 @@ type PinnedConversationsSectionProps = {
   titleStyle?: object;
   /** 段头右侧附加操作（如 Pin 筛选按钮，对齐下方普通对话段头） */
   headerRight?: React.ReactNode;
+  /** 段头（小标题 + 筛选器）布局变化回调，供外层滚动容器基于真实坐标判断筛选器是否仍在可视区内 */
+  onHeaderLayout?: (event: LayoutChangeEvent) => void;
+  /** 段头右侧筛选器自身布局变化回调（相对段头），供外层精确定位原筛选按钮真实位置 */
+  onHeaderRightLayout?: (event: LayoutChangeEvent) => void;
   /** 当所有 Pin 均已折叠、正常显示模式下 items 为空时，保留段头与筛选入口 */
   showWhenEmpty?: boolean;
   /** items 为空且保留段头时的轻量提示文案 */
@@ -1449,6 +1453,8 @@ export const PinnedConversationsSection = React.memo(function PinnedConversation
   headerStyle,
   titleStyle,
   headerRight,
+  onHeaderLayout,
+  onHeaderRightLayout,
   showWhenEmpty = false,
   emptyHint,
   emptyContent,
@@ -1481,12 +1487,14 @@ export const PinnedConversationsSection = React.memo(function PinnedConversation
 
   return (
     <View testID="pinned-conversations-section">
-      <View style={headerStyle}>
+      <View style={headerStyle} onLayout={onHeaderLayout}>
         <Text style={titleStyle}>Pin 的对话</Text>
         {headerRight ? (
           <>
             <View style={styles.headerSpacer} />
-            {headerRight}
+            <View testID="pin-section-header-right" onLayout={onHeaderRightLayout} collapsable={false}>
+              {headerRight}
+            </View>
           </>
         ) : null}
       </View>

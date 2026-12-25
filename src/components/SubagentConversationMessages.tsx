@@ -13,6 +13,7 @@ import { InnerToolStep } from '../screens/chat-cards/SubagentCard';
 import { ThinkingBlockView } from '../screens/chat/ThinkingBlockView';
 import { isClosedThinkingBlock, isToolPackageNavBlock } from '../utils/chatStreamBlockKinds';
 import { MarkdownContent } from './MarkdownContent';
+import { computeMessageBlocksCodeRefSuppression } from './stableMarkdownTree';
 
 type Props = {
   messages: any[];
@@ -51,6 +52,7 @@ export function SubagentConversationMessages({
 
         if (role === 'assistant') {
           const blocks = Array.isArray(msg.blocks) ? msg.blocks : [];
+          const blockRefScope = computeMessageBlocksCodeRefSuppression(blocks, false);
           // 纵向间距完全对齐主对话（ChatScreen）：容器不用 gap，各块自带 margin——
           // thinking 走 ThinkingBlockView.container(3/3) + 与工具包行相邻时的 ±1 nudge；
           // 文本走 assistantTextBlock(7)，紧跟闭合思考时收成 0、紧跟工具包行收成 6；
@@ -77,7 +79,12 @@ export function SubagentConversationMessages({
                         tightAfterThinking && styles.assistantTextBlockTightAfterThinking,
                       ]}
                     >
-                      <MarkdownContent text={text} showCopyButton={false} />
+                      <MarkdownContent
+                        text={text}
+                        showCopyButton={false}
+                        suppressCodeRefs={blockRefScope.suppressByIndex[bi]}
+                        initialOpenFence={blockRefScope.initialOpenFenceByIndex[bi]}
+                      />
                     </View>
                   );
                 }

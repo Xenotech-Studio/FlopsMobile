@@ -4,7 +4,7 @@
  * 注意：列表加载中统一使用 `Skeleton.tsx` 中的形状匹配骨架屏，不在此组件里展示 loading 图标与文字。
  * 视觉风格遵循应用既有克制黑白灰体系：
  * - 无 emoji、无彩色插画、无重阴影；
- * - 柔和中性圆角底托 + 单色轮廓图标 + 简洁主文案 + 可选轻量副说明；
+ * - 单色轮廓图标 + 简洁主文案 + 可选轻量副说明；
  * - 仅在当前页面已有明确可用操作时渲染克制的单色胶囊按钮（如「重试」「重置筛选」「清空搜索」「显示已折叠的对话」）。
  * - 默认 `fill=true`（搭配父列表 `contentContainerStyle={{ flexGrow: 1 }}`），在顶部栏与底栏/键盘之间自然视觉居中；
  *   iPad 宽屏下通过 `maxWidth` 限制行宽，避免文字横向拉散。
@@ -63,8 +63,8 @@ export function ListEmptyState({
   titleTestID,
   style,
 }: ListEmptyStateProps) {
-  const { colors, isDark } = useAppTheme();
-  const styles = useMemo(() => createStyles(colors, isDark), [colors, isDark]);
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const isError = tone === 'error';
   const iconSize = compact ? 20 : 24;
   const resolvedIcon = icon ?? (isError ? 'alert-circle-outline' : 'albums-outline');
@@ -80,13 +80,7 @@ export function ListEmptyState({
       ]}
     >
       <View style={styles.content}>
-        <View
-          style={[
-            styles.badge,
-            compact && styles.badgeCompact,
-            isError && styles.badgeError,
-          ]}
-        >
+        <View style={[styles.iconSlot, compact && styles.iconSlotCompact]}>
           <Ionicons
             name={resolvedIcon as never}
             size={iconSize}
@@ -122,7 +116,7 @@ export function ListEmptyState({
   );
 }
 
-function createStyles(c: AppColors, isDark: boolean) {
+function createStyles(c: AppColors) {
   return StyleSheet.create({
     root: {
       width: '100%',
@@ -146,24 +140,17 @@ function createStyles(c: AppColors, isDark: boolean) {
       maxWidth: 300,
       alignItems: 'center',
     },
-    badge: {
+    iconSlot: {
       width: 52,
       height: 52,
-      borderRadius: 16,
-      borderCurve: 'continuous',
       alignItems: 'center',
       justifyContent: 'center',
-      backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.045)',
       marginBottom: 14,
     },
-    badgeCompact: {
+    iconSlotCompact: {
       width: 44,
       height: 44,
-      borderRadius: 14,
       marginBottom: 12,
-    },
-    badgeError: {
-      backgroundColor: c.errorBg,
     },
     title: {
       fontSize: 15,

@@ -1,6 +1,7 @@
 #import "BouncyGlassCardComponentView.h"
 #include <cmath>
 
+#import <React/RCTAssert.h>
 #import <React/RCTConversions.h>
 #import <react/renderer/components/FlopsMobileSpec/ComponentDescriptors.h>
 #import <react/renderer/components/FlopsMobileSpec/EventEmitters.h>
@@ -388,13 +389,23 @@ static UIColor *_bgc_uiColorFromHex(NSString *hex) {
 /* React 子 view mount 到 effectView.contentView 而非 self——这样系统 interactive glass
    按下时的 scale 会带着 children 一起形变（contentView 是 UIVisualEffectView 的标准
    公开 API，给 client 放 subview 的地方）。
-   先 super.mountChild 让 Fabric 完整登记 child；再 addSubview 到 contentView 让 UIKit
-   重新 parent 它。unmount 时同理：若 child 在 contentView 里就直接 remove，不走 super
-   （super 会 assert child 在 self.currentContainerView 里）。 */
+   必须按 Fabric 传入的 index 用 insertSubview:atIndex: 直接挂载到 contentView，不能用
+   addSubview: 无条件追加到末尾：Fabric 已按 (zIndex, JSX 顺序) 排好挂载下标，UIKit
+   hitTest 与绘制均依赖 subviews 顺序。若忽略 index，后续重挂的低层级节点（例如 ChatScreen
+   中按 key 重挂在 index 0 的全卡 FlowDocInputView）会被追加到已挂载的 mic / 发送按钮之上，
+   拦截右侧按钮的触摸命中。 */
 - (void)mountChildComponentView:(UIView<RCTComponentViewProtocol> *)childComponentView
                           index:(NSInteger)index {
-  [super mountChildComponentView:childComponentView index:index];
-  [_effectView.contentView addSubview:childComponentView];
+  RCTAssert(
+      childComponentView.superview == nil,
+      @"Attempt to mount already mounted component view. (parent: %@, child: %@, index: %@, existing parent: %@)",
+      self,
+      childComponentView,
+      @(index),
+      @([childComponentView.superview tag]));
+  NSUInteger count = _effectView.contentView.subviews.count;
+  NSInteger clampedIndex = (index < 0) ? 0 : MIN(index, (NSInteger)count);
+  [_effectView.contentView insertSubview:childComponentView atIndex:clampedIndex];
 }
 
 - (void)unmountChildComponentView:(UIView<RCTComponentViewProtocol> *)childComponentView

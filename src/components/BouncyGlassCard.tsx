@@ -27,6 +27,7 @@ import BouncyGlassCardNative from '../flowdoc-native-input/spec/BouncyGlassCardN
 type Props = {
   children?: React.ReactNode;
   style?: StyleProp<ViewStyle>;
+  testID?: string;
   /** 卡片圆角（pt），capsule 形态传 height/2 */
   cornerRadius?: number;
   /** 是否启用 interactive 按下反馈 + onPress emit（默认 true）。
@@ -48,6 +49,7 @@ type Props = {
 export function BouncyGlassCard({
   children,
   style,
+  testID,
   cornerRadius = 0,
   interactive = true,
   tintColor,
@@ -65,6 +67,7 @@ export function BouncyGlassCard({
   );
   return (
     <BouncyGlassCardNative
+      testID={testID}
       style={style}
       interactive={interactive}
       cornerRadius={cornerRadius}

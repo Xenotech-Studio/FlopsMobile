@@ -40,6 +40,7 @@ const rows = (ids: string[]) => ids.map((id) => ({ id, title: `t${id}` }));
 type Probe = {
   running: Record<string, boolean>;
   bgRunning: Record<string, boolean>;
+  bgC1Count: number;
   unread: Record<string, boolean>;
 };
 
@@ -61,14 +62,21 @@ async function mount(listRows = rows(['c1', 'c2', 'c3'])) {
     probe = {
       running: ctxMod.useRunningConvMap(),
       bgRunning: ctxMod.useBgTaskRunningConvMap(),
+      bgC1Count: Object.keys(ctxMod.useConversationBackgroundTasks('c1')).length,
       unread: ctxMod.useUnreadConvMap(),
     };
     return null;
   }
 
   mockListConversations.mockResolvedValue({ conversations: listRows, hasMore: false, total: listRows.length });
+  let tree: { unmount: () => void } | null = null;
   await RTR.act(async () => {
-    RTR.create(React.createElement(ctxMod.ConversationProvider, null, React.createElement(Capture)));
+    tree = RTR.create(React.createElement(ctxMod.ConversationProvider, null, React.createElement(Capture)));
+  });
+  activeCleanups.push(() => {
+    RTR.act(() => {
+      tree?.unmount();
+    });
   });
 
   return {
@@ -94,8 +102,16 @@ async function mount(listRows = rows(['c1', 'c2', 'c3'])) {
   };
 }
 
+const activeCleanups: Array<() => void> = [];
+
 beforeEach(() => {
   mockListConversations.mockReset();
+});
+
+afterEach(() => {
+  while (activeCleanups.length > 0) {
+    activeCleanups.pop()?.();
+  }
 });
 
 test('inbox_snapshot.tasks 种子：{cid:[taskId]} → bgRunning 为 true', async () => {
@@ -180,5 +196,37 @@ test('agent 在跑与后台任务在跑互不覆盖（两份独立，UI 侧取�
 test('task_status 缺 task_id 时忽略（不把整条会话标成在跑）', async () => {
   const t = await mount();
   await t.emit({ type: 'task_status', conversation_id: 'c1', status: 'running' });
+  expect(t.get().bgRunning).toEqual({});
+});
+
+test('useConversationBackgroundTasks 随执行端任务与 cloud_background 增减实时更新计数并清零', async () => {
+  const t = await mount();
+  expect(t.get().bgC1Count).toBe(0);
+
+  await t.emit({
+    type: 'task_status',
+    conversation_id: 'c1',
+    task_id: 'exec-1',
+    status: 'running',
+    device_id: 'dev-1',
+    description: '编译任务',
+  });
+  expect(t.get().bgC1Count).toBe(1);
+
+  await t.emit({
+    type: 'cloud_background',
+    cloud_revision: '2',
+    cloud_tasks: {
+      c1: { 'flops:sub': { kind: 'flops_conversation', status: 'running' } },
+    },
+  });
+  expect(t.get().bgC1Count).toBe(2);
+  expect(t.get().bgRunning).toEqual({ c1: true });
+
+  await t.emit({ type: 'task_status', conversation_id: 'c1', task_id: 'exec-1', status: 'exited' });
+  expect(t.get().bgC1Count).toBe(1);
+
+  await t.emit({ type: 'cloud_background', cloud_revision: '3', cloud_tasks: {} });
+  expect(t.get().bgC1Count).toBe(0);
   expect(t.get().bgRunning).toEqual({});
 });

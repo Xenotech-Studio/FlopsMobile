@@ -20,6 +20,24 @@ import type { UserMessageImage } from './userMessageMedia';
 import type { FlopsAttachment } from '../utils/chatLocalMessages';
 import { FLOPS_REFS_UNAVAILABLE_TEXT } from './flopsRefsState';
 import { formatDirectSubagentDisplay } from './directSubagent';
+import { validateLocalFileLinesRef, type LocalFileLinesRef } from './assistantCodeRefs';
+import { useLocalCodeRefViewer } from '../components/codeRef/LocalCodeRefContext';
+
+function localCodeRefFromUserRef(ref: FlopsRef): LocalFileLinesRef | null {
+  if (ref.kind !== 'local_file_lines') return null;
+  const src = ref.source;
+  if (!src) return null;
+  return validateLocalFileLinesRef({
+    kind: 'local_file_lines',
+    deviceId: src.device_id ?? src.executor_id,
+    path: src.path,
+    lineStart: src.line_start ?? src.start_line,
+    lineEnd: src.line_end ?? src.end_line,
+    title: ref.title,
+    display: 'inline',
+    excerpt: typeof ref.content_md === 'string' && ref.content_md.length > 0 ? ref.content_md : null,
+  });
+}
 
 function browserRefUrl(ref: FlopsRef): string | undefined {
   if (ref.kind !== 'url_full' && !ref.kind.startsWith('browser_tab_')) return;
@@ -58,6 +76,7 @@ export function UserMessageContent({
   textStyle,
 }: UserMessageContentProps) {
   const { colors } = useAppTheme();
+  const codeRefViewer = useLocalCodeRefViewer();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const directDisplay = useMemo(
     () => (directSubagent ? formatDirectSubagentDisplay(directSubagent) : null),
@@ -108,10 +127,17 @@ export function UserMessageContent({
                 (seg.ref.mention_text && seg.ref.mention_text.trim()) ||
                 `@${truncateMentionTitle(seg.ref.title || '')}`;
               const url = browserRefUrl(seg.ref);
+              const localCodeRef = codeRefViewer ? localCodeRefFromUserRef(seg.ref) : null;
               return (
                 <Text key={`dp-${i}-${seg.ref.key}`} style={styles.pill}
-                  accessibilityRole={url ? 'link' : undefined}
-                  onPress={url ? () => void Linking.openURL(url).catch(() => {}) : undefined}>
+                  accessibilityRole={url ? 'link' : localCodeRef ? 'button' : undefined}
+                  onPress={
+                    url
+                      ? () => void Linking.openURL(url).catch(() => {})
+                      : localCodeRef && codeRefViewer
+                        ? () => codeRefViewer.openCodeRef(localCodeRef)
+                        : undefined
+                  }>
                   {label}
                 </Text>
               );
@@ -151,10 +177,17 @@ export function UserMessageContent({
               (seg.ref.mention_text && seg.ref.mention_text.trim()) ||
               `@${truncateMentionTitle(seg.ref.title || '')}`;
             const url = browserRefUrl(seg.ref);
+            const localCodeRef = codeRefViewer ? localCodeRefFromUserRef(seg.ref) : null;
             return (
               <Text key={`p-${i}-${seg.ref.key}`} style={styles.pill}
-                accessibilityRole={url ? 'link' : undefined}
-                onPress={url ? () => void Linking.openURL(url).catch(() => {}) : undefined}>
+                accessibilityRole={url ? 'link' : localCodeRef ? 'button' : undefined}
+                onPress={
+                  url
+                    ? () => void Linking.openURL(url).catch(() => {})
+                    : localCodeRef && codeRefViewer
+                      ? () => codeRefViewer.openCodeRef(localCodeRef)
+                      : undefined
+                }>
                 {label}
               </Text>
             );

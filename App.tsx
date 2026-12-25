@@ -34,6 +34,7 @@ import { UpgradeRequiredOverlay } from './src/components/UpgradeRequiredOverlay'
 import { EncryptionReloginOverlay } from './src/components/EncryptionReloginOverlay';
 import { BroadcastModeOverlay, BroadcastInsetProvider } from './src/components/BroadcastModeOverlay';
 import { ImageViewerProvider } from './src/components/imageViewer';
+import { LocalCodeRefViewerProvider } from './src/components/codeRef';
 import { BroadcastStatsReporter } from './src/components/BroadcastStatsReporter';
 import { RemoteMicInviteOverlay } from './src/components/RemoteMicInviteOverlay';
 import { setPreviewApiImpl } from './src/flowdoc-native-input/previewApi';
@@ -96,18 +97,20 @@ function AppContent() {
           style='auto': 跟随当前色彩主题（dark theme → 浅色 icon；light → 深色 icon）。 */}
       <SystemBars style={isDark ? 'light' : 'dark'} />
       {session ? (
-        <VersionWelcomeProvider>
-          <NavigationContainer ref={navigationRef} initialState={initialNavState} theme={navigationTheme}>
-            <BottomSheetModalProvider>
-              <TaskProvider>
-                <RootNavigator />
-                <DeepLinkRouter />
-                <AppletLinkRouter />
-              </TaskProvider>
-            </BottomSheetModalProvider>
-          </NavigationContainer>
-          <VersionWelcomeScreen />
-        </VersionWelcomeProvider>
+        <LocalCodeRefViewerProvider key={`${session.user_id}\0${session.server_base_url}`}>
+          <VersionWelcomeProvider>
+            <NavigationContainer ref={navigationRef} initialState={initialNavState} theme={navigationTheme}>
+              <BottomSheetModalProvider>
+                <TaskProvider>
+                  <RootNavigator />
+                  <DeepLinkRouter />
+                  <AppletLinkRouter />
+                </TaskProvider>
+              </BottomSheetModalProvider>
+            </NavigationContainer>
+            <VersionWelcomeScreen />
+          </VersionWelcomeProvider>
+        </LocalCodeRefViewerProvider>
       ) : (
         <LoginScreen />
       )}

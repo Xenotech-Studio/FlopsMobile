@@ -1,6 +1,7 @@
 import { Dimensions, Platform, StyleSheet } from 'react-native';
 import { shadowCircleButtonThemed, shadowMenu, shadowSheet } from '../../theme/shadows';
 import {
+  HEADER_CAPSULE_ICON_PRESS_OPACITY,
   HEADER_CIRCLE_BTN_SIZE,
   CHAT_COMPOSER_SEND_BTN_SIZE,
   COMPOSER_PILL_SIZE,
@@ -414,6 +415,12 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   circleBtnDisabled: { opacity: 0.4 },
   /** 左上角按钮槽：相对定位容器，让未读 badge 绝对锚在按钮右上角。宽高交给内部按钮撑。 */
   headerLeftSlot: { position: 'relative' },
+  /** 右上角操作簇：仅 ⋯ 时为单圆钮；存在后台任务或协同入口时统一收进同一颗胶囊，右缘锚定不挤占标题伸缩。 */
+  headerRightSlot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexShrink: 0,
+  },
   /**
    * 右上角双选项胶囊：协同入口 + ⋯ 并排成一颗。外形跟 header 圆钮同一套（同底色、
    * 同阴影），圆角取高度一半，宽度由两格自适应撑开。
@@ -445,24 +452,36 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
      *  ⋯ 始终待在原处；靠左排的话会反过来把 ⋯ 裁掉。满宽时两者等价。 */
     justifyContent: 'flex-end',
   },
-  /** 胶囊里的一格：比圆钮窄，两格并排才不至于太胖；不带底色，底色归胶囊。 */
+  /** 胶囊内统一格宽（44×48 独立触摸热区）：
+   *  左端格叠 headerCapsuleSegmentStartPad（paddingLeft: 4）→ 中心 24pt（左半圆圆心）
+   *  中间格不补偏置 → 中心 66pt
+   *  右端格（⋯）叠 headerCapsuleSegmentEndPad（paddingRight: 4）→ 中心距右端 24pt（右半圆圆心）
+   *  3 格(132pt) 视觉中心 24 / 66 / 108，相邻间距严格 42pt / 42pt 等距；2 格(88pt) 中心 24 / 64 对称。 */
   headerCapsuleSegment: {
-    /**
-     * 宽度 = 胶囊高度，不是拍脑袋的数：胶囊两端是半圆，半径 = 高/2 = 24，**末端半圆的圆心
-     * 就在距端点 24pt 处**。格子铺满胶囊、图标在格内居中，所以格宽取 48 时图标中心正好
-     * 落在 24 —— 跟半圆圆心重合，视觉上图标是"坐在端头那个圆里"的。
-     * 之前 40：图标中心落在 20 / 距右端 20，两颗都比圆心外偏 4pt，看着往两头挤。
-     */
-    width: HEADER_CIRCLE_BTN_SIZE,
+    width: HEADER_CIRCLE_BTN_SIZE - 4,
     height: HEADER_CIRCLE_BTN_SIZE,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
-  /** 两格之间的分隔：只占中段高度，不顶到胶囊上下边。 */
-  headerCapsuleDivider: {
-    width: StyleSheet.hairlineWidth,
-    height: 18,
-    backgroundColor: c.border,
+  headerCapsuleSegmentStartPad: {
+    paddingLeft: 4,
+  },
+  headerCapsuleSegmentEndPad: {
+    paddingRight: 4,
+  },
+  /** 多按钮胶囊内单个图标按下时的轻微变浅（仅作用于被按图标本身，不加圆圈底色）。 */
+  headerCapsuleIconPressed: {
+    opacity: HEADER_CAPSULE_ICON_PRESS_OPACITY,
+  },
+  /** 胶囊内可伸缩格（协同入口）：宽度 0→44 随溶解进度平滑显隐。 */
+  headerCapsuleAnimatedSlot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    overflow: 'hidden',
+    height: HEADER_CIRCLE_BTN_SIZE,
+    flexShrink: 0,
   },
   /** 未读对话数 badge：锚在返回/汉堡按钮右上角。灰底白字，无描边。
    *  **这套形制是「计数/待办」专用**（实心药丸 + 白字数字）。协同入口那格曾经复用过它来显示

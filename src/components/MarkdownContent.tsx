@@ -1,7 +1,7 @@
 /**
  * Markdown 渲染 + 可选复制按钮，与 FlopsDesktop 的 MarkdownContent 能力对齐
  */
-import React, { useContext, useMemo, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -18,12 +18,20 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import { FlowDocAttachment } from '../flowdoc-native-input/FlowDocBlocks';
 import { ConversationAttachmentsContext } from '../chat/ConversationAttachmentsContext';
 import type { ConversationAttachment } from '../api';
+import {
+  stripOuterBlankLines,
+  type InlineCodeRefPayload,
+  type LocalFileLinesRef,
+  type OpenFenceState,
+} from '../chat/assistantCodeRefs';
+import { CodeClipCard, CodeRefInlinePill } from './codeRef/CodeRefViews';
 
 /** react-native-markdown-display 的 AST 节点（只用到这几个字段）。 */
 type MdNode = {
   type?: string;
   content?: string;
   attributes?: { href?: string };
+  sourceMeta?: unknown;
   children?: MdNode[];
   key?: string;
 };
@@ -93,23 +101,27 @@ function AttachmentAwareTextgroup({
   // 与 kids 一一对齐。不能用 React.Children.toArray——它会丢弃 null 并重排下标，破坏对齐。
   const renderedArr: React.ReactNode[] = Array.isArray(rendered) ? rendered : [rendered];
 
-  // 先定位命中会话附件的链接子节点下标
+  // 先定位命中会话附件的链接子节点下标，以及嵌在列表/引用块内的块级代码卡片下标（防止 RN <Text> 内嵌 <View>）
   const attByIndex = new Map<number, ConversationAttachment>();
-  if (attMap && attMap.size > 0) {
-    kids.forEach((c, i) => {
-      if (c?.type !== 'link') return;
+  const blockCardIndices = new Set<number>();
+  kids.forEach((c, i) => {
+    if (c?.type === 'flops_code_card') {
+      blockCardIndices.add(i);
+      return;
+    }
+    if (attMap && attMap.size > 0 && c?.type === 'link') {
       const href = typeof c.attributes?.href === 'string' ? c.attributes.href.trim() : '';
       const att = href ? resolveAttachment(attMap, href) : undefined;
       if (att) attByIndex.set(i, att);
-    });
-  }
+    }
+  });
 
-  // 无附件 → 原样库默认 inline 文本，布局不变
-  if (attByIndex.size === 0) {
+  // 无附件且无内嵌块级代码卡片 → 原样库默认 inline 文本，布局不变
+  if (attByIndex.size === 0 && blockCardIndices.size === 0) {
     return <Text style={textgroupStyle}>{rendered}</Text>;
   }
 
-  // 有附件 → 文本段 / 卡片交替拆分
+  // 有附件或代码卡片 → 文本段 / 卡片交替拆分
   const out: React.ReactNode[] = [];
   let buf: React.ReactNode[] = [];
   let bufBlank = true;
@@ -138,6 +150,9 @@ function AttachmentAwareTextgroup({
           display="card"
         />,
       );
+    } else if (blockCardIndices.has(i)) {
+      flush(i);
+      out.push(renderedArr[i]);
     } else {
       buf.push(renderedArr[i]);
       if (!isBlankInline(c)) bufBlank = false;
@@ -175,6 +190,27 @@ const MD_RENDER_RULES = {
       textgroupStyle={(styles as { textgroup?: TextStyle }).textgroup}
     />
   ),
+  flops_code_ref: (node: MdNode & { key: string }) => {
+    const meta = node.sourceMeta as { payload?: InlineCodeRefPayload } | undefined;
+    if (!meta?.payload) return null;
+    return <CodeRefInlinePill key={node.key} payload={meta.payload} />;
+  },
+  flops_raw_text: (
+    node: MdNode & { key: string },
+    _children: React.ReactNode,
+    _parent: unknown,
+    styles: Record<string, unknown>,
+    inheritedStyles: Record<string, unknown> = {},
+  ) => (
+    <Text key={node.key} style={[inheritedStyles as TextStyle, (styles as { text?: TextStyle }).text]}>
+      {String(node.content ?? '')}
+    </Text>
+  ),
+  flops_code_card: (node: MdNode & { key: string }) => {
+    const meta = node.sourceMeta as { ref?: LocalFileLinesRef } | undefined;
+    if (!meta?.ref) return null;
+    return <CodeClipCard key={node.key} refData={meta.ref} />;
+  },
   image: (
     node: { key: string; attributes: { src?: string; alt?: string } },
     _children: unknown,
@@ -366,6 +402,12 @@ type Props = {
   compressAriaLabel?: string;
   /** 仅作用于正文区域（不含底部工具栏），如「未回复」提示与 Web .assistant-empty-reply-block 一致弱化 */
   contentWrapperStyle?: ViewStyle;
+  /** 消息仍处于流式生成/断线未权威落库态：成对 `<flops_ref ...>` 及其后文本保守不可点击直至流真实结束或历史权威回读。 */
+  isStreaming?: boolean;
+  /** 同一消息前置文本块遗留未闭合/歧义成对引用作用域时，由外层跨工具块传播的整块引用抑制标志。 */
+  suppressCodeRefs?: boolean;
+  /** 同一消息前置文本块遗留未闭合 Markdown 代码围栏时，由外层跨工具块传播的围栏续接状态。 */
+  initialOpenFence?: OpenFenceState | null;
 };
 
 function MarkdownContentImpl({
@@ -384,6 +426,9 @@ function MarkdownContentImpl({
   onCompressClick,
   compressAriaLabel,
   contentWrapperStyle,
+  isStreaming = false,
+  suppressCodeRefs = false,
+  initialOpenFence = null,
 }: Props) {
   const { colors } = useAppTheme();
   const markdownStyles = useMemo(() => buildMarkdownStyles(colors), [colors]);
@@ -391,9 +436,26 @@ function MarkdownContentImpl({
 
   const [copied, setCopied] = useState(false);
   const [usageDetailOpen, setUsageDetailOpen] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const source = String(text ?? '').trim();
-  const markdownTree = useMemo(() => stableMarkdownTree(source), [source]);
+  const parseSource = useMemo(() => stripOuterBlankLines(String(text ?? '')), [text]);
+  const markdownTree = useMemo(
+    () =>
+      stableMarkdownTree(
+        parseSource,
+        Boolean(isStreaming),
+        Boolean(suppressCodeRefs),
+        initialOpenFence ?? null,
+      ),
+    [parseSource, isStreaming, suppressCodeRefs, initialOpenFence],
+  );
   const hasUsage = typeof usageHint === 'string' && usageHint.trim().length > 0;
   const hasCompress = typeof compressHint === 'string' && compressHint.trim().length > 0;
   const detailText =
@@ -412,7 +474,8 @@ function MarkdownContentImpl({
     if (!source) return;
     Clipboard.setString(source);
     setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopied(false), 1200);
   };
 
   const showToolbar =
@@ -529,6 +592,23 @@ function MarkdownContentImpl({
  * 主题(colors)走 useAppTheme context，不受 memo 阻断，仍会刷新。
  */
 function markdownPropsEqual(a: Props, b: Props): boolean {
+  const fenceA = a.initialOpenFence ?? null;
+  const fenceB = b.initialOpenFence ?? null;
+  let sameFence = fenceA === fenceB;
+  if (!sameFence && fenceA && fenceB) {
+    sameFence =
+      fenceA.marker === fenceB.marker &&
+      fenceA.length === fenceB.length &&
+      fenceA.info === fenceB.info &&
+      fenceA.blkIndent === fenceB.blkIndent &&
+      fenceA.containers.length === fenceB.containers.length &&
+      fenceA.containers.every(
+        (ca, idx) =>
+          ca.kind === fenceB.containers[idx].kind &&
+          (ca.kind !== 'list' ||
+            (fenceB.containers[idx].kind === 'list' && ca.indent === fenceB.containers[idx].indent)),
+      );
+  }
   return (
     a.text === b.text &&
     a.showCopyButton === b.showCopyButton &&
@@ -542,7 +622,10 @@ function markdownPropsEqual(a: Props, b: Props): boolean {
     a.usageDetail === b.usageDetail &&
     a.compressHint === b.compressHint &&
     a.compressAriaLabel === b.compressAriaLabel &&
-    a.contentWrapperStyle === b.contentWrapperStyle
+    a.contentWrapperStyle === b.contentWrapperStyle &&
+    Boolean(a.isStreaming) === Boolean(b.isStreaming) &&
+    Boolean(a.suppressCodeRefs) === Boolean(b.suppressCodeRefs) &&
+    sameFence
   );
 }
 

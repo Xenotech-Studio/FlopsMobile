@@ -761,6 +761,8 @@ export type ConversationMessage = {
   isMeta?: boolean;
   metadata?: Record<string, unknown>;
   tool_calls?: Array<{ id?: string; type?: string; function?: { name?: string; arguments?: string } }>;
+  /** tool 角色消息关联的 assistant tool_call id（与服务端 OpenAI 消息契约一致） */
+  tool_call_id?: string | null;
 };
 
 export type AgentProfile = {
@@ -847,6 +849,8 @@ export type Conversation = {
    *  结构与归一化见 utils/collabLayout；服务端权威在会话根 meta 的同名字段。 */
   cowriter_layout?: Record<string, unknown> | null;
   cowriter_layout_seq?: number;
+  /** 对话使用过的执行端设备摘要（供后台任务面板按设备查询实时状态）。 */
+  mentioned_devices?: Array<{ device_id?: string; device_name?: string }>;
 };
 
 /** 会话列表页大小（服务端分页）：首屏 + 每次滚到底加载的条数。
@@ -2181,16 +2185,253 @@ async function requireDurableProtocol(session: Session, conversationId: string):
   }
 }
 
+export type BgTasksApiErrorCode =
+  | 'device_not_found'
+  | 'route_not_found'
+  | 'unauthorized'
+  | 'forbidden'
+  | 'http_error';
+
+export class BgTasksApiError extends Error {
+  status: number;
+  code: BgTasksApiErrorCode;
+  detail?: string;
+  constructor(
+    message: string,
+    opts: { status: number; code: BgTasksApiErrorCode; detail?: string },
+  ) {
+    super(message);
+    this.name = 'BgTasksApiError';
+    this.status = opts.status;
+    this.code = opts.code;
+    this.detail = opts.detail;
+  }
+}
+
+async function parseBgTasksApiError(res: Response, fallbackPrefix: string): Promise<BgTasksApiError> {
+  const status = typeof res.status === 'number' ? res.status : 0;
+  let safeDetail = '';
+  try {
+    if (typeof res.json === 'function') {
+      const parsed = (await res.json()) as { detail?: unknown } | null;
+      if (parsed && typeof parsed.detail === 'string') {
+        safeDetail = parsed.detail.trim().slice(0, 120);
+      }
+    }
+  } catch {
+    // 非 JSON 响应体或 mock 响应无正文时静默忽略，绝不记录原始正文。
+  }
+  const detailLower = safeDetail.toLowerCase();
+  if (status === 401) {
+    return new BgTasksApiError('登录状态已失效 (401)', {
+      status,
+      code: 'unauthorized',
+      detail: safeDetail || undefined,
+    });
+  }
+  if (status === 403) {
+    return new BgTasksApiError('无权访问该执行端 (403)', {
+      status,
+      code: 'forbidden',
+      detail: safeDetail || undefined,
+    });
+  }
+  if (status === 404) {
+    if (detailLower === 'device not found') {
+      return new BgTasksApiError('执行端未注册、已过期或无访问权限 (404)', {
+        status,
+        code: 'device_not_found',
+        detail: safeDetail,
+      });
+    }
+    return new BgTasksApiError('后台任务接口不存在或服务端暂不支持 (404)', {
+      status,
+      code: 'route_not_found',
+      detail: safeDetail || undefined,
+    });
+  }
+  return new BgTasksApiError(`${fallbackPrefix}: ${status}`, {
+    status,
+    code: 'http_error',
+    detail: safeDetail || undefined,
+  });
+}
+
 export async function getLocalExecutorDevices(
   session: Session,
+  opts?: { signal?: AbortSignal },
 ): Promise<{ devices: Array<Record<string, unknown>> }> {
-  const base = session.server_base_url;
-  const res = await fetchWithDebugLog(`${base}api/local_executor/devices`, {
-    method: 'GET',
-    headers: authHeaders(session.access_token),
-  });
-  if (!res.ok) throw new Error(`获取设备列表失败: ${res.status}`);
+  const base = ensureSlash(session.server_base_url);
+  const res = await fetchWithDebugLog(
+    `${base}api/local_executor/devices`,
+    {
+      method: 'GET',
+      headers: authHeaders(session.access_token),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    },
+    { omitResponseBody: true, omitRequestBody: true, redactUrl: true },
+  );
+  if (!res.ok) throw await parseBgTasksApiError(res, '获取设备列表失败');
   return (await res.json()) as { devices: Array<Record<string, unknown>> };
+}
+
+/** 查询某台执行端上的后台任务列表（对齐 server.py GET /api/local_executor/{device_id}/bg_tasks）。 */
+export async function getLocalExecutorBgTasks(
+  session: Session,
+  deviceId: string,
+  opts?: { runningOnly?: boolean; signal?: AbortSignal },
+): Promise<Record<string, unknown>> {
+  const base = ensureSlash(session.server_base_url);
+  const runningOnly = opts?.runningOnly !== false;
+  const res = await fetchWithDebugLog(
+    `${base}api/local_executor/${encodeURIComponent(deviceId)}/bg_tasks?running_only=${runningOnly ? 'true' : 'false'}`,
+    {
+      method: 'GET',
+      headers: authHeaders(session.access_token),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    },
+    { omitResponseBody: true, omitRequestBody: true, redactUrl: true },
+  );
+  if (!res.ok) throw await parseBgTasksApiError(res, '获取后台任务失败');
+  return (await res.json()) as Record<string, unknown>;
+}
+
+/** 查询单个后台任务详情及最近日志尾部（对齐 server.py GET /api/local_executor/{device_id}/bg_tasks/{task_id}）。 */
+export async function getLocalExecutorBgTaskDetail(
+  session: Session,
+  deviceId: string,
+  taskId: string,
+  opts?: { tailBytes?: number; signal?: AbortSignal },
+): Promise<Record<string, unknown>> {
+  const base = ensureSlash(session.server_base_url);
+  const tailBytes = opts?.tailBytes ?? 16384;
+  const res = await fetchWithDebugLog(
+    `${base}api/local_executor/${encodeURIComponent(deviceId)}/bg_tasks/${encodeURIComponent(taskId)}?tail_bytes=${encodeURIComponent(String(tailBytes))}`,
+    {
+      method: 'GET',
+      headers: authHeaders(session.access_token),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    },
+    { omitResponseBody: true, omitRequestBody: true, redactUrl: true },
+  );
+  if (!res.ok) throw await parseBgTasksApiError(res, '获取任务详情失败');
+  return (await res.json()) as Record<string, unknown>;
+}
+
+export type CocoderReadFileResult = {
+  ok: true;
+  content: string;
+  truncated: boolean;
+  totalBytes: number | null;
+  totalLines: number | null;
+  startLine: number | null;
+  returnedLines: number | null;
+  kind?: string;
+};
+
+export class CocoderApiError extends Error {
+  status?: number;
+  detail?: string;
+  constructor(message: string, opts?: { status?: number; detail?: string }) {
+    super(message);
+    this.name = 'CocoderApiError';
+    this.status = opts?.status;
+    this.detail = opts?.detail;
+  }
+}
+
+/**
+ * 复用服务端既有 `POST /api/cocoder/read_file` 读取执行端本地文件行段（不改服务端协议）。
+ * 用于移动端点击 `<flops_ref kind="local_file_lines" .../>` 查看目标设备代码上下文。
+ */
+export async function readCocoderFile(
+  session: Session,
+  params: {
+    deviceId: string;
+    path: string;
+    offset?: number;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<CocoderReadFileResult> {
+  const base = ensureSlash(session.server_base_url);
+  const body: Record<string, unknown> = {
+    device_id: params.deviceId,
+    path: params.path,
+  };
+  if (typeof params.offset === 'number' && Number.isFinite(params.offset)) {
+    body.offset = Math.floor(params.offset);
+  }
+  if (typeof params.limit === 'number' && Number.isFinite(params.limit)) {
+    body.limit = Math.floor(params.limit);
+  }
+  const res = await fetchWithDebugLog(
+    `${base}api/cocoder/read_file`,
+    {
+      method: 'POST',
+      headers: authHeaders(session.access_token),
+      body: JSON.stringify(body),
+      ...(params.signal ? { signal: params.signal } : {}),
+    },
+    { log4xxAsInfo: true, omitResponseBody: true, omitRequestBody: true },
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { detail?: unknown; error?: unknown };
+    const detail =
+      typeof err.detail === 'string'
+        ? err.detail
+        : typeof err.error === 'string'
+          ? err.error
+          : `HTTP ${res.status}`;
+    throw new CocoderApiError(detail, { status: res.status, detail });
+  }
+  const data = (await res.json()) as Record<string, unknown>;
+  if (data.ok === false || data.success === false) {
+    const detail =
+      typeof data.error === 'string'
+        ? data.error
+        : typeof data.detail === 'string'
+          ? data.detail
+          : 'read failed';
+    throw new CocoderApiError(detail, { status: 200, detail });
+  }
+  const kind = typeof data.kind === 'string' ? data.kind : undefined;
+  const content =
+    typeof data.content === 'string'
+      ? data.content
+      : typeof data.text === 'string'
+        ? data.text
+        : '';
+  return {
+    ok: true,
+    content,
+    truncated: Boolean(data.truncated),
+    totalBytes:
+      typeof data.total_bytes === 'number' &&
+      Number.isSafeInteger(data.total_bytes) &&
+      data.total_bytes >= 0
+        ? data.total_bytes
+        : null,
+    totalLines:
+      typeof data.total_lines === 'number' &&
+      Number.isSafeInteger(data.total_lines) &&
+      data.total_lines >= 0
+        ? data.total_lines
+        : null,
+    startLine:
+      typeof data.start_line === 'number' &&
+      Number.isSafeInteger(data.start_line) &&
+      data.start_line >= 1
+        ? data.start_line
+        : null,
+    returnedLines:
+      typeof data.returned_lines === 'number' &&
+      Number.isSafeInteger(data.returned_lines) &&
+      data.returned_lines >= 0
+        ? data.returned_lines
+        : null,
+    kind,
+  };
 }
 
 export async function getLocalExecutorCodingSessions(
