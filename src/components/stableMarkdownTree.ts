@@ -9,17 +9,24 @@ import {
   prepareSourceWithOpenFence,
   type OpenFenceState,
 } from '../chat/assistantCodeRefs';
+import {
+  flopsBoldSentinelPlugin,
+  normalizeMarkdownBold,
+} from './normalizeMarkdownBold';
 
 export type { OpenFenceState } from '../chat/assistantCodeRefs';
 
 const markdownFinal = new MarkdownIt({ typographer: true });
 markdownFinal.use(flopsCodeRefMarkdownPlugin, { streaming: false, suppressAll: false });
+markdownFinal.use(flopsBoldSentinelPlugin);
 
 const markdownStreaming = new MarkdownIt({ typographer: true });
 markdownStreaming.use(flopsCodeRefMarkdownPlugin, { streaming: true, suppressAll: false });
+markdownStreaming.use(flopsBoldSentinelPlugin);
 
 const markdownSuppressed = new MarkdownIt({ typographer: true });
 markdownSuppressed.use(flopsCodeRefMarkdownPlugin, { streaming: false, suppressAll: true });
+markdownSuppressed.use(flopsBoldSentinelPlugin);
 
 export type BlockCodeRefAnalysis = {
   hasUnresolvedScope: boolean;
@@ -170,23 +177,26 @@ export function stableMarkdownTree(
   initialOpenFence: OpenFenceState | null = null,
 ): React.ReactNode {
   const prepared = prepareSourceWithOpenFence(source, initialOpenFence);
+  const boldNormalized = normalizeMarkdownBold(prepared.parseSource);
   const effectiveSuppress = suppressCodeRefs || prepared.forceSuppress;
   const md = effectiveSuppress
     ? markdownSuppressed
     : isStreaming
       ? markdownStreaming
       : markdownFinal;
-  const mdForParser = prepared.syntheticFence
+  const needCustomEnv = Boolean(prepared.syntheticFence || boldNormalized.sentinel);
+  const mdForParser = needCustomEnv
     ? {
         parse: (src: string, env?: Record<string, unknown>) =>
           md.parse(src, {
             ...(env ?? {}),
-            __flopsRefSyntheticFence: prepared.syntheticFence,
+            ...(prepared.syntheticFence ? { __flopsRefSyntheticFence: prepared.syntheticFence } : {}),
+            ...(boldNormalized.sentinel ? { __flopsBoldSentinel: boldNormalized.sentinel } : {}),
           }),
       }
     : md;
   return parser(
-    prepared.parseSource,
+    boldNormalized.text,
     ((nodes: ASTNode[]) => {
       const visit = (items: ASTNode[], parent: string) =>
         items.forEach((node, index) => {
