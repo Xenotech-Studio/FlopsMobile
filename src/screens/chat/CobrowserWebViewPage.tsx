@@ -109,8 +109,11 @@ export type CobrowserWebViewPageProps = {
 };
 
 export type CobrowserStatusPageProps = {
+  accountKey?: string;
   hasSession: boolean;
   conversationId: string;
+  workspaceVisible?: boolean;
+  isFocused?: boolean;
   hasLoaded: boolean;
   loading: boolean;
   refreshing: boolean;
@@ -1004,6 +1007,19 @@ export function CobrowserWebViewPage({
   );
 
   const backgroundRetainedCount = Math.max(0, retainedWebViewCount - 1);
+  const handleRefreshTabs = useCallback(() => {
+    if (
+      !mountedRef.current ||
+      !isPageActiveRef.current ||
+      ownerIdentity !== ownerIdentityRef.current ||
+      instanceIdentity !== instanceIdentityRef.current ||
+      renderAuthEpoch !== authEpochRef.current
+    ) {
+      return;
+    }
+    onRefreshTabs();
+  }, [ownerIdentity, instanceIdentity, renderAuthEpoch, onRefreshTabs]);
+
   const handleRequestReleaseBackgroundTabs = useCallback(() => {
     if (!isUserActionCurrent()) return;
     if (!onReleaseBackgroundTabs || backgroundRetainedCount <= 0) return;
@@ -1066,7 +1082,7 @@ export function CobrowserWebViewPage({
           <Text style={styles.blockedMeta}>{formatDeviceLine(tab)}</Text>
           <TouchableOpacity
             style={styles.actionBtn}
-            onPress={onRefreshTabs}
+            onPress={handleRefreshTabs}
             disabled={refreshing}
             activeOpacity={0.7}
             testID="cobrowser-blocked-refresh-btn"
@@ -1132,7 +1148,7 @@ export function CobrowserWebViewPage({
                 tone: 'warn',
                 text: `标签同步刷新失败：${refreshError}`,
                 actionLabel: '重试',
-                onAction: onRefreshTabs,
+                onAction: handleRefreshTabs,
               }
             : showCountAdvisoryBanner
               ? {
@@ -1359,9 +1375,10 @@ export function CobrowserWebViewPage({
           <View style={styles.infoActions}>
             <TouchableOpacity
               style={styles.infoActionBtn}
-              onPress={onRefreshTabs}
+              onPress={handleRefreshTabs}
               disabled={refreshing}
               activeOpacity={0.7}
+              testID="cobrowser-info-sync-btn"
             >
               <Text style={styles.infoActionText}>
                 {refreshing ? '正在同步标签…' : '同步桌面标签状态'}
@@ -1555,8 +1572,11 @@ export function CobrowserWebViewPage({
 }
 
 export function CobrowserStatusPage({
+  accountKey = '',
   hasSession,
   conversationId,
+  workspaceVisible = true,
+  isFocused = true,
   hasLoaded,
   loading,
   refreshing,
@@ -1573,6 +1593,59 @@ export function CobrowserStatusPage({
 }: CobrowserStatusPageProps) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
+
+  const [appState, setAppState] = useState<AppStateStatus>(AppState.currentState || 'active');
+  const isStatusActive = workspaceVisible && isFocused && isAppStateForeground(appState);
+  const statusOwner = `${accountKey}::${conversationId}`;
+  const statusFingerprint = `${statusOwner}|${hasSession ? '1' : '0'}|${authExpired ? '1' : '0'}|${forbiddenError ?? ''}|${deviceVerifyError ?? ''}|${error ?? ''}`;
+
+  const mountedRef = useRef(true);
+  const workspaceVisibleRef = useRef(workspaceVisible);
+  workspaceVisibleRef.current = workspaceVisible;
+  const isFocusedRef = useRef(isFocused);
+  isFocusedRef.current = isFocused;
+  const isStatusActiveRef = useRef(isStatusActive);
+  isStatusActiveRef.current = isStatusActive;
+  const statusOwnerRef = useRef(statusOwner);
+  statusOwnerRef.current = statusOwner;
+  const lastStatusFingerprintRef = useRef(statusFingerprint);
+  const statusEpochRef = useRef(0);
+  if (lastStatusFingerprintRef.current !== statusFingerprint) {
+    lastStatusFingerprintRef.current = statusFingerprint;
+    statusEpochRef.current += 1;
+  }
+  const renderStatusEpoch = statusEpochRef.current;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      statusEpochRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      isStatusActiveRef.current =
+        workspaceVisibleRef.current && isFocusedRef.current && isAppStateForeground(nextState);
+      setAppState(nextState);
+    });
+    return () => {
+      sub?.remove?.();
+    };
+  }, []);
+
+  const handleStatusRefresh = useCallback(() => {
+    if (
+      !mountedRef.current ||
+      !isStatusActiveRef.current ||
+      statusOwner !== statusOwnerRef.current ||
+      renderStatusEpoch !== statusEpochRef.current
+    ) {
+      return;
+    }
+    onRefresh();
+  }, [statusOwner, renderStatusEpoch, onRefresh]);
 
   const containerStyle = [
     styles.blockedWrap,
@@ -1627,7 +1700,7 @@ export function CobrowserStatusPage({
           <Text style={styles.blockedExplanation}>{forbiddenError}</Text>
           <TouchableOpacity
             style={styles.actionBtn}
-            onPress={onRefresh}
+            onPress={handleStatusRefresh}
             disabled={refreshing}
             activeOpacity={0.7}
             testID="cobrowser-status-refresh-btn"
@@ -1650,7 +1723,7 @@ export function CobrowserStatusPage({
           </Text>
           <TouchableOpacity
             style={styles.actionBtn}
-            onPress={onRefresh}
+            onPress={handleStatusRefresh}
             disabled={refreshing}
             activeOpacity={0.7}
             testID="cobrowser-status-refresh-btn"
@@ -1671,7 +1744,7 @@ export function CobrowserStatusPage({
           <Text style={styles.blockedExplanation}>{error}</Text>
           <TouchableOpacity
             style={styles.actionBtn}
-            onPress={onRefresh}
+            onPress={handleStatusRefresh}
             disabled={refreshing}
             activeOpacity={0.7}
             testID="cobrowser-status-refresh-btn"
@@ -1694,7 +1767,7 @@ export function CobrowserStatusPage({
           </Text>
           <TouchableOpacity
             style={styles.actionBtn}
-            onPress={onRefresh}
+            onPress={handleStatusRefresh}
             disabled={refreshing}
             activeOpacity={0.7}
             testID="cobrowser-status-refresh-btn"
@@ -1717,7 +1790,7 @@ export function CobrowserStatusPage({
           </Text>
           <TouchableOpacity
             style={styles.actionBtn}
-            onPress={onRefresh}
+            onPress={handleStatusRefresh}
             disabled={refreshing}
             activeOpacity={0.7}
             testID="cobrowser-status-refresh-btn"

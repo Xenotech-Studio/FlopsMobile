@@ -418,4 +418,176 @@ describe('useCobrowserTabs: 独立并发结算、fail-closed 与协议回退', (
       jest.useRealTimers();
     }
   });
+
+  test('旧会话/旧账号（含 A→B→A 切回）refresh 闭包绝不发起请求；无视 abort 的延迟旧响应绝不污染当前会话', async () => {
+    // 1) 账号 A + conv-1 加载成功，捕获旧 refresh 闭包
+    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+    mockGetSharedTabs.mockResolvedValueOnce({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://acc-a-conv1.example.com/',
+          title: 'A Conv1',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't1', revision: 1 },
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(<Harness conversationId="conv-1" />);
+    });
+    await flushMicrotasks();
+    expect(latest.tabByKey['shared:t1']?.urlInfo.loadUrl).toBe('https://acc-a-conv1.example.com/');
+
+    const staleRefreshConv1 = latest.refresh;
+
+    // 发起一轮延迟请求（模拟底层 fetch 无视 AbortSignal 仍迟到 resolve）
+    const delayedDevA1 = createDeferred<{ devices: unknown[] }>();
+    const delayedV2A1 = createDeferred<{ shared_tabs: unknown[]; shared_selection: unknown }>();
+    mockGetDevices.mockImplementationOnce(() => delayedDevA1.promise);
+    mockGetSharedTabs.mockImplementationOnce(() => delayedV2A1.promise);
+    act(() => {
+      latest.refresh({ silent: true });
+    });
+
+    // 2) 切到 conv-2（同账号 A，且服务端返回相同 tabId 't1'）
+    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+    mockGetSharedTabs.mockResolvedValueOnce({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-2',
+          canonical_url: 'https://acc-a-conv2.example.com/',
+          title: 'A Conv2',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't1', revision: 1 },
+    });
+    await act(async () => {
+      tree.update(<Harness conversationId="conv-2" />);
+    });
+    await flushMicrotasks();
+    expect(latest.tabByKey['shared:t1']?.urlInfo.loadUrl).toBe('https://acc-a-conv2.example.com/');
+
+    // 重放 conv-1 的旧 refresh 闭包：绝不可发任何网络请求！
+    const devCallsBefore = mockGetDevices.mock.calls.length;
+    const v2CallsBefore = mockGetSharedTabs.mock.calls.length;
+    act(() => {
+      staleRefreshConv1();
+    });
+    await flushMicrotasks();
+    expect(mockGetDevices.mock.calls.length).toBe(devCallsBefore);
+    expect(mockGetSharedTabs.mock.calls.length).toBe(v2CallsBefore);
+    expect(latest.tabByKey['shared:t1']?.urlInfo.loadUrl).toBe('https://acc-a-conv2.example.com/');
+
+    // 3) 账号 A → B → A（回到 conv-1）：世代已推进，旧 conv-1/A 闭包与无视 abort 的旧响应必须全部被拒绝
+    mockSessionValue = {
+      user_id: 'u2',
+      server_base_url: 'https://flops.test/',
+      access_token: 'tok-2',
+    };
+    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+    mockGetSharedTabs.mockResolvedValueOnce({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://acc-b-conv1.example.com/',
+          title: 'B Conv1',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't1', revision: 1 },
+    });
+    await act(async () => {
+      tree.update(<Harness conversationId="conv-1" />);
+    });
+    await flushMicrotasks();
+    expect(latest.tabByKey['shared:t1']?.urlInfo.loadUrl).toBe('https://acc-b-conv1.example.com/');
+
+    mockSessionValue = {
+      user_id: 'u1',
+      server_base_url: 'https://flops.test/',
+      access_token: 'tok-1',
+    };
+    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+    mockGetSharedTabs.mockResolvedValueOnce({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://acc-a-returned-v2.example.com/',
+          title: 'A Returned V2',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't1', revision: 2 },
+    });
+    await act(async () => {
+      tree.update(<Harness conversationId="conv-1" />);
+    });
+    await flushMicrotasks();
+    expect(latest.tabByKey['shared:t1']?.urlInfo.loadUrl).toBe(
+      'https://acc-a-returned-v2.example.com/',
+    );
+
+    // 即使回到了账号 A + conv-1，旧世代的 staleRefreshConv1 仍必须被拒绝且不发请求
+    const devCallsAfterReturn = mockGetDevices.mock.calls.length;
+    const v2CallsAfterReturn = mockGetSharedTabs.mock.calls.length;
+    act(() => {
+      staleRefreshConv1();
+    });
+    await flushMicrotasks();
+    expect(mockGetDevices.mock.calls.length).toBe(devCallsAfterReturn);
+    expect(mockGetSharedTabs.mock.calls.length).toBe(v2CallsAfterReturn);
+
+    // 无视 AbortSignal 的延迟旧响应落地：绝不可把 acc-a-returned-v2 覆盖回旧 URL！
+    delayedDevA1.resolve({ devices: [OWNED_V2_DEVICE] });
+    delayedV2A1.resolve({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://stale-old-epoch.example.com/',
+          title: 'Stale Old Epoch',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't1', revision: 99 },
+    });
+    await flushMicrotasks();
+    expect(latest.tabByKey['shared:t1']?.urlInfo.loadUrl).toBe(
+      'https://acc-a-returned-v2.example.com/',
+    );
+
+    // 最新 refresh 回调正常工作
+    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+    mockGetSharedTabs.mockResolvedValueOnce({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://acc-a-fresh-v3.example.com/',
+          title: 'A Fresh V3',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't1', revision: 3 },
+    });
+    act(() => {
+      latest.refresh();
+    });
+    await flushMicrotasks();
+    expect(latest.tabByKey['shared:t1']?.urlInfo.loadUrl).toBe(
+      'https://acc-a-fresh-v3.example.com/',
+    );
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
 });

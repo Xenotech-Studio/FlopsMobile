@@ -203,11 +203,24 @@ export function WorkspaceBody({
     enabled: !pending,
   });
   const { refresh: refreshCobrowser } = cobrowser;
-  const handleCobrowserRefresh = useCallback(() => {
-    refreshCobrowser();
-  }, [refreshCobrowser]);
 
   const titleOwnerKey = `${cobrowser.accountKey}::${cobrowser.conversationId}`;
+  const titleOwnerKeyRef = useRef(titleOwnerKey);
+  titleOwnerKeyRef.current = titleOwnerKey;
+  const workspaceVisibleRef = useRef(workspaceVisible);
+  workspaceVisibleRef.current = workspaceVisible;
+  const pendingRef = useRef(Boolean(pending));
+  pendingRef.current = Boolean(pending);
+  const handleCobrowserRefresh = useCallback(() => {
+    if (
+      titleOwnerKey !== titleOwnerKeyRef.current ||
+      !workspaceVisibleRef.current ||
+      pendingRef.current
+    ) {
+      return;
+    }
+    refreshCobrowser();
+  }, [refreshCobrowser, titleOwnerKey]);
   const [liveBrowserTitleState, setLiveBrowserTitleState] = useState<{
     ownerKey: string;
     titles: Record<string, string>;
@@ -391,10 +404,6 @@ export function WorkspaceBody({
       sub?.remove?.();
     };
   }, [titleOwnerKey]);
-  const titleOwnerKeyRef = useRef(titleOwnerKey);
-  titleOwnerKeyRef.current = titleOwnerKey;
-  const workspaceVisibleRef = useRef(workspaceVisible);
-  workspaceVisibleRef.current = workspaceVisible;
   const activeCobrowserTabIdRef = useRef(activeCobrowserTabId);
   activeCobrowserTabIdRef.current = activeCobrowserTabId;
   const handleDismissMemoryWarning = useCallback(() => {
@@ -789,8 +798,11 @@ export function WorkspaceBody({
                       />
                     ) : (
                       <CobrowserStatusPage
+                        accountKey={cobrowser.accountKey}
                         hasSession={cobrowser.hasSession}
                         conversationId={cobrowser.conversationId}
+                        workspaceVisible={workspaceVisible}
+                        isFocused={workspaceVisible && i === selectedIndex}
                         hasLoaded={cobrowser.hasLoaded}
                         loading={cobrowser.loading}
                         refreshing={cobrowser.refreshing}

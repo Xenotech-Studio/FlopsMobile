@@ -104,7 +104,12 @@ export function useCobrowserTabs(params: {
   const sessionKey = session
     ? `${session.user_id}|${session.server_base_url}|${session.access_token}`
     : '';
-  const accountKey = session?.user_id ? `${session.user_id}|${session.server_base_url}` : '';
+  // 仅当凭证三元组真正变化时才替换引用，避免外层 Context 浅拷贝对象触发无意义重置
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const stableSession = useMemo(() => session, [sessionKey]);
+  const accountKey = stableSession?.user_id
+    ? `${stableSession.user_id}|${stableSession.server_base_url}`
+    : '';
   const cid = String(params.conversationId || '').trim();
   const enabled = params.enabled;
   const ownerKey = `${sessionKey}::${cid}`;
@@ -125,11 +130,12 @@ export function useCobrowserTabs(params: {
   const [authExpired, setAuthExpired] = useState(false);
 
   const mountedRef = useRef(true);
-  const sessionRef = useRef(session);
-  sessionRef.current = session;
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
+  const currentCidRef = useRef(cid);
+  currentCidRef.current = cid;
   const lastOwnerKeyRef = useRef(ownerKey);
+  const lastEnabledRef = useRef(enabled);
   const epochRef = useRef(0);
   const fetchSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -137,9 +143,11 @@ export function useCobrowserTabs(params: {
   const tabsRef = useRef<CobrowserTabItem[]>([]);
   const prevStreamConnectedRef = useRef(streamConnected);
 
-  // 渲染期同步失效守卫：账号 / 会话切换当帧立即推进代次并清空 refs，防止跨帧残留 WebView
-  if (lastOwnerKeyRef.current !== ownerKey) {
+  // 渲染期同步失效守卫：账号 / 会话 / enabled 任一变化当帧立即推进代次并中止在途请求，
+  // 彻底阻止旧会话、旧账号（含 A→B→A 切回）或旧轮次回调发起请求或回写状态。
+  if (lastOwnerKeyRef.current !== ownerKey || lastEnabledRef.current !== enabled) {
     lastOwnerKeyRef.current = ownerKey;
+    lastEnabledRef.current = enabled;
     epochRef.current += 1;
     fetchSeqRef.current += 1;
     tabsRef.current = [];
@@ -147,7 +155,12 @@ export function useCobrowserTabs(params: {
       abortRef.current.abort();
       abortRef.current = null;
     }
+    if (sseRefreshTimerRef.current !== null) {
+      clearTimeout(sseRefreshTimerRef.current);
+      sseRefreshTimerRef.current = null;
+    }
   }
+  const renderEpoch = epochRef.current;
 
   const isStateCurrent = stateOwnerKey === ownerKey;
   const visibleTabs = useMemo(() => (isStateCurrent ? tabs : []), [isStateCurrent, tabs]);
@@ -201,10 +214,25 @@ export function useCobrowserTabs(params: {
 
   const loadSnapshot = useCallback(
     (opts?: { silent?: boolean }) => {
-      const activeSession = sessionRef.current;
-      const capturedOwnerKey = lastOwnerKeyRef.current;
-      if (!enabledRef.current || !activeSession || !activeSession.access_token || !cid) return;
-      const capturedEpoch = epochRef.current;
+      // 严守闭包自身绑定的 (ownerKey, cid, stableSession, renderEpoch)：
+      // 发请求前核对实时身份、会话 ID 与世代；旧会话/旧账号（含 A→B→A）闭包直接拒绝，绝不发请求！
+      if (
+        !mountedRef.current ||
+        !enabled ||
+        !enabledRef.current ||
+        !stableSession ||
+        !stableSession.access_token ||
+        !cid ||
+        ownerKey !== lastOwnerKeyRef.current ||
+        renderEpoch !== epochRef.current ||
+        cid !== currentCidRef.current
+      ) {
+        return;
+      }
+      const activeSession = stableSession;
+      const capturedOwnerKey = ownerKey;
+      const capturedCid = cid;
+      const capturedEpoch = renderEpoch;
       const seq = ++fetchSeqRef.current;
       const silent = Boolean(opts?.silent && hasLoadedRef.current);
 
@@ -225,12 +253,15 @@ export function useCobrowserTabs(params: {
       let sharedErr: unknown = null;
       let v1Started = false;
 
+      // 即使外部 fetch 忽略 AbortSignal，响应落地仍以 ownerKey + epoch + cid + seq 四重校验兜底拒绝
       const isStillCurrent = () =>
         !terminated &&
         mountedRef.current &&
+        enabledRef.current &&
         !controller.signal.aborted &&
         capturedOwnerKey === lastOwnerKeyRef.current &&
         capturedEpoch === epochRef.current &&
+        capturedCid === currentCidRef.current &&
         seq === fetchSeqRef.current;
 
       const finishRoundFlags = () => {
@@ -456,17 +487,35 @@ export function useCobrowserTabs(params: {
         },
       );
     },
-    [cid, clearAuthorizedTabs],
+    [ownerKey, cid, stableSession, enabled, renderEpoch, clearAuthorizedTabs],
   );
 
   const scheduleCoalescedRefresh = useCallback(() => {
+    if (
+      !mountedRef.current ||
+      !enabled ||
+      !enabledRef.current ||
+      ownerKey !== lastOwnerKeyRef.current ||
+      renderEpoch !== epochRef.current ||
+      cid !== currentCidRef.current
+    ) {
+      return;
+    }
     if (sseRefreshTimerRef.current !== null) return;
     sseRefreshTimerRef.current = setTimeout(() => {
       sseRefreshTimerRef.current = null;
-      if (!mountedRef.current || !enabledRef.current) return;
+      if (
+        !mountedRef.current ||
+        !enabledRef.current ||
+        ownerKey !== lastOwnerKeyRef.current ||
+        renderEpoch !== epochRef.current ||
+        cid !== currentCidRef.current
+      ) {
+        return;
+      }
       loadSnapshot({ silent: true });
     }, 120);
-  }, [loadSnapshot]);
+  }, [ownerKey, cid, enabled, renderEpoch, loadSnapshot]);
 
   // 会话 / 账号 / enabled 变化时重置并按需首拉
   useEffect(() => {
@@ -487,20 +536,27 @@ export function useCobrowserTabs(params: {
     setForbiddenError(null);
     setAuthExpired(false);
 
-    if (enabled && sessionRef.current?.access_token && cid) {
+    if (enabled && stableSession?.access_token && cid) {
       loadSnapshot();
     }
-  }, [ownerKey, cid, enabled, cancelInflight, loadSnapshot]);
+  }, [ownerKey, cid, enabled, stableSession, renderEpoch, cancelInflight, loadSnapshot]);
 
-  // 订阅 inbox SSE：实时感知桌面端 / Agent 增删改标签与选中态推进
+  // 订阅 inbox SSE：实时感知桌面端 / Agent 增删改标签与选中态推进（严格校验订阅世代与当前会话/账号）
   useEffect(() => {
     if (!enabled || !cid || !sessionKey) return;
+    const isSubCurrent = () =>
+      mountedRef.current &&
+      enabledRef.current &&
+      ownerKey === lastOwnerKeyRef.current &&
+      renderEpoch === epochRef.current &&
+      cid === currentCidRef.current;
+
     const unsubTabs = subscribeCobrowserSharedTabsChanged((changedCid) => {
-      if (changedCid !== cid) return;
+      if (!isSubCurrent() || changedCid !== cid) return;
       scheduleCoalescedRefresh();
     });
     const unsubSel = subscribeCobrowserSharedSelection((ev) => {
-      if (ev.conversationId !== cid) return;
+      if (!isSubCurrent() || ev.conversationId !== cid) return;
       setSelection((prev) =>
         reconcileCobrowserSelection(prev, tabsRef.current, {
           sharedTabId: ev.sharedTabId,
@@ -515,27 +571,45 @@ export function useCobrowserTabs(params: {
       unsubTabs();
       unsubSel();
     };
-  }, [enabled, cid, sessionKey, scheduleCoalescedRefresh]);
+  }, [enabled, cid, sessionKey, ownerKey, renderEpoch, scheduleCoalescedRefresh]);
 
   // inbox SSE 断线重连后对账刷新
   useEffect(() => {
     const prev = prevStreamConnectedRef.current;
     prevStreamConnectedRef.current = streamConnected;
-    if (!prev && streamConnected && enabled && cid && sessionRef.current?.access_token) {
+    if (
+      !prev &&
+      streamConnected &&
+      enabled &&
+      cid &&
+      stableSession?.access_token &&
+      ownerKey === lastOwnerKeyRef.current &&
+      renderEpoch === epochRef.current
+    ) {
       loadSnapshot({ silent: true });
     }
-  }, [streamConnected, enabled, cid, loadSnapshot]);
+  }, [streamConnected, enabled, cid, stableSession, ownerKey, renderEpoch, loadSnapshot]);
 
-  // App 回前台时静默刷新标签与设备状态
+  // App 回前台时静默刷新标签与设备状态（绑定当次 ownerKey + renderEpoch，绝不跨账号/会话触发）
   useEffect(() => {
+    if (!enabled || !cid || !stableSession?.access_token) return;
     const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState !== 'active' || !mountedRef.current || !enabledRef.current) return;
-      if (cid && sessionRef.current?.access_token) {
-        loadSnapshot({ silent: true });
+      if (
+        nextState !== 'active' ||
+        !mountedRef.current ||
+        !enabledRef.current ||
+        ownerKey !== lastOwnerKeyRef.current ||
+        renderEpoch !== epochRef.current ||
+        cid !== currentCidRef.current
+      ) {
+        return;
       }
+      loadSnapshot({ silent: true });
     });
-    return () => sub.remove();
-  }, [cid, loadSnapshot]);
+    return () => {
+      sub?.remove?.();
+    };
+  }, [enabled, cid, stableSession, ownerKey, renderEpoch, loadSnapshot]);
 
   const tabKeys = useMemo(() => visibleTabs.map((t) => t.key), [visibleTabs]);
   const tabByKey = useMemo(() => {
