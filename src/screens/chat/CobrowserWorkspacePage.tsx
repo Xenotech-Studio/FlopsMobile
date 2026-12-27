@@ -40,8 +40,10 @@ import {
 } from '../../utils/cobrowserBus';
 import {
   EMPTY_COBROWSER_SELECTION,
+  authorizedCobrowserActionSignature,
   canCopyCobrowserTabUrl,
   canOpenCobrowserTabLocally,
+  cobrowserTabMatchesActionSnapshot,
   mergeCobrowserTabs,
   normalizeCobrowserDevices,
   reconcileCobrowserSelection,
@@ -403,6 +405,10 @@ export function CobrowserWorkspacePage({
           devicesVerified: true,
         });
 
+        const prevActionSig = authorizedCobrowserActionSignature(tabsRef.current);
+        const nextActionSig = authorizedCobrowserActionSignature(merged.tabs);
+        const actionsChanged = prevActionSig !== nextActionSig || merged.tabs.length === 0;
+
         lastFetchedAtRef.current = Date.now();
         tabsRef.current = merged.tabs;
         setAuthExpired(false);
@@ -412,9 +418,13 @@ export function CobrowserWorkspacePage({
         setUnverifiableDeviceCount(merged.unverifiableDeviceCount);
         setTabs(merged.tabs);
         setSelection((prev) => reconcileCobrowserSelection(prev, merged.tabs, sharedSelection));
-        if (merged.tabs.length === 0) {
+        if (actionsChanged) {
           openingSeqRef.current += 1;
           authEpochRef.current += 1;
+          if (copyTimerRef.current !== null) {
+            clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = null;
+          }
           setOpeningKey(null);
           setOpenError(null);
           setCopiedKey(null);
@@ -485,18 +495,25 @@ export function CobrowserWorkspacePage({
 
           const currentCachedTabs = tabsRef.current;
           if (currentCachedTabs.length > 0) {
+            const prevActionSig = authorizedCobrowserActionSignature(currentCachedTabs);
             const refiltered = refilterCachedCobrowserTabs(currentCachedTabs, nextCatalog);
+            const nextActionSig = authorizedCobrowserActionSignature(refiltered.tabs);
             tabsRef.current = refiltered.tabs;
             setTabs(refiltered.tabs);
             setExcludedUnauthorizedCount(refiltered.excludedUnauthorizedCount);
             setUnverifiableDeviceCount(refiltered.unverifiableDeviceCount);
             setSelection((prev) => reconcileCobrowserSelection(prev, refiltered.tabs));
             if (
+              prevActionSig !== nextActionSig ||
               refiltered.tabs.length !== currentCachedTabs.length ||
               refiltered.tabs.length === 0
             ) {
               openingSeqRef.current += 1;
               authEpochRef.current += 1;
+              if (copyTimerRef.current !== null) {
+                clearTimeout(copyTimerRef.current);
+                copyTimerRef.current = null;
+              }
               setOpeningKey(null);
               setOpenError(null);
               setCopiedKey(null);
@@ -669,26 +686,32 @@ export function CobrowserWorkspacePage({
     async (tab: CobrowserTabItem, capturedAuthEpoch: number) => {
       const capturedOwnerKey = ownerKey;
       const capturedEpoch = epochRef.current;
+      const latestMatch = tabsRef.current.find(
+        (t) => cobrowserTabMatchesActionSnapshot(t, tab) && canOpenCobrowserTabLocally(t),
+      );
       if (
+        !latestMatch ||
         !canOpenCobrowserTabLocally(tab) ||
         !mountedRef.current ||
         capturedOwnerKey !== lastOwnerKeyRef.current ||
-        capturedAuthEpoch !== authEpochRef.current ||
-        !tabsRef.current.some((t) => t.key === tab.key && canOpenCobrowserTabLocally(t))
+        capturedAuthEpoch !== authEpochRef.current
       ) {
         return;
       }
       const openSeq = ++openingSeqRef.current;
       setOpenError(null);
-      setOpeningKey(tab.key);
+      setOpeningKey(latestMatch.key);
       try {
-        const result = await openCobrowserUrlLocally(tab.rawUrl);
+        const result = await openCobrowserUrlLocally(latestMatch.rawUrl);
         if (
           !mountedRef.current ||
           capturedOwnerKey !== lastOwnerKeyRef.current ||
           capturedEpoch !== epochRef.current ||
           capturedAuthEpoch !== authEpochRef.current ||
-          openSeq !== openingSeqRef.current
+          openSeq !== openingSeqRef.current ||
+          !tabsRef.current.some(
+            (t) => cobrowserTabMatchesActionSnapshot(t, latestMatch) && canOpenCobrowserTabLocally(t),
+          )
         ) {
           return;
         }
@@ -703,7 +726,7 @@ export function CobrowserWorkspacePage({
           capturedAuthEpoch === authEpochRef.current &&
           openSeq === openingSeqRef.current
         ) {
-          setOpeningKey((cur) => (cur === tab.key ? null : cur));
+          setOpeningKey((cur) => (cur === latestMatch.key ? null : cur));
         }
       }
     },
@@ -712,20 +735,23 @@ export function CobrowserWorkspacePage({
 
   const handleCopyUrl = useCallback(
     (tab: CobrowserTabItem, capturedAuthEpoch: number) => {
+      const latestMatch = tabsRef.current.find(
+        (t) => cobrowserTabMatchesActionSnapshot(t, tab) && canCopyCobrowserTabUrl(t),
+      );
       if (
+        !latestMatch ||
         !canCopyCobrowserTabUrl(tab) ||
-        !tab.urlInfo.displayUrl ||
+        !latestMatch.urlInfo.displayUrl ||
         !mountedRef.current ||
         ownerKey !== lastOwnerKeyRef.current ||
-        capturedAuthEpoch !== authEpochRef.current ||
-        !tabsRef.current.some((t) => t.key === tab.key && canCopyCobrowserTabUrl(t))
+        capturedAuthEpoch !== authEpochRef.current
       ) {
         return;
       }
       const capturedOwnerKey = ownerKey;
       const capturedEpoch = epochRef.current;
-      Clipboard.setString(tab.urlInfo.openUrl || tab.urlInfo.displayUrl);
-      setCopiedKey(tab.key);
+      Clipboard.setString(latestMatch.urlInfo.openUrl || latestMatch.urlInfo.displayUrl);
+      setCopiedKey(latestMatch.key);
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => {
         copyTimerRef.current = null;

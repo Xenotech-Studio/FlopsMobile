@@ -4,8 +4,10 @@
  */
 import {
   EMPTY_COBROWSER_SELECTION,
+  authorizedCobrowserActionSignature,
   canCopyCobrowserTabUrl,
   canOpenCobrowserTabLocally,
+  cobrowserTabMatchesActionSnapshot,
   isSharedDeviceId,
   mergeCobrowserTabs,
   normalizeCobrowserDevices,
@@ -445,5 +447,64 @@ describe('reconcileCobrowserSelection & selectCobrowserTabLocally', () => {
     });
     expect(stale.selectedKey).toBe('shared:t1');
     expect(stale.remoteRevision).toBe(2);
+  });
+});
+
+describe('cobrowserTabMatchesActionSnapshot & authorizedCobrowserActionSignature', () => {
+  const catalog = normalizeCobrowserDevices([
+    {
+      device_id: 'dev-mac',
+      device_name: 'MacBook Pro',
+      online: true,
+      shared: false,
+      capabilities: ['executor.browser', 'executor.browser.shared_tabs.v2'],
+    },
+  ]);
+
+  const buildTab = (over: Record<string, unknown> = {}) =>
+    mergeCobrowserTabs({
+      conversationId: 'conv-1',
+      devices: catalog,
+      devicesVerified: true,
+      sharedTabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://app.example.com/doc?v=1#top',
+          canonical_revision: 1,
+          generation: 1,
+          title: 'Doc',
+          instances: [{ device_id: 'dev-mac' }],
+          ...over,
+        },
+      ],
+      legacyWindows: [],
+    }).tabs[0];
+
+  test('精确比较完整 URL、query、fragment、canonicalRevision、generation 与 provenance', () => {
+    const base = buildTab();
+    expect(cobrowserTabMatchesActionSnapshot(buildTab(), base)).toBe(true);
+    expect(
+      cobrowserTabMatchesActionSnapshot(
+        buildTab({ canonical_url: 'https://app.example.com/doc?v=2#top' }),
+        base,
+      ),
+    ).toBe(false);
+    expect(
+      cobrowserTabMatchesActionSnapshot(
+        buildTab({ canonical_url: 'https://app.example.com/doc?v=1#bottom' }),
+        base,
+      ),
+    ).toBe(false);
+    expect(
+      cobrowserTabMatchesActionSnapshot(buildTab({ canonical_revision: 2 }), base),
+    ).toBe(false);
+    expect(cobrowserTabMatchesActionSnapshot(buildTab({ generation: 2 }), base)).toBe(false);
+    expect(cobrowserTabMatchesActionSnapshot(buildTab({ instances: [] }), base)).toBe(false);
+
+    expect(authorizedCobrowserActionSignature([base])).not.toBe(
+      authorizedCobrowserActionSignature([buildTab({ canonical_url: 'https://app.example.com/doc?v=2#top' })]),
+    );
+    expect(authorizedCobrowserActionSignature([buildTab({ instances: [] })])).toBe('');
   });
 });

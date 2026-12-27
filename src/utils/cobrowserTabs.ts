@@ -102,6 +102,10 @@ export type CobrowserTabItem = {
   rawUrl: string;
   urlInfo: CobrowserUrlClassification;
   provenance: CobrowserTabProvenance;
+  /** 服务端 v2 canonical_revision（v1 为 0），用于精确比对点击时的标签版本。 */
+  canonicalRevision: number;
+  /** 服务端 v2 generation（v1 为 0），用于防止旧代次回调复用。 */
+  generation: number;
   devices: CobrowserTabDeviceBadge[];
   hasOnlineDevice: boolean;
   updatedAt: number;
@@ -348,6 +352,8 @@ export function mergeCobrowserTabs(params: {
 
     const rawUrl = str(raw.canonical_url);
     const urlInfo = classifyCobrowserUrl(rawUrl);
+    const canonicalRevision = Math.max(0, Math.floor(num(raw.canonical_revision)));
+    const generation = Math.max(0, Math.floor(num(raw.generation)));
 
     const rawInstances = Array.isArray(raw.instances)
       ? (raw.instances as RawCobrowserSharedInstance[])
@@ -395,6 +401,8 @@ export function mergeCobrowserTabs(params: {
         rawUrl,
         urlInfo,
         provenance: 'authorized_device',
+        canonicalRevision,
+        generation,
         devices: authorizedBadges,
         hasOnlineDevice: authorizedBadges.some((b) => b.online),
         updatedAt: num(raw.updated_at) || num(raw.created_at),
@@ -415,6 +423,8 @@ export function mergeCobrowserTabs(params: {
             rawUrl,
             urlInfo,
             provenance: 'neutral_newtab',
+            canonicalRevision,
+            generation,
             devices: [],
             hasOnlineDevice: false,
             updatedAt: num(raw.updated_at) || num(raw.created_at),
@@ -435,6 +445,8 @@ export function mergeCobrowserTabs(params: {
         rawUrl,
         urlInfo,
         provenance: 'unverifiable_no_instance',
+        canonicalRevision,
+        generation,
         devices: [],
         hasOnlineDevice: false,
         updatedAt: num(raw.updated_at) || num(raw.created_at),
@@ -481,6 +493,8 @@ export function mergeCobrowserTabs(params: {
           rawUrl,
           urlInfo,
           provenance: 'neutral_newtab',
+          canonicalRevision: 0,
+          generation: 0,
           devices: [],
           hasOnlineDevice: false,
           updatedAt: num(raw.updated_at) || num(raw.created_at),
@@ -502,6 +516,8 @@ export function mergeCobrowserTabs(params: {
         rawUrl,
         urlInfo,
         provenance: 'authorized_device',
+        canonicalRevision: 0,
+        generation: 0,
         devices: [
           {
             deviceId: check.info.deviceId,
@@ -601,6 +617,41 @@ export function canOpenCobrowserTabLocally(tab: CobrowserTabItem): boolean {
 
 export function canCopyCobrowserTabUrl(tab: CobrowserTabItem): boolean {
   return tab.provenance === 'authorized_device' && tab.urlInfo.canCopyUrl;
+}
+
+/**
+ * 精确核验当前最新授权标签是否与旧按钮回调捕获的快照完全一致（含完整 URL、query/fragment、
+ * generation、canonicalRevision 与 provenance）。任意差异一律拒绝旧回调，绝不打开旧 URL，
+ * 也不悄悄改跳新 URL。
+ */
+export function cobrowserTabMatchesActionSnapshot(
+  latest: CobrowserTabItem,
+  captured: CobrowserTabItem,
+): boolean {
+  return (
+    latest.key === captured.key &&
+    latest.provenance === 'authorized_device' &&
+    captured.provenance === 'authorized_device' &&
+    latest.generation === captured.generation &&
+    latest.canonicalRevision === captured.canonicalRevision &&
+    latest.rawUrl === captured.rawUrl &&
+    latest.urlInfo.openUrl === captured.urlInfo.openUrl &&
+    latest.urlInfo.displayUrl === captured.urlInfo.displayUrl
+  );
+}
+
+/** 生成已授权可操作标签的指纹，用于检测失权、降级无实例、重授权或 URL/版本变化。 */
+export function authorizedCobrowserActionSignature(list: CobrowserTabItem[]): string {
+  return list
+    .filter((t) => t.provenance === 'authorized_device')
+    .map(
+      (t) =>
+        `${t.key}|${t.generation}|${t.canonicalRevision}|${t.rawUrl}|${t.urlInfo.openUrl ?? ''}|${t.devices
+          .map((d) => d.deviceId)
+          .sort()
+          .join(',')}`,
+    )
+    .join('\n');
 }
 
 /**

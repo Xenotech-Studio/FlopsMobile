@@ -1023,4 +1023,328 @@ describe('CobrowserWorkspacePage', () => {
       tree.unmount();
     });
   });
+
+  test('同 key 有实例→无实例→恢复实例且 canonical URL(含 query/fragment)变化：旧 onPress 拒绝，最新按钮正常', async () => {
+    let stage: 'v1_auth' | 'no_inst' | 'v2_new_url' | 'v3_query_frag' = 'v1_auth';
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/local_executor/devices')) {
+        return Promise.resolve(makeJsonResponse({ devices: [OWNED_V2_MAC] }));
+      }
+      if (url.includes('/api/cobrowser/shared_tabs')) {
+        if (stage === 'v1_auth') {
+          return Promise.resolve(
+            makeJsonResponse({
+              ok: true,
+              shared_tabs: [
+                {
+                  shared_tab_id: 'stab-same',
+                  conversation_id: 'conv-1',
+                  canonical_url: 'https://old.example.com/page?k=1#a',
+                  canonical_revision: 1,
+                  generation: 1,
+                  title: 'Old Page',
+                  instances: [{ device_id: 'dev-mac', state: 'live' }],
+                },
+              ],
+              shared_selection: { shared_tab_id: 'stab-same', revision: 1 },
+            }),
+          );
+        }
+        if (stage === 'no_inst') {
+          return Promise.resolve(
+            makeJsonResponse({
+              ok: true,
+              shared_tabs: [
+                {
+                  shared_tab_id: 'stab-same',
+                  conversation_id: 'conv-1',
+                  canonical_url: 'https://old.example.com/page?k=1#a',
+                  canonical_revision: 1,
+                  generation: 1,
+                  title: 'Old Page',
+                  instances: [],
+                },
+              ],
+              shared_selection: { shared_tab_id: 'stab-same', revision: 1 },
+            }),
+          );
+        }
+        if (stage === 'v2_new_url') {
+          return Promise.resolve(
+            makeJsonResponse({
+              ok: true,
+              shared_tabs: [
+                {
+                  shared_tab_id: 'stab-same',
+                  conversation_id: 'conv-1',
+                  canonical_url: 'https://new.example.com/page?k=2#b',
+                  canonical_revision: 2,
+                  generation: 1,
+                  title: 'New Page',
+                  instances: [{ device_id: 'dev-mac', state: 'live' }],
+                },
+              ],
+              shared_selection: { shared_tab_id: 'stab-same', revision: 2 },
+            }),
+          );
+        }
+        return Promise.resolve(
+          makeJsonResponse({
+            ok: true,
+            shared_tabs: [
+              {
+                shared_tab_id: 'stab-same',
+                conversation_id: 'conv-1',
+                canonical_url: 'https://new.example.com/page?k=2#c',
+                canonical_revision: 2,
+                generation: 1,
+                title: 'New Page Frag C',
+                instances: [{ device_id: 'dev-mac', state: 'live' }],
+              },
+            ],
+            shared_selection: { shared_tab_id: 'stab-same', revision: 2 },
+          }),
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWorkspacePage
+          conversationId="conv-1"
+          isFocused
+          topInset={80}
+          bottomInset={100}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    // 保留第 1 阶段按钮的旧 onPress（捕获旧 URL）
+    const oldOpenPress = findPressableByTestId(tree, 'cobrowser-open-local-btn')[0].props.onPress;
+    const oldCopyPress = findPressableByTestId(tree, 'cobrowser-copy-url-btn')[0].props.onPress;
+
+    // 第 2 阶段：同 key 变为无实例 → 保守禁用，旧回调无效
+    stage = 'no_inst';
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
+    await act(async () => {
+      await oldOpenPress();
+      oldCopyPress();
+    });
+    expect(openUrlSpy).not.toHaveBeenCalled();
+    expect(Clipboard.setString).not.toHaveBeenCalled();
+
+    // 第 3 阶段：同 key 恢复实例且 canonical URL 改变 → 旧回调必须直接拒绝（既不开旧链接也不悄悄跳新链接）
+    stage = 'v2_new_url';
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      await oldOpenPress();
+      oldCopyPress();
+    });
+    expect(openUrlSpy).not.toHaveBeenCalled();
+    expect(Clipboard.setString).not.toHaveBeenCalled();
+
+    // 第 3 阶段的最新按钮正常工作，并保留其闭包供第 4 阶段 fragment 变化测试
+    const v2OpenPress = findPressableByTestId(tree, 'cobrowser-open-local-btn')[0].props.onPress;
+    const v2CopyPress = findPressableByTestId(tree, 'cobrowser-copy-url-btn')[0].props.onPress;
+    await act(async () => {
+      await v2OpenPress();
+      v2CopyPress();
+    });
+    expect(openUrlSpy).toHaveBeenCalledTimes(1);
+    expect(openUrlSpy).toHaveBeenCalledWith('https://new.example.com/page?k=2#b');
+    expect(Clipboard.setString).toHaveBeenCalledWith('https://new.example.com/page?k=2#b');
+
+    // 第 4 阶段：仅 fragment 由 #b 变为 #c → v2 旧回调被拒，最新按钮打开/复制 #c
+    openUrlSpy.mockClear();
+    (Clipboard.setString as jest.Mock).mockClear();
+    stage = 'v3_query_frag';
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      await v2OpenPress();
+      v2CopyPress();
+    });
+    expect(openUrlSpy).not.toHaveBeenCalled();
+    expect(Clipboard.setString).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await findPressableByTestId(tree, 'cobrowser-open-local-btn')[0].props.onPress();
+      findPressableByTestId(tree, 'cobrowser-copy-url-btn')[0].props.onPress();
+    });
+    expect(openUrlSpy).toHaveBeenCalledWith('https://new.example.com/page?k=2#c');
+    expect(Clipboard.setString).toHaveBeenCalledWith('https://new.example.com/page?k=2#c');
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('同 key 同 URL 撤销后重新授权 + 系统打开异步期间 URL 变更 + 多账户与悬挂请求边界', async () => {
+    let devicesList: Array<Record<string, unknown>> = [OWNED_V2_MAC];
+    let currentUrl = 'https://same.example.com/doc?t=1';
+    let hangU2 = false;
+    const u2HangDeferred = createDeferred<Response>();
+
+    fetchMock.mockImplementation((url: string) => {
+      if (hangU2) return u2HangDeferred.promise;
+      if (url.includes('/api/local_executor/devices')) {
+        return Promise.resolve(makeJsonResponse({ devices: devicesList }));
+      }
+      if (url.includes('/api/cobrowser/shared_tabs')) {
+        return Promise.resolve(
+          makeJsonResponse({
+            ok: true,
+            shared_tabs: [
+              {
+                shared_tab_id: 'stab-same',
+                conversation_id: 'conv-1',
+                canonical_url: currentUrl,
+                canonical_revision: 1,
+                generation: 1,
+                title: 'Same URL Tab',
+                instances: [{ device_id: 'dev-mac', state: 'live' }],
+              },
+            ],
+            shared_selection: { shared_tab_id: 'stab-same', revision: 1 },
+          }),
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWorkspacePage
+          conversationId="conv-1"
+          isFocused
+          topInset={80}
+          bottomInset={100}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    const beforeRevokeOpen = findPressableByTestId(tree, 'cobrowser-open-local-btn')[0].props.onPress;
+    const beforeRevokeCopy = findPressableByTestId(tree, 'cobrowser-copy-url-btn')[0].props.onPress;
+
+    // 1) 撤权（移除设备）→ 2) 恢复完全相同的设备与相同 URL
+    devicesList = [];
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+    expect(findHostByTestId(tree, 'cobrowser-source-unverifiable')).toHaveLength(1);
+
+    devicesList = [OWNED_V2_MAC];
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-retry-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(1);
+
+    // 撤权前捕获的旧闭包即使在同 URL 重新授权后也必须被 authEpoch 拒绝
+    await act(async () => {
+      await beforeRevokeOpen();
+      beforeRevokeCopy();
+    });
+    expect(openUrlSpy).not.toHaveBeenCalled();
+    expect(Clipboard.setString).not.toHaveBeenCalled();
+
+    // 最新按钮发起异步 Linking.openURL，在等待期间 URL 的 query 发生变化 → 旧 Linking 失败绝不污染新 URL 卡片
+    const inFlightOpen = createDeferred<void>();
+    openUrlSpy.mockImplementationOnce(() => inFlightOpen.promise);
+    const u1FreshOpen = findPressableByTestId(tree, 'cobrowser-open-local-btn')[0].props.onPress;
+    const u1FreshCopy = findPressableByTestId(tree, 'cobrowser-copy-url-btn')[0].props.onPress;
+    await act(async () => {
+      u1FreshOpen();
+    });
+
+    currentUrl = 'https://same.example.com/doc?t=2';
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+    inFlightOpen.reject(new Error('stale open failed'));
+    await flushMicrotasks();
+    expect(findHostByTestId(tree, 'cobrowser-open-error')).toHaveLength(0);
+
+    // 多账户切换（u1 -> u2，先悬挂再加载同 key/URL）：u1 的旧回调始终被拒，u2 最新按钮可用
+    mockSession = {
+      user_id: 'u2',
+      server_base_url: 'https://flops.test/',
+      access_token: 'tok-u2',
+    };
+    hangU2 = true;
+    await act(async () => {
+      tree.update(
+        <CobrowserWorkspacePage
+          conversationId="conv-1"
+          isFocused
+          topInset={80}
+          bottomInset={100}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    openUrlSpy.mockClear();
+    (Clipboard.setString as jest.Mock).mockClear();
+    await act(async () => {
+      await u1FreshOpen();
+      u1FreshCopy();
+    });
+    expect(openUrlSpy).not.toHaveBeenCalled();
+    expect(Clipboard.setString).not.toHaveBeenCalled();
+
+    // u2 加载完成（即使与 u1 同 key、同 URL），u1 旧闭包仍被拒，u2 新按钮正常
+    hangU2 = false;
+    mockSession = {
+      user_id: 'u2',
+      server_base_url: 'https://flops.test/',
+      access_token: 'tok-u2-ready',
+    };
+    await act(async () => {
+      tree.update(
+        <CobrowserWorkspacePage
+          conversationId="conv-1"
+          isFocused
+          topInset={80}
+          bottomInset={100}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      await u1FreshOpen();
+      u1FreshCopy();
+    });
+    expect(openUrlSpy).not.toHaveBeenCalled();
+    expect(Clipboard.setString).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await findPressableByTestId(tree, 'cobrowser-open-local-btn')[0].props.onPress();
+      findPressableByTestId(tree, 'cobrowser-copy-url-btn')[0].props.onPress();
+    });
+    expect(openUrlSpy).toHaveBeenCalledWith('https://same.example.com/doc?t=2');
+    expect(Clipboard.setString).toHaveBeenCalledWith('https://same.example.com/doc?t=2');
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
 });
