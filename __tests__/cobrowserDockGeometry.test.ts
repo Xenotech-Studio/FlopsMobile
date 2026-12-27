@@ -19,7 +19,7 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
   const topInset = 96;
   const sheetTopYMax = 720;
 
-  test('从 mid 向下拖到 peek：网址栏底沿与底部标签胶囊上沿全程零分离（恒差 8pt）', () => {
+  test('从 mid 向下拖到 peek：网址栏底沿与底部标签胶囊上沿全程零分离（恒差 12pt，避开 TabIndicator 8pt hitSlop）', () => {
     for (const sheetY of [480, 540, 600, 660, 720, 780]) {
       const ind = computeTabIndicatorLayout(sheetY, sheetTopYMax, topInset);
       const dock = computeCobrowserDockLayout({
@@ -35,6 +35,8 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       expect(dock.visible).toBe(true);
       expect(dock.ceilingY).toBe(topInset + COBROWSER_DOCK_TOP_MARGIN);
       expect(dock.anchorBottomY).toBe(ind.pillTopY - COBROWSER_DOCK_PILL_GAP);
+      expect(dock.barTopY).toBe(dock.anchorBottomY - COBROWSER_DOCK_DEFAULT_BAR_HEIGHT);
+      expect(dock.anchorBottomY).toBeLessThanOrEqual(ind.stripTop - 4);
       expect(dock.ceilingY + dock.boxHeight).toBe(dock.anchorBottomY);
       expect(ind.pillTopY - dock.anchorBottomY).toBe(COBROWSER_DOCK_PILL_GAP);
       expect(dock.opacity).toBe(1);
@@ -95,10 +97,12 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
     });
     expect(dock.visible).toBe(true);
     expect(dock.ceilingY).toBe(102);
-    expect(dock.anchorBottomY).toBe(244);
-    expect(dock.boxHeight).toBe(142);
+    expect(dock.anchorBottomY).toBe(240);
+    expect(dock.barTopY).toBe(196);
+    expect(dock.boxHeight).toBe(138);
     expect(dock.infoVisible).toBe(true);
-    expect(dock.infoMaxHeight).toBe(92);
+    expect(dock.infoMaxHeight).toBe(88);
+    expect(dock.infoSlotHeight).toBe(88);
     expect(dock.infoMaxHeight + COBROWSER_DOCK_INFO_GAP + 44).toBeLessThanOrEqual(dock.boxHeight);
   });
 
@@ -137,7 +141,8 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       addressEditing: false,
     });
     expect(dock.visible).toBe(true);
-    expect(dock.boxHeight).toBe(62);
+    expect(dock.boxHeight).toBe(58);
+    expect(dock.barTopY).toBe(116);
     expect(dock.infoVisible).toBe(false);
     expect(dock.infoMaxHeight).toBe(0);
     expect(dock.opacity).toBe(1);

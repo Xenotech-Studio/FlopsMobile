@@ -75,7 +75,12 @@ import {
   COBROWSER_TAB_PILL_HEIGHT,
   computeTabIndicatorLayout,
 } from '../../utils/cobrowserDockGeometry';
-import { CobrowserStatusPage, CobrowserWebViewPage } from './CobrowserWebViewPage';
+import {
+  CobrowserBottomDock,
+  CobrowserStatusPage,
+  CobrowserWebViewPage,
+  type CobrowserBottomDockProps,
+} from './CobrowserWebViewPage';
 import {
   activeCollabTabKey,
   collabTabKey,
@@ -303,6 +308,62 @@ export function WorkspaceBody({
         const nextTabId = editing ? tabKey : curTabId === tabKey ? null : curTabId;
         if (prev.ownerKey === titleOwnerKey && prev.tabId === nextTabId) return prev;
         return { ownerKey: titleOwnerKey, tabId: nextTabId };
+      });
+    },
+    [titleOwnerKey],
+  );
+  /** 托管渲染当前聚焦浏览器标签的底部临时地址栏与信息面板（位于 bottomFade zIndex:4 与 TabIndicator zIndex:5 之上）。 */
+  const [cobrowserDockSlot, setCobrowserDockSlot] = useState<{
+    ownerKey: string;
+    tabKey: string;
+    props: CobrowserBottomDockProps;
+  } | null>(null);
+  const handleCobrowserBottomDockPropsChange = useCallback(
+    (tabKey: string, nextProps: CobrowserBottomDockProps | null) => {
+      setCobrowserDockSlot((prev) => {
+        if (!nextProps) {
+          if (prev && prev.ownerKey === titleOwnerKey && prev.tabKey === tabKey) {
+            return null;
+          }
+          return prev;
+        }
+        if (prev && prev.ownerKey === titleOwnerKey && prev.tabKey === tabKey) {
+          const a = prev.props;
+          const b = nextProps;
+          if (
+            a.ownerIdentity === b.ownerIdentity &&
+            a.authEpoch === b.authEpoch &&
+            a.processExitEpoch === b.processExitEpoch &&
+            a.hasSheetTopY === b.hasSheetTopY &&
+            a.sheetTopYMax === b.sheetTopYMax &&
+            a.topInset === b.topInset &&
+            a.viewportBottomInset === b.viewportBottomInset &&
+            a.infoOpen === b.infoOpen &&
+            a.addressEditing === b.addressEditing &&
+            a.addressDraft === b.addressDraft &&
+            a.addressError === b.addressError &&
+            a.canGoBack === b.canGoBack &&
+            a.canGoForward === b.canGoForward &&
+            a.loading === b.loading &&
+            a.refreshing === b.refreshing &&
+            a.showResetOrigin === b.showResetOrigin &&
+            a.allDevicesOffline === b.allDevicesOffline &&
+            a.backgroundRetainedCount === b.backgroundRetainedCount &&
+            a.hasReleaseHandler === b.hasReleaseHandler &&
+            a.currentUrlDisplay === b.currentUrlDisplay &&
+            a.compactUrl === b.compactUrl &&
+            a.canonicalLoadUrl === b.canonicalLoadUrl &&
+            a.currentUrl === b.currentUrl &&
+            a.deviceLine === b.deviceLine &&
+            a.isRemoteLan === b.isRemoteLan &&
+            a.isCleartextHttp === b.isCleartextHttp &&
+            a.hasQueryOrFragment === b.hasQueryOrFragment &&
+            a.handlersRef === b.handlersRef
+          ) {
+            return prev;
+          }
+        }
+        return { ownerKey: titleOwnerKey, tabKey, props: nextProps };
       });
     },
     [titleOwnerKey],
@@ -891,6 +952,8 @@ export function WorkspaceBody({
                         onTopChromeThemeChange={handleCobrowserTopChromeChange}
                         onAddressEditingChange={handleCobrowserAddressEditingChange}
                         onRequestEditingSpace={onRequestCobrowserEditingSpace}
+                        renderDockInHost
+                        onBottomDockPropsChange={handleCobrowserBottomDockPropsChange}
                         toolbarToggleNonce={
                           toolbarToggleState.ownerKey === titleOwnerKey &&
                           toolbarToggleState.tabId === tab.id
@@ -1004,6 +1067,22 @@ export function WorkspaceBody({
         styles={styles}
         colors={colors}
       />
+      {/* 浏览器底部临时地址栏与信息面板：作为 WorkspaceBody 最顶层兄弟节点（zIndex 6）渲染在
+          bottomFade（zIndex 4）与 TabIndicator（zIndex 5）之上，绝不被渐变色遮挡，同时仍在
+          collabWorkspaceLayer 内部（位于聊天 BottomSheet 与 topBar 之下）。 */}
+      {workspaceVisible &&
+      !pending &&
+      cobrowser.conversationId === (conversationId ?? '') &&
+      selectedTab?.mode === 'cobrowser' &&
+      selectedTab.id &&
+      cobrowserDockSlot &&
+      cobrowserDockSlot.ownerKey === titleOwnerKey &&
+      cobrowserDockSlot.tabKey === selectedTab.id ? (
+        <CobrowserBottomDock
+          key={cobrowserDockSlot.props.ownerIdentity}
+          {...cobrowserDockSlot.props}
+        />
+      ) : null}
     </View>
   );
 }
@@ -1320,7 +1399,7 @@ const WORKSPACE_FADE_OVERHANG = 40;
 const FADE_SOLID_AT = (WORKSPACE_FADE_HEIGHT - INDICATOR_SHEET_GAP - PILL_HEIGHT) / WORKSPACE_FADE_HEIGHT;
 /** 四档位置：0 全透明 → 中途 → 胶囊上沿处实色 → 带底（= sheet 顶沿）实色。 */
 const FADE_LOCATIONS = [0, FADE_SOLID_AT * 0.55, FADE_SOLID_AT, 1];
-const HIT_SLOP = { top: 10, bottom: 10, left: 6, right: 6 };
+const HIT_SLOP = { top: 8, bottom: 10, left: 6, right: 6 };
 
 function createStyles(c: AppColors) {
   return StyleSheet.create({

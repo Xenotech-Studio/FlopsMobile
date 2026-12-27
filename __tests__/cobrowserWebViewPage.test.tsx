@@ -63,7 +63,7 @@ jest.mock('react-native-reanimated', () => {
         prevRef.current = next;
       });
     },
-    useSharedValue: (v: unknown) => ({ value: v }),
+    useSharedValue: (v: unknown) => ReactLib.useRef({ value: v }).current,
     useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
   };
 });
@@ -2035,36 +2035,43 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     const readDockGeometry = () => {
       const dockNode = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
       const dockStyle = flattenStyle(dockNode.props.style);
-      const translateY = ((dockStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0);
-      const height = Number(dockStyle.height ?? 0);
-      const infoShellNode = tree.root.findAllByProps({ testID: 'cobrowser-info-panel-shell' })[0];
-      const infoStyle = flattenStyle(infoShellNode.props.style);
+      const barTopY = (dockStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0;
+      const infoSlotNodes = tree.root.findAllByProps({ testID: 'cobrowser-info-panel-slot' });
+      const infoSlotNode = infoSlotNodes[0];
+      const infoSlotStyle = infoSlotNode ? flattenStyle(infoSlotNode.props.style) : {};
+      const infoShellNodes = tree.root.findAllByProps({ testID: 'cobrowser-info-panel-shell' });
+      const infoShellNode = infoShellNodes[0];
+      const infoStyle = infoShellNode ? flattenStyle(infoShellNode.props.style) : {};
       const cardNode = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar-card' })[0];
       return {
         dockNode,
+        infoSlotNode,
         infoShellNode,
         cardNode,
-        translateY,
-        height,
-        anchorBottomY: translateY + height,
+        barTopY,
+        anchorBottomY: barTopY + 44,
         opacity: Number(dockStyle.opacity ?? 1),
+        infoSlotTopY:
+          (infoSlotStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0,
+        infoSlotHeight: Number(infoSlotStyle.height ?? 0),
+        infoSlotOpacity: Number(infoSlotStyle.opacity ?? 0),
         infoMaxHeight: Number(infoStyle.maxHeight ?? 0),
-        infoOpacity: Number(infoStyle.opacity ?? 1),
       };
     };
 
-    // 1) 触摸防穿透校验：外层容器 box-none，卡片与信息面板壳均为 auto 且截留 responder
+    // 1) 触摸防穿透校验：精确尺寸地址栏为 auto（无巨型高度盒覆盖网页），信息面板外槽 box-none、卡片壳 auto 且截留 responder
     const midGeo = readDockGeometry();
-    expect(midGeo.dockNode.props.pointerEvents).toBe('box-none');
+    expect(midGeo.dockNode.props.pointerEvents).toBe('auto');
     expect(midGeo.cardNode.props.pointerEvents).toBe('auto');
     expect(midGeo.cardNode.props.onStartShouldSetResponder()).toBe(true);
+    expect(midGeo.infoSlotNode.props.pointerEvents).toBe('box-none');
     expect(midGeo.infoShellNode.props.pointerEvents).toBe('auto');
     expect(midGeo.infoShellNode.props.onStartShouldSetResponder()).toBe(true);
-    // sheetY=500 -> pillTopY=462 -> anchorBottomY=454 (与 pillTopY 恒差 8pt)
-    expect(midGeo.translateY).toBe(102);
-    expect(midGeo.anchorBottomY).toBe(454);
+    // sheetY=500 -> pillTopY=462 -> anchorBottomY=450 (与 pillTopY 恒差 12pt，净空 TabIndicator 4pt)
+    expect(midGeo.barTopY).toBe(406);
+    expect(midGeo.anchorBottomY).toBe(450);
 
-    // 2) 向下拖动 sheet 至 peek (720)，即使静态 viewportBottomInset 仍为 310，底沿也同步下移到 674，零分离！
+    // 2) 向下拖动 sheet 至 peek (720)，即使静态 viewportBottomInset 仍为 310，底沿也同步下移到 670，零分离！
     liveSheetTopY.value = 720;
     await act(async () => {
       tree.update(
@@ -2085,11 +2092,11 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       );
     });
     const peekGeo = readDockGeometry();
-    expect(peekGeo.translateY).toBe(102);
-    expect(peekGeo.anchorBottomY).toBe(674);
+    expect(peekGeo.barTopY).toBe(626);
+    expect(peekGeo.anchorBottomY).toBe(670);
     expect(peekGeo.infoMaxHeight).toBe(220);
 
-    // 3) 向上拖至高档位 (sheetY=290)：安全盒严守顶栏下方 (>=102)，信息面板动态缩高至 92pt 可滚动，不侵入顶栏
+    // 3) 向上拖至高档位 (sheetY=290)：安全盒严守顶栏下方 (>=102)，信息面板动态缩高至 88pt 可滚动，不侵入顶栏
     liveSheetTopY.value = 290;
     await act(async () => {
       tree.update(
@@ -2110,10 +2117,11 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       );
     });
     const highGeo = readDockGeometry();
-    expect(highGeo.translateY).toBe(102);
-    expect(highGeo.anchorBottomY).toBe(244);
-    expect(highGeo.infoMaxHeight).toBe(92);
-    expect(highGeo.infoOpacity).toBe(1);
+    expect(highGeo.infoSlotTopY).toBe(102);
+    expect(highGeo.barTopY).toBe(196);
+    expect(highGeo.anchorBottomY).toBe(240);
+    expect(highGeo.infoMaxHeight).toBe(88);
+    expect(highGeo.infoSlotOpacity).toBe(1);
 
     // 4) 软键盘压缩视口 (sheetY=210)：信息面板自动折叠避让 (maxHeight=0, opacity=0)，地址栏仍完整可见
     liveSheetTopY.value = 210;
@@ -2136,13 +2144,13 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       );
     });
     const kbGeo = readDockGeometry();
-    expect(kbGeo.translateY).toBe(102);
-    expect(kbGeo.anchorBottomY).toBe(164);
+    expect(kbGeo.barTopY).toBe(116);
+    expect(kbGeo.anchorBottomY).toBe(160);
     expect(kbGeo.infoMaxHeight).toBe(0);
-    expect(kbGeo.infoOpacity).toBe(0);
+    expect(kbGeo.infoSlotOpacity).toBe(0);
     expect(kbGeo.opacity).toBe(1);
 
-    // 5) 极窄空间 (sheetY=186，胶囊上方仅 38pt < 44pt)：浏览态严禁半截裁切，整体隐藏（height=0, opacity=0）；
+    // 5) 极窄空间 (sheetY=186，胶囊上方仅 34pt < 44pt)：浏览态严禁半截裁切，整体隐藏（pointerEvents=none, opacity=0）；
     //    点击编辑网址后通知外层让位底部胶囊，地址输入在真实可用空间 (102..178 = 76pt) 完整无裁切显示！
     const onAddressEditingChange = jest.fn();
     liveSheetTopY.value = 186;
@@ -2167,7 +2175,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     });
     const narrowBrowseDock = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
     const narrowBrowseStyle = flattenStyle(narrowBrowseDock.props.style);
-    expect(narrowBrowseStyle.height).toBe(0);
+    expect(narrowBrowseDock.props.pointerEvents).toBe('none');
     expect(narrowBrowseStyle.opacity).toBe(0);
 
     // 模拟在可用空间点开地址栏进入编辑聚焦态，再被键盘压到 sheetY=186 -> 完整呈现不裁半截不侵入顶栏
@@ -2218,8 +2226,8 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     });
     const narrowEditDock = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
     const narrowEditStyle = flattenStyle(narrowEditDock.props.style);
-    expect((narrowEditStyle.transform as Array<{ translateY?: number }>)[0].translateY).toBe(102);
-    expect(narrowEditStyle.height).toBe(76);
+    expect(narrowEditDock.props.pointerEvents).toBe('auto');
+    expect((narrowEditStyle.transform as Array<{ translateY?: number }>)[0].translateY).toBe(134);
     expect(narrowEditStyle.opacity).toBe(1);
 
     // 6) 超窄极端压缩 (sheetY=140，连 sheet 顶沿到顶栏都仅 30pt < 44pt)：

@@ -74,7 +74,7 @@ import {
 import {
   COBROWSER_BANNER_CLEARANCE_HEIGHT,
   COBROWSER_DOCK_DEFAULT_BAR_HEIGHT,
-  COBROWSER_DOCK_INFO_GAP,
+  COBROWSER_DOCK_INFO_MAX_HEIGHT,
   COBROWSER_DOCK_SHEET_EDIT_GAP,
   COBROWSER_DOCK_TOP_MARGIN,
   computeCobrowserBannerVisibility,
@@ -142,6 +142,10 @@ export type CobrowserWebViewPageProps = {
   onAddressEditingChange?: (tabKey: string, editing: boolean) => void;
   /** 进入地址编辑且底部 sheet 处于中高档时，请求外层复用既有 sheet 机制回落至 peek 腾出真实编辑空间。 */
   onRequestEditingSpace?: () => void;
+  /** 由 WorkspaceBody 将底部临时地址栏与信息面板托管渲染到 bottomFade / TabIndicator 之上（zIndex 6），避免被底部渐变遮挡。 */
+  renderDockInHost?: boolean;
+  /** 向 WorkspaceBody 同步当前聚焦页的底部临时地址栏 props（收起/失焦/卸载时传 null）。 */
+  onBottomDockPropsChange?: (tabKey: string, props: CobrowserBottomDockProps | null) => void;
   /** 再次点击底部当前网站胶囊时递增：用于唤出或收起底部临时地址栏（默认收起）。 */
   toolbarToggleNonce?: number;
   /** 聊天 sheet 视觉顶沿（含键盘位移），供底部临时地址栏 1:1 跟随走马灯并避让键盘。 */
@@ -153,6 +157,493 @@ export type CobrowserWebViewPageProps = {
   /** 当前可见区底部占用高度（含 sheet 当前档 + 走马灯指示器）。 */
   viewportBottomInset: number;
 };
+
+export type CobrowserBottomDockHandlers = {
+  ownerIdentity: string;
+  authEpoch: number;
+  processExitEpoch: number;
+  onToolbarCardLayout: (e: { nativeEvent: { layout: { height: number } } }) => void;
+  onAddressDraftChange: (next: string) => void;
+  onSubmitAddress: () => void;
+  onCancelAddressEditor: () => void;
+  onOpenAddressEditor: () => void;
+  onGoBack: () => void;
+  onGoForward: () => void;
+  onResetToCanonical: () => void;
+  onReloadOrStop: () => void;
+  onToggleInfo: () => void;
+  onCloseInfo: () => void;
+  onRefreshTabs: () => void;
+  onReleaseBackgroundTabs: () => void;
+  onToolbarInteract: () => void;
+};
+
+export type CobrowserBottomDockProps = {
+  ownerIdentity: string;
+  authEpoch: number;
+  processExitEpoch: number;
+  activeSheetTopY: SharedValue<number>;
+  hasSheetTopY: boolean;
+  sheetTopYMax: number;
+  topInset: number;
+  viewportBottomInset: number;
+  hostHeightSV: SharedValue<number>;
+  barHeightSV: SharedValue<number>;
+  infoOpenSV: SharedValue<boolean>;
+  addressEditingSV: SharedValue<boolean>;
+  infoOpen: boolean;
+  addressEditing: boolean;
+  addressDraft: string;
+  addressError: string | null;
+  addressInputRef: React.MutableRefObject<TextInput | null>;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  loading: boolean;
+  refreshing: boolean;
+  showResetOrigin: boolean;
+  allDevicesOffline: boolean;
+  backgroundRetainedCount: number;
+  hasReleaseHandler: boolean;
+  currentUrlDisplay: string;
+  compactUrl: string;
+  canonicalLoadUrl: string | null;
+  currentUrl: string;
+  deviceLine: string;
+  isRemoteLan: boolean;
+  isCleartextHttp: boolean;
+  hasQueryOrFragment: boolean;
+  handlersRef: React.MutableRefObject<CobrowserBottomDockHandlers>;
+};
+
+/**
+ * 底部临时地址栏与信息面板浮层（独立抽离以支持由 WorkspaceBody 提升至 bottomFade zIndex:4 与
+ * TabIndicator zIndex:5 之上渲染，同时保持在 ChatScreen BottomSheet 与 topBar 之下）。
+ * - 地址栏本体采用精确尺寸 + 纯 GPU `translateY(barTopY)` 定位，绝不铺设覆盖网页的巨型高度盒，
+ *   也绝不被底部渐变色洗白遮挡；
+ * - 信息面板严格限定在 `[topInset + 6, barTopY - 6]` 之间动态缩高滚动，不侵入顶栏。
+ */
+export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
+  const {
+    activeSheetTopY,
+    hasSheetTopY,
+    sheetTopYMax,
+    topInset,
+    viewportBottomInset,
+    hostHeightSV,
+    barHeightSV,
+    infoOpenSV,
+    addressEditingSV,
+    infoOpen,
+    addressEditing,
+  } = props;
+
+  const [dockVisible, setDockVisible] = useState<boolean>(() => {
+    const fallbackBottom =
+      hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
+    return computeCobrowserDockLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY,
+      fallbackAnchorBottomY: fallbackBottom,
+      barHeight: barHeightSV.value,
+      infoOpen: infoOpenSV.value,
+      addressEditing: addressEditingSV.value,
+    }).visible;
+  });
+
+  useAnimatedReaction(
+    () => {
+      const fallbackBottom =
+        hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
+      return computeCobrowserDockLayout({
+        sheetTopY: activeSheetTopY.value,
+        sheetTopYMax,
+        topInset,
+        hasSheetTopY,
+        fallbackAnchorBottomY: fallbackBottom,
+        barHeight: barHeightSV.value,
+        infoOpen: infoOpenSV.value,
+        addressEditing: addressEditingSV.value,
+      }).visible;
+    },
+    (nextVisible, prevVisible) => {
+      if (nextVisible !== prevVisible) {
+        runOnJS(setDockVisible)(nextVisible);
+      }
+    },
+    [hasSheetTopY, sheetTopYMax, topInset, viewportBottomInset],
+  );
+
+  useEffect(() => {
+    const fallbackBottom =
+      hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
+    const nextVisible = computeCobrowserDockLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY,
+      fallbackAnchorBottomY: fallbackBottom,
+      barHeight: barHeightSV.value,
+      infoOpen,
+      addressEditing,
+    }).visible;
+    setDockVisible((prev) => (prev === nextVisible ? prev : nextVisible));
+  }, [
+    hasSheetTopY,
+    activeSheetTopY,
+    sheetTopYMax,
+    topInset,
+    viewportBottomInset,
+    hostHeightSV,
+    barHeightSV,
+    infoOpen,
+    addressEditing,
+  ]);
+
+  const addressBarAnimStyle = useAnimatedStyle(() => {
+    const fallbackBottom =
+      hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
+    const dock = computeCobrowserDockLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY,
+      fallbackAnchorBottomY: fallbackBottom,
+      barHeight: barHeightSV.value,
+      infoOpen: infoOpenSV.value,
+      addressEditing: addressEditingSV.value,
+    });
+    return {
+      transform: [{ translateY: dock.barTopY }],
+      opacity: dock.opacity,
+    };
+  });
+
+  const infoSlotAnimStyle = useAnimatedStyle(() => {
+    const fallbackBottom =
+      hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
+    const dock = computeCobrowserDockLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY,
+      fallbackAnchorBottomY: fallbackBottom,
+      barHeight: barHeightSV.value,
+      infoOpen: infoOpenSV.value,
+      addressEditing: addressEditingSV.value,
+    });
+    return {
+      transform: [{ translateY: dock.ceilingY }],
+      height: dock.infoSlotHeight,
+      opacity: dock.infoVisible ? 1 : 0,
+    };
+  });
+
+  const infoCardAnimStyle = useAnimatedStyle(() => {
+    const fallbackBottom =
+      hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
+    const dock = computeCobrowserDockLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY,
+      fallbackAnchorBottomY: fallbackBottom,
+      barHeight: barHeightSV.value,
+      infoOpen: infoOpenSV.value,
+      addressEditing: addressEditingSV.value,
+    });
+    return {
+      maxHeight: dock.infoMaxHeight,
+    };
+  });
+
+  const isDockActionCurrent = () => {
+    const h = props.handlersRef.current;
+    return (
+      h.ownerIdentity === props.ownerIdentity &&
+      h.authEpoch === props.authEpoch &&
+      h.processExitEpoch === props.processExitEpoch
+    );
+  };
+
+  return (
+    <>
+      {infoOpen ? (
+        <Reanimated.View
+          style={[styles.floatingInfoSlot, infoSlotAnimStyle]}
+          pointerEvents={dockVisible ? 'box-none' : 'none'}
+          testID="cobrowser-info-panel-slot"
+        >
+          <Reanimated.View
+            style={[styles.infoPanelCard, infoCardAnimStyle]}
+            pointerEvents="auto"
+            onStartShouldSetResponder={() => true}
+            onResponderGrant={() => {
+              if (isDockActionCurrent()) props.handlersRef.current.onToolbarInteract();
+            }}
+            testID="cobrowser-info-panel-shell"
+          >
+            <ScrollView
+              style={styles.infoPanel}
+              contentContainerStyle={styles.infoPanelContent}
+              nestedScrollEnabled
+              keyboardShouldPersistTaps="handled"
+              testID="cobrowser-info-panel"
+            >
+              <Text style={styles.infoHeading}>当前访问地址（完整）</Text>
+              <Text style={styles.infoUrl} selectable testID="cobrowser-info-full-url">
+                {props.currentUrlDisplay}
+              </Text>
+              {props.canonicalLoadUrl && props.currentUrl !== props.canonicalLoadUrl ? (
+                <>
+                  <Text style={styles.infoHeading}>电脑端原标签地址</Text>
+                  <Text style={styles.infoUrl} selectable>
+                    {props.canonicalLoadUrl}
+                  </Text>
+                </>
+              ) : null}
+              <Text style={styles.infoMeta}>{props.deviceLine}</Text>
+              {props.allDevicesOffline ? (
+                <Text style={styles.infoMeta}>
+                  桌面设备当前离线，但网页仍可在手机本地独立加载。
+                </Text>
+              ) : null}
+              <Text style={styles.infoNotice}>
+                页面在手机应用内本地加载，使用手机本地独立登录态与 Cookie，不共享电脑端登录态，不附带 Flops 授权；手机端地址栏跳转与浏览仅留在本地，不改动电脑端标签或 Agent 状态。
+              </Text>
+              <Text style={styles.infoNotice}>
+                同会话切页或收起工作区时会保留已打开网页现场（并尽力暂停顶层 HTML5 音视频），但受原生 WebView 能力限制，后台页面的脚本、计时器、网络请求或跨域媒体未必完全停止。
+              </Text>
+              {props.hasQueryOrFragment ? (
+                <Text style={styles.infoNotice}>
+                  提示：当前网址包含参数或锚点（query/fragment），可能含有站点状态或临时凭证，请确认后再访问。
+                </Text>
+              ) : null}
+              <View style={styles.infoActions}>
+                <TouchableOpacity
+                  style={styles.infoActionBtn}
+                  onPress={() => {
+                    if (isDockActionCurrent()) props.handlersRef.current.onRefreshTabs();
+                  }}
+                  disabled={props.refreshing}
+                  activeOpacity={0.7}
+                  testID="cobrowser-info-sync-btn"
+                >
+                  <Text style={styles.infoActionText}>
+                    {props.refreshing ? '正在同步标签…' : '同步桌面标签状态'}
+                  </Text>
+                </TouchableOpacity>
+                {props.backgroundRetainedCount > 0 && props.hasReleaseHandler ? (
+                  <TouchableOpacity
+                    style={styles.infoActionBtn}
+                    onPress={() => {
+                      if (isDockActionCurrent()) props.handlersRef.current.onReleaseBackgroundTabs();
+                    }}
+                    activeOpacity={0.7}
+                    testID="cobrowser-release-bg-btn"
+                  >
+                    <Text style={styles.infoActionText}>
+                      释放其他后台页（{props.backgroundRetainedCount}）
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
+                <TouchableOpacity
+                  style={styles.infoActionBtn}
+                  onPress={() => {
+                    if (isDockActionCurrent()) props.handlersRef.current.onCloseInfo();
+                  }}
+                  activeOpacity={0.7}
+                >
+                  <Text style={styles.infoActionText}>收起</Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
+          </Reanimated.View>
+        </Reanimated.View>
+      ) : null}
+
+      <Reanimated.View
+        style={[styles.floatingBottomDock, addressBarAnimStyle]}
+        pointerEvents={dockVisible ? 'auto' : 'none'}
+        testID="cobrowser-bottom-toolbar"
+      >
+        <View
+          style={styles.bottomToolbarCard}
+          onLayout={(e) => props.handlersRef.current.onToolbarCardLayout(e)}
+          pointerEvents="auto"
+          onStartShouldSetResponder={() => true}
+          onResponderGrant={() => {
+            if (isDockActionCurrent()) props.handlersRef.current.onToolbarInteract();
+          }}
+          testID="cobrowser-bottom-toolbar-card"
+        >
+          {addressEditing ? (
+            <View style={styles.addressEditRow}>
+              <TextInput
+                ref={props.addressInputRef}
+                style={styles.addressInput}
+                value={props.addressDraft}
+                onChangeText={(v) => {
+                  if (isDockActionCurrent()) props.handlersRef.current.onAddressDraftChange(v);
+                }}
+                onSubmitEditing={() => {
+                  if (isDockActionCurrent()) props.handlersRef.current.onSubmitAddress();
+                }}
+                placeholder="输入 http(s) 网址（仅本机访问）"
+                placeholderTextColor={colors.placeholder}
+                accessibilityLabel="网址输入框"
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="url"
+                returnKeyType="go"
+                selectTextOnFocus
+                autoFocus
+                testID="cobrowser-address-input"
+              />
+              <TouchableOpacity
+                style={styles.addressSubmitBtn}
+                onPress={() => {
+                  if (isDockActionCurrent()) props.handlersRef.current.onSubmitAddress();
+                }}
+                activeOpacity={0.7}
+                testID="cobrowser-address-go-btn"
+              >
+                <Text style={styles.addressSubmitText}>前往</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.iconBtn}
+                onPress={() => {
+                  if (isDockActionCurrent()) props.handlersRef.current.onCancelAddressEditor();
+                }}
+                activeOpacity={0.7}
+                accessibilityLabel="取消编辑网址"
+                testID="cobrowser-address-cancel-btn"
+              >
+                <Ionicons name="close" size={18} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <View style={styles.toolbarRow}>
+              <TouchableOpacity
+                style={[styles.iconBtn, !props.canGoBack && styles.iconBtnDisabled]}
+                onPress={() => {
+                  if (isDockActionCurrent()) props.handlersRef.current.onGoBack();
+                }}
+                disabled={!props.canGoBack}
+                activeOpacity={0.6}
+                accessibilityLabel="后退"
+                testID="cobrowser-back-btn"
+              >
+                <Ionicons
+                  name="chevron-back"
+                  size={18}
+                  color={props.canGoBack ? colors.textPrimary : colors.placeholder}
+                />
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.iconBtn, !props.canGoForward && styles.iconBtnDisabled]}
+                onPress={() => {
+                  if (isDockActionCurrent()) props.handlersRef.current.onGoForward();
+                }}
+                disabled={!props.canGoForward}
+                activeOpacity={0.6}
+                accessibilityLabel="前进"
+                testID="cobrowser-forward-btn"
+              >
+                <Ionicons
+                  name="chevron-forward"
+                  size={18}
+                  color={props.canGoForward ? colors.textPrimary : colors.placeholder}
+                />
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.addressPill}
+                onPress={() => {
+                  if (isDockActionCurrent()) props.handlersRef.current.onOpenAddressEditor();
+                }}
+                activeOpacity={0.75}
+                accessibilityRole="button"
+                accessibilityLabel="编辑网址"
+                testID="cobrowser-address-bar"
+              >
+                <Ionicons
+                  name={
+                    props.isRemoteLan
+                      ? 'wifi-outline'
+                      : props.isCleartextHttp
+                        ? 'warning-outline'
+                        : 'lock-closed-outline'
+                  }
+                  size={12}
+                  color={props.isCleartextHttp ? colors.textSecondary : colors.textMuted}
+                />
+                <Text style={styles.addressPillText} numberOfLines={1}>
+                  {props.compactUrl}
+                </Text>
+              </TouchableOpacity>
+
+              {props.showResetOrigin ? (
+                <TouchableOpacity
+                  style={styles.resetOriginBtn}
+                  onPress={() => {
+                    if (isDockActionCurrent()) props.handlersRef.current.onResetToCanonical();
+                  }}
+                  activeOpacity={0.7}
+                  accessibilityLabel="回到原标签页网址"
+                  testID="cobrowser-reset-origin-btn"
+                >
+                  <Text style={styles.resetOriginText}>原页</Text>
+                </TouchableOpacity>
+              ) : null}
+
+              <TouchableOpacity
+                style={styles.iconBtn}
+                onPress={() => {
+                  if (isDockActionCurrent()) props.handlersRef.current.onReloadOrStop();
+                }}
+                activeOpacity={0.6}
+                accessibilityLabel={props.loading ? '停止加载' : '刷新网页'}
+                testID="cobrowser-reload-btn"
+              >
+                <Ionicons
+                  name={props.loading ? 'close' : 'refresh'}
+                  size={17}
+                  color={colors.textPrimary}
+                />
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.iconBtn, infoOpen && styles.iconBtnActive]}
+                onPress={() => {
+                  if (isDockActionCurrent()) props.handlersRef.current.onToggleInfo();
+                }}
+                activeOpacity={0.6}
+                accessibilityLabel="查看网址与本地隔离说明"
+                testID="cobrowser-info-btn"
+              >
+                <Ionicons
+                  name="information-circle-outline"
+                  size={18}
+                  color={infoOpen ? colors.textPrimary : colors.textSecondary}
+                />
+              </TouchableOpacity>
+            </View>
+          )}
+
+          {props.addressError ? (
+            <Text style={styles.addressErrorText} testID="cobrowser-address-error">
+              {props.addressError}
+            </Text>
+          ) : null}
+        </View>
+      </Reanimated.View>
+    </>
+  );
+}
 
 export type CobrowserStatusPageProps = {
   accountKey?: string;
@@ -284,6 +775,8 @@ export function CobrowserWebViewPage({
   onTopChromeThemeChange,
   onAddressEditingChange,
   onRequestEditingSpace,
+  renderDockInHost = false,
+  onBottomDockPropsChange,
   toolbarToggleNonce = 0,
   sheetTopY,
   sheetTopYMax = 0,
@@ -425,6 +918,13 @@ export function CobrowserWebViewPage({
   );
   const editingSpaceSnapGuardRef = useRef(createSheetSnapInFlightGuard());
   const lastSnapStartSheetYRef = useRef<number | null>(null);
+  const crampedGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearCrampedGraceTimer = useCallback(() => {
+    if (crampedGraceTimerRef.current !== null) {
+      clearTimeout(crampedGraceTimerRef.current);
+      crampedGraceTimerRef.current = null;
+    }
+  }, []);
   const handleSettleSnapGuard = useCallback(() => {
     lastSnapStartSheetYRef.current = null;
     editingSpaceSnapGuardRef.current.settle();
@@ -464,48 +964,6 @@ export function CobrowserWebViewPage({
     },
     [barHeightSV],
   );
-  const floatingDockAnimStyle = useAnimatedStyle(() => {
-    const fallbackBottom =
-      hostHeightSV.value > 0
-        ? hostHeightSV.value - viewportBottomInset - 8
-        : topInset + 320;
-    const dock = computeCobrowserDockLayout({
-      sheetTopY: activeSheetTopY.value,
-      sheetTopYMax,
-      topInset,
-      hasSheetTopY,
-      fallbackAnchorBottomY: fallbackBottom,
-      barHeight: barHeightSV.value,
-      infoOpen: infoOpenSV.value,
-      addressEditing: addressEditingSV.value,
-    });
-    return {
-      transform: [{ translateY: dock.ceilingY }],
-      height: dock.boxHeight,
-      opacity: dock.opacity,
-    };
-  });
-  const infoPanelAnimStyle = useAnimatedStyle(() => {
-    const fallbackBottom =
-      hostHeightSV.value > 0
-        ? hostHeightSV.value - viewportBottomInset - 8
-        : topInset + 320;
-    const dock = computeCobrowserDockLayout({
-      sheetTopY: activeSheetTopY.value,
-      sheetTopYMax,
-      topInset,
-      hasSheetTopY,
-      fallbackAnchorBottomY: fallbackBottom,
-      barHeight: barHeightSV.value,
-      infoOpen: infoOpenSV.value,
-      addressEditing: addressEditingSV.value,
-    });
-    return {
-      maxHeight: dock.infoMaxHeight,
-      marginBottom: dock.infoVisible ? COBROWSER_DOCK_INFO_GAP : 0,
-      opacity: dock.infoVisible ? 1 : 0,
-    };
-  });
 
   const instanceIdentity = `${ownerIdentity}::${reloadNonce}`;
   const actionFingerprint = `${ownerIdentity}|${canLoad ? '1' : '0'}|${tab.provenance}|${tab.generation}|${tab.canonicalRevision}|${tab.rawUrl}|${tab.urlInfo.loadUrl ?? ''}`;
@@ -642,7 +1100,13 @@ export function CobrowserWebViewPage({
     }
   }, [isPageActive, canLoad, addressEditingSV, handleSettleSnapGuard]);
 
-  useEffect(() => () => handleSettleSnapGuard(), [handleSettleSnapGuard]);
+  useEffect(
+    () => () => {
+      clearCrampedGraceTimer();
+      handleSettleSnapGuard();
+    },
+    [clearCrampedGraceTimer, handleSettleSnapGuard],
+  );
 
   // 监测顶部提示条是否处于真实无遮挡、可命中点击的安全区（严格位于底部全宽标签触摸条与实色渐变之上）
   useAnimatedReaction(
@@ -703,6 +1167,7 @@ export function CobrowserWebViewPage({
    * 立即退出编辑态恢复底部点点；提示条仅在真实无遮挡安全区出现，且绝不自动重开编辑，彻底杜绝循环震荡。
    */
   const handleForceExitEditingForCrampedSpace = useCallback(() => {
+    clearCrampedGraceTimer();
     if (!mountedRef.current || !addressEditingRef.current) return;
     const liveBaseUrl = currentUrlRef.current || activeLoadUrlRef.current || '';
     const liveDraft = addressDraftRef.current;
@@ -728,7 +1193,54 @@ export function CobrowserWebViewPage({
       actionKind: 'reopen_address_editor',
     });
     AccessibilityInfo.announceForAccessibility?.(noticeText);
-  }, [addressEditingSV, requestEditingSpaceSafely]);
+  }, [clearCrampedGraceTimer, addressEditingSV, requestEditingSpaceSafely]);
+
+  const handleCrampedEditingTransition = useCallback(
+    (cramped: boolean) => {
+      if (!cramped) {
+        clearCrampedGraceTimer();
+        return;
+      }
+      if (!mountedRef.current || !addressEditingRef.current) return;
+      // 若正在执行由点开编辑触发的降 sheet 过渡（sheet 尚在向 peek 下落），给 420ms 动画宽限期，
+      // 防止键盘比 sheet 快一帧就误杀编辑态；宽限期满仍狭小或未在降 sheet 过渡中则立刻安全退出。
+      const sheetDropInFlight =
+        editingSpaceSnapGuardRef.current.isInFlight() &&
+        lastSnapStartSheetYRef.current !== null &&
+        activeSheetTopY.value < sheetTopYMax - 12 &&
+        sheetTopYMax - COBROWSER_DOCK_SHEET_EDIT_GAP - (topInset + COBROWSER_DOCK_TOP_MARGIN) >=
+          Math.max(36, barHeightSV.value || COBROWSER_DOCK_DEFAULT_BAR_HEIGHT);
+      if (sheetDropInFlight) {
+        clearCrampedGraceTimer();
+        crampedGraceTimerRef.current = setTimeout(() => {
+          crampedGraceTimerRef.current = null;
+          if (!mountedRef.current || !addressEditingRef.current) return;
+          const recheck = computeCobrowserDockLayout({
+            sheetTopY: activeSheetTopY.value,
+            sheetTopYMax,
+            topInset,
+            hasSheetTopY: true,
+            barHeight: barHeightSV.value,
+            infoOpen: false,
+            addressEditing: true,
+          });
+          if (!recheck.visible) {
+            handleForceExitEditingForCrampedSpace();
+          }
+        }, 420);
+        return;
+      }
+      handleForceExitEditingForCrampedSpace();
+    },
+    [
+      clearCrampedGraceTimer,
+      activeSheetTopY,
+      sheetTopYMax,
+      topInset,
+      barHeightSV,
+      handleForceExitEditingForCrampedSpace,
+    ],
+  );
 
   // UI 线程逐帧监听（sheet 拖动 / 软键盘压缩 / 报错增高）：只要编辑态下真实可用空间不足即安全退出
   useAnimatedReaction(
@@ -746,11 +1258,11 @@ export function CobrowserWebViewPage({
       return !dock.visible;
     },
     (crampedWhileEditing, prevCramped) => {
-      if (crampedWhileEditing && !prevCramped) {
-        runOnJS(handleForceExitEditingForCrampedSpace)();
+      if (crampedWhileEditing !== prevCramped) {
+        runOnJS(handleCrampedEditingTransition)(crampedWhileEditing);
       }
     },
-    [hasSheetTopY, sheetTopYMax, topInset, handleForceExitEditingForCrampedSpace],
+    [hasSheetTopY, sheetTopYMax, topInset, handleCrampedEditingTransition],
   );
 
   // React 布局/属性变化兜底（旋转、topInset/sheetTopYMax 变更或无动画跳变）
@@ -766,7 +1278,9 @@ export function CobrowserWebViewPage({
       addressEditing: true,
     });
     if (!dock.visible) {
-      handleForceExitEditingForCrampedSpace();
+      handleCrampedEditingTransition(true);
+    } else {
+      clearCrampedGraceTimer();
     }
   }, [
     addressEditing,
@@ -776,7 +1290,8 @@ export function CobrowserWebViewPage({
     sheetTopYMax,
     topInset,
     barHeightSV,
-    handleForceExitEditingForCrampedSpace,
+    handleCrampedEditingTransition,
+    clearCrampedGraceTimer,
   ]);
 
   // 底部临时地址栏定时自动收起：编辑网址、存在输入报错或展开信息面板时暂停计时
@@ -1915,6 +2430,164 @@ export function CobrowserWebViewPage({
     );
   }, [isUserActionCurrent, onReleaseBackgroundTabs, backgroundRetainedCount]);
 
+  const showResetOrigin =
+    Boolean(canonicalLoadUrl) && (userNavigatedLocally || currentUrl !== canonicalLoadUrl);
+  const allDevicesOffline = !tab.hasOnlineDevice && deviceSummary.kind === 'all_offline';
+  const currentUrlDisplay = currentUrlInfo.displayUrl || currentUrl;
+  const compactUrl = compactUrlLabel(currentUrl || activeLoadUrl || '');
+  const deviceLine = formatDeviceLine(tab);
+  const isRemoteLan = currentUrlInfo.kind === 'remote_lan';
+  const isCleartextHttp = currentUrlInfo.isCleartextHttp;
+  const hasQueryOrFragment = currentUrlInfo.hasQueryOrFragment;
+
+  const handleAddressDraftChange = useCallback((v: string) => {
+    addressDraftRef.current = v;
+    setAddressDraft(v);
+    setAddressError((prev) => (prev ? null : prev));
+  }, []);
+  const handleToggleInfo = useCallback(() => {
+    setInfoOpen((v) => !v);
+    setToolbarInteractionTick((n) => n + 1);
+  }, []);
+  const handleCloseInfo = useCallback(() => {
+    setInfoOpen(false);
+    setToolbarInteractionTick((n) => n + 1);
+  }, []);
+  const handleToolbarInteract = useCallback(() => {
+    setToolbarInteractionTick((n) => n + 1);
+  }, []);
+
+  const dockHandlersRef = useRef<CobrowserBottomDockHandlers>({
+    ownerIdentity,
+    authEpoch: renderAuthEpoch,
+    processExitEpoch: renderProcessExitEpoch,
+    onToolbarCardLayout: handleToolbarCardLayout,
+    onAddressDraftChange: handleAddressDraftChange,
+    onSubmitAddress: handleSubmitAddress,
+    onCancelAddressEditor: handleCancelAddressEditor,
+    onOpenAddressEditor: handleOpenAddressEditor,
+    onGoBack: handleGoBack,
+    onGoForward: handleGoForward,
+    onResetToCanonical: handleResetToCanonical,
+    onReloadOrStop: handleReloadOrStop,
+    onToggleInfo: handleToggleInfo,
+    onCloseInfo: handleCloseInfo,
+    onRefreshTabs: handleRefreshTabs,
+    onReleaseBackgroundTabs: handleRequestReleaseBackgroundTabs,
+    onToolbarInteract: handleToolbarInteract,
+  });
+  dockHandlersRef.current = {
+    ownerIdentity,
+    authEpoch: renderAuthEpoch,
+    processExitEpoch: renderProcessExitEpoch,
+    onToolbarCardLayout: handleToolbarCardLayout,
+    onAddressDraftChange: handleAddressDraftChange,
+    onSubmitAddress: handleSubmitAddress,
+    onCancelAddressEditor: handleCancelAddressEditor,
+    onOpenAddressEditor: handleOpenAddressEditor,
+    onGoBack: handleGoBack,
+    onGoForward: handleGoForward,
+    onResetToCanonical: handleResetToCanonical,
+    onReloadOrStop: handleReloadOrStop,
+    onToggleInfo: handleToggleInfo,
+    onCloseInfo: handleCloseInfo,
+    onRefreshTabs: handleRefreshTabs,
+    onReleaseBackgroundTabs: handleRequestReleaseBackgroundTabs,
+    onToolbarInteract: handleToolbarInteract,
+  };
+
+  const bottomDockProps = useMemo<CobrowserBottomDockProps | null>(() => {
+    if (!canLoad || !activeLoadUrl || !webViewSource || !toolbarOpen || !isPageActive) return null;
+    return {
+      ownerIdentity,
+      authEpoch: renderAuthEpoch,
+      processExitEpoch: renderProcessExitEpoch,
+      activeSheetTopY,
+      hasSheetTopY,
+      sheetTopYMax,
+      topInset,
+      viewportBottomInset,
+      hostHeightSV,
+      barHeightSV,
+      infoOpenSV,
+      addressEditingSV,
+      infoOpen,
+      addressEditing,
+      addressDraft,
+      addressError,
+      addressInputRef,
+      canGoBack,
+      canGoForward,
+      loading,
+      refreshing,
+      showResetOrigin,
+      allDevicesOffline,
+      backgroundRetainedCount,
+      hasReleaseHandler: Boolean(onReleaseBackgroundTabs),
+      currentUrlDisplay,
+      compactUrl,
+      canonicalLoadUrl,
+      currentUrl,
+      deviceLine,
+      isRemoteLan,
+      isCleartextHttp,
+      hasQueryOrFragment,
+      handlersRef: dockHandlersRef,
+    };
+  }, [
+    canLoad,
+    activeLoadUrl,
+    webViewSource,
+    toolbarOpen,
+    isPageActive,
+    ownerIdentity,
+    renderAuthEpoch,
+    renderProcessExitEpoch,
+    activeSheetTopY,
+    hasSheetTopY,
+    sheetTopYMax,
+    topInset,
+    viewportBottomInset,
+    hostHeightSV,
+    barHeightSV,
+    infoOpenSV,
+    addressEditingSV,
+    infoOpen,
+    addressEditing,
+    addressDraft,
+    addressError,
+    canGoBack,
+    canGoForward,
+    loading,
+    refreshing,
+    showResetOrigin,
+    allDevicesOffline,
+    backgroundRetainedCount,
+    onReleaseBackgroundTabs,
+    currentUrlDisplay,
+    compactUrl,
+    canonicalLoadUrl,
+    currentUrl,
+    deviceLine,
+    isRemoteLan,
+    isCleartextHttp,
+    hasQueryOrFragment,
+  ]);
+
+  useEffect(() => {
+    if (!renderDockInHost) return;
+    onBottomDockPropsChange?.(tab.key, bottomDockProps);
+  }, [renderDockInHost, onBottomDockPropsChange, tab.key, bottomDockProps]);
+
+  useEffect(
+    () => () => {
+      if (renderDockInHost) {
+        onBottomDockPropsChange?.(tab.key, null);
+      }
+    },
+    [renderDockInHost, onBottomDockPropsChange, tab.key],
+  );
+
   // ── 不可在应用内 WebView 加载的标签（严禁挂载 <WebView>） ──
   if (!canLoad || !activeLoadUrl || !webViewSource) {
     const isUnverifiable = tab.provenance === 'unverifiable_no_instance';
@@ -2049,9 +2722,6 @@ export function CobrowserWebViewPage({
                     }
                   : null;
 
-  const showResetOrigin =
-    Boolean(canonicalLoadUrl) && (userNavigatedLocally || currentUrl !== canonicalLoadUrl);
-  const allDevicesOffline = !tab.hasOnlineDevice && deviceSummary.kind === 'all_offline';
   const topSurfaceBg = compatibleTopChrome?.hex ?? colors.drawerBackground;
 
   return (
@@ -2244,253 +2914,8 @@ export function CobrowserWebViewPage({
         ) : null}
       </View>
 
-      {/* ── 底部悬浮临时地址与操作栏（与底部标签胶囊同源跟随 sheet，严格限高在顶栏与胶囊之间） ── */}
-      {toolbarOpen ? (
-        <Reanimated.View
-          style={[styles.floatingBottomDock, floatingDockAnimStyle]}
-          pointerEvents="box-none"
-          testID="cobrowser-bottom-toolbar"
-        >
-          {infoOpen ? (
-            <Reanimated.View
-              style={[styles.infoPanelShell, infoPanelAnimStyle]}
-              pointerEvents="auto"
-              onStartShouldSetResponder={() => true}
-              testID="cobrowser-info-panel-shell"
-            >
-              <ScrollView
-                style={styles.infoPanel}
-                contentContainerStyle={styles.infoPanelContent}
-                nestedScrollEnabled
-                keyboardShouldPersistTaps="handled"
-                testID="cobrowser-info-panel"
-              >
-              <Text style={styles.infoHeading}>当前访问地址（完整）</Text>
-              <Text style={styles.infoUrl} selectable testID="cobrowser-info-full-url">
-                {currentUrlInfo.displayUrl || currentUrl}
-              </Text>
-              {canonicalLoadUrl && currentUrl !== canonicalLoadUrl ? (
-                <>
-                  <Text style={styles.infoHeading}>电脑端原标签地址</Text>
-                  <Text style={styles.infoUrl} selectable>
-                    {canonicalLoadUrl}
-                  </Text>
-                </>
-              ) : null}
-              <Text style={styles.infoMeta}>{formatDeviceLine(tab)}</Text>
-              {allDevicesOffline ? (
-                <Text style={styles.infoMeta}>
-                  桌面设备当前离线，但网页仍可在手机本地独立加载。
-                </Text>
-              ) : null}
-              <Text style={styles.infoNotice}>
-                页面在手机应用内本地加载，使用手机本地独立登录态与 Cookie，不共享电脑端登录态，不附带 Flops 授权；手机端地址栏跳转与浏览仅留在本地，不改动电脑端标签或 Agent 状态。
-              </Text>
-              <Text style={styles.infoNotice}>
-                同会话切页或收起工作区时会保留已打开网页现场（并尽力暂停顶层 HTML5 音视频），但受原生 WebView 能力限制，后台页面的脚本、计时器、网络请求或跨域媒体未必完全停止。
-              </Text>
-              {currentUrlInfo.hasQueryOrFragment ? (
-                <Text style={styles.infoNotice}>
-                  提示：当前网址包含参数或锚点（query/fragment），可能含有站点状态或临时凭证，请确认后再访问。
-                </Text>
-              ) : null}
-              <View style={styles.infoActions}>
-                <TouchableOpacity
-                  style={styles.infoActionBtn}
-                  onPress={handleRefreshTabs}
-                  disabled={refreshing}
-                  activeOpacity={0.7}
-                  testID="cobrowser-info-sync-btn"
-                >
-                  <Text style={styles.infoActionText}>
-                    {refreshing ? '正在同步标签…' : '同步桌面标签状态'}
-                  </Text>
-                </TouchableOpacity>
-                {backgroundRetainedCount > 0 && onReleaseBackgroundTabs ? (
-                  <TouchableOpacity
-                    style={styles.infoActionBtn}
-                    onPress={handleRequestReleaseBackgroundTabs}
-                    activeOpacity={0.7}
-                    testID="cobrowser-release-bg-btn"
-                  >
-                    <Text style={styles.infoActionText}>
-                      释放其他后台页（{backgroundRetainedCount}）
-                    </Text>
-                  </TouchableOpacity>
-                ) : null}
-                <TouchableOpacity
-                  style={styles.infoActionBtn}
-                  onPress={() => {
-                    setInfoOpen(false);
-                    setToolbarInteractionTick((n) => n + 1);
-                  }}
-                  activeOpacity={0.7}
-                >
-                  <Text style={styles.infoActionText}>收起</Text>
-                </TouchableOpacity>
-              </View>
-              </ScrollView>
-            </Reanimated.View>
-          ) : null}
-
-          <View
-            style={styles.bottomToolbarCard}
-            onLayout={handleToolbarCardLayout}
-            pointerEvents="auto"
-            onStartShouldSetResponder={() => true}
-            testID="cobrowser-bottom-toolbar-card"
-          >
-            {addressEditing ? (
-              <View style={styles.addressEditRow}>
-                <TextInput
-                  ref={addressInputRef}
-                  style={styles.addressInput}
-                  value={addressDraft}
-                  onChangeText={(v) => {
-                    addressDraftRef.current = v;
-                    setAddressDraft(v);
-                    if (addressError) setAddressError(null);
-                  }}
-                  onSubmitEditing={handleSubmitAddress}
-                  placeholder="输入 http(s) 网址（仅本机访问）"
-                  placeholderTextColor={colors.placeholder}
-                  accessibilityLabel="网址输入框"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  keyboardType="url"
-                  returnKeyType="go"
-                  selectTextOnFocus
-                  autoFocus
-                  testID="cobrowser-address-input"
-                />
-                <TouchableOpacity
-                  style={styles.addressSubmitBtn}
-                  onPress={handleSubmitAddress}
-                  activeOpacity={0.7}
-                  testID="cobrowser-address-go-btn"
-                >
-                  <Text style={styles.addressSubmitText}>前往</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.iconBtn}
-                  onPress={handleCancelAddressEditor}
-                  activeOpacity={0.7}
-                  accessibilityLabel="取消编辑网址"
-                  testID="cobrowser-address-cancel-btn"
-                >
-                  <Ionicons name="close" size={18} color={colors.textSecondary} />
-                </TouchableOpacity>
-              </View>
-            ) : (
-              <View style={styles.toolbarRow}>
-                <TouchableOpacity
-                  style={[styles.iconBtn, !canGoBack && styles.iconBtnDisabled]}
-                  onPress={handleGoBack}
-                  disabled={!canGoBack}
-                  activeOpacity={0.6}
-                  accessibilityLabel="后退"
-                  testID="cobrowser-back-btn"
-                >
-                  <Ionicons
-                    name="chevron-back"
-                    size={18}
-                    color={canGoBack ? colors.textPrimary : colors.placeholder}
-                  />
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.iconBtn, !canGoForward && styles.iconBtnDisabled]}
-                  onPress={handleGoForward}
-                  disabled={!canGoForward}
-                  activeOpacity={0.6}
-                  accessibilityLabel="前进"
-                  testID="cobrowser-forward-btn"
-                >
-                  <Ionicons
-                    name="chevron-forward"
-                    size={18}
-                    color={canGoForward ? colors.textPrimary : colors.placeholder}
-                  />
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={styles.addressPill}
-                  onPress={handleOpenAddressEditor}
-                  activeOpacity={0.75}
-                  accessibilityRole="button"
-                  accessibilityLabel="编辑网址"
-                  testID="cobrowser-address-bar"
-                >
-                  <Ionicons
-                    name={
-                      currentUrlInfo.kind === 'remote_lan'
-                        ? 'wifi-outline'
-                        : currentUrlInfo.isCleartextHttp
-                          ? 'warning-outline'
-                          : 'lock-closed-outline'
-                    }
-                    size={12}
-                    color={
-                      currentUrlInfo.isCleartextHttp ? colors.textSecondary : colors.textMuted
-                    }
-                  />
-                  <Text style={styles.addressPillText} numberOfLines={1}>
-                    {compactUrlLabel(currentUrl || activeLoadUrl)}
-                  </Text>
-                </TouchableOpacity>
-
-                {showResetOrigin ? (
-                  <TouchableOpacity
-                    style={styles.resetOriginBtn}
-                    onPress={handleResetToCanonical}
-                    activeOpacity={0.7}
-                    accessibilityLabel="回到原标签页网址"
-                    testID="cobrowser-reset-origin-btn"
-                  >
-                    <Text style={styles.resetOriginText}>原页</Text>
-                  </TouchableOpacity>
-                ) : null}
-
-                <TouchableOpacity
-                  style={styles.iconBtn}
-                  onPress={handleReloadOrStop}
-                  activeOpacity={0.6}
-                  accessibilityLabel={loading ? '停止加载' : '刷新网页'}
-                  testID="cobrowser-reload-btn"
-                >
-                  <Ionicons
-                    name={loading ? 'close' : 'refresh'}
-                    size={17}
-                    color={colors.textPrimary}
-                  />
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={[styles.iconBtn, infoOpen && styles.iconBtnActive]}
-                  onPress={() => {
-                    setInfoOpen((v) => !v);
-                    setToolbarInteractionTick((n) => n + 1);
-                  }}
-                  activeOpacity={0.6}
-                  accessibilityLabel="查看网址与本地隔离说明"
-                  testID="cobrowser-info-btn"
-                >
-                  <Ionicons
-                    name="information-circle-outline"
-                    size={18}
-                    color={infoOpen ? colors.textPrimary : colors.textSecondary}
-                  />
-                </TouchableOpacity>
-              </View>
-            )}
-
-            {addressError ? (
-              <Text style={styles.addressErrorText} testID="cobrowser-address-error">
-                {addressError}
-              </Text>
-            ) : null}
-          </View>
-        </Reanimated.View>
-      ) : null}
+      {/* ── 独立使用 CobrowserWebViewPage 时内联渲染底栏；在 WorkspaceBody 中由宿主页提升至 zIndex:6（bottomFade 之上） ── */}
+      {!renderDockInHost && bottomDockProps ? <CobrowserBottomDock {...bottomDockProps} /> : null}
     </View>
   );
 }
@@ -2773,13 +3198,21 @@ function createStyles(c: AppColors) {
       top: 0,
       left: 10,
       right: 10,
-      zIndex: 8,
+      zIndex: 6,
+    },
+    floatingInfoSlot: {
+      position: 'absolute',
+      top: 0,
+      left: 10,
+      right: 10,
+      zIndex: 6,
       justifyContent: 'flex-end',
       overflow: 'hidden',
     },
-    infoPanelShell: {
+    infoPanelCard: {
       overflow: 'hidden',
       borderRadius: 16,
+      maxHeight: COBROWSER_DOCK_INFO_MAX_HEIGHT,
     },
     bottomToolbarCard: {
       backgroundColor: c.surface,

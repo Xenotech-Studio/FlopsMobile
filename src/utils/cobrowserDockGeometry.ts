@@ -30,8 +30,8 @@ export const COBROWSER_INDICATOR_SHEET_GAP = 10;
 export const COBROWSER_INDICATOR_RESERVE =
   COBROWSER_INDICATOR_SHEET_GAP + COBROWSER_TAB_PILL_HEIGHT + COBROWSER_INDICATOR_PAD;
 
-/** 浏览态底部临时地址栏底沿与底部网站标签胶囊上沿的间距。 */
-export const COBROWSER_DOCK_PILL_GAP = 8;
+/** 浏览态底部临时地址栏底沿与底部网站标签胶囊上沿的间距（4pt 净空于 TabIndicator 8pt 上留白/hitSlop 之外，零重叠零抢触）。 */
+export const COBROWSER_DOCK_PILL_GAP = 12;
 /** 编辑聚焦态（底部标签行让位）地址栏底沿与 sheet 顶沿的安全间距。 */
 export const COBROWSER_DOCK_SHEET_EDIT_GAP = 8;
 /** 顶部标题/按钮栏下沿与临时地址栏/信息面板顶沿的最小安全间距。 */
@@ -98,10 +98,14 @@ export type CobrowserDockLayoutInput = {
 export type CobrowserDockLayout = {
   /** 浮层安全盒顶沿（恒 === topInset + COBROWSER_DOCK_TOP_MARGIN，永不侵入顶栏） */
   ceilingY: number;
-  /** 浮层安全盒底沿（浏览态 === pillTopY - 8；编辑态让开胶囊后 === effectiveSheetY - 8） */
+  /** 浮层安全盒底沿（浏览态 === pillTopY - 12；编辑态让开胶囊后 === effectiveSheetY - 8） */
   anchorBottomY: number;
-  /** 安全盒实际高度：要么 >= barHeight 完整显示，要么 === 0 整体隐藏（数学保证零半截裁切） */
+  /** 地址栏卡片本体顶沿 y（= anchorBottomY - barHeight，纯 GPU translateY 定位，无巨型高度盒覆盖网页） */
+  barTopY: number;
+  /** 安全盒总可用高度：要么 >= barHeight 完整显示，要么 === 0 整体隐藏（数学保证零半截裁切） */
   boxHeight: number;
+  /** 信息面板可用槽位高度（位于 [ceilingY, barTopY - COBROWSER_DOCK_INFO_GAP]，不可见时为 0） */
+  infoSlotHeight: number;
   /** 当前空间是否足够完整呈现地址栏 */
   visible: boolean;
   /** 信息面板当前允许的最大高度（0 表示空间不足或未展开） */
@@ -191,11 +195,17 @@ export function computeCobrowserDockLayout(
       ? Math.min(COBROWSER_DOCK_INFO_MAX_HEIGHT, rawInfoSpace)
       : 0;
   const infoVisible = infoMaxHeight > 0;
+  const barTopY = visible ? Math.max(ceilingY, anchorBottomY - safeBarHeight) : ceilingY;
+  const infoSlotHeight = infoVisible
+    ? Math.max(0, barTopY - COBROWSER_DOCK_INFO_GAP - ceilingY)
+    : 0;
 
   return {
     ceilingY,
     anchorBottomY,
+    barTopY,
     boxHeight,
+    infoSlotHeight,
     visible,
     infoMaxHeight,
     infoVisible,

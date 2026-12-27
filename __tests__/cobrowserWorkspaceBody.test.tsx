@@ -177,7 +177,7 @@ jest.mock('react-native-reanimated', () => {
       });
     },
     useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
-    useSharedValue: (v: unknown) => ({ value: v }),
+    useSharedValue: (v: unknown) => ReactLib.useRef({ value: v }).current,
     withSpring: (v: unknown) => v,
   };
 });
@@ -966,20 +966,42 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       expect.objectContaining({ hex: '#fef3c7', statusBarStyle: 'dark' }),
     );
 
-    // 唤出底部临时地址栏，验证与 TabIndicator 同源定位：向下拖 sheet (480 -> 660) 恒保持 8pt 间距零分离
+    // 唤出底部临时地址栏，验证：
+    // 1) 真实组件绘制层级：cobrowser-bottom-toolbar 是 WorkspaceBody 最顶层兄弟节点（zIndex 6），
+    //    严格在 bottomFade（zIndex 4）与 TabIndicator（zIndex 5）之后/之上渲染，绝不被渐变色遮挡！
+    // 2) 同源定位：向下拖 sheet (480 -> 660) 恒保持 12pt 间距（4pt 净空于 TabIndicator 之上）零分离！
     await act(async () => {
       findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
     });
-    const checkSyncedGap = (expectedPillTopY: number) => {
+    const checkRenderOrderAndSyncedGap = (expectedPillTopY: number) => {
       const dockNode = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
       const dockStyle = flattenStyle(dockNode.props.style);
-      const dockTop = (dockStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0;
-      const dockHeight = Number(dockStyle.height ?? 0);
-      expect(dockTop).toBe(90); // topInset(84) + 6
-      expect(expectedPillTopY - (dockTop + dockHeight)).toBe(8);
+      const fadeNode = tree.root.findAllByProps({ testID: 'collab-workspace-bottom-fade' })[0];
+      const fadeStyle = flattenStyle(fadeNode.props.style);
+      const indicatorNode = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
+      const indicatorStyle = flattenStyle(indicatorNode.props.style);
+
+      // 层级证明：bottomFade(4) < TabIndicator(5) < cobrowser-bottom-toolbar(6)
+      expect(Number(fadeStyle.zIndex)).toBe(4);
+      expect(Number(indicatorStyle.zIndex)).toBe(5);
+      expect(Number(dockStyle.zIndex)).toBe(6);
+
+      // 真实兄弟顺序证明：cobrowser-bottom-toolbar 不再陷在 pager 内，而是与 bottomFade / TabIndicator 同级且排在最后
+      const jsonStr = JSON.stringify(tree.toJSON());
+      const fadePos = jsonStr.indexOf('collab-workspace-bottom-fade');
+      const indicatorPos = jsonStr.indexOf('collab-tab-indicator');
+      const dockPos = jsonStr.indexOf('cobrowser-bottom-toolbar');
+      expect(fadePos).toBeGreaterThan(-1);
+      expect(indicatorPos).toBeGreaterThan(fadePos);
+      expect(dockPos).toBeGreaterThan(indicatorPos);
+
+      // 同源几何证明：barTopY = expectedPillTopY - 12 - 44，底沿距离 pillTopY 恒 12pt（高于 TabIndicator 上沿 4pt）
+      const barTopY = (dockStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0;
+      const barBottomY = barTopY + 44;
+      expect(expectedPillTopY - barBottomY).toBe(12);
     };
     // sheetY=480 -> pillTopY = 480 - 10 - 28 = 442
-    checkSyncedGap(442);
+    checkRenderOrderAndSyncedGap(442);
 
     liveSheetY.value = 660;
     await act(async () => {
@@ -998,7 +1020,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       );
     });
     // sheetY=660 -> pillTopY = 660 - 10 - 28 = 622，即使静态 viewportBottomInset 仍为 310 也紧贴不分离
-    checkSyncedGap(622);
+    checkRenderOrderAndSyncedGap(622);
 
     // 点开地址栏编辑态：底部 TabIndicator 临时让位（pointerEvents='none' + opacity=0）
     const kbDismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(jest.fn());
