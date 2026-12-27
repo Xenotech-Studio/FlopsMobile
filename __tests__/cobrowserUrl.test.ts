@@ -1,5 +1,5 @@
 /**
- * CoBrowser URL 安全校验、远端网络含义区分、凭据隐私与本地系统浏览器打开边界测试。
+ * CoBrowser URL 安全校验、远端网络含义区分、内嵌 userinfo 拦截、完整 URL 展示与本地打开边界测试。
  */
 import { classifyCobrowserUrl, openCobrowserUrlLocally } from '../src/utils/cobrowserUrl';
 
@@ -74,8 +74,8 @@ describe('classifyCobrowserUrl: 桌面内部页与敏感路径脱敏', () => {
   });
 });
 
-describe('classifyCobrowserUrl: 凭据保护', () => {
-  test('拒绝直接打开和复制带 user:pass@ 的 URL，并在展示文本中剥离凭据', () => {
+describe('classifyCobrowserUrl: userinfo 拦截与 query/fragment 完整展示', () => {
+  test('拒绝直接打开和复制带 user:pass@ 的 URL，并在展示文本中剥离 userinfo', () => {
     const info = classifyCobrowserUrl('https://alice:super-secret@example.com/dashboard?tab=1');
     expect(info.kind).toBe('credentials_embedded');
     expect(info.canOpenLocally).toBe(false);
@@ -84,7 +84,20 @@ describe('classifyCobrowserUrl: 凭据保护', () => {
     expect(info.displayUrl).not.toContain('alice');
     expect(info.displayUrl).not.toContain('super-secret');
     expect(info.displayUrl).toBe('https://example.com/dashboard?tab=1');
-    expect(info.explanation).toContain('凭据');
+    expect(info.explanation).toContain('userinfo');
+  });
+
+  test('含长路径、query 与 fragment 的完整 URL 不擅自截断且不宣称无凭据', () => {
+    const longUrl =
+      'https://docs.example.com/workspace/project-alpha/item-1234567890/review/very-long-segment-name?token=ephemeral_abc_1234567890&view=full#section-details-999';
+    const info = classifyCobrowserUrl(longUrl);
+    expect(info.kind).toBe('public_https');
+    expect(info.canOpenLocally).toBe(true);
+    expect(info.hasQueryOrFragment).toBe(true);
+    expect(info.openUrl).toBe(longUrl);
+    expect(info.displayUrl).toBe(longUrl);
+    expect(info.explanation).toContain('完整链接');
+    expect(info.explanation).not.toContain('无凭据');
   });
 });
 
@@ -108,7 +121,7 @@ describe('classifyCobrowserUrl: localhost / 内网相对远端语义', () => {
     expect(info.openUrl).toBeNull();
     expect(info.canCopyUrl).toBe(true);
     expect(info.explanation).toContain('远端电脑');
-    expect(info.explanation).toContain('手机自己');
+    expect(info.explanation).toContain('手机自身');
   });
 
   test.each([
@@ -123,26 +136,29 @@ describe('classifyCobrowserUrl: localhost / 内网相对远端语义', () => {
     'http://macbook.local:5173',
     'https://wiki.internal/docs',
     'http://gitlab:8080/org/repo',
-  ])('局域网/内网地址 %s 允许本地尝试打开但显式提示同 Wi-Fi/VPN 条件', (raw) => {
+  ])('内网/局域网地址 %s 精简说明相对远端网络与连通性，不写死“只有同一Wi-Fi/VPN”', (raw) => {
     const info = classifyCobrowserUrl(raw);
     expect(info.kind).toBe('remote_lan');
     expect(info.canOpenLocally).toBe(true);
     expect(info.openUrl).toBeTruthy();
     expect(info.badge).toContain('内网');
-    expect(info.explanation).toContain('Wi-Fi');
-    expect(info.explanation).toContain('VPN');
-    expect(info.explanation).toContain('不同步电脑登录态');
+    expect(info.explanation).toContain('内网/局域网');
+    expect(info.explanation).toContain('网络连通性');
+    expect(info.explanation).not.toContain('仅当手机连在同一 Wi-Fi');
+    expect(info.explanation).toContain('不共享电脑登录态');
   });
 
-  test('公网 HTTPS / HTTP 地址允许本地打开并清晰说明本地独立登录与不内嵌', () => {
-    const httpsInfo = classifyCobrowserUrl('https://docs.example.com/guide?q=1#top');
+  test('公网 HTTPS / HTTP 地址允许本地打开并清晰说明本机独立访问与不复用电脑 Cookie', () => {
+    const httpsInfo = classifyCobrowserUrl('https://docs.example.com/guide');
     expect(httpsInfo.kind).toBe('public_https');
     expect(httpsInfo.canOpenLocally).toBe(true);
-    expect(httpsInfo.openUrl).toBe('https://docs.example.com/guide?q=1#top');
+    expect(httpsInfo.hasQueryOrFragment).toBe(false);
+    expect(httpsInfo.openUrl).toBe('https://docs.example.com/guide');
     expect(httpsInfo.badge).toBeNull();
     expect(httpsInfo.explanation).toContain('手机系统浏览器');
-    expect(httpsInfo.explanation).toContain('独立登录态');
-    expect(httpsInfo.explanation).toContain('不共享电脑 Cookie');
+    expect(httpsInfo.explanation).toContain('完整链接');
+    expect(httpsInfo.explanation).toContain('本地登录态');
+    expect(httpsInfo.explanation).toContain('不复用电脑 Cookie');
 
     const httpInfo = classifyCobrowserUrl('http://example.com/page');
     expect(httpInfo.kind).toBe('public_http');
@@ -153,15 +169,15 @@ describe('classifyCobrowserUrl: localhost / 内网相对远端语义', () => {
 });
 
 describe('openCobrowserUrlLocally: 真正打开前二次守卫与失败兜底', () => {
-  test('公网地址调用 opener 且不附带任何凭据参数', async () => {
+  test('公网地址按完整用户可见 URL 原样调用 opener', async () => {
     const opener = jest.fn().mockResolvedValue(undefined);
-    const res = await openCobrowserUrlLocally('https://example.com/path?a=1', opener);
-    expect(res).toEqual({ ok: true, openedUrl: 'https://example.com/path?a=1' });
+    const res = await openCobrowserUrlLocally('https://example.com/path?a=1#h', opener);
+    expect(res).toEqual({ ok: true, openedUrl: 'https://example.com/path?a=1#h' });
     expect(opener).toHaveBeenCalledTimes(1);
-    expect(opener).toHaveBeenCalledWith('https://example.com/path?a=1');
+    expect(opener).toHaveBeenCalledWith('https://example.com/path?a=1#h');
   });
 
-  test('危险 scheme / 内部页 / localhost / 含凭据地址绝不调用系统 opener', async () => {
+  test('危险 scheme / 内部页 / localhost / 含 userinfo 地址绝不调用系统 opener', async () => {
     const opener = jest.fn().mockResolvedValue(undefined);
     for (const bad of [
       'javascript:alert(1)',

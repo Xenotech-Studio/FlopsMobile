@@ -2398,8 +2398,9 @@ export type CobrowserSharedTabsResponse = {
 };
 
 /**
- * 只读拉取指定对话的 CoBrowser 共享标签（v2，对齐 server.py GET /api/cobrowser/shared_tabs）。
- * 不修改远端标签、不触发实例创建、不传递或复用桌面端 Cookie。
+ * 拉取指定对话的 CoBrowser 共享标签（v2，对齐 server.py GET /api/cobrowser/shared_tabs）。
+ * 客户端不发起写操作、不建实例、不传递桌面端 Cookie；注意服务端 `list_shared_tabs`
+ * 在读路径可能对悬挂 Redis 索引做惰性清理（非严格零服务端写副作用）。
  */
 export async function getCobrowserSharedTabs(
   session: Session,
@@ -2452,8 +2453,9 @@ export type CobrowserWindowsResponse = {
 };
 
 /**
- * 只读拉取指定对话的 CoBrowser 窗口元数据（v1 兼容，对齐 server.py GET /api/cobrowser/windows）。
- * 不创建/关闭窗口，不传递或复用桌面端 Cookie。
+ * 拉取指定对话的 CoBrowser 窗口元数据（v1 回退接口，对齐 server.py GET /api/cobrowser/windows）。
+ * 注意服务端 `list_conversation_windows` 在读路径会对旧默认页执行 Redis 迁移、续 TTL 并清理悬挂索引，
+ * 因此调用方不应与 v2 并发调用，仅在旧服务端（v2 404）或仅存在 v1 执行端时按需顺序回退。
  */
 export async function getCobrowserWindows(
   session: Session,

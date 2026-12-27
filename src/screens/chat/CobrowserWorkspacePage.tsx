@@ -1,12 +1,15 @@
 /**
  * CobrowserWorkspacePage —— 对话分屏上区的 CoBrowser 浏览器页（现阶段仅支持本地系统浏览器打开）。
  *
- * 设计边界：
- *  - 纯只读承接当前对话 / 已授权桌面设备的真实 CoBrowser 标签（v2 `shared_tabs` 优先，兼容 v1 `windows`）；
- *  - 绝不制造假标签、绝不修改远端当前标签或 Agent 状态、绝不传输凭据或复用电脑端 Cookie；
- *  - 绝不内嵌 WebView 假装同步电脑页，也绝不发起或展示远端流式传输；
- *  - 用户点击打开时，仅对经过严格 http(s) 安全校验的真实链接调用手机系统浏览器（Linking.openURL），
- *    并用人话说明本地独立登录态、内网/localhost 相对远端电脑的含义及禁用规则。
+ * 严格约束：
+ *  - 默认拒绝（fail-closed）：必须先验证 `/api/local_executor/devices` 设备目录；
+ *    目录失败、设备缺失、共享设备（shared=true / `@shared:`）或 401/403 一律清除旧数据并禁止展示/打开；
+ *  - 优先只调用 v2 `GET /api/cobrowser/shared_tabs` + 设备目录，不与 v1 `GET /api/cobrowser/windows` 并发；
+ *    仅在旧服务端（v2 404）或 v2 空且存在仅支持 v1 的已授权自有设备时，才顺序回退 v1；
+ *    （注意：v2 读路径可能惰性清理悬挂索引、v1 读路径可能迁移旧默认页/续 TTL，并非绝对零服务端写副作用）
+ *  - 账号 / 会话 / 请求切换同步失效：切换当帧即清空可见态并推进 epoch / openingSeq，阻止旧请求或旧 Linking 回调回写；
+ *  - 完整展示未截断的 http(s) URL，明确说明在手机系统浏览器独立访问（非内嵌、不复用电脑 Cookie）、
+ *    内网相对远端语义与 query/fragment 可能含参数令牌，绝不改动远端当前标签或 Agent 状态。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -41,6 +44,7 @@ import {
   normalizeCobrowserDevices,
   reconcileCobrowserSelection,
   selectCobrowserTabLocally,
+  shouldFallbackToLegacyCobrowserWindows,
   summarizeCobrowserDevices,
   type CobrowserDeviceCatalog,
   type CobrowserSelectionState,
@@ -73,6 +77,20 @@ function isAbortError(err: unknown): boolean {
   );
 }
 
+function httpStatusOf(err: unknown): number {
+  if (err && typeof err === 'object' && typeof (err as { status?: unknown }).status === 'number') {
+    return (err as { status: number }).status;
+  }
+  return 0;
+}
+
+function isRouteNotFound(err: unknown): boolean {
+  return (
+    (err instanceof CobrowserApiError && err.code === 'route_not_found') ||
+    httpStatusOf(err) === 404
+  );
+}
+
 function errorMessageOf(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message.trim()) return err.message.trim();
   return fallback;
@@ -81,7 +99,6 @@ function errorMessageOf(err: unknown, fallback: string): string {
 function tabIconName(tab: CobrowserTabItem): React.ComponentProps<typeof Ionicons>['name'] {
   switch (tab.urlInfo.kind) {
     case 'public_https':
-      return 'globe-outline';
     case 'public_http':
       return 'globe-outline';
     case 'remote_lan':
@@ -99,16 +116,15 @@ function tabIconName(tab: CobrowserTabItem): React.ComponentProps<typeof Ionicon
   }
 }
 
-function formatTabDeviceLine(tab: CobrowserTabItem, devicesKnown: boolean): string {
+function formatTabDeviceLine(tab: CobrowserTabItem): string {
   if (tab.urlInfo.kind === 'internal' && tab.urlInfo.isNewtab && tab.devices.length === 0) {
     return '桌面端通用默认页（未绑定特定电脑）';
   }
   if (tab.devices.length === 0) {
-    return devicesKnown ? '未关联到在线桌面设备' : '设备状态未知';
+    return '未关联到已授权桌面设备';
   }
   if (tab.devices.length === 1) {
     const d = tab.devices[0];
-    if (!devicesKnown && !d.known) return `来源设备：${d.deviceName}（状态未知）`;
     return `来源设备：${d.deviceName}（${d.online ? '在线' : '离线'}）`;
   }
   const onlineNames = tab.devices.filter((d) => d.online).map((d) => d.deviceName);
@@ -135,15 +151,20 @@ export function CobrowserWorkspacePage({
     ? `${session.user_id}|${session.server_base_url}|${session.access_token}`
     : '';
   const cid = (conversationId || '').trim();
+  const ownerKey = `${sessionKey}::${cid}`;
 
+  const [stateOwnerKey, setStateOwnerKey] = useState(ownerKey);
   const [tabs, setTabs] = useState<CobrowserTabItem[]>([]);
   const [selection, setSelection] = useState<CobrowserSelectionState>(EMPTY_COBROWSER_SELECTION);
   const [deviceCatalog, setDeviceCatalog] = useState<CobrowserDeviceCatalog | null>(null);
-  const [devicesKnown, setDevicesKnown] = useState(false);
+  const [devicesVerified, setDevicesVerified] = useState(false);
+  const [filteredUnauthorizedCount, setFilteredUnauthorizedCount] = useState(0);
   const [hasLoaded, setHasLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [deviceVerifyError, setDeviceVerifyError] = useState<string | null>(null);
+  const [forbiddenError, setForbiddenError] = useState<string | null>(null);
   const [authExpired, setAuthExpired] = useState(false);
   const [openingKey, setOpeningKey] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
@@ -152,19 +173,52 @@ export function CobrowserWorkspacePage({
   const mountedRef = useRef(true);
   const sessionRef = useRef(session);
   sessionRef.current = session;
+  const lastOwnerKeyRef = useRef(ownerKey);
   const epochRef = useRef(0);
   const fetchSeqRef = useRef(0);
+  const openingSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
-  const tabsRef = useRef<CobrowserTabItem[]>([]);
-  tabsRef.current = tabs;
-  const hasLoadedRef = useRef(false);
-  hasLoadedRef.current = hasLoaded;
+  const sseRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 渲染期同步失效守卫：账号 / 会话切换当帧立即推进 epoch 与 openingSeq，
+  // 阻止跨帧旧标签展示、旧按钮回调以及在途 Linking.openURL 回调写入新会话/新账号。
+  if (lastOwnerKeyRef.current !== ownerKey) {
+    lastOwnerKeyRef.current = ownerKey;
+    epochRef.current += 1;
+    fetchSeqRef.current += 1;
+    openingSeqRef.current += 1;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+  }
+
+  const isStateCurrent = stateOwnerKey === ownerKey;
+  const visibleTabs = useMemo(() => (isStateCurrent ? tabs : []), [isStateCurrent, tabs]);
+  const visibleSelection = isStateCurrent ? selection : EMPTY_COBROWSER_SELECTION;
+  const visibleDeviceCatalog = isStateCurrent ? deviceCatalog : null;
+  const visibleDevicesVerified = isStateCurrent ? devicesVerified : false;
+  const visibleFilteredUnauthorized = isStateCurrent ? filteredUnauthorizedCount : 0;
+  const visibleHasLoaded = isStateCurrent ? hasLoaded : false;
+  const visibleLoading = isStateCurrent ? loading : Boolean(session?.access_token && cid);
+  const visibleRefreshing = isStateCurrent ? refreshing : false;
+  const visibleError = isStateCurrent ? error : null;
+  const visibleDeviceVerifyError = isStateCurrent ? deviceVerifyError : null;
+  const visibleForbiddenError = isStateCurrent ? forbiddenError : null;
+  const visibleAuthExpired = isStateCurrent ? authExpired : false;
+  const visibleOpeningKey = isStateCurrent ? openingKey : null;
+  const visibleOpenError = isStateCurrent ? openError : null;
+  const visibleCopiedKey = isStateCurrent ? copiedKey : null;
+
+  const tabsRef = useRef<CobrowserTabItem[]>(visibleTabs);
+  tabsRef.current = visibleTabs;
+  const hasLoadedRef = useRef(visibleHasLoaded);
+  hasLoadedRef.current = visibleHasLoaded;
   const lastFetchedAtRef = useRef(0);
   const isFocusedRef = useRef(isFocused);
   isFocusedRef.current = isFocused;
   const prevFocusedRef = useRef(isFocused);
-  const sseRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevStreamConnectedRef = useRef(streamConnected);
 
   const cancelInflight = useCallback(() => {
@@ -182,10 +236,27 @@ export function CobrowserWorkspacePage({
     }
   }, []);
 
+  const clearAuthorizedViewState = useCallback(() => {
+    openingSeqRef.current += 1;
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setTabs([]);
+    setSelection(EMPTY_COBROWSER_SELECTION);
+    setFilteredUnauthorizedCount(0);
+    setOpeningKey(null);
+    setOpenError(null);
+    setCopiedKey(null);
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      epochRef.current += 1;
+      fetchSeqRef.current += 1;
+      openingSeqRef.current += 1;
       cancelInflight();
     };
   }, [cancelInflight]);
@@ -193,6 +264,7 @@ export function CobrowserWorkspacePage({
   const loadSnapshot = useCallback(
     async (opts?: { silent?: boolean }) => {
       const activeSession = sessionRef.current;
+      const capturedOwnerKey = lastOwnerKeyRef.current;
       if (!activeSession || !activeSession.access_token || !cid) return;
       const capturedEpoch = epochRef.current;
       const seq = ++fetchSeqRef.current;
@@ -204,116 +276,186 @@ export function CobrowserWorkspacePage({
       const controller = new AbortController();
       abortRef.current = controller;
 
+      const isStillCurrent = () =>
+        mountedRef.current &&
+        !controller.signal.aborted &&
+        capturedOwnerKey === lastOwnerKeyRef.current &&
+        capturedEpoch === epochRef.current &&
+        seq === fetchSeqRef.current;
+
+      setStateOwnerKey(capturedOwnerKey);
       if (silent) {
         setRefreshing(true);
       } else {
         setLoading(true);
         setError(null);
+        setDeviceVerifyError(null);
+        setForbiddenError(null);
       }
 
       try {
-        const [sharedRes, windowsRes, devicesRes] = await Promise.allSettled([
+        // 优先仅并发拉取 v2 shared_tabs 与设备目录，绝不并发触发有写副作用的 v1 GET /windows
+        const [sharedRes, devicesRes] = await Promise.allSettled([
           getCobrowserSharedTabs(activeSession, cid, { signal: controller.signal }),
-          getCobrowserWindows(activeSession, cid, { signal: controller.signal }),
           getLocalExecutorDevices(activeSession, { signal: controller.signal }),
         ]);
 
-        if (
-          !mountedRef.current ||
-          controller.signal.aborted ||
-          capturedEpoch !== epochRef.current ||
-          seq !== fetchSeqRef.current
-        ) {
-          return;
-        }
+        if (!isStillCurrent()) return;
 
-        // 登录过期（401）优先处理：清空旧态，绝不展示过期账号数据
-        const unauthorizedErr = [sharedRes, windowsRes, devicesRes].find(
+        // 1) 401 登录失效优先：立刻清除所有旧数据并阻断旧回调
+        const unauthErr = [sharedRes, devicesRes].find(
           (r): r is PromiseRejectedResult =>
-            r.status === 'rejected' &&
-            r.reason instanceof CobrowserApiError &&
-            r.reason.code === 'unauthorized',
+            r.status === 'rejected' && httpStatusOf(r.reason) === 401,
         );
-        if (unauthorizedErr) {
-          setAuthExpired(true);
-          setTabs([]);
-          setSelection(EMPTY_COBROWSER_SELECTION);
+        if (unauthErr) {
+          clearAuthorizedViewState();
           setDeviceCatalog(null);
-          setDevicesKnown(false);
-          setError(unauthorizedErr.reason.message);
+          setDevicesVerified(false);
+          setAuthExpired(true);
+          setForbiddenError(null);
+          setDeviceVerifyError(null);
+          setError(errorMessageOf(unauthErr.reason, '登录状态已过期，请重新登录'));
           setHasLoaded(true);
           return;
         }
 
-        const sharedOk = sharedRes.status === 'fulfilled';
-        const windowsOk = windowsRes.status === 'fulfilled';
-
-        const forbiddenErr = [sharedRes, windowsRes].find(
+        // 2) 403 无权访问：立刻清除全部受影响旧标签，严禁旧标签继续可打开或可复制
+        const forbiddenErr = [sharedRes, devicesRes].find(
           (r): r is PromiseRejectedResult =>
-            r.status === 'rejected' &&
-            r.reason instanceof CobrowserApiError &&
-            r.reason.code === 'forbidden',
+            r.status === 'rejected' && httpStatusOf(r.reason) === 403,
         );
-
-        if (!sharedOk && !windowsOk) {
-          const sharedErr = sharedRes.reason;
-          const windowsErr = windowsRes.reason;
-          if (isAbortError(sharedErr) && isAbortError(windowsErr)) return;
-          const bothNotFound =
-            sharedErr instanceof CobrowserApiError &&
-            sharedErr.code === 'route_not_found' &&
-            windowsErr instanceof CobrowserApiError &&
-            windowsErr.code === 'route_not_found';
-          setError(
-            bothNotFound
-              ? '当前服务端版本暂不支持 CoBrowser 标签同步'
-              : errorMessageOf(sharedErr, errorMessageOf(windowsErr, '获取 CoBrowser 标签失败')),
+        if (forbiddenErr) {
+          clearAuthorizedViewState();
+          setDeviceCatalog(null);
+          setDevicesVerified(false);
+          setAuthExpired(false);
+          setDeviceVerifyError(null);
+          setError(null);
+          setForbiddenError(
+            errorMessageOf(forbiddenErr.reason, '当前账号无权查看该 CoBrowser 标签'),
           );
           setHasLoaded(true);
           return;
         }
 
-        let nextCatalog: CobrowserDeviceCatalog | null = null;
-        if (devicesRes.status === 'fulfilled') {
-          nextCatalog = normalizeCobrowserDevices(devicesRes.value?.devices);
-          setDeviceCatalog(nextCatalog);
-          setDevicesKnown(true);
-        } else {
-          setDevicesKnown(false);
-        }
-
-        const sharedTabs = sharedOk
-          ? (sharedRes.value.shared_tabs as RawCobrowserSharedTab[])
-          : [];
-        const legacyWindows = windowsOk
-          ? (windowsRes.value.windows as RawCobrowserLegacyWindow[])
-          : [];
-        const merged = mergeCobrowserTabs({
-          conversationId: cid,
-          sharedTabs,
-          legacyWindows,
-          devices: nextCatalog,
-        });
-
-        if (forbiddenErr && merged.length === 0) {
+        // 3) 设备目录未成功验证（fail-closed）：清除旧标签、明确提示「暂时无法验证设备授权」
+        if (devicesRes.status === 'rejected') {
+          if (isAbortError(devicesRes.reason)) return;
+          clearAuthorizedViewState();
+          setDeviceCatalog(null);
+          setDevicesVerified(false);
           setAuthExpired(false);
-          setTabs([]);
-          setSelection(EMPTY_COBROWSER_SELECTION);
-          setError(forbiddenErr.reason.message);
+          setForbiddenError(null);
+          setError(null);
+          setDeviceVerifyError(
+            errorMessageOf(devicesRes.reason, '暂时无法验证设备访问授权，请重试'),
+          );
           setHasLoaded(true);
           return;
         }
 
+        const nextCatalog = normalizeCobrowserDevices(devicesRes.value?.devices);
+        setDeviceCatalog(nextCatalog);
+        setDevicesVerified(true);
+        setDeviceVerifyError(null);
+
+        const sharedOk = sharedRes.status === 'fulfilled';
+        const sharedRouteNotFound =
+          sharedRes.status === 'rejected' && isRouteNotFound(sharedRes.reason);
+        const sharedRawTabs = sharedOk
+          ? (sharedRes.value.shared_tabs as RawCobrowserSharedTab[])
+          : [];
+
+        // 4) 仅在必要且设备已验证时顺序回退到 v1 GET /api/cobrowser/windows
+        let legacyWindows: RawCobrowserLegacyWindow[] = [];
+        let legacyOk = false;
+        let legacyErr: unknown = null;
+
+        if (
+          shouldFallbackToLegacyCobrowserWindows({
+            devicesVerified: true,
+            devices: nextCatalog,
+            sharedRouteNotFound,
+            sharedOk,
+            sharedRawCount: sharedRawTabs.length,
+          })
+        ) {
+          try {
+            const winResp = await getCobrowserWindows(activeSession, cid, {
+              signal: controller.signal,
+            });
+            if (!isStillCurrent()) return;
+            legacyWindows = winResp.windows as RawCobrowserLegacyWindow[];
+            legacyOk = true;
+          } catch (e) {
+            if (!isStillCurrent() || isAbortError(e)) return;
+            const status = httpStatusOf(e);
+            if (status === 401) {
+              clearAuthorizedViewState();
+              setDeviceCatalog(null);
+              setDevicesVerified(false);
+              setAuthExpired(true);
+              setForbiddenError(null);
+              setError(errorMessageOf(e, '登录状态已过期，请重新登录'));
+              setHasLoaded(true);
+              return;
+            }
+            if (status === 403) {
+              clearAuthorizedViewState();
+              setAuthExpired(false);
+              setError(null);
+              setForbiddenError(errorMessageOf(e, '当前账号无权查看该 CoBrowser 标签'));
+              setHasLoaded(true);
+              return;
+            }
+            legacyErr = e;
+          }
+        }
+
+        if (!sharedOk && !legacyOk) {
+          const primaryErr = sharedRes.status === 'rejected' ? sharedRes.reason : legacyErr;
+          if (isAbortError(primaryErr)) return;
+          const bothNotFound =
+            sharedRouteNotFound &&
+            (legacyErr ? isRouteNotFound(legacyErr) : nextCatalog.authorizedBrowserDevices.length === 0);
+          setAuthExpired(false);
+          setForbiddenError(null);
+          setError(
+            bothNotFound
+              ? '当前服务端版本暂不支持 CoBrowser 标签同步'
+              : errorMessageOf(primaryErr, '获取 CoBrowser 标签失败'),
+          );
+          setHasLoaded(true);
+          return;
+        }
+
+        const merged = mergeCobrowserTabs({
+          conversationId: cid,
+          sharedTabs: sharedRawTabs,
+          legacyWindows,
+          devices: nextCatalog,
+          devicesVerified: true,
+        });
+
         const incomingSel = sharedOk ? sharedRes.value.shared_selection : null;
         lastFetchedAtRef.current = Date.now();
         setAuthExpired(false);
+        setForbiddenError(null);
         setError(null);
-        setTabs(merged);
-        setSelection((prev) => reconcileCobrowserSelection(prev, merged, incomingSel));
+        setFilteredUnauthorizedCount(merged.filteredUnauthorizedCount);
+        setTabs(merged.tabs);
+        setSelection((prev) => reconcileCobrowserSelection(prev, merged.tabs, incomingSel));
+        if (merged.tabs.length === 0) {
+          openingSeqRef.current += 1;
+          setOpeningKey(null);
+          setOpenError(null);
+          setCopiedKey(null);
+        }
         setHasLoaded(true);
       } finally {
         if (
           mountedRef.current &&
+          capturedOwnerKey === lastOwnerKeyRef.current &&
           capturedEpoch === epochRef.current &&
           seq === fetchSeqRef.current
         ) {
@@ -323,7 +465,7 @@ export function CobrowserWorkspacePage({
         }
       }
     },
-    [cid],
+    [cid, clearAuthorizedViewState],
   );
 
   const scheduleCoalescedRefresh = useCallback(() => {
@@ -331,48 +473,50 @@ export function CobrowserWorkspacePage({
     sseRefreshTimerRef.current = setTimeout(() => {
       sseRefreshTimerRef.current = null;
       if (!mountedRef.current) return;
-      void loadSnapshot({ silent: true });
+      loadSnapshot({ silent: true });
     }, 120);
   }, [loadSnapshot]);
 
-  // 会话或登录态切换：立即取消在途请求并彻底重置，防止跨对话/跨账号串数据
+  // 会话或登录态切换：清理残留定时器并触发新拉取
   useEffect(() => {
-    epochRef.current += 1;
-    fetchSeqRef.current += 1;
     lastFetchedAtRef.current = 0;
     cancelInflight();
+    setStateOwnerKey(ownerKey);
     setTabs([]);
     setSelection(EMPTY_COBROWSER_SELECTION);
     setDeviceCatalog(null);
-    setDevicesKnown(false);
+    setDevicesVerified(false);
+    setFilteredUnauthorizedCount(0);
     setHasLoaded(false);
     setLoading(false);
     setRefreshing(false);
     setError(null);
+    setDeviceVerifyError(null);
+    setForbiddenError(null);
     setAuthExpired(false);
     setOpeningKey(null);
     setOpenError(null);
     setCopiedKey(null);
 
     if (sessionRef.current?.access_token && cid) {
-      void loadSnapshot();
+      loadSnapshot();
     }
-  }, [cid, sessionKey, cancelInflight, loadSnapshot]);
+  }, [ownerKey, cid, cancelInflight, loadSnapshot]);
 
-  // 从邻页滑入浏览器页时静默对账一次（跳过刚完成首拉的同拍重复请求）
+  // 从邻页滑入浏览器页时静默对账一次
   useEffect(() => {
     const wasFocused = prevFocusedRef.current;
     prevFocusedRef.current = isFocused;
     if (!wasFocused && isFocused && sessionRef.current?.access_token && cid) {
       if (!hasLoadedRef.current) {
-        void loadSnapshot();
+        loadSnapshot();
       } else if (Date.now() - lastFetchedAtRef.current > 1500) {
-        void loadSnapshot({ silent: true });
+        loadSnapshot({ silent: true });
       }
     }
   }, [isFocused, cid, loadSnapshot]);
 
-  // 订阅 inbox SSE：实时感知桌面端 / Agent 增删改标签与选中态变更
+  // 订阅 inbox SSE：实时感知桌面端 / Agent 变更
   useEffect(() => {
     if (!cid || !sessionKey) return;
     const unsubTabs = subscribeCobrowserSharedTabsChanged((changedCid) => {
@@ -397,39 +541,39 @@ export function CobrowserWorkspacePage({
     };
   }, [cid, sessionKey, scheduleCoalescedRefresh]);
 
-  // inbox SSE 断线重连后做一次对账刷新
+  // inbox SSE 断线重连后对账刷新
   useEffect(() => {
     const prev = prevStreamConnectedRef.current;
     prevStreamConnectedRef.current = streamConnected;
     if (!prev && streamConnected && cid && sessionRef.current?.access_token && isFocusedRef.current) {
-      void loadSnapshot({ silent: true });
+      loadSnapshot({ silent: true });
     }
   }, [streamConnected, cid, loadSnapshot]);
 
-  // 从系统浏览器切回 App（后台 → 前台）时清理临时打开态并静默同步最新标签与设备态
+  // 从系统浏览器切回 App（后台 → 前台）时清理临时打开态并静默刷新
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState !== 'active' || !mountedRef.current) return;
       setOpeningKey(null);
       if (cid && sessionRef.current?.access_token && isFocusedRef.current) {
-        void loadSnapshot({ silent: true });
+        loadSnapshot({ silent: true });
       }
     });
     return () => sub.remove();
   }, [cid, loadSnapshot]);
 
   const selectedTab = useMemo(() => {
-    if (tabs.length === 0) return null;
-    if (selection.selectedKey) {
-      const hit = tabs.find((t) => t.key === selection.selectedKey);
+    if (visibleTabs.length === 0) return null;
+    if (visibleSelection.selectedKey) {
+      const hit = visibleTabs.find((t) => t.key === visibleSelection.selectedKey);
       if (hit) return hit;
     }
-    return tabs[0];
-  }, [tabs, selection.selectedKey]);
+    return visibleTabs[0];
+  }, [visibleTabs, visibleSelection.selectedKey]);
 
   const deviceSummary = useMemo(
-    () => summarizeCobrowserDevices(deviceCatalog, devicesKnown),
-    [deviceCatalog, devicesKnown],
+    () => summarizeCobrowserDevices(visibleDeviceCatalog, visibleDevicesVerified),
+    [visibleDeviceCatalog, visibleDevicesVerified],
   );
 
   const handleSelectTab = useCallback((tabKey: string) => {
@@ -437,32 +581,75 @@ export function CobrowserWorkspacePage({
     setSelection((prev) => selectCobrowserTabLocally(prev, tabsRef.current, tabKey));
   }, []);
 
-  const handleOpenLocally = useCallback(async (tab: CobrowserTabItem) => {
-    setOpenError(null);
-    setOpeningKey(tab.key);
-    try {
-      const result = await openCobrowserUrlLocally(tab.rawUrl);
-      if (!mountedRef.current) return;
-      if (!result.ok) {
-        setOpenError(result.message);
+  const handleOpenLocally = useCallback(
+    async (tab: CobrowserTabItem) => {
+      const capturedOwnerKey = ownerKey;
+      const capturedEpoch = epochRef.current;
+      if (
+        !mountedRef.current ||
+        capturedOwnerKey !== lastOwnerKeyRef.current ||
+        !tabsRef.current.some((t) => t.key === tab.key)
+      ) {
+        return;
       }
-    } finally {
-      if (mountedRef.current) {
-        setOpeningKey((cur) => (cur === tab.key ? null : cur));
+      const openSeq = ++openingSeqRef.current;
+      setOpenError(null);
+      setOpeningKey(tab.key);
+      try {
+        const result = await openCobrowserUrlLocally(tab.rawUrl);
+        if (
+          !mountedRef.current ||
+          capturedOwnerKey !== lastOwnerKeyRef.current ||
+          capturedEpoch !== epochRef.current ||
+          openSeq !== openingSeqRef.current
+        ) {
+          return;
+        }
+        if (!result.ok) {
+          setOpenError(result.message);
+        }
+      } finally {
+        if (
+          mountedRef.current &&
+          capturedOwnerKey === lastOwnerKeyRef.current &&
+          capturedEpoch === epochRef.current &&
+          openSeq === openingSeqRef.current
+        ) {
+          setOpeningKey((cur) => (cur === tab.key ? null : cur));
+        }
       }
-    }
-  }, []);
+    },
+    [ownerKey],
+  );
 
-  const handleCopyUrl = useCallback((tab: CobrowserTabItem) => {
-    if (!tab.urlInfo.canCopyUrl || !tab.urlInfo.displayUrl) return;
-    Clipboard.setString(tab.urlInfo.displayUrl);
-    setCopiedKey(tab.key);
-    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => {
-      copyTimerRef.current = null;
-      if (mountedRef.current) setCopiedKey(null);
-    }, 1500);
-  }, []);
+  const handleCopyUrl = useCallback(
+    (tab: CobrowserTabItem) => {
+      if (
+        !tab.urlInfo.canCopyUrl ||
+        !tab.urlInfo.displayUrl ||
+        ownerKey !== lastOwnerKeyRef.current ||
+        !tabsRef.current.some((t) => t.key === tab.key)
+      ) {
+        return;
+      }
+      const capturedOwnerKey = ownerKey;
+      const capturedEpoch = epochRef.current;
+      Clipboard.setString(tab.urlInfo.openUrl || tab.urlInfo.displayUrl);
+      setCopiedKey(tab.key);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        if (
+          mountedRef.current &&
+          capturedOwnerKey === lastOwnerKeyRef.current &&
+          capturedEpoch === epochRef.current
+        ) {
+          setCopiedKey(null);
+        }
+      }, 1500);
+    },
+    [ownerKey],
+  );
 
   const centeredPadding = {
     paddingTop: topInset,
@@ -470,13 +657,18 @@ export function CobrowserWorkspacePage({
   };
 
   // 1. 未登录 / 401 登录过期
-  if (!session || !session.access_token || authExpired) {
+  if (!session || !session.access_token || visibleAuthExpired) {
     return (
       <View style={[styles.centered, centeredPadding]} testID="cobrowser-auth-state">
-        <Ionicons name="lock-closed-outline" size={38} color={colors.placeholder} style={styles.stateIcon} />
-        <Text style={styles.stateTitle}>{authExpired ? '登录状态已过期' : '当前未登录'}</Text>
+        <Ionicons
+          name="lock-closed-outline"
+          size={38}
+          color={colors.placeholder}
+          style={styles.stateIcon}
+        />
+        <Text style={styles.stateTitle}>{visibleAuthExpired ? '登录状态已过期' : '当前未登录'}</Text>
         <Text style={styles.stateHint}>
-          {authExpired
+          {visibleAuthExpired
             ? '请重新登录 Flops 账号后再同步当前对话的 CoBrowser 标签。'
             : '登录账号后，可在此查看当前对话已有的 CoBrowser 标签并用手机浏览器打开。'}
         </Text>
@@ -488,7 +680,12 @@ export function CobrowserWorkspacePage({
   if (!cid) {
     return (
       <View style={[styles.centered, centeredPadding]} testID="cobrowser-no-conversation">
-        <Ionicons name="globe-outline" size={38} color={colors.placeholder} style={styles.stateIcon} />
+        <Ionicons
+          name="globe-outline"
+          size={38}
+          color={colors.placeholder}
+          style={styles.stateIcon}
+        />
         <Text style={styles.stateTitle}>还没有浏览器标签</Text>
         <Text style={styles.stateHint}>
           发送消息创建对话后，桌面端 CoBrowser 的真实标签会自动同步到这里。
@@ -498,26 +695,93 @@ export function CobrowserWorkspacePage({
   }
 
   // 3. 首次加载中
-  if (loading && !hasLoaded && tabs.length === 0) {
+  if (visibleLoading && !visibleHasLoaded && visibleTabs.length === 0) {
     return (
       <View style={[styles.centered, centeredPadding]} testID="cobrowser-loading">
         <ActivityIndicator size="small" color={colors.textSecondary} />
-        <Text style={styles.loadingText}>正在同步 CoBrowser 标签…</Text>
+        <Text style={styles.loadingText}>正在验证设备授权并同步标签…</Text>
       </View>
     );
   }
 
-  // 4. 首次加载失败（无已缓存标签）
-  if (error && tabs.length === 0) {
+  // 4. 403 无权访问（已清空全部旧标签，禁止打开/复制）
+  if (visibleForbiddenError) {
     return (
-      <View style={[styles.centered, centeredPadding]} testID="cobrowser-error">
-        <Ionicons name="cloud-offline-outline" size={38} color={colors.placeholder} style={styles.stateIcon} />
-        <Text style={styles.stateTitle}>无法获取浏览器标签</Text>
-        <Text style={styles.stateHint}>{error}</Text>
+      <View style={[styles.centered, centeredPadding]} testID="cobrowser-forbidden-state">
+        <Ionicons
+          name="shield-outline"
+          size={38}
+          color={colors.placeholder}
+          style={styles.stateIcon}
+        />
+        <Text style={styles.stateTitle}>无权访问 CoBrowser 标签</Text>
+        <Text style={styles.stateHint}>{visibleForbiddenError}</Text>
         <TouchableOpacity
           testID="cobrowser-retry-btn"
           style={styles.retryBtn}
-          onPress={() => void loadSnapshot()}
+          onPress={() => {
+            loadSnapshot();
+          }}
+          activeOpacity={0.75}
+          accessibilityRole="button"
+          accessibilityLabel="重新验证访问权限"
+        >
+          <Ionicons name="refresh-outline" size={15} color={colors.textPrimary} />
+          <Text style={styles.retryBtnText}>重试</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  // 5. 设备目录请求失败：明确区分「暂时无法验证设备授权」与「无标签」
+  if (visibleDeviceVerifyError) {
+    return (
+      <View style={[styles.centered, centeredPadding]} testID="cobrowser-device-verify-error">
+        <Ionicons
+          name="shield-half-outline"
+          size={38}
+          color={colors.placeholder}
+          style={styles.stateIcon}
+        />
+        <Text style={styles.stateTitle}>暂时无法验证设备授权</Text>
+        <Text style={styles.stateHint}>
+          设备目录获取失败（{visibleDeviceVerifyError}），为保障访问边界暂不展示或打开浏览器标签，请稍后重试。
+        </Text>
+        <TouchableOpacity
+          testID="cobrowser-retry-btn"
+          style={styles.retryBtn}
+          onPress={() => {
+            loadSnapshot();
+          }}
+          activeOpacity={0.75}
+          accessibilityRole="button"
+          accessibilityLabel="重试验证设备授权"
+        >
+          <Ionicons name="refresh-outline" size={15} color={colors.textPrimary} />
+          <Text style={styles.retryBtnText}>重试</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  // 6. 首次拉取标签失败（无已展示标签）
+  if (visibleError && visibleTabs.length === 0) {
+    return (
+      <View style={[styles.centered, centeredPadding]} testID="cobrowser-error">
+        <Ionicons
+          name="cloud-offline-outline"
+          size={38}
+          color={colors.placeholder}
+          style={styles.stateIcon}
+        />
+        <Text style={styles.stateTitle}>无法获取浏览器标签</Text>
+        <Text style={styles.stateHint}>{visibleError}</Text>
+        <TouchableOpacity
+          testID="cobrowser-retry-btn"
+          style={styles.retryBtn}
+          onPress={() => {
+            loadSnapshot();
+          }}
           activeOpacity={0.75}
           accessibilityRole="button"
           accessibilityLabel="重试获取浏览器标签"
@@ -529,34 +793,33 @@ export function CobrowserWorkspacePage({
     );
   }
 
-  // 5. 空态（真实 0 个标签，按设备状态给出诚实说明，绝不制造假标签）
-  if (tabs.length === 0) {
-    const emptyTitle =
-      deviceSummary.kind === 'no_browser_device'
-        ? '暂无可用的桌面端 CoBrowser'
-        : '当前对话还没有浏览器标签';
-    const emptyHint =
-      deviceSummary.kind === 'no_browser_device'
-        ? '当前账号下没有已授权且支持 CoBrowser 的桌面设备（共享给你的设备不支持浏览器访问）。在自己的电脑上登录 FlopsDesktop 并打开网页后，标签会同步到这里。'
-        : deviceSummary.kind === 'all_offline'
-          ? `关联的桌面设备当前离线（${deviceSummary.label}）。电脑端上线并在本对话打开网页后，真实标签会同步到这里。`
-          : '在电脑端 CoBrowser 中打开网页，或让 Agent 使用浏览器后，真实标签会同步到这里。手机端不会凭空创建标签。';
-
+  // 7. 服务端有标签记录，但全部因设备不在已授权自有目录（共享设备 / 撤销授权 / 已移除）被隐藏
+  if (visibleTabs.length === 0 && visibleFilteredUnauthorized > 0) {
     return (
-      <View style={[styles.centered, centeredPadding]} testID="cobrowser-empty">
-        <Ionicons name="globe-outline" size={38} color={colors.placeholder} style={styles.stateIcon} />
-        <Text style={styles.stateTitle}>{emptyTitle}</Text>
-        <Text style={styles.stateHint}>{emptyHint}</Text>
+      <View style={[styles.centered, centeredPadding]} testID="cobrowser-unauthorized-filtered">
+        <Ionicons
+          name="shield-outline"
+          size={38}
+          color={colors.placeholder}
+          style={styles.stateIcon}
+        />
+        <Text style={styles.stateTitle}>当前没有可展示的已授权标签</Text>
+        <Text style={styles.stateHint}>
+          检测到 {visibleFilteredUnauthorized}{' '}
+          个未关联当前账号已授权自有桌面浏览器的标签（如来自共享设备、已移除或权限变更的设备），按安全策略已隐藏。
+        </Text>
         <TouchableOpacity
           testID="cobrowser-refresh-empty-btn"
           style={styles.retryBtn}
-          onPress={() => void loadSnapshot()}
-          disabled={loading || refreshing}
+          onPress={() => {
+            loadSnapshot();
+          }}
+          disabled={visibleLoading || visibleRefreshing}
           activeOpacity={0.75}
           accessibilityRole="button"
           accessibilityLabel="刷新浏览器标签"
         >
-          {loading || refreshing ? (
+          {visibleLoading || visibleRefreshing ? (
             <ActivityIndicator size="small" color={colors.textPrimary} />
           ) : (
             <Ionicons name="refresh-outline" size={15} color={colors.textPrimary} />
@@ -567,17 +830,62 @@ export function CobrowserWorkspacePage({
     );
   }
 
-  // 6. 正常内容态：展示当前选中标签详情 + 本地系统浏览器打开入口 + 多标签本地切换列表
+  // 8. 真正无标签（按设备状态诚实说明，绝不制造假标签）
+  if (visibleTabs.length === 0) {
+    const emptyTitle =
+      deviceSummary.kind === 'no_browser_device'
+        ? '暂无可用的桌面端 CoBrowser'
+        : '当前对话还没有浏览器标签';
+    const emptyHint =
+      deviceSummary.kind === 'no_browser_device'
+        ? '当前账号下没有已授权且支持 CoBrowser 的自有桌面设备（共享给你的设备不支持浏览器访问）。在自己的电脑上登录 FlopsDesktop 并打开网页后，标签会同步到这里。'
+        : deviceSummary.kind === 'all_offline'
+          ? `关联的桌面设备当前离线（${deviceSummary.label}）。电脑端上线并在本对话打开网页后，真实标签会同步到这里。`
+          : '在电脑端 CoBrowser 中打开网页，或让 Agent 使用浏览器后，真实标签会同步到这里。手机端不会凭空创建标签。';
+
+    return (
+      <View style={[styles.centered, centeredPadding]} testID="cobrowser-empty">
+        <Ionicons
+          name="globe-outline"
+          size={38}
+          color={colors.placeholder}
+          style={styles.stateIcon}
+        />
+        <Text style={styles.stateTitle}>{emptyTitle}</Text>
+        <Text style={styles.stateHint}>{emptyHint}</Text>
+        <TouchableOpacity
+          testID="cobrowser-refresh-empty-btn"
+          style={styles.retryBtn}
+          onPress={() => {
+            loadSnapshot();
+          }}
+          disabled={visibleLoading || visibleRefreshing}
+          activeOpacity={0.75}
+          accessibilityRole="button"
+          accessibilityLabel="刷新浏览器标签"
+        >
+          {visibleLoading || visibleRefreshing ? (
+            <ActivityIndicator size="small" color={colors.textPrimary} />
+          ) : (
+            <Ionicons name="refresh-outline" size={15} color={colors.textPrimary} />
+          )}
+          <Text style={styles.retryBtnText}>刷新</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  // 9. 正常内容态：完整展示未截断 URL + 本地打开入口 + 多标签本地切换列表
   const scrollBottomPadding = Math.max(bottomInset, viewportBottomInset) + 16;
   const activeTab = selectedTab!;
-  const isRemoteSelected = activeTab.key === selection.remoteSelectedKey;
-  const isOpening = openingKey === activeTab.key;
+  const isRemoteSelected = activeTab.key === visibleSelection.remoteSelectedKey;
+  const isOpening = visibleOpeningKey === activeTab.key;
   const tabOfflineNote =
-    devicesKnown && !activeTab.hasOnlineDevice && activeTab.devices.length > 0
+    visibleDevicesVerified && !activeTab.hasOnlineDevice && activeTab.devices.length > 0
       ? activeTab.urlInfo.kind === 'remote_lan'
-        ? '对应电脑当前离线，若该内网服务运行在该电脑上，手机可能暂时无法访问。'
+        ? '对应电脑当前离线，如该内网地址依赖该电脑上的服务，手机端可能暂时无法访问。'
         : activeTab.urlInfo.canOpenLocally
-          ? '对应电脑当前离线，但公网网页仍可直接在手机系统浏览器中独立打开。'
+          ? '对应电脑当前离线，但不影响手机系统浏览器独立访问公网网页。'
           : null
       : null;
 
@@ -598,7 +906,6 @@ export function CobrowserWorkspacePage({
           useDocumentPageWidth ? styles.columnWide : styles.columnCompact,
         ]}
       >
-        {/* 顶部状态行：设备在线态 + 标签数量 + 手动刷新 */}
         <View style={styles.topStatusRow}>
           <View style={styles.statusChip}>
             <View
@@ -610,19 +917,21 @@ export function CobrowserWorkspacePage({
               ]}
             />
             <Text style={styles.statusChipText} numberOfLines={1}>
-              {deviceSummary.label} · {tabs.length} 个标签
+              {deviceSummary.label} · {visibleTabs.length} 个标签
             </Text>
           </View>
           <TouchableOpacity
             testID="cobrowser-refresh-btn"
             style={styles.refreshIconBtn}
-            onPress={() => void loadSnapshot({ silent: true })}
-            disabled={refreshing}
+            onPress={() => {
+              loadSnapshot({ silent: true });
+            }}
+            disabled={visibleRefreshing}
             activeOpacity={0.7}
             accessibilityRole="button"
             accessibilityLabel="刷新浏览器标签"
           >
-            {refreshing ? (
+            {visibleRefreshing ? (
               <ActivityIndicator size="small" color={colors.textSecondary} />
             ) : (
               <Ionicons name="refresh-outline" size={16} color={colors.textSecondary} />
@@ -630,19 +939,22 @@ export function CobrowserWorkspacePage({
           </TouchableOpacity>
         </View>
 
-        {/* 后台刷新失败的温和提示（不覆盖当前可看的标签） */}
-        {error ? (
+        {visibleError ? (
           <View style={styles.inlineWarnBar} testID="cobrowser-inline-refresh-error">
             <Text style={styles.inlineWarnText} numberOfLines={2}>
-              同步失败：{error}
+              同步失败：{visibleError}
             </Text>
-            <TouchableOpacity onPress={() => void loadSnapshot({ silent: true })} activeOpacity={0.7}>
+            <TouchableOpacity
+              onPress={() => {
+                loadSnapshot({ silent: true });
+              }}
+              activeOpacity={0.7}
+            >
               <Text style={styles.inlineWarnAction}>重试</Text>
             </TouchableOpacity>
           </View>
         ) : null}
 
-        {/* 当前查看的标签卡片 */}
         <View style={styles.card} testID="cobrowser-selected-card">
           <View style={styles.cardHeader}>
             <View style={styles.cardTitleRow}>
@@ -692,11 +1004,11 @@ export function CobrowserWorkspacePage({
             </View>
           </View>
 
+          {/* 完整展示 URL，绝不擅自截断（让用户打开前看清完整链接含参数/片段） */}
           {activeTab.urlInfo.displayUrl ? (
             <View style={styles.urlBox}>
               <Text
                 style={styles.urlText}
-                numberOfLines={2}
                 selectable={activeTab.urlInfo.canCopyUrl}
                 testID="cobrowser-selected-url"
               >
@@ -706,10 +1018,9 @@ export function CobrowserWorkspacePage({
           ) : null}
 
           <Text style={styles.deviceMetaText} numberOfLines={1}>
-            {formatTabDeviceLine(activeTab, devicesKnown)}
+            {formatTabDeviceLine(activeTab)}
           </Text>
 
-          {/* 明确的人话边界说明：绝不误导为内嵌 WebView 或同步桌面登录态 */}
           <View
             style={[
               styles.noticeBox,
@@ -742,20 +1053,26 @@ export function CobrowserWorkspacePage({
               >
                 {activeTab.urlInfo.explanation}
               </Text>
+              {activeTab.urlInfo.canOpenLocally && activeTab.urlInfo.hasQueryOrFragment ? (
+                <Text style={styles.noticeSubText}>
+                  完整链接含查询参数或片段（可能含站点临时令牌），打开即原样交给手机系统浏览器。
+                </Text>
+              ) : null}
               {tabOfflineNote ? (
                 <Text style={styles.noticeSubText}>{tabOfflineNote}</Text>
               ) : null}
             </View>
           </View>
 
-          {/* 操作行：仅真实可打开的 http(s) URL 提供系统浏览器打开 */}
           {activeTab.urlInfo.canOpenLocally || activeTab.urlInfo.canCopyUrl ? (
             <View style={styles.actionsRow}>
               {activeTab.urlInfo.canOpenLocally ? (
                 <TouchableOpacity
                   testID="cobrowser-open-local-btn"
                   style={[styles.primaryBtn, isOpening && styles.primaryBtnDisabled]}
-                  onPress={() => void handleOpenLocally(activeTab)}
+                  onPress={() => {
+                    handleOpenLocally(activeTab);
+                  }}
                   disabled={isOpening}
                   activeOpacity={0.8}
                   accessibilityRole="button"
@@ -782,36 +1099,35 @@ export function CobrowserWorkspacePage({
                   accessibilityLabel="复制链接"
                 >
                   <Ionicons
-                    name={copiedKey === activeTab.key ? 'checkmark-outline' : 'copy-outline'}
+                    name={visibleCopiedKey === activeTab.key ? 'checkmark-outline' : 'copy-outline'}
                     size={15}
                     color={colors.textPrimary}
                   />
                   <Text style={styles.secondaryBtnText}>
-                    {copiedKey === activeTab.key ? '已复制' : '复制链接'}
+                    {visibleCopiedKey === activeTab.key ? '已复制' : '复制链接'}
                   </Text>
                 </TouchableOpacity>
               ) : null}
             </View>
           ) : null}
 
-          {openError ? (
+          {visibleOpenError ? (
             <View style={styles.openErrorBox} testID="cobrowser-open-error">
               <Ionicons name="alert-circle-outline" size={15} color={colors.danger} />
-              <Text style={styles.openErrorText}>{openError}</Text>
+              <Text style={styles.openErrorText}>{visibleOpenError}</Text>
             </View>
           ) : null}
         </View>
 
-        {/* 多标签本地切换列表（点击仅切换手机端当前查看项，不修改远端或 Agent） */}
-        {tabs.length > 1 ? (
+        {visibleTabs.length > 1 ? (
           <View style={styles.tabListSection} testID="cobrowser-tab-list">
             <Text style={styles.sectionLabel}>
-              本对话全部标签（{tabs.length}）· 仅本地切换查看，不改动电脑端
+              本对话真实标签（{visibleTabs.length}）· 仅本地切换查看，不改动电脑端
             </Text>
             <View style={styles.tabListCard}>
-              {tabs.map((tab, idx) => {
+              {visibleTabs.map((tab, idx) => {
                 const selected = tab.key === activeTab.key;
-                const remoteActive = tab.key === selection.remoteSelectedKey;
+                const remoteActive = tab.key === visibleSelection.remoteSelectedKey;
                 const subText =
                   tab.urlInfo.host ||
                   tab.urlInfo.badge ||

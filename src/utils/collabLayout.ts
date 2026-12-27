@@ -325,3 +325,27 @@ export function buildCollabSelectTabBody(
   }
   return { layout_mode: tab.mode, mode_only: true };
 }
+
+/**
+ * 结合服务端布局态与手机端纯本地「浏览器标签分屏」开关，推导工作区渲染用的有效布局。
+ *
+ * - 未开启本地浏览器入口时原样返回 `serverLayout`（纯聊天与编辑器行为零变化）；
+ * - 服务端已有协同布局（cowriter / coplanner / cobrowser / cocoder）时原样返回 `serverLayout`，
+ *   不覆盖任何已有文档/项目桶，切换焦点由 WorkspaceBody 的纯本地 `focusModeRequest` 完成；
+ * - 仅当服务端处于纯聊天（default 且无桶）且用户在本地主动点开「浏览器标签」时，
+ *   构造纯本地视图态 `{ ...serverLayout, activeMode: 'cobrowser', cobrowser: { open: true } }`，
+ *   不写回服务端，也不捏造任何 CoBrowser 标签。
+ */
+export function resolveEffectiveCollabLayout(
+  serverLayout: CollabLayoutState,
+  localCobrowserOpen: boolean,
+): CollabLayoutState {
+  if (!localCobrowserOpen || collabLayoutActive(serverLayout)) {
+    return serverLayout;
+  }
+  return {
+    ...serverLayout,
+    activeMode: 'cobrowser',
+    cobrowser: { open: true },
+  };
+}

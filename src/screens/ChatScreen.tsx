@@ -231,6 +231,7 @@ import {
   collabLayoutEqual,
   collabLayoutFromConversationMeta,
   EMPTY_COLLAB_LAYOUT,
+  resolveEffectiveCollabLayout,
   type CollabLayoutState,
   type CollabTabRef,
 } from '../utils/collabLayout';
@@ -1945,6 +1946,12 @@ export function ChatScreen({
    */
   /** 落盘用的随手快照：setCollabDismissedSettled 必须保持 useCallback([])（worklet 闭包依赖它
    *  恒定），所以会话 id 与最后驻留档位只能走 ref 带进去。 */
+  const [localCobrowserOpen, setLocalCobrowserOpen] = useState(false);
+  const [collabFocusRequest, setCollabFocusRequest] = useState<{
+    mode: 'cobrowser';
+    nonce: number;
+  } | null>(null);
+  const serverCollabAvailableRef = useRef(false);
   const collabPrefRef = useRef({
     convId: conversationId,
     position: readCollabSheetPref(conversationId)?.position ?? 0,
@@ -1953,12 +1960,17 @@ export function ChatScreen({
   const setCollabDismissedSettled = useCallback((next: boolean) => {
     messageAreaRef.current?.armForOpen();
     setCollabDismissed(next);
-    /* 开/关都记一笔：下次进这个会话照着恢复。位置沿用最后一次驻留档（关掉不改变"我上次
-       拉到哪"这件事，重开时还回到那儿）。 */
-    saveCollabSheetPref(collabPrefRef.current.convId, {
-      opened: !next,
-      position: collabPrefRef.current.position,
-    });
+    if (next) {
+      setLocalCobrowserOpen(false);
+    }
+    /* 仅在服务端存在协同布局（或明确收起）时落盘偏好：纯聊天临时点开本地浏览器分屏不应
+       污染 collabSheetPrefs，避免下次重进纯聊天会话时误触乐观分屏展开。 */
+    if (serverCollabAvailableRef.current || next) {
+      saveCollabSheetPref(collabPrefRef.current.convId, {
+        opened: !next,
+        position: collabPrefRef.current.position,
+      });
+    }
   }, []);
   /**
    * 【走马灯切换回写服务端】用户主动横滑 / 点圆点 → 把新焦点写回 cowriter_layout。
@@ -2038,8 +2050,14 @@ export function ChatScreen({
       setCollabLayoutHydrated(true);
     });
   }, []);
-  /** 这个会话有没有协同内容（**数据侧**判定）。注意 false 有两种含义，见 collabLayoutHydrated。 */
-  const collabAvailable = useMemo(() => collabLayoutActive(collabLayout), [collabLayout]);
+  /** 服务端数据侧是否有协同内容；以及叠加本地「浏览器标签分屏」入口后的有效布局。 */
+  const serverCollabAvailable = useMemo(() => collabLayoutActive(collabLayout), [collabLayout]);
+  serverCollabAvailableRef.current = serverCollabAvailable;
+  const effectiveCollabLayout = useMemo(
+    () => resolveEffectiveCollabLayout(collabLayout, localCobrowserOpen),
+    [collabLayout, localCobrowserOpen],
+  );
+  const collabAvailable = serverCollabAvailable || localCobrowserOpen;
   /**
    * 协同抽屉此刻是不是收着 —— **纯本地视图状态**：不回写 /cowriter_layout、不动会话里的
    * 协同数据，桌面端毫无感知。收起时 header 上留一个入口，点一下展开。
@@ -2213,6 +2231,8 @@ export function ChatScreen({
     collabLayoutRef.current = EMPTY_COLLAB_LAYOUT;
     setCollabLayout(EMPTY_COLLAB_LAYOUT);
     setCollabLayoutHydrated(false);
+    setLocalCobrowserOpen(false);
+    setCollabFocusRequest(null);
     /* 新会话的开合程度**当场**按它自己的本地记录定，不再等数据：
        没记录 / 记的是关着 → 全关（普通聊天页 + 入口胶囊）；记的是开着 → 展开到记下的那一档。 */
     const pref = readCollabSheetPref(conversationId);
@@ -5333,11 +5353,36 @@ export function ChatScreen({
     | { id: string; title: string; displayInline: true; subactions: ConvLeafAction[] };
   const [draftVisibilityModalOpen, setDraftVisibilityModalOpen] = useState(false);
 
+  const openCollabWorkspaceRef = useRef<() => void>(() => {});
+  const openLocalCobrowserWorkspace = useCallback(() => {
+    if (!conversationIdRef.current) return;
+    setLocalCobrowserOpen(true);
+    setCollabFocusRequest((prev) => ({ mode: 'cobrowser', nonce: (prev?.nonce ?? 0) + 1 }));
+    if (!collabSideBySide && (collabDismissed || !collabActive)) {
+      openCollabWorkspaceRef.current();
+    }
+  }, [collabSideBySide, collabDismissed, collabActive]);
+  const closeLocalCobrowserWorkspace = useCallback(() => {
+    setLocalCobrowserOpen(false);
+    if (!serverCollabAvailableRef.current) {
+      collabDismissCommitted.value = false;
+      collabDismissProgress.value = 1;
+      setCollabDismissed(true);
+    }
+  }, [collabDismissCommitted, collabDismissProgress]);
+  const showCloseLocalCobrowserInMenu =
+    Boolean(conversationId) && localCobrowserOpen && !serverCollabAvailable && collabSideBySide;
+
   const convMenuActions = useMemo<ConvMenuEntry[]>(
     () => [
       { id: 'info', title: '对话信息', image: 'info.circle' },
       ...(conversationId
-        ? [{ id: 'draft_visibility', title: '草稿区可见授权', image: 'folder' }]
+        ? [
+            showCloseLocalCobrowserInMenu
+              ? { id: 'cobrowser_close', title: '关闭浏览器分屏', image: 'xmark.circle' }
+              : { id: 'cobrowser', title: '浏览器标签', image: 'globe' },
+            { id: 'draft_visibility', title: '草稿区可见授权', image: 'folder' },
+          ]
         : []),
       { id: 'diag', title: '复制诊断资料', image: 'doc.on.clipboard' },
       {
@@ -5355,7 +5400,7 @@ export function ChatScreen({
         ],
       },
     ],
-    [conversationId, ttsAutoplay],
+    [conversationId, showCloseLocalCobrowserInMenu, ttsAutoplay],
   );
   /* Liquid Glass（iOS26）走我们自绘的 UIMenu builder（BouncyButton），它吃扁平数组 + sectionBreakBefore
      标记来分区段。把上面的嵌套结构摊平：displayInline 组的首项打 sectionBreakBefore，native 会在此起新
@@ -5389,12 +5434,22 @@ export function ChatScreen({
       setConvMenuCapsulePressed(false);
       consumeConvNativeMenuAction();
       if (id === 'info') handleConvInfo();
+      else if (id === 'cobrowser') openLocalCobrowserWorkspace();
+      else if (id === 'cobrowser_close') closeLocalCobrowserWorkspace();
       else if (id === 'draft_visibility') setDraftVisibilityModalOpen(true);
       else if (id === 'tts') persistTtsAutoplay(!ttsAutoplay);
       else if (id === 'broadcast') confirmEnableBroadcastMode();
       else if (id === 'diag') handleConvDiagCopy();
     },
-    [consumeConvNativeMenuAction, handleConvInfo, handleConvDiagCopy, persistTtsAutoplay, ttsAutoplay],
+    [
+      consumeConvNativeMenuAction,
+      handleConvInfo,
+      openLocalCobrowserWorkspace,
+      closeLocalCobrowserWorkspace,
+      handleConvDiagCopy,
+      persistTtsAutoplay,
+      ttsAutoplay,
+    ],
   );
   const onConvMenuPressAction = useCallback(
     (e: { nativeEvent: { event: string } }) => {
@@ -7761,6 +7816,7 @@ export function ChatScreen({
     /* 走 settled 版：开回来同样是一次重挂，首帧也得先按住别画。 */
     setCollabDismissedSettled(false);
   };
+  openCollabWorkspaceRef.current = openCollabWorkspace;
   /**
    * 协同入口那一格。两条路的按压反馈来源不同：
    *  - 玻璃胶囊（iOS 26）：整颗胶囊由系统 interactive glass 缩放，children 跟着一起形变，
@@ -7991,8 +8047,9 @@ export function ChatScreen({
             testID="collab-frozen-left" onContentLayout={e => onCollabContentLayout('left', e.nativeEvent.layout.width)}>
           <Reanimated.View style={[styles.collabWorkspaceInner, collabWorkspaceContentStyle]}>
             <WorkspaceBody
-              layout={collabLayout}
+              layout={effectiveCollabLayout}
               conversationId={conversationId || null}
+              focusModeRequest={collabFocusRequest}
               useDocumentPageWidth={collabSideBySide}
               onTitleChange={collabSideBySide ? setWorkspaceTitle : undefined}
               /* 乐观展开、数据还没到：先转圈。见 collabWorkspacePending。 */
@@ -8083,7 +8140,9 @@ export function ChatScreen({
                档位换算成百分比再存，理由见 collabSheetPrefs 文件头。 */
             const position = collabDetentPosition(collabSheetSnapHeights, index);
             collabPrefRef.current.position = position;
-            saveCollabSheetPref(collabPrefRef.current.convId, { opened: true, position });
+            if (serverCollabAvailableRef.current) {
+              saveCollabSheetPref(collabPrefRef.current.convId, { opened: true, position });
+            }
           }}
           /* 顶沿位置逐帧抛给工作区层（指示器跟着它走）。拖拽 / 键盘顶起都在 UI 线程更新，
              不经 React —— 所以 tabs 跟随是跟手的，不是等档位 state 落定才跳一下。 */
@@ -9419,6 +9478,28 @@ export function ChatScreen({
           </TouchableOpacity>
           {conversationId ? (
             <>
+              <View style={styles.convMenuDivider} />
+              <TouchableOpacity
+                style={styles.convMenuItem}
+                activeOpacity={0.6}
+                onPress={() => {
+                  closeConvMenu();
+                  if (showCloseLocalCobrowserInMenu) {
+                    closeLocalCobrowserWorkspace();
+                  } else {
+                    openLocalCobrowserWorkspace();
+                  }
+                }}
+              >
+                <Ionicons
+                  name={showCloseLocalCobrowserInMenu ? 'close-circle-outline' : 'globe-outline'}
+                  size={20}
+                  color={colors.textPrimary}
+                />
+                <Text style={styles.convMenuItemText}>
+                  {showCloseLocalCobrowserInMenu ? '关闭浏览器分屏' : '浏览器标签'}
+                </Text>
+              </TouchableOpacity>
               <View style={styles.convMenuDivider} />
               <TouchableOpacity
                 style={styles.convMenuItem}

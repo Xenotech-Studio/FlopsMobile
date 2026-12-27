@@ -20,7 +20,11 @@ import React from 'react';
 import { Text } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import { WorkspaceBody } from '../src/screens/chat/WorkspaceBody';
-import { EMPTY_COLLAB_LAYOUT, applyCollabLayoutPayload } from '../src/utils/collabLayout';
+import {
+  EMPTY_COLLAB_LAYOUT,
+  applyCollabLayoutPayload,
+  resolveEffectiveCollabLayout,
+} from '../src/utils/collabLayout';
 import type { SharedValue } from 'react-native-reanimated';
 
 const mockCobrowserPage = jest.fn();
@@ -180,6 +184,94 @@ describe('WorkspaceBody cobrowser split-screen integration', () => {
       );
     });
     expect(mockCobrowserPage).not.toHaveBeenCalled();
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('纯聊天无协同布局时经本地浏览器入口直接聚焦 CobrowserWorkspacePage，且不回写服务端 onSelectTab', async () => {
+    const onSelectTab = jest.fn();
+    const localLayout = resolveEffectiveCollabLayout(EMPTY_COLLAB_LAYOUT, true);
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={localLayout}
+          conversationId="conv-pure-chat"
+          focusModeRequest={{ mode: 'cobrowser', nonce: 1 }}
+          onSelectTab={onSelectTab}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+    expect(mockCobrowserPage).toHaveBeenCalled();
+    const lastProps = mockCobrowserPage.mock.calls[mockCobrowserPage.mock.calls.length - 1][0];
+    expect(lastProps.conversationId).toBe('conv-pure-chat');
+    expect(lastProps.isFocused).toBe(true);
+    expect(onSelectTab).not.toHaveBeenCalled();
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('已有 cowriter 文档时通过 focusModeRequest 本地切到浏览器，保留文档槽位且零 onSelectTab 回写', async () => {
+    const onSelectTab = jest.fn();
+    const onTitleChange = jest.fn();
+    const docLayout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 3,
+      layout: {
+        active_mode: 'cowriter',
+        cowriter: { doc_ids: ['doc-1'], active_doc_id: 'doc-1' },
+      },
+    })!;
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={docLayout}
+          conversationId="conv-doc"
+          onSelectTab={onSelectTab}
+          onTitleChange={onTitleChange}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+    // 初始停在 cowriter
+    expect(mockCobrowserPage).not.toHaveBeenCalled();
+
+    // 用户从 ⋯ 菜单点击「浏览器标签」→ 本地切焦 cobrowser，不回写服务端
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={docLayout}
+          conversationId="conv-doc"
+          focusModeRequest={{ mode: 'cobrowser', nonce: 1 }}
+          onSelectTab={onSelectTab}
+          onTitleChange={onTitleChange}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+    expect(mockCobrowserPage).toHaveBeenCalled();
+    const lastProps = mockCobrowserPage.mock.calls[mockCobrowserPage.mock.calls.length - 1][0];
+    expect(lastProps.isFocused).toBe(true);
+    expect(onTitleChange).toHaveBeenLastCalledWith('浏览器');
+    expect(onSelectTab).not.toHaveBeenCalled();
+
     await act(async () => {
       tree.unmount();
     });

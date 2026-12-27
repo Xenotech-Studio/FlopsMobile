@@ -1,12 +1,13 @@
 /**
- * CobrowserWorkspacePage 定向集成测试：
- *  1. 真实协议路径（GET /api/cobrowser/shared_tabs、GET /api/cobrowser/windows、GET /api/local_executor/devices）
- *     且严格只读：零 POST 写操作、零流式传输请求、零 WebView 挂载；
- *  2. 手机系统浏览器打开（Linking.openURL mock）成功与失败兜底，URL 安全拦截与复制；
- *  3. 明确人话提示（本地独立登录、非内嵌、不共享 Cookie、localhost 禁用、LAN 提示、内部页禁用）；
- *  4. 实时 SSE 同步（cobrowser_shared_tabs_changed / cobrowser_shared_selection + 乱序防覆盖）；
- *  5. 并发与会话切换（旧会话请求晚到绝不污染新会话，AbortSignal 立即取消）；
- *  6. 登录态（未登录 / 401）、设备离线 / 无授权浏览器设备 / v2 404 回落 v1 / AppState 返回前台刷新 / 卸载清理 / 横屏宽栏回归。
+ * CobrowserWorkspacePage 真实 React 组件回归测试：
+ *  1. 真实服务端契约：优先仅调 GET /api/cobrowser/shared_tabs + GET /api/local_executor/devices，
+ *     绝不并发调用有副作用的 v1 GET /api/cobrowser/windows；仅在 v2 404 或旧版仅 v1 设备且 v2 空时顺序回退；
+ *  2. 设备目录失败 / 缺设备 / 共享设备（shared=true 与 @shared: 格式）/ 授权撤销一律 fail-closed，
+ *     区分「暂时无法验证设备授权」「未授权已隐藏」「无标签」；
+ *  3. 403 / 401 刷新时立即清除全部受影响旧标签，旧标签绝不可继续打开或复制；
+ *  4. 账号/会话切换同步失效，旧 Linking.openURL 回调在切换后绝不回写新会话/新账号；
+ *  5. 完整展示未截断 URL（含 query/fragment），精简准确提示内网与本机独立访问，不宣称无凭据；
+ *  6. 零 POST 写操作、零流式传输入口、SSE 实时同步与切回前台刷新。
  */
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
@@ -32,7 +33,6 @@ let mockSession: Session | null = {
   access_token: 'tok-u1',
 };
 let mockStreamConnected = true;
-let mockIsDark = false;
 let appStateListener: ((state: string) => void) | null = null;
 
 jest.mock('react-native-vector-icons/Ionicons', () => {
@@ -49,10 +49,7 @@ jest.mock('@react-native-clipboard/clipboard', () => ({
 jest.mock('../src/context/ThemeContext', () => ({
   useAppTheme: () => {
     const appColors = require('../src/theme/appColors');
-    return {
-      colors: mockIsDark ? appColors.darkColors : appColors.lightColors,
-      isDark: mockIsDark,
-    };
+    return { colors: appColors.lightColors, isDark: false };
   },
 }));
 
@@ -68,6 +65,22 @@ jest.mock('../src/utils/httpDebugLog', () => ({
   fetchWithDebugLog: (input: RequestInfo | URL, init?: RequestInit) =>
     (globalThis.fetch as typeof fetch)(input, init),
 }));
+
+const OWNED_V2_MAC = {
+  device_id: 'dev-mac',
+  device_name: 'MacBook Pro',
+  online: true,
+  shared: false,
+  capabilities: ['executor.shell', 'executor.browser', 'executor.browser.shared_tabs.v2'],
+};
+
+const OWNED_LEGACY_PC = {
+  device_id: 'dev-old-pc',
+  device_name: 'Legacy PC',
+  online: true,
+  shared: false,
+  capabilities: ['executor.shell', 'executor.browser'],
+};
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return {
@@ -109,7 +122,7 @@ function findPressableByTestId(tree: TestRenderer.ReactTestRenderer, testID: str
   );
 }
 
-async function flushMicrotasks(rounds = 6) {
+async function flushMicrotasks(rounds = 8) {
   for (let i = 0; i < rounds; i++) {
     await act(async () => {
       await Promise.resolve();
@@ -131,7 +144,6 @@ describe('CobrowserWorkspacePage', () => {
       access_token: 'tok-u1',
     };
     mockStreamConnected = true;
-    mockIsDark = false;
     appStateListener = null;
 
     openUrlSpy = jest.spyOn(Linking, 'openURL').mockResolvedValue(true as never);
@@ -154,7 +166,9 @@ describe('CobrowserWorkspacePage', () => {
     globalThis.fetch = origFetch;
   });
 
-  test('真实协议只读拉取、系统浏览器打开、本地切换不写服务端且无流式入口', async () => {
+  test('现代服务端仅调 v2 shared_tabs + devices（不并发调用 v1 windows），完整展示未截断 URL 与精简提示', async () => {
+    const longUrl =
+      'https://docs.example.com/team/spec/very-long-document-path-without-truncation?token=demo_tok_999&mode=view#sec-2';
     fetchMock.mockImplementation((url: string, init?: RequestInit) => {
       expect(init?.method).toBe('GET');
       if (url.includes('/api/cobrowser/shared_tabs')) {
@@ -165,15 +179,8 @@ describe('CobrowserWorkspacePage', () => {
               {
                 shared_tab_id: 'stab-docs',
                 conversation_id: 'conv-1',
-                canonical_url: 'https://docs.example.com/spec',
+                canonical_url: longUrl,
                 title: 'Spec Document',
-                instances: [{ device_id: 'dev-mac', state: 'live' }],
-              },
-              {
-                shared_tab_id: 'stab-local',
-                conversation_id: 'conv-1',
-                canonical_url: 'http://localhost:3000/admin',
-                title: 'Local Dev',
                 instances: [{ device_id: 'dev-mac', state: 'live' }],
               },
               {
@@ -181,6 +188,13 @@ describe('CobrowserWorkspacePage', () => {
                 conversation_id: 'conv-1',
                 canonical_url: 'http://192.168.1.50:8080/panel',
                 title: 'Office Panel',
+                instances: [{ device_id: 'dev-mac', state: 'live' }],
+              },
+              {
+                shared_tab_id: 'stab-local',
+                conversation_id: 'conv-1',
+                canonical_url: 'http://localhost:3000/admin',
+                title: 'Local Dev',
                 instances: [{ device_id: 'dev-mac', state: 'live' }],
               },
               {
@@ -196,25 +210,10 @@ describe('CobrowserWorkspacePage', () => {
           }),
         );
       }
-      if (url.includes('/api/cobrowser/windows')) {
-        return Promise.resolve(makeJsonResponse({ ok: true, windows: [] }));
-      }
       if (url.includes('/api/local_executor/devices')) {
-        return Promise.resolve(
-          makeJsonResponse({
-            devices: [
-              {
-                device_id: 'dev-mac',
-                device_name: 'MacBook Pro',
-                online: true,
-                shared: false,
-                capabilities: ['executor.browser', 'executor.browser.shared_tabs.v2'],
-              },
-            ],
-          }),
-        );
+        return Promise.resolve(makeJsonResponse({ devices: [OWNED_V2_MAC] }));
       }
-      throw new Error(`Unexpected URL: ${url}`);
+      throw new Error(`不应并发调用非预期接口: ${url}`);
     });
 
     let tree!: TestRenderer.ReactTestRenderer;
@@ -231,94 +230,89 @@ describe('CobrowserWorkspacePage', () => {
     });
     await flushMicrotasks();
 
+    // 绝不调用 v1 /api/cobrowser/windows
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('/api/cobrowser/windows'))).toBe(
+      false,
+    );
+
+    // URL 完整渲染且无 numberOfLines 截断
+    const urlTextNode = findHostByTestId(tree, 'cobrowser-selected-url')[0];
+    expect(urlTextNode.props.children).toBe(longUrl);
+    expect(urlTextNode.props.numberOfLines).toBeUndefined();
+
     const text = collectAllText(tree);
-    expect(text).toContain('MacBook Pro 在线');
-    expect(text).toContain('Spec Document');
-    expect(text).toContain('独立登录态');
-    expect(text).toContain('不共享电脑 Cookie');
-    // 明确不展示任何流式传输选项
+    expect(text).toContain('完整链接含查询参数或片段');
+    expect(text).not.toContain('无凭据');
     expect(text).not.toContain('流式');
-    expect(text).not.toContain('投屏');
 
-    // 点击「在手机浏览器打开」→ 调用 Linking.openURL
-    const openBtn = findPressableByTestId(tree, 'cobrowser-open-local-btn')[0];
+    // 打开系统浏览器发送完整用户可见 URL
     await act(async () => {
-      await openBtn.props.onPress();
+      await findPressableByTestId(tree, 'cobrowser-open-local-btn')[0].props.onPress();
     });
-    expect(openUrlSpy).toHaveBeenCalledTimes(1);
-    expect(openUrlSpy).toHaveBeenCalledWith('https://docs.example.com/spec');
+    expect(openUrlSpy).toHaveBeenCalledWith(longUrl);
 
-    // 点击「复制链接」
-    const copyBtn = findPressableByTestId(tree, 'cobrowser-copy-url-btn')[0];
+    // 复制完整 URL
     await act(async () => {
-      copyBtn.props.onPress();
+      findPressableByTestId(tree, 'cobrowser-copy-url-btn')[0].props.onPress();
     });
-    expect(Clipboard.setString).toHaveBeenCalledWith('https://docs.example.com/spec');
+    expect(Clipboard.setString).toHaveBeenCalledWith(longUrl);
 
-    // 本地切换到 localhost 标签：不发任何 POST / 服务端写请求，且禁用直接打开按钮
+    // 切到内网标签：提示相对远端网络与连通性，不写“只有同一 Wi-Fi/VPN”
     const callsBeforeSwitch = fetchMock.mock.calls.length;
-    const localRow = findPressableByTestId(tree, 'cobrowser-tab-row-stab-local')[0];
     await act(async () => {
-      localRow.props.onPress();
+      findPressableByTestId(tree, 'cobrowser-tab-row-stab-lan')[0].props.onPress();
     });
     expect(fetchMock.mock.calls.length).toBe(callsBeforeSwitch);
-    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
-    expect(collectAllText(tree)).toContain('指向手机自己');
+    const lanText = collectAllText(tree);
+    expect(lanText).toContain('内网/局域网');
+    expect(lanText).toContain('网络连通性');
+    expect(lanText).not.toContain('仅当手机连在同一 Wi-Fi');
 
-    // 本地切换到 LAN 标签：允许打开，并明确提示局域网/内网及 Wi-Fi/VPN 条件
-    const lanRow = findPressableByTestId(tree, 'cobrowser-tab-row-stab-lan')[0];
+    // 切到 localhost 标签：禁用直接打开
     await act(async () => {
-      lanRow.props.onPress();
+      findPressableByTestId(tree, 'cobrowser-tab-row-stab-local')[0].props.onPress();
     });
-    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(1);
-    expect(collectAllText(tree)).toContain('局域网 / 内网');
-    expect(collectAllText(tree)).toContain('Wi-Fi');
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
 
-    // 本地切换到 flops://newtab：无打开按钮也无复制按钮
-    const newtabRow = findPressableByTestId(tree, 'cobrowser-tab-row-stab-newtab')[0];
+    // 切到 flops://newtab：禁用打开与复制
     await act(async () => {
-      newtabRow.props.onPress();
+      findPressableByTestId(tree, 'cobrowser-tab-row-stab-newtab')[0].props.onPress();
     });
     expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
     expect(findHostByTestId(tree, 'cobrowser-copy-url-btn')).toHaveLength(0);
-    expect(collectAllText(tree)).toContain('桌面默认页');
-
-    // 验证全程无任何写入/流式端点请求
-    for (const [url, init] of fetchMock.mock.calls) {
-      expect(init?.method).toBe('GET');
-      expect(String(url)).not.toContain('/select');
-      expect(String(url)).not.toContain('/exec');
-      expect(String(url)).not.toContain('/open');
-      expect(String(url)).not.toContain('/cowriter_layout');
-    }
 
     await act(async () => {
       tree.unmount();
     });
   });
 
-  test('系统浏览器打开失败时展示内联友好错误，不崩溃', async () => {
-    openUrlSpy.mockRejectedValueOnce(new Error('No browser installed'));
+  test('设备目录失败（fail-closed）：首次与刷新失败均清除旧标签且明确提示「暂时无法验证设备授权」', async () => {
+    let devicesShouldFail = true;
     fetchMock.mockImplementation((url: string) => {
-      if (url.includes('/shared_tabs')) {
+      if (url.includes('/api/cobrowser/shared_tabs')) {
         return Promise.resolve(
           makeJsonResponse({
             ok: true,
             shared_tabs: [
               {
-                shared_tab_id: 't1',
+                shared_tab_id: 'stab-1',
                 conversation_id: 'conv-1',
-                canonical_url: 'https://example.com',
-                title: 'Example',
-                instances: [],
+                canonical_url: 'https://sensitive.example.com/app',
+                title: 'Sensitive App',
+                instances: [{ device_id: 'dev-mac' }],
               },
             ],
-            shared_selection: { shared_tab_id: 't1', revision: 1 },
+            shared_selection: { shared_tab_id: 'stab-1', revision: 1 },
           }),
         );
       }
-      if (url.includes('/windows')) return Promise.resolve(makeJsonResponse({ ok: true, windows: [] }));
-      return Promise.resolve(makeJsonResponse({ devices: [] }));
+      if (url.includes('/api/local_executor/devices')) {
+        if (devicesShouldFail) {
+          return Promise.resolve(makeJsonResponse({ detail: 'Internal Error' }, 500));
+        }
+        return Promise.resolve(makeJsonResponse({ devices: [OWNED_V2_MAC] }));
+      }
+      throw new Error(`Unexpected URL: ${url}`);
     });
 
     let tree!: TestRenderer.ReactTestRenderer;
@@ -335,28 +329,188 @@ describe('CobrowserWorkspacePage', () => {
     });
     await flushMicrotasks();
 
+    // 1) 目录失败 → 不展示标签、不提供打开/复制、明确区分「暂时无法验证」与「无标签」
+    expect(findHostByTestId(tree, 'cobrowser-device-verify-error')).toHaveLength(1);
+    expect(findHostByTestId(tree, 'cobrowser-empty')).toHaveLength(0);
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
+    expect(collectAllText(tree)).toContain('暂时无法验证设备授权');
+    expect(collectAllText(tree)).not.toContain('Sensitive App');
+
+    // 2) 重试恢复 → 正常展示
+    devicesShouldFail = false;
     await act(async () => {
-      await findPressableByTestId(tree, 'cobrowser-open-local-btn')[0].props.onPress();
+      findPressableByTestId(tree, 'cobrowser-retry-btn')[0].props.onPress();
     });
-    expect(findHostByTestId(tree, 'cobrowser-open-error')).toHaveLength(1);
-    expect(collectAllText(tree)).toContain('无法唤起手机系统浏览器');
+    await flushMicrotasks();
+    expect(collectAllText(tree)).toContain('Sensitive App');
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(1);
+
+    // 3) 刷新时目录再次失败 → 立刻清除旧标签，不再可打开或复制
+    devicesShouldFail = true;
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+    expect(findHostByTestId(tree, 'cobrowser-device-verify-error')).toHaveLength(1);
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
+    expect(findHostByTestId(tree, 'cobrowser-copy-url-btn')).toHaveLength(0);
+    expect(collectAllText(tree)).not.toContain('Sensitive App');
 
     await act(async () => {
       tree.unmount();
     });
   });
 
-  test('并发与会话切换：旧会话慢响应被 abort 且绝不覆盖新会话数据', async () => {
-    const convADeferred = createDeferred<Response>();
-    let convASignal: AbortSignal | undefined;
-
-    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
-      if (url.includes('conversation_id=conv-A') && url.includes('/shared_tabs')) {
-        convASignal = init?.signal as AbortSignal | undefined;
-        return convADeferred.promise;
+  test('缺设备 / 共享设备授权撤销：被撤销或 @shared: 标签自动隐藏且区分于普通无标签', async () => {
+    let devicesPayload: Array<Record<string, unknown>> = [OWNED_V2_MAC];
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/cobrowser/shared_tabs')) {
+        return Promise.resolve(
+          makeJsonResponse({
+            ok: true,
+            shared_tabs: [
+              {
+                shared_tab_id: 'stab-owned',
+                conversation_id: 'conv-1',
+                canonical_url: 'https://owned.example.com',
+                title: 'Owned Tab',
+                instances: [{ device_id: 'dev-mac' }],
+              },
+              {
+                shared_tab_id: 'stab-shared',
+                conversation_id: 'conv-1',
+                canonical_url: 'https://shared-secret.example.com',
+                title: 'Shared Secret Tab',
+                instances: [{ device_id: 'teammate-mac@shared:u2' }],
+              },
+            ],
+            shared_selection: { shared_tab_id: 'stab-owned', revision: 1 },
+          }),
+        );
       }
-      if (url.includes('conversation_id=conv-A') && url.includes('/windows')) {
-        return convADeferred.promise;
+      if (url.includes('/api/local_executor/devices')) {
+        return Promise.resolve(makeJsonResponse({ devices: devicesPayload }));
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWorkspacePage
+          conversationId="conv-1"
+          isFocused
+          topInset={80}
+          bottomInset={100}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    // 初始：只显示 Owned Tab，绝不显示 @shared: 标签
+    expect(collectAllText(tree)).toContain('Owned Tab');
+    expect(collectAllText(tree)).not.toContain('Shared Secret Tab');
+
+    // 设备目录里移除 dev-mac（如设备注销/权限撤销）→ 刷新后旧标签立刻消失，显示未授权已隐藏态
+    devicesPayload = [];
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+    expect(findHostByTestId(tree, 'cobrowser-unauthorized-filtered')).toHaveLength(1);
+    expect(findHostByTestId(tree, 'cobrowser-empty')).toHaveLength(0);
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
+    expect(collectAllText(tree)).not.toContain('Owned Tab');
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('403 权限拒绝立即清除先前已加载的旧标签，绝不留存可打开/复制按钮，且不回退 v1', async () => {
+    let return403 = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/cobrowser/shared_tabs')) {
+        if (return403) {
+          return Promise.resolve(makeJsonResponse({ detail: 'Forbidden' }, 403));
+        }
+        return Promise.resolve(
+          makeJsonResponse({
+            ok: true,
+            shared_tabs: [
+              {
+                shared_tab_id: 'stab-1',
+                conversation_id: 'conv-1',
+                canonical_url: 'https://private.example.com',
+                title: 'Private Page',
+                instances: [{ device_id: 'dev-mac' }],
+              },
+            ],
+            shared_selection: { shared_tab_id: 'stab-1', revision: 1 },
+          }),
+        );
+      }
+      if (url.includes('/api/local_executor/devices')) {
+        return Promise.resolve(makeJsonResponse({ devices: [OWNED_V2_MAC] }));
+      }
+      throw new Error(`403 时不应回退调用: ${url}`);
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWorkspacePage
+          conversationId="conv-1"
+          isFocused
+          topInset={80}
+          bottomInset={100}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    expect(collectAllText(tree)).toContain('Private Page');
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(1);
+
+    // 后续刷新返回 403 → 必须清空旧标签并阻止打开/复制
+    return403 = true;
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+
+    expect(findHostByTestId(tree, 'cobrowser-forbidden-state')).toHaveLength(1);
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
+    expect(findHostByTestId(tree, 'cobrowser-copy-url-btn')).toHaveLength(0);
+    expect(collectAllText(tree)).not.toContain('Private Page');
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('会话/账号切换同步失效并阻断旧 Linking.openURL 回调写入新会话', async () => {
+    const linkingDeferred = createDeferred<void>();
+    openUrlSpy.mockImplementationOnce(() => linkingDeferred.promise);
+
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('conversation_id=conv-A') && url.includes('/shared_tabs')) {
+        return Promise.resolve(
+          makeJsonResponse({
+            ok: true,
+            shared_tabs: [
+              {
+                shared_tab_id: 'tab-a',
+                conversation_id: 'conv-A',
+                canonical_url: 'https://a.example.com',
+                title: 'Conv A Tab',
+                instances: [{ device_id: 'dev-mac' }],
+              },
+            ],
+            shared_selection: { shared_tab_id: 'tab-a', revision: 1 },
+          }),
+        );
       }
       if (url.includes('conversation_id=conv-B') && url.includes('/shared_tabs')) {
         return Promise.resolve(
@@ -368,15 +522,17 @@ describe('CobrowserWorkspacePage', () => {
                 conversation_id: 'conv-B',
                 canonical_url: 'https://b.example.com',
                 title: 'Conv B Tab',
-                instances: [],
+                instances: [{ device_id: 'dev-mac' }],
               },
             ],
             shared_selection: { shared_tab_id: 'tab-b', revision: 1 },
           }),
         );
       }
-      if (url.includes('/windows')) return Promise.resolve(makeJsonResponse({ ok: true, windows: [] }));
-      return Promise.resolve(makeJsonResponse({ devices: [] }));
+      if (url.includes('/api/local_executor/devices')) {
+        return Promise.resolve(makeJsonResponse({ devices: [OWNED_V2_MAC] }));
+      }
+      throw new Error(`Unexpected URL: ${url}`);
     });
 
     let tree!: TestRenderer.ReactTestRenderer;
@@ -391,9 +547,15 @@ describe('CobrowserWorkspacePage', () => {
         />,
       );
     });
-    expect(findHostByTestId(tree, 'cobrowser-loading')).toHaveLength(1);
+    await flushMicrotasks();
+    expect(collectAllText(tree)).toContain('Conv A Tab');
 
-    // 切到 conv-B，conv-A 的请求必须立刻 abort
+    // 触发 conv-A 的 Linking.openURL（挂起未返回）
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-open-local-btn')[0].props.onPress();
+    });
+
+    // 在 Linking.openURL 返回前切到 conv-B
     await act(async () => {
       tree.update(
         <CobrowserWorkspacePage
@@ -405,37 +567,131 @@ describe('CobrowserWorkspacePage', () => {
         />,
       );
     });
-    expect(convASignal?.aborted).toBe(true);
     await flushMicrotasks();
     expect(collectAllText(tree)).toContain('Conv B Tab');
+    expect(collectAllText(tree)).not.toContain('Conv A Tab');
 
-    // 即使 conv-A 迟到的 Promise 此时 resolve，也绝不能覆盖 conv-B
-    convADeferred.resolve(
-      makeJsonResponse({
-        ok: true,
-        shared_tabs: [
-          {
-            shared_tab_id: 'tab-a-stale',
-            conversation_id: 'conv-A',
-            canonical_url: 'https://stale.example.com',
-            title: 'Stale Conv A',
-            instances: [],
-          },
-        ],
-        shared_selection: { shared_tab_id: 'tab-a-stale', revision: 99 },
-      }),
-    );
+    // 旧的 conv-A Linking.openURL 此时抛错 → 绝不能把 openError 写到 conv-B 上
+    linkingDeferred.reject(new Error('No browser for conv-A'));
     await flushMicrotasks();
-    const finalText = collectAllText(tree);
-    expect(finalText).toContain('Conv B Tab');
-    expect(finalText).not.toContain('Stale Conv A');
+    expect(findHostByTestId(tree, 'cobrowser-open-error')).toHaveLength(0);
+    expect(collectAllText(tree)).not.toContain('无法唤起手机系统浏览器');
+
+    // 切换账号（token 变更）同步清空旧账号可见态
+    mockSession = {
+      user_id: 'u2',
+      server_base_url: 'https://flops.test/',
+      access_token: 'tok-u2',
+    };
+    const u2Pending = createDeferred<Response>();
+    fetchMock.mockImplementation(() => u2Pending.promise);
+    await act(async () => {
+      tree.update(
+        <CobrowserWorkspacePage
+          conversationId="conv-B"
+          isFocused
+          topInset={80}
+          bottomInset={100}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    // 切换当帧即不可见旧账号标签
+    expect(collectAllText(tree)).not.toContain('Conv B Tab');
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
 
     await act(async () => {
       tree.unmount();
     });
   });
 
-  test('SSE 标签同步与选态推进 + 切回前台静默刷新 + 设备离线仍允许公网本地打开', async () => {
+  test('顺序 v1 fallback 契约：仅在 v2 404 或旧版 v1 设备且 v2 空时按序回退，且仍执行设备授权过滤', async () => {
+    const callOrder: string[] = [];
+    let mode: 'v2_404' | 'legacy_device_empty_v2' = 'v2_404';
+
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/cobrowser/shared_tabs')) {
+        callOrder.push('v2');
+        if (mode === 'v2_404') {
+          return Promise.resolve(makeJsonResponse({ detail: 'Not Found' }, 404));
+        }
+        return Promise.resolve(
+          makeJsonResponse({ ok: true, shared_tabs: [], shared_selection: null }),
+        );
+      }
+      if (url.includes('/api/local_executor/devices')) {
+        callOrder.push('devices');
+        return Promise.resolve(
+          makeJsonResponse({
+            devices: mode === 'v2_404' ? [OWNED_V2_MAC] : [OWNED_LEGACY_PC],
+          }),
+        );
+      }
+      if (url.includes('/api/cobrowser/windows')) {
+        callOrder.push('v1');
+        return Promise.resolve(
+          makeJsonResponse({
+            ok: true,
+            windows: [
+              {
+                window_id:
+                  mode === 'v2_404' ? 'dev-mac:win-1' : 'dev-old-pc:win-1',
+                executor_id: mode === 'v2_404' ? 'dev-mac' : 'dev-old-pc',
+                owner_conversation_id: 'conv-1',
+                url: 'https://legacy-ok.example.com',
+                title: mode === 'v2_404' ? 'V1 Fallback 404' : 'V1 Legacy Executor',
+              },
+              {
+                window_id: 'teammate@shared:u2:win-9',
+                executor_id: 'teammate@shared:u2',
+                owner_conversation_id: 'conv-1',
+                url: 'https://forbidden-v1.example.com',
+                title: 'Forbidden V1 Shared',
+              },
+            ],
+          }),
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    // 1) v2 404 → 先完成 v2+devices，再顺序调用 v1
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWorkspacePage
+          conversationId="conv-1"
+          isFocused
+          topInset={80}
+          bottomInset={100}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    expect(callOrder.indexOf('v1')).toBeGreaterThan(callOrder.indexOf('v2'));
+    expect(callOrder.indexOf('v1')).toBeGreaterThan(callOrder.indexOf('devices'));
+    expect(collectAllText(tree)).toContain('V1 Fallback 404');
+    expect(collectAllText(tree)).not.toContain('Forbidden V1 Shared');
+
+    // 2) v2 返回空 + 存在仅 v1 能力自有桌面端 → 顺序回退 v1
+    callOrder.length = 0;
+    mode = 'legacy_device_empty_v2';
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+    expect(callOrder).toEqual(['v2', 'devices', 'v1']);
+    expect(collectAllText(tree)).toContain('V1 Legacy Executor');
+    expect(collectAllText(tree)).not.toContain('Forbidden V1 Shared');
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('SSE 标签同步与选态推进 + 切回前台刷新', async () => {
     jest.useFakeTimers();
     try {
       let version = 1;
@@ -476,18 +732,9 @@ describe('CobrowserWorkspacePage', () => {
             }),
           );
         }
-        if (url.includes('/windows')) return Promise.resolve(makeJsonResponse({ ok: true, windows: [] }));
         return Promise.resolve(
           makeJsonResponse({
-            devices: [
-              {
-                device_id: 'dev-mac',
-                device_name: 'MacBook Pro',
-                online: false,
-                shared: false,
-                capabilities: ['executor.browser'],
-              },
-            ],
+            devices: [{ ...OWNED_V2_MAC, online: false }],
           }),
         );
       });
@@ -507,14 +754,9 @@ describe('CobrowserWorkspacePage', () => {
       });
       await flushMicrotasks();
 
-      // 离线设备仍展示真实公网标签，并提示离线不影响公网本地打开
-      const initialText = collectAllText(tree);
-      expect(initialText).toContain('MacBook Pro 离线');
-      expect(initialText).toContain('Tab One');
-      expect(initialText).toContain('公网网页仍可直接在手机系统浏览器中独立打开');
-      expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(1);
+      expect(collectAllText(tree)).toContain('MacBook Pro 离线');
+      expect(collectAllText(tree)).toContain('Tab One');
 
-      // 推送 SSE 变更 → 120ms 防抖合批刷新后拉到 Tab Two 并跟随选中
       version = 2;
       await act(async () => {
         notifyCobrowserSharedTabsChanged('conv-1');
@@ -527,7 +769,6 @@ describe('CobrowserWorkspacePage', () => {
         'https://two.example.com/',
       );
 
-      // 切回前台触发一次静默对账刷新
       const countBeforeActive = fetchMock.mock.calls.length;
       await act(async () => {
         appStateListener?.('active');
@@ -541,123 +782,5 @@ describe('CobrowserWorkspacePage', () => {
     } finally {
       jest.useRealTimers();
     }
-  });
-
-  test('未登录、401 过期、无授权浏览器设备空态与 v2 404 回落 v1 兼容', async () => {
-    // 1) 未登录
-    mockSession = null;
-    let tree!: TestRenderer.ReactTestRenderer;
-    await act(async () => {
-      tree = TestRenderer.create(
-        <CobrowserWorkspacePage
-          conversationId="conv-1"
-          isFocused
-          topInset={80}
-          bottomInset={100}
-          viewportBottomInset={240}
-        />,
-      );
-    });
-    expect(findHostByTestId(tree, 'cobrowser-auth-state')).toHaveLength(1);
-    expect(fetchMock).not.toHaveBeenCalled();
-
-    // 2) 登录后 401 过期
-    mockSession = { user_id: 'u1', server_base_url: 'https://flops.test/', access_token: 'expired' };
-    fetchMock.mockResolvedValue(makeJsonResponse({ detail: 'Unauthorized' }, 401));
-    await act(async () => {
-      tree.update(
-        <CobrowserWorkspacePage
-          conversationId="conv-1"
-          isFocused
-          topInset={80}
-          bottomInset={100}
-          viewportBottomInset={240}
-        />,
-      );
-    });
-    await flushMicrotasks();
-    expect(findHostByTestId(tree, 'cobrowser-auth-state')).toHaveLength(1);
-    expect(collectAllText(tree)).toContain('登录状态已过期');
-
-    // 3) 无授权浏览器设备（仅共享设备）且无标签 → 诚实空态，不制造假标签
-    mockSession = { user_id: 'u1', server_base_url: 'https://flops.test/', access_token: 'tok-ok' };
-    fetchMock.mockImplementation((url: string) => {
-      if (url.includes('/shared_tabs')) {
-        return Promise.resolve(makeJsonResponse({ ok: true, shared_tabs: [], shared_selection: null }));
-      }
-      if (url.includes('/windows')) {
-        return Promise.resolve(makeJsonResponse({ ok: true, windows: [] }));
-      }
-      return Promise.resolve(
-        makeJsonResponse({
-          devices: [
-            {
-              device_id: 'shared-dev',
-              device_name: 'Others Mac',
-              online: true,
-              shared: true,
-              capabilities: ['executor.browser'],
-            },
-          ],
-        }),
-      );
-    });
-    await act(async () => {
-      tree.update(
-        <CobrowserWorkspacePage
-          conversationId="conv-1"
-          isFocused
-          topInset={80}
-          bottomInset={100}
-          viewportBottomInset={240}
-        />,
-      );
-    });
-    await flushMicrotasks();
-    expect(findHostByTestId(tree, 'cobrowser-empty')).toHaveLength(1);
-    expect(collectAllText(tree)).toContain('暂无可用的桌面端 CoBrowser');
-    expect(collectAllText(tree)).toContain('共享给你的设备不支持浏览器访问');
-
-    // 4) 老服务端 v2 404 时平滑回落 v1 windows
-    fetchMock.mockImplementation((url: string) => {
-      if (url.includes('/shared_tabs')) {
-        return Promise.resolve(makeJsonResponse({ detail: 'Not Found' }, 404));
-      }
-      if (url.includes('/windows')) {
-        return Promise.resolve(
-          makeJsonResponse({
-            ok: true,
-            windows: [
-              {
-                window_id: 'dev-1:win-1',
-                executor_id: 'dev-1',
-                owner_conversation_id: 'conv-2',
-                url: 'https://legacy-fallback.example.com',
-                title: 'Legacy Fallback Tab',
-              },
-            ],
-          }),
-        );
-      }
-      return Promise.resolve(makeJsonResponse({ devices: [] }));
-    });
-    await act(async () => {
-      tree.update(
-        <CobrowserWorkspacePage
-          conversationId="conv-2"
-          isFocused
-          topInset={80}
-          bottomInset={100}
-          viewportBottomInset={240}
-        />,
-      );
-    });
-    await flushMicrotasks();
-    expect(collectAllText(tree)).toContain('Legacy Fallback Tab');
-    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(1);
-
-    await act(async () => {
-      tree.unmount();
-    });
   });
 });

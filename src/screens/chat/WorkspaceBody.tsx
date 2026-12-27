@@ -59,6 +59,7 @@ import { TaskFlowChartView } from '../../components/TaskFlowChartView';
 import { CobrowserWorkspacePage } from './CobrowserWorkspacePage';
 import {
   activeCollabTabKey,
+  collabTabKey,
   collabTabs,
   type CollabLayoutState,
   type CollabTabRef,
@@ -69,6 +70,8 @@ export type WorkspaceBodyProps = {
   layout: CollabLayoutState;
   /** 当前对话 ID（供 CoBrowser 只读拉取该对话的真实共享标签）。 */
   conversationId?: string | null;
+  /** 纯本地切焦请求（如从聊天页 ⋯ 菜单直接打开「浏览器标签」）：不触发 onSelectTab，不写服务端。 */
+  focusModeRequest?: { mode: MobileCollabMode; nonce: number } | null;
   /** 横屏分栏沿用 DocBodyView 的文档页宽度策略；上下布局保留聊天列限宽。 */
   useDocumentPageWidth?: boolean;
   /**
@@ -156,6 +159,7 @@ const MODE_LABEL: Record<MobileCollabMode, string> = {
 export function WorkspaceBody({
   layout,
   conversationId,
+  focusModeRequest,
   useDocumentPageWidth = false,
   pending,
   onUserTouch,
@@ -182,6 +186,16 @@ export function WorkspaceBody({
   /** 服务端此刻的焦点（mode + id 二元组压成的 key）。 */
   const activeKey = useMemo(() => activeCollabTabKey(layout), [layout]);
   const [selectedKey, setSelectedKeyRaw] = useFollowedSelection(activeKey, tabKeys);
+  const lastFocusNonceRef = useRef(0);
+  useEffect(() => {
+    if (!focusModeRequest || focusModeRequest.nonce <= 0) return;
+    if (focusModeRequest.nonce === lastFocusNonceRef.current) return;
+    lastFocusNonceRef.current = focusModeRequest.nonce;
+    const targetKey = collabTabKey(focusModeRequest.mode, '');
+    if (tabsRef.current.some((t) => t.key === targetKey)) {
+      setSelectedKeyRaw(targetKey);
+    }
+  }, [focusModeRequest, setSelectedKeyRaw]);
   /** 用户主动切：先本地切显示（跟手、不等网络），再把意图回写给服务端。 */
   const setSelectedKey = useCallback(
     (key: string) => {

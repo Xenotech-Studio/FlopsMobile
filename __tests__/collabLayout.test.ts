@@ -12,6 +12,7 @@ import {
   collabLayoutEqual,
   collabLayoutFromConversationMeta,
   collabTabs,
+  resolveEffectiveCollabLayout,
   type CollabLayoutState,
 } from '../src/utils/collabLayout';
 
@@ -299,4 +300,22 @@ test('buildCollabSelectTabBody：切到 cobrowser 绝不向服务端回写 mode_
     layout_mode: 'cocoder',
     mode_only: true,
   });
+});
+
+test('resolveEffectiveCollabLayout：纯聊天无协同布局时通过本地开关可达浏览器，且不改写已有编辑器布局', () => {
+  // 默认关闭时纯聊天保持非协同态
+  expect(resolveEffectiveCollabLayout(EMPTY_COLLAB_LAYOUT, false)).toBe(EMPTY_COLLAB_LAYOUT);
+  expect(collabLayoutActive(resolveEffectiveCollabLayout(EMPTY_COLLAB_LAYOUT, false))).toBe(false);
+
+  // 纯聊天主动打开本地浏览器入口：仅构造本地有效视图态，不改动原始对象
+  const pureChatOpen = resolveEffectiveCollabLayout(EMPTY_COLLAB_LAYOUT, true);
+  expect(pureChatOpen.activeMode).toBe('cobrowser');
+  expect(pureChatOpen.cobrowser).toEqual({ open: true });
+  expect(collabLayoutActive(pureChatOpen)).toBe(true);
+  expect(activeCollabTabKey(pureChatOpen)).toBe('cobrowser:');
+  expect(EMPTY_COLLAB_LAYOUT.activeMode).toBe('default');
+
+  // 已有 cowriter 文档布局时保持原对象不动，不破坏编辑器状态
+  const docLayout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, { seq: 1, layout: bucket() })!;
+  expect(resolveEffectiveCollabLayout(docLayout, true)).toBe(docLayout);
 });
