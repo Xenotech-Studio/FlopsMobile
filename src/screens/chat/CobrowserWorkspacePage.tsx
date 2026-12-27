@@ -40,9 +40,12 @@ import {
 } from '../../utils/cobrowserBus';
 import {
   EMPTY_COBROWSER_SELECTION,
+  canCopyCobrowserTabUrl,
+  canOpenCobrowserTabLocally,
   mergeCobrowserTabs,
   normalizeCobrowserDevices,
   reconcileCobrowserSelection,
+  refilterCachedCobrowserTabs,
   selectCobrowserTabLocally,
   shouldFallbackToLegacyCobrowserWindows,
   summarizeCobrowserDevices,
@@ -97,6 +100,9 @@ function errorMessageOf(err: unknown, fallback: string): string {
 }
 
 function tabIconName(tab: CobrowserTabItem): React.ComponentProps<typeof Ionicons>['name'] {
+  if (tab.provenance === 'unverifiable_no_instance') {
+    return 'help-circle-outline';
+  }
   switch (tab.urlInfo.kind) {
     case 'public_https':
     case 'public_http':
@@ -117,6 +123,9 @@ function tabIconName(tab: CobrowserTabItem): React.ComponentProps<typeof Ionicon
 }
 
 function formatTabDeviceLine(tab: CobrowserTabItem): string {
+  if (tab.provenance === 'unverifiable_no_instance') {
+    return '来源设备：无活跃设备实例（无法核验来源）';
+  }
   if (tab.urlInfo.kind === 'internal' && tab.urlInfo.isNewtab && tab.devices.length === 0) {
     return '桌面端通用默认页（未绑定特定电脑）';
   }
@@ -158,7 +167,8 @@ export function CobrowserWorkspacePage({
   const [selection, setSelection] = useState<CobrowserSelectionState>(EMPTY_COBROWSER_SELECTION);
   const [deviceCatalog, setDeviceCatalog] = useState<CobrowserDeviceCatalog | null>(null);
   const [devicesVerified, setDevicesVerified] = useState(false);
-  const [filteredUnauthorizedCount, setFilteredUnauthorizedCount] = useState(0);
+  const [excludedUnauthorizedCount, setExcludedUnauthorizedCount] = useState(0);
+  const [unverifiableDeviceCount, setUnverifiableDeviceCount] = useState(0);
   const [hasLoaded, setHasLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -199,7 +209,8 @@ export function CobrowserWorkspacePage({
   const visibleSelection = isStateCurrent ? selection : EMPTY_COBROWSER_SELECTION;
   const visibleDeviceCatalog = isStateCurrent ? deviceCatalog : null;
   const visibleDevicesVerified = isStateCurrent ? devicesVerified : false;
-  const visibleFilteredUnauthorized = isStateCurrent ? filteredUnauthorizedCount : 0;
+  const visibleExcludedUnauthorized = isStateCurrent ? excludedUnauthorizedCount : 0;
+  const visibleUnverifiableDevices = isStateCurrent ? unverifiableDeviceCount : 0;
   const visibleHasLoaded = isStateCurrent ? hasLoaded : false;
   const visibleLoading = isStateCurrent ? loading : Boolean(session?.access_token && cid);
   const visibleRefreshing = isStateCurrent ? refreshing : false;
@@ -244,7 +255,8 @@ export function CobrowserWorkspacePage({
     }
     setTabs([]);
     setSelection(EMPTY_COBROWSER_SELECTION);
-    setFilteredUnauthorizedCount(0);
+    setExcludedUnauthorizedCount(0);
+    setUnverifiableDeviceCount(0);
     setOpeningKey(null);
     setOpenError(null);
     setCopiedKey(null);
@@ -359,6 +371,27 @@ export function CobrowserWorkspacePage({
         setDevicesVerified(true);
         setDeviceVerifyError(null);
 
+        // 关键安全边界：设备目录更新后，必须在任何标签失败（如 503）提前返回之前
+        // 立刻用最新设备目录同步重过滤现有缓存，确保被移除或失权设备的旧标签绝对不可点击/打开/复制。
+        const currentCachedTabs = tabsRef.current;
+        if (currentCachedTabs.length > 0) {
+          const refiltered = refilterCachedCobrowserTabs(currentCachedTabs, nextCatalog);
+          tabsRef.current = refiltered.tabs;
+          setTabs(refiltered.tabs);
+          setExcludedUnauthorizedCount(refiltered.excludedUnauthorizedCount);
+          setUnverifiableDeviceCount(refiltered.unverifiableDeviceCount);
+          setSelection((prev) => reconcileCobrowserSelection(prev, refiltered.tabs));
+          if (
+            refiltered.tabs.length !== currentCachedTabs.length ||
+            refiltered.tabs.length === 0
+          ) {
+            openingSeqRef.current += 1;
+            setOpeningKey(null);
+            setOpenError(null);
+            setCopiedKey(null);
+          }
+        }
+
         const sharedOk = sharedRes.status === 'fulfilled';
         const sharedRouteNotFound =
           sharedRes.status === 'rejected' && isRouteNotFound(sharedRes.reason);
@@ -442,7 +475,8 @@ export function CobrowserWorkspacePage({
         setAuthExpired(false);
         setForbiddenError(null);
         setError(null);
-        setFilteredUnauthorizedCount(merged.filteredUnauthorizedCount);
+        setExcludedUnauthorizedCount(merged.excludedUnauthorizedCount);
+        setUnverifiableDeviceCount(merged.unverifiableDeviceCount);
         setTabs(merged.tabs);
         setSelection((prev) => reconcileCobrowserSelection(prev, merged.tabs, incomingSel));
         if (merged.tabs.length === 0) {
@@ -486,7 +520,8 @@ export function CobrowserWorkspacePage({
     setSelection(EMPTY_COBROWSER_SELECTION);
     setDeviceCatalog(null);
     setDevicesVerified(false);
-    setFilteredUnauthorizedCount(0);
+    setExcludedUnauthorizedCount(0);
+    setUnverifiableDeviceCount(0);
     setHasLoaded(false);
     setLoading(false);
     setRefreshing(false);
@@ -586,9 +621,10 @@ export function CobrowserWorkspacePage({
       const capturedOwnerKey = ownerKey;
       const capturedEpoch = epochRef.current;
       if (
+        !canOpenCobrowserTabLocally(tab) ||
         !mountedRef.current ||
         capturedOwnerKey !== lastOwnerKeyRef.current ||
-        !tabsRef.current.some((t) => t.key === tab.key)
+        !tabsRef.current.some((t) => t.key === tab.key && canOpenCobrowserTabLocally(t))
       ) {
         return;
       }
@@ -625,10 +661,10 @@ export function CobrowserWorkspacePage({
   const handleCopyUrl = useCallback(
     (tab: CobrowserTabItem) => {
       if (
-        !tab.urlInfo.canCopyUrl ||
+        !canCopyCobrowserTabUrl(tab) ||
         !tab.urlInfo.displayUrl ||
         ownerKey !== lastOwnerKeyRef.current ||
-        !tabsRef.current.some((t) => t.key === tab.key)
+        !tabsRef.current.some((t) => t.key === tab.key && canCopyCobrowserTabUrl(t))
       ) {
         return;
       }
@@ -764,7 +800,81 @@ export function CobrowserWorkspacePage({
     );
   }
 
-  // 6. 首次拉取标签失败（无已展示标签）
+  // 6. 关联设备不在当前设备目录中（含目录移除原设备 + 本轮标签接口 503）：保守停用，不臆测未授权或自有
+  if (visibleTabs.length === 0 && visibleUnverifiableDevices > 0) {
+    return (
+      <View style={[styles.centered, centeredPadding]} testID="cobrowser-source-unverifiable">
+        <Ionicons
+          name="help-circle-outline"
+          size={38}
+          color={colors.placeholder}
+          style={styles.stateIcon}
+        />
+        <Text style={styles.stateTitle}>无法验证标签来源</Text>
+        <Text style={styles.stateHint}>
+          当前设备目录中未找到对应桌面设备（可能离线过期、设备移除或权限变更），已保守停用展示与打开（不直接判定为未授权）。
+          {visibleError ? ` 最近一次同步失败：${visibleError}` : ''}
+        </Text>
+        <TouchableOpacity
+          testID="cobrowser-retry-btn"
+          style={styles.retryBtn}
+          onPress={() => {
+            loadSnapshot();
+          }}
+          disabled={visibleLoading || visibleRefreshing}
+          activeOpacity={0.75}
+          accessibilityRole="button"
+          accessibilityLabel="重试验证浏览器标签来源"
+        >
+          {visibleLoading || visibleRefreshing ? (
+            <ActivityIndicator size="small" color={colors.textPrimary} />
+          ) : (
+            <Ionicons name="refresh-outline" size={15} color={colors.textPrimary} />
+          )}
+          <Text style={styles.retryBtnText}>重试</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  // 7. 明确来自共享设备或无浏览器能力设备的未授权标签被隐藏
+  if (visibleTabs.length === 0 && visibleExcludedUnauthorized > 0) {
+    return (
+      <View style={[styles.centered, centeredPadding]} testID="cobrowser-unauthorized-filtered">
+        <Ionicons
+          name="shield-outline"
+          size={38}
+          color={colors.placeholder}
+          style={styles.stateIcon}
+        />
+        <Text style={styles.stateTitle}>已隐藏未授权设备标签</Text>
+        <Text style={styles.stateHint}>
+          检测到 {visibleExcludedUnauthorized} 个来自共享执行端或无浏览器权限设备的标签，按安全策略已隐藏且不提供本地打开。
+          {visibleError ? ` 最近一次同步失败：${visibleError}` : ''}
+        </Text>
+        <TouchableOpacity
+          testID="cobrowser-refresh-empty-btn"
+          style={styles.retryBtn}
+          onPress={() => {
+            loadSnapshot();
+          }}
+          disabled={visibleLoading || visibleRefreshing}
+          activeOpacity={0.75}
+          accessibilityRole="button"
+          accessibilityLabel="刷新浏览器标签"
+        >
+          {visibleLoading || visibleRefreshing ? (
+            <ActivityIndicator size="small" color={colors.textPrimary} />
+          ) : (
+            <Ionicons name="refresh-outline" size={15} color={colors.textPrimary} />
+          )}
+          <Text style={styles.retryBtnText}>刷新</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  // 8. 首次拉取标签失败（无已展示标签、无被重过滤项）
   if (visibleError && visibleTabs.length === 0) {
     return (
       <View style={[styles.centered, centeredPadding]} testID="cobrowser-error">
@@ -788,43 +898,6 @@ export function CobrowserWorkspacePage({
         >
           <Ionicons name="refresh-outline" size={15} color={colors.textPrimary} />
           <Text style={styles.retryBtnText}>重试</Text>
-        </TouchableOpacity>
-      </View>
-    );
-  }
-
-  // 7. 服务端有标签记录，但全部因设备不在已授权自有目录（共享设备 / 撤销授权 / 已移除）被隐藏
-  if (visibleTabs.length === 0 && visibleFilteredUnauthorized > 0) {
-    return (
-      <View style={[styles.centered, centeredPadding]} testID="cobrowser-unauthorized-filtered">
-        <Ionicons
-          name="shield-outline"
-          size={38}
-          color={colors.placeholder}
-          style={styles.stateIcon}
-        />
-        <Text style={styles.stateTitle}>当前没有可展示的已授权标签</Text>
-        <Text style={styles.stateHint}>
-          检测到 {visibleFilteredUnauthorized}{' '}
-          个未关联当前账号已授权自有桌面浏览器的标签（如来自共享设备、已移除或权限变更的设备），按安全策略已隐藏。
-        </Text>
-        <TouchableOpacity
-          testID="cobrowser-refresh-empty-btn"
-          style={styles.retryBtn}
-          onPress={() => {
-            loadSnapshot();
-          }}
-          disabled={visibleLoading || visibleRefreshing}
-          activeOpacity={0.75}
-          accessibilityRole="button"
-          accessibilityLabel="刷新浏览器标签"
-        >
-          {visibleLoading || visibleRefreshing ? (
-            <ActivityIndicator size="small" color={colors.textPrimary} />
-          ) : (
-            <Ionicons name="refresh-outline" size={15} color={colors.textPrimary} />
-          )}
-          <Text style={styles.retryBtnText}>刷新</Text>
         </TouchableOpacity>
       </View>
     );
@@ -880,11 +953,21 @@ export function CobrowserWorkspacePage({
   const activeTab = selectedTab!;
   const isRemoteSelected = activeTab.key === visibleSelection.remoteSelectedKey;
   const isOpening = visibleOpeningKey === activeTab.key;
+  const isNoInstanceUnverifiable = activeTab.provenance === 'unverifiable_no_instance';
+  const effectiveCanOpen = canOpenCobrowserTabLocally(activeTab);
+  const effectiveCanCopy = canCopyCobrowserTabUrl(activeTab);
+  const effectiveBadge = isNoInstanceUnverifiable ? '无法验证来源' : activeTab.urlInfo.badge;
+  const effectiveExplanation = isNoInstanceUnverifiable
+    ? '该共享标签当前没有设备实例（仅保留服务端 canonical 网址），协议未提供可核验的来源设备字段，已保守禁用本地打开（不代表判定为未授权）。如需使用，请先在自己的桌面端 FlopsDesktop 打开该标签后再刷新。'
+    : activeTab.urlInfo.explanation;
   const tabOfflineNote =
-    visibleDevicesVerified && !activeTab.hasOnlineDevice && activeTab.devices.length > 0
+    visibleDevicesVerified &&
+    !isNoInstanceUnverifiable &&
+    !activeTab.hasOnlineDevice &&
+    activeTab.devices.length > 0
       ? activeTab.urlInfo.kind === 'remote_lan'
         ? '对应电脑当前离线，如该内网地址依赖该电脑上的服务，手机端可能暂时无法访问。'
-        : activeTab.urlInfo.canOpenLocally
+        : effectiveCanOpen
           ? '对应电脑当前离线，但不影响手机系统浏览器独立访问公网网页。'
           : null
       : null;
@@ -961,11 +1044,7 @@ export function CobrowserWorkspacePage({
               <Ionicons
                 name={tabIconName(activeTab)}
                 size={17}
-                color={
-                  activeTab.urlInfo.canOpenLocally
-                    ? colors.textPrimary
-                    : colors.textMuted
-                }
+                color={effectiveCanOpen ? colors.textPrimary : colors.textMuted}
                 style={styles.cardLeadingIcon}
               />
               <Text style={styles.cardTitle} numberOfLines={2}>
@@ -978,26 +1057,28 @@ export function CobrowserWorkspacePage({
                   <Text style={styles.remoteBadgeText}>电脑当前</Text>
                 </View>
               ) : null}
-              {activeTab.urlInfo.badge ? (
+              {effectiveBadge ? (
                 <View
                   style={[
                     styles.urlBadge,
-                    !activeTab.urlInfo.canOpenLocally
-                      ? styles.urlBadgeBlocked
-                      : activeTab.urlInfo.kind === 'remote_lan'
-                        ? styles.urlBadgeWarn
-                        : null,
+                    isNoInstanceUnverifiable
+                      ? styles.urlBadgeWarn
+                      : !effectiveCanOpen
+                        ? styles.urlBadgeBlocked
+                        : activeTab.urlInfo.kind === 'remote_lan'
+                          ? styles.urlBadgeWarn
+                          : null,
                   ]}
                 >
                   <Text
                     style={[
                       styles.urlBadgeText,
-                      !activeTab.urlInfo.canOpenLocally
+                      !isNoInstanceUnverifiable && !effectiveCanOpen
                         ? styles.urlBadgeTextBlocked
                         : null,
                     ]}
                   >
-                    {activeTab.urlInfo.badge}
+                    {effectiveBadge}
                   </Text>
                 </View>
               ) : null}
@@ -1009,7 +1090,7 @@ export function CobrowserWorkspacePage({
             <View style={styles.urlBox}>
               <Text
                 style={styles.urlText}
-                selectable={activeTab.urlInfo.canCopyUrl}
+                selectable={effectiveCanCopy}
                 testID="cobrowser-selected-url"
               >
                 {activeTab.urlInfo.displayUrl}
@@ -1024,21 +1105,23 @@ export function CobrowserWorkspacePage({
           <View
             style={[
               styles.noticeBox,
-              !activeTab.urlInfo.canOpenLocally ? styles.noticeBoxBlocked : null,
+              !isNoInstanceUnverifiable && !effectiveCanOpen ? styles.noticeBoxBlocked : null,
             ]}
             testID="cobrowser-url-notice"
           >
             <Ionicons
               name={
-                !activeTab.urlInfo.canOpenLocally
-                  ? 'shield-outline'
-                  : activeTab.urlInfo.kind === 'remote_lan'
-                    ? 'warning-outline'
-                    : 'information-circle-outline'
+                isNoInstanceUnverifiable
+                  ? 'help-circle-outline'
+                  : !effectiveCanOpen
+                    ? 'shield-outline'
+                    : activeTab.urlInfo.kind === 'remote_lan'
+                      ? 'warning-outline'
+                      : 'information-circle-outline'
               }
               size={15}
               color={
-                !activeTab.urlInfo.canOpenLocally
+                !isNoInstanceUnverifiable && !effectiveCanOpen
                   ? colors.dangerTextDark
                   : colors.textSecondary
               }
@@ -1048,12 +1131,12 @@ export function CobrowserWorkspacePage({
               <Text
                 style={[
                   styles.noticeText,
-                  !activeTab.urlInfo.canOpenLocally ? styles.noticeTextBlocked : null,
+                  !isNoInstanceUnverifiable && !effectiveCanOpen ? styles.noticeTextBlocked : null,
                 ]}
               >
-                {activeTab.urlInfo.explanation}
+                {effectiveExplanation}
               </Text>
-              {activeTab.urlInfo.canOpenLocally && activeTab.urlInfo.hasQueryOrFragment ? (
+              {effectiveCanOpen && activeTab.urlInfo.hasQueryOrFragment ? (
                 <Text style={styles.noticeSubText}>
                   完整链接含查询参数或片段（可能含站点临时令牌），打开即原样交给手机系统浏览器。
                 </Text>
@@ -1064,9 +1147,9 @@ export function CobrowserWorkspacePage({
             </View>
           </View>
 
-          {activeTab.urlInfo.canOpenLocally || activeTab.urlInfo.canCopyUrl ? (
+          {effectiveCanOpen || effectiveCanCopy ? (
             <View style={styles.actionsRow}>
-              {activeTab.urlInfo.canOpenLocally ? (
+              {effectiveCanOpen ? (
                 <TouchableOpacity
                   testID="cobrowser-open-local-btn"
                   style={[styles.primaryBtn, isOpening && styles.primaryBtnDisabled]}
@@ -1089,7 +1172,7 @@ export function CobrowserWorkspacePage({
                 </TouchableOpacity>
               ) : null}
 
-              {activeTab.urlInfo.canCopyUrl && activeTab.urlInfo.displayUrl ? (
+              {effectiveCanCopy && activeTab.urlInfo.displayUrl ? (
                 <TouchableOpacity
                   testID="cobrowser-copy-url-btn"
                   style={styles.secondaryBtn}
@@ -1129,10 +1212,12 @@ export function CobrowserWorkspacePage({
                 const selected = tab.key === activeTab.key;
                 const remoteActive = tab.key === visibleSelection.remoteSelectedKey;
                 const subText =
-                  tab.urlInfo.host ||
-                  tab.urlInfo.badge ||
-                  tab.urlInfo.displayUrl ||
-                  '无网址';
+                  tab.provenance === 'unverifiable_no_instance'
+                    ? '无法验证来源 · 已禁用打开'
+                    : tab.urlInfo.host ||
+                      tab.urlInfo.badge ||
+                      tab.urlInfo.displayUrl ||
+                      '无网址';
                 return (
                   <TouchableOpacity
                     key={tab.key}
