@@ -2237,7 +2237,8 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           .props.onChangeText('https://draft.example.com/unsaved-path');
       });
 
-      // 视口压缩至 sheetY=140 -> 立刻安全退出编辑、收键盘、恢复底部点点、保留草稿、弹出可见提示条
+      // 视口压缩至 sheetY=140 -> 立刻安全退出编辑、收键盘、触发降 sheet 恢复空间、恢复底部点点、保留草稿；
+      // 且此时顶部被底部标签条与渐变覆盖，绝不渲染被遮挡的「继续编辑」提示条伪装可点！
       liveSheetTopY.value = 140;
       await act(async () => {
         tree.update(
@@ -2263,20 +2264,15 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       expect(onAddressEditingChange).toHaveBeenLastCalledWith('shared:t1', false);
       expect(kbDismissSpy).toHaveBeenCalled();
       expect(announceSpy).toHaveBeenCalled();
-      expect(collectAllText(tree)).toContain('保留输入草稿');
-
-      // 在极窄状态 (sheetY=140) 点击「继续编辑」：请求下移底部聊天区，但绝不进入不可见假编辑态！
-      const capturedReopenFromBanner = findPressable(tree, 'cobrowser-banner-action-btn').props
-        .onPress as () => void;
-      await act(async () => {
-        capturedReopenFromBanner();
-      });
       expect(onRequestEditingSpace).toHaveBeenCalledTimes(1);
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
-      expect(onAddressEditingChange).toHaveBeenLastCalledWith('shared:t1', false);
+      // 极窄遮挡期不渲染假可点的 banner
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' })).toHaveLength(0);
 
-      // 空间恢复到 sheetY=660：绝不自动重开编辑（杜绝循环震荡），用户主动点击「继续编辑」后无损恢复草稿
-      liveSheetTopY.value = 660;
+      // 空间恢复到无遮挡区（sheetY=200，tabStripTopY=154 >= bannerBottomY=140）：
+      // 1) 绝不自动重开编辑（杜绝循环震荡）；
+      // 2) 此时顶部提示条才在真实无遮挡安全区出现；
+      // 3) 若仍在同一次降 sheet 过渡中（尚未到达 sheetTopYMax），连续点击不重复触发 onRequestEditingSpace！
+      liveSheetTopY.value = 200;
       await act(async () => {
         tree.update(
           <CobrowserWebViewPage
@@ -2298,13 +2294,70 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         );
       });
       expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' }).length).toBeGreaterThan(0);
+      expect(collectAllText(tree)).toContain('保留输入草稿');
 
+      const capturedReopenFromBanner = findPressable(tree, 'cobrowser-banner-action-btn').props
+        .onPress as () => void;
+      // 过渡未完成时点击「继续编辑」进入编辑，不会重复触发 snap（仍为 1 次）
       await act(async () => {
-        findPressable(tree, 'cobrowser-banner-action-btn').props.onPress();
+        capturedReopenFromBanner();
       });
+      expect(onRequestEditingSpace).toHaveBeenCalledTimes(1);
       const restoredInput = tree.root.findByProps({ testID: 'cobrowser-address-input' });
       expect(restoredInput.props.value).toBe('https://draft.example.com/unsaved-path');
       expect(onAddressEditingChange).toHaveBeenLastCalledWith('shared:t1', true);
+
+      // 过渡到达 peek (sheetY=720) 后在途保护自动解除；后续 sheet 再次抬升到 480 并重新点编辑时可正常再次降 sheet
+      liveSheetTopY.value = 720;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={1}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            onAddressEditingChange={onAddressEditingChange}
+            onRequestEditingSpace={onRequestEditingSpace}
+            sheetTopY={liveSheetTopY as never}
+            sheetTopYMax={720}
+            topInset={96}
+            viewportBottomInset={310}
+          />,
+        );
+      });
+      act(() => {
+        findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+      });
+      liveSheetTopY.value = 480;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={1}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            onAddressEditingChange={onAddressEditingChange}
+            onRequestEditingSpace={onRequestEditingSpace}
+            sheetTopY={liveSheetTopY as never}
+            sheetTopYMax={720}
+            topInset={96}
+            viewportBottomInset={310}
+          />,
+        );
+      });
+      act(() => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      expect(onRequestEditingSpace).toHaveBeenCalledTimes(2);
 
       // 切换会话后旧草稿必须清零且旧「继续编辑」闭包拒绝执行，避免跨会话串草稿
       await act(async () => {

@@ -195,6 +195,7 @@ import { MarkdownContent } from '../components/MarkdownContent';
 import { computeMessageBlocksCodeRefSuppression } from '../components/stableMarkdownTree';
 import { BlurHeaderBackground } from '../components/BlurHeaderBackground';
 import { SystemBars } from 'react-native-edge-to-edge';
+import { createSheetSnapInFlightGuard } from '../utils/cobrowserDockGeometry';
 import type { CobrowserTopChromeTheme } from '../utils/cobrowserPageTheme';
 import { AnimatedBouncyGlassCard } from '../components/BouncyGlassCard';
 import {
@@ -2392,10 +2393,21 @@ export function ChatScreen({
   }));
   /** 协同模式下装聊天消息区的 sheet，留在这里供程序化展开 / 折叠。 */
   const collabSheetRef = useRef<BottomSheet>(null);
+  /** 仅用于浏览器地址编辑降 sheet 的幂等在途保护：同一过渡中连续点击不重复 snap，落位/中断/切会话/卸载即恢复，不影响其他调用方。 */
+  const cobrowserEditingSnapGuardRef = useRef(createSheetSnapInFlightGuard());
+  useEffect(() => {
+    const guard = cobrowserEditingSnapGuardRef.current;
+    guard.settle();
+    return () => {
+      guard.settle();
+    };
+  }, [collabActive, collabSideBySide, conversationId]);
   /** 竖屏编辑浏览器网址时若底部聊天 sheet 处于中高档，复用既有 sheet 档位机制收至 peek 以腾出真实输入空间。 */
   const handleRequestCobrowserEditingSpace = useCallback(() => {
     if (!collabActive || collabSideBySide || collabSheetIndex <= 0) return;
-    collabSheetRef.current?.snapToIndex(0);
+    cobrowserEditingSnapGuardRef.current.tryStart(() => {
+      collabSheetRef.current?.snapToIndex(0);
+    });
   }, [collabActive, collabSideBySide, collabSheetIndex]);
   useEffect(() => {
     if (!collabActive || !collabAwaitingHandleGesture.value || collabHostHeight <= 0) return;
@@ -8208,9 +8220,13 @@ export function ChatScreen({
              onAnimate 给的是**目标**档，动画一开始就把 ScrollView 调到位（展开时新露出来的
              那块当场就有内容）；onChange 是收尾确认，兜住拖拽甩到别档的情况。 */
           onAnimate={(_from, to) => {
+            if (to !== 0) {
+              cobrowserEditingSnapGuardRef.current.settle();
+            }
             if (!collabSideBySide && !collabAwaitingHandleGesture.value && to >= 0) setCollabSheetIndex(to);
           }}
           onChange={(index) => {
+            cobrowserEditingSnapGuardRef.current.settle();
             if (collabSideBySide || collabAwaitingHandleGesture.value || index < 0) return;
             setCollabSheetIndex(index);
             /* 落位了 → 交还默认弹簧。onChange 由 animateToPositionCompleted 触发，

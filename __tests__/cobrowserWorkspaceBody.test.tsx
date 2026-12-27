@@ -1011,8 +1011,10 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       expect(indicatorEditing.props.pointerEvents).toBe('none');
       expect(flattenStyle(indicatorEditing.props.style).opacity).toBe(0);
 
-      // 输入草稿后，视口被键盘/sheet 极度压缩至 sheetY=128（topInset=84，仅剩 30pt < 44pt）：
-      // 必须自动退出编辑、收键盘、保留草稿并立刻恢复底部点点交互（绝不把用户锁死在无取消键的隐藏编辑态）！
+      // 输入草稿后，视口被键盘/sheet 极度压缩至 sheetY=128（topInset=84）：
+      // 1) 自动退出编辑、收键盘、触发一次幂等降 sheet 恢复空间、保留草稿并立刻恢复底部点点；
+      // 2) 实测 WorkspaceBody 树绘制层级：TabIndicator(zIndex=5, stripTop=82..126) 覆盖顶部 84..128，
+      //    因此绝不在此时渲染被覆盖不可命中的 cobrowser-notice-banner 伪装可点！
       act(() => {
         tree.root
           .findByProps({ testID: 'cobrowser-address-input' })
@@ -1036,13 +1038,15 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         );
       });
       expect(kbDismissSpy).toHaveBeenCalled();
+      expect(onRequestEditingSpace).toHaveBeenCalledTimes(1);
       expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' })).toHaveLength(0);
       const indicatorAfterCramp = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
       expect(indicatorAfterCramp.props.pointerEvents).toBe('box-none');
       expect(flattenStyle(indicatorAfterCramp.props.style).opacity).not.toBe(0);
 
-      // 空间恢复到 660（不震荡自动重开），点「继续编辑」恢复原草稿后再点取消恢复点点
-      liveSheetY.value = 660;
+      // 空间恢复到无遮挡区（sheetY=200，topInset=84）：校验真实 WorkspaceBody 树绘制与命中几何零重叠！
+      liveSheetY.value = 200;
       await act(async () => {
         tree.update(
           <WorkspaceBody
@@ -1060,19 +1064,85 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         );
       });
       expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      const bannerNodes = tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' });
+      expect(bannerNodes.length).toBeGreaterThan(0);
+
+      // 真实组件树坐标证明：
+      // - cobrowser-notice-banner 位于 [topInset=84, 84+44=128]
+      // - collab-tab-indicator (zIndex=5, pointerEvents='auto' 全宽触摸条) 位于 [translateY=154, 198]
+      // - collab-workspace-bottom-fade (zIndex=4, pointerEvents='none') 实色段始于 200-38=162
+      // 两者完全无交集（128 <= 154 且 128 <= 162），「继续编辑」真实可见且可命中点击！
+      const indicatorRecovered = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
+      const indicatorStyle = flattenStyle(indicatorRecovered.props.style);
+      const tabStripTopY =
+        (indicatorStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0;
+      const bottomFadeNode = tree.root.findAllByProps({ testID: 'collab-workspace-bottom-fade' })[0];
+      const bottomFadeStyle = flattenStyle(bottomFadeNode.props.style);
+      const bottomFadeTopY =
+        (bottomFadeStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0;
+      expect(bottomFadeNode.props.pointerEvents).toBe('none');
+      expect(tabStripTopY).toBe(154);
+      expect(bottomFadeTopY).toBe(200 - 96);
+      expect(84 + 44).toBeLessThanOrEqual(tabStripTopY);
+      expect(84 + 44).toBeLessThanOrEqual(200 - 38);
+
+      // 同一次降 sheet 过渡在途中（sheetY=200 尚未落到 700）：点击「继续编辑」恢复草稿且绝不重复调用 snap！
       await act(async () => {
         findPressable(tree, 'cobrowser-banner-action-btn').props.onPress();
       });
       expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.value).toBe(
         'https://1.example.com/my-draft',
       );
-      expect(onRequestEditingSpace).toHaveBeenCalled();
+      expect(onRequestEditingSpace).toHaveBeenCalledTimes(1);
 
+      // 过渡落位到 peek (700) 后保护解除；后续再拖回 480 并重新打开地址栏可再次正常降 sheet
+      liveSheetY.value = 700;
+      await act(async () => {
+        tree.update(
+          <WorkspaceBody
+            layout={layout}
+            conversationId="conv-99"
+            workspaceVisible
+            onCobrowserChromeChange={onCobrowserChromeChange}
+            onRequestCobrowserEditingSpace={onRequestEditingSpace}
+            topInset={84}
+            bottomInset={96}
+            viewportBottomInset={310}
+            sheetTopY={liveSheetY}
+            sheetTopYMax={700}
+          />,
+        );
+      });
       await act(async () => {
         findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
       });
       const indicatorRestored = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
       expect(indicatorRestored.props.pointerEvents).toBe('box-none');
+
+      liveSheetY.value = 480;
+      await act(async () => {
+        tree.update(
+          <WorkspaceBody
+            layout={layout}
+            conversationId="conv-99"
+            workspaceVisible
+            onCobrowserChromeChange={onCobrowserChromeChange}
+            onRequestCobrowserEditingSpace={onRequestEditingSpace}
+            topInset={84}
+            bottomInset={96}
+            viewportBottomInset={310}
+            sheetTopY={liveSheetY}
+            sheetTopYMax={700}
+          />,
+        );
+      });
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      expect(onRequestEditingSpace).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+      });
     } finally {
       kbDismissSpy.mockRestore();
     }

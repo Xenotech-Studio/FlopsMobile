@@ -44,6 +44,35 @@ export const COBROWSER_DOCK_DEFAULT_BAR_HEIGHT = 44;
 export const COBROWSER_DOCK_INFO_MAX_HEIGHT = 220;
 /** 信息面板保持可读可滚动的最小高度；低于该值时折叠避让，优先保住地址栏与编辑体验。 */
 export const COBROWSER_DOCK_INFO_MIN_HEIGHT = 56;
+/** 顶部非侵入提示条（如「继续编辑」）所需的最小无遮挡安全高度（须严格位于底部走马灯全宽触摸条与底部实色渐变之上）。 */
+export const COBROWSER_BANNER_CLEARANCE_HEIGHT = 44;
+/** sheet 过渡幂等在途保护的默认兜底超时（ms）：防止原生动画被异常中断未发 onChange 时永久锁死。 */
+export const COBROWSER_SHEET_SNAP_IN_FLIGHT_TIMEOUT_MS = 650;
+
+export type CobrowserBannerLayoutInput = {
+  sheetTopY: number;
+  sheetTopYMax: number;
+  topInset: number;
+  hasSheetTopY: boolean;
+  bannerHeight?: number;
+};
+
+export type CobrowserBannerLayout = {
+  bannerBottomY: number;
+  tabStripTopY: number;
+  fadeSolidTopY: number;
+  /** 提示条与底部走马灯全宽触摸条、实色渐变区及 sheet 均无重叠，真实可见且可命中点击。 */
+  unoccluded: boolean;
+};
+
+export type SheetSnapInFlightGuard = {
+  /** 发起一次幂等在途过渡：若同一次过渡尚未完成/中断则返回 false 不重复调用；否则标记在途并执行 action。 */
+  tryStart: (action: () => void) => boolean;
+  /** 过渡完成、被手势/其他导航中断或组件卸载时恢复空闲态。 */
+  settle: () => void;
+  /** 当前是否处于在途过渡中。 */
+  isInFlight: () => boolean;
+};
 
 export type TabIndicatorLayout = {
   effectiveSheetY: number;
@@ -173,5 +202,84 @@ export function computeCobrowserDockLayout(
     opacity: visible ? 1 : 0,
     cramped,
     usesSheetSafeAnchor,
+  };
+}
+
+/** 必须在 computeTabIndicatorLayout 声明之后定义，避免 worklets Babel 插件把被调 worklet 转为非提升的 const。 */
+export function computeCobrowserBannerVisibility(
+  input: CobrowserBannerLayoutInput,
+): CobrowserBannerLayout {
+  'worklet';
+  const safeBannerH = Math.max(
+    36,
+    input.bannerHeight && input.bannerHeight > 0
+      ? input.bannerHeight
+      : COBROWSER_BANNER_CLEARANCE_HEIGHT,
+  );
+  const bannerBottomY = input.topInset + safeBannerH;
+  if (!input.hasSheetTopY) {
+    return {
+      bannerBottomY,
+      tabStripTopY: bannerBottomY + 100,
+      fadeSolidTopY: bannerBottomY + 100,
+      unoccluded: true,
+    };
+  }
+  const ind = computeTabIndicatorLayout(input.sheetTopY, input.sheetTopYMax, input.topInset);
+  const tabStripTopY = ind.stripTop;
+  const fadeSolidTopY =
+    ind.effectiveSheetY - COBROWSER_INDICATOR_SHEET_GAP - COBROWSER_TAB_PILL_HEIGHT;
+  const unoccluded =
+    bannerBottomY <= tabStripTopY &&
+    bannerBottomY <= fadeSolidTopY &&
+    bannerBottomY <= ind.effectiveSheetY;
+  return {
+    bannerBottomY,
+    tabStripTopY,
+    fadeSolidTopY,
+    unoccluded,
+  };
+}
+
+export function createSheetSnapInFlightGuard(opts?: {
+  timeoutMs?: number;
+}): SheetSnapInFlightGuard {
+  const timeoutMs = opts?.timeoutMs ?? COBROWSER_SHEET_SNAP_IN_FLIGHT_TIMEOUT_MS;
+  let inFlight = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const settle = () => {
+    clearTimer();
+    inFlight = false;
+  };
+
+  const tryStart = (action: () => void): boolean => {
+    if (inFlight) return false;
+    inFlight = true;
+    clearTimer();
+    timer = setTimeout(() => {
+      timer = null;
+      inFlight = false;
+    }, timeoutMs);
+    try {
+      action();
+    } catch {
+      settle();
+      throw new Error('sheet snap failed');
+    }
+    return true;
+  };
+
+  return {
+    tryStart,
+    settle,
+    isInFlight: () => inFlight,
   };
 }

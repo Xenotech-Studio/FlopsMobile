@@ -72,11 +72,14 @@ import {
   type CobrowserTopChromeTheme,
 } from '../../utils/cobrowserPageTheme';
 import {
+  COBROWSER_BANNER_CLEARANCE_HEIGHT,
   COBROWSER_DOCK_DEFAULT_BAR_HEIGHT,
   COBROWSER_DOCK_INFO_GAP,
   COBROWSER_DOCK_SHEET_EDIT_GAP,
   COBROWSER_DOCK_TOP_MARGIN,
+  computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
+  createSheetSnapInFlightGuard,
 } from '../../utils/cobrowserDockGeometry';
 import {
   classifyCobrowserUrl,
@@ -402,6 +405,7 @@ export function CobrowserWebViewPage({
 
   const hostHeightSV = useSharedValue(0);
   const barHeightSV = useSharedValue(COBROWSER_DOCK_DEFAULT_BAR_HEIGHT);
+  const bannerHeightSV = useSharedValue(COBROWSER_BANNER_CLEARANCE_HEIGHT);
   const infoOpenSV = useSharedValue(infoOpen);
   const addressEditingSV = useSharedValue(addressEditing);
   infoOpenSV.value = infoOpen;
@@ -409,6 +413,42 @@ export function CobrowserWebViewPage({
   const fallbackSheetTopYSV = useSharedValue(0);
   const activeSheetTopY = sheetTopY ?? fallbackSheetTopYSV;
   const hasSheetTopY = Boolean(sheetTopY);
+  const [bannerUnoccluded, setBannerUnoccluded] = useState<boolean>(
+    () =>
+      computeCobrowserBannerVisibility({
+        sheetTopY: activeSheetTopY.value,
+        sheetTopYMax,
+        topInset,
+        hasSheetTopY,
+        bannerHeight: COBROWSER_BANNER_CLEARANCE_HEIGHT,
+      }).unoccluded,
+  );
+  const editingSpaceSnapGuardRef = useRef(createSheetSnapInFlightGuard());
+  const lastSnapStartSheetYRef = useRef<number | null>(null);
+  const handleSettleSnapGuard = useCallback(() => {
+    lastSnapStartSheetYRef.current = null;
+    editingSpaceSnapGuardRef.current.settle();
+  }, []);
+  const requestEditingSpaceSafely = useCallback(() => {
+    if (!hasSheetTopY || typeof onRequestEditingSpace !== 'function') return false;
+    if (activeSheetTopY.value >= sheetTopYMax - 12) {
+      handleSettleSnapGuard();
+      return false;
+    }
+    return editingSpaceSnapGuardRef.current.tryStart(() => {
+      lastSnapStartSheetYRef.current = activeSheetTopY.value;
+      onRequestEditingSpace();
+    });
+  }, [hasSheetTopY, onRequestEditingSpace, activeSheetTopY, sheetTopYMax, handleSettleSnapGuard]);
+  const handleBannerLayout = useCallback(
+    (e: { nativeEvent: { layout: { height: number } } }) => {
+      const h = e.nativeEvent.layout.height;
+      if (Number.isFinite(h) && h > 0) {
+        bannerHeightSV.value = h;
+      }
+    },
+    [bannerHeightSV],
+  );
   const handleContainerLayout = useCallback(
     (e: { nativeEvent: { layout: { height: number } } }) => {
       hostHeightSV.value = e.nativeEvent.layout.height;
@@ -544,6 +584,8 @@ export function CobrowserWebViewPage({
     setAddressError(null);
     setInfoOpen(false);
     preservedDraftRef.current = null;
+    lastSnapStartSheetYRef.current = null;
+    editingSpaceSnapGuardRef.current.settle();
     addressInputRef.current?.blur();
     const nextBinding = createDocumentBinding(canonicalLoadUrl || '', { pending: true });
     docThemeBindingRef.current = nextBinding;
@@ -590,6 +632,7 @@ export function CobrowserWebViewPage({
       if (!canLoad) {
         preservedDraftRef.current = null;
       }
+      handleSettleSnapGuard();
       addressEditingRef.current = false;
       addressEditingSV.value = false;
       setToolbarOpen(false);
@@ -597,12 +640,67 @@ export function CobrowserWebViewPage({
       setAddressError(null);
       setInfoOpen(false);
     }
-  }, [isPageActive, canLoad, addressEditingSV]);
+  }, [isPageActive, canLoad, addressEditingSV, handleSettleSnapGuard]);
+
+  useEffect(() => () => handleSettleSnapGuard(), [handleSettleSnapGuard]);
+
+  // 监测顶部提示条是否处于真实无遮挡、可命中点击的安全区（严格位于底部全宽标签触摸条与实色渐变之上）
+  useAnimatedReaction(
+    () =>
+      computeCobrowserBannerVisibility({
+        sheetTopY: activeSheetTopY.value,
+        sheetTopYMax,
+        topInset,
+        hasSheetTopY,
+        bannerHeight: bannerHeightSV.value,
+      }).unoccluded,
+    (nextUnoccluded, prevUnoccluded) => {
+      if (nextUnoccluded !== prevUnoccluded) {
+        runOnJS(setBannerUnoccluded)(nextUnoccluded);
+      }
+    },
+    [hasSheetTopY, sheetTopYMax, topInset],
+  );
+
+  useEffect(() => {
+    const nextUnoccluded = computeCobrowserBannerVisibility({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY,
+      bannerHeight: bannerHeightSV.value,
+    }).unoccluded;
+    setBannerUnoccluded((prev) => (prev === nextUnoccluded ? prev : nextUnoccluded));
+  }, [hasSheetTopY, activeSheetTopY, sheetTopYMax, topInset, bannerHeightSV]);
+
+  // sheet 抵达最低档或被用户向上反向拖拽中断时，及时恢复幂等在途保护
+  const handleInspectSnapProgress = useCallback(
+    (sheetY: number) => {
+      if (!editingSpaceSnapGuardRef.current.isInFlight()) return;
+      const startY = lastSnapStartSheetYRef.current;
+      const reachedPeek = sheetY >= sheetTopYMax - 12;
+      const reversedUpward = startY !== null && sheetY < startY - 12;
+      if (reachedPeek || reversedUpward) {
+        handleSettleSnapGuard();
+      }
+    },
+    [sheetTopYMax, handleSettleSnapGuard],
+  );
+
+  useAnimatedReaction(
+    () => (hasSheetTopY ? activeSheetTopY.value : -1),
+    (y, prevY) => {
+      if (hasSheetTopY && y !== prevY) {
+        runOnJS(handleInspectSnapProgress)(y);
+      }
+    },
+    [hasSheetTopY, handleInspectSnapProgress],
+  );
 
   /**
    * 极窄空间安全退出编辑：当实时可用高度不足以完整呈现地址栏时，绝不把已聚焦输入框与取消按钮
-   * 隐藏在 0 高度容器里锁死用户；而是保留草稿、释放输入焦点并收起键盘、立即退出编辑态恢复底部点点，
-   * 且绝不在空间恢复后自动重开编辑，彻底杜绝循环震荡。
+   * 隐藏在 0 高度容器里锁死用户；而是保留草稿、释放输入焦点并收起键盘、尝试幂等降 sheet 恢复真实空间、
+   * 立即退出编辑态恢复底部点点；提示条仅在真实无遮挡安全区出现，且绝不自动重开编辑，彻底杜绝循环震荡。
    */
   const handleForceExitEditingForCrampedSpace = useCallback(() => {
     if (!mountedRef.current || !addressEditingRef.current) return;
@@ -617,6 +715,7 @@ export function CobrowserWebViewPage({
     }
     addressInputRef.current?.blur();
     Keyboard.dismiss();
+    requestEditingSpaceSafely();
     addressEditingRef.current = false;
     addressEditingSV.value = false;
     setAddressEditing(false);
@@ -629,7 +728,7 @@ export function CobrowserWebViewPage({
       actionKind: 'reopen_address_editor',
     });
     AccessibilityInfo.announceForAccessibility?.(noticeText);
-  }, [addressEditingSV]);
+  }, [addressEditingSV, requestEditingSpaceSafely]);
 
   // UI 线程逐帧监听（sheet 拖动 / 软键盘压缩 / 报错增高）：只要编辑态下真实可用空间不足即安全退出
   useAnimatedReaction(
@@ -976,8 +1075,8 @@ export function CobrowserWebViewPage({
       typeof onRequestEditingSpace === 'function' &&
       activeSheetTopY.value < sheetTopYMax - 12;
     if (canLowerSheet) {
-      // 优先复用既有底部 sheet 档位机制收至 peek 腾出真实编辑空间（不新增复杂界面）
-      onRequestEditingSpace();
+      // 优先复用既有底部 sheet 档位机制收至 peek 腾出真实编辑空间（幂等在途保护防连续点击重复 snap）
+      requestEditingSpaceSafely();
     }
     if (hasSheetTopY) {
       const dockNow = computeCobrowserDockLayout({
@@ -1028,6 +1127,7 @@ export function CobrowserWebViewPage({
     isUserActionCurrent,
     hasSheetTopY,
     onRequestEditingSpace,
+    requestEditingSpaceSafely,
     activeSheetTopY,
     sheetTopYMax,
     topInset,
@@ -1979,13 +2079,14 @@ export function CobrowserWebViewPage({
         </View>
       ) : null}
 
-      {/* ── 非侵入上下文提示条（仅在内存警告 / 远端跳页 / 后台弹窗 / LAN / HTTP 等需要时浮出） ── */}
-      {activeBanner ? (
+      {/* ── 非侵入上下文提示条（仅在顶部真实无遮挡安全区可见时渲染，绝不埋在底部标签条/实色渐变下伪装可点） ── */}
+      {activeBanner && bannerUnoccluded ? (
         <View
           style={[
             styles.banner,
             activeBanner.tone === 'warn' ? styles.bannerWarn : styles.bannerInfo,
           ]}
+          onLayout={handleBannerLayout}
           accessibilityLiveRegion="polite"
           testID="cobrowser-notice-banner"
         >

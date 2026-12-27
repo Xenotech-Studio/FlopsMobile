@@ -1,4 +1,5 @@
 import {
+  COBROWSER_BANNER_CLEARANCE_HEIGHT,
   COBROWSER_DOCK_DEFAULT_BAR_HEIGHT,
   COBROWSER_DOCK_INFO_GAP,
   COBROWSER_DOCK_INFO_MAX_HEIGHT,
@@ -6,9 +7,12 @@ import {
   COBROWSER_DOCK_PILL_GAP,
   COBROWSER_DOCK_SHEET_EDIT_GAP,
   COBROWSER_DOCK_TOP_MARGIN,
+  COBROWSER_SHEET_SNAP_IN_FLIGHT_TIMEOUT_MS,
   COBROWSER_TAB_PILL_HEIGHT,
+  computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
   computeTabIndicatorLayout,
+  createSheetSnapInFlightGuard,
 } from '../src/utils/cobrowserDockGeometry';
 
 describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与顶栏/胶囊约束)', () => {
@@ -209,5 +213,80 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
     });
     expect(dock.infoMaxHeight).toBe(COBROWSER_DOCK_INFO_MAX_HEIGHT);
     expect(dock.infoMaxHeight).toBeGreaterThan(COBROWSER_DOCK_INFO_MIN_HEIGHT);
+  });
+
+  test('顶部提示条无遮挡几何判定：被底部全宽标签触摸条或实色渐变覆盖时返回 unoccluded=false，安全空出后返回 true', () => {
+    // 极窄 sheetY=140, topInset=96 -> bannerBottomY=140 > tabStripTopY=94 -> 被覆盖，绝不伪装可点
+    const occluded = computeCobrowserBannerVisibility({
+      sheetTopY: 140,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY: true,
+    });
+    expect(occluded.unoccluded).toBe(false);
+    expect(occluded.bannerBottomY).toBe(topInset + COBROWSER_BANNER_CLEARANCE_HEIGHT);
+    expect(occluded.tabStripTopY).toBe(94);
+
+    // 精确临界点 sheetY = 96 + 46 + 44 = 186 -> bannerBottomY=140 === tabStripTopY=140 <= fadeSolidTopY=148
+    const exactFit = computeCobrowserBannerVisibility({
+      sheetTopY: 186,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY: true,
+    });
+    expect(exactFit.unoccluded).toBe(true);
+    expect(exactFit.bannerBottomY).toBeLessThanOrEqual(exactFit.tabStripTopY);
+    expect(exactFit.bannerBottomY).toBeLessThanOrEqual(exactFit.fadeSolidTopY);
+
+    // 两行换行 banner (实测高度 60pt)：186 时仍会撞上 tabStripTopY(140) 判为遮挡，直到 202 才无遮挡
+    expect(
+      computeCobrowserBannerVisibility({
+        sheetTopY: 186,
+        sheetTopYMax,
+        topInset,
+        hasSheetTopY: true,
+        bannerHeight: 60,
+      }).unoccluded,
+    ).toBe(false);
+    expect(
+      computeCobrowserBannerVisibility({
+        sheetTopY: 202,
+        sheetTopYMax,
+        topInset,
+        hasSheetTopY: true,
+        bannerHeight: 60,
+      }).unoccluded,
+    ).toBe(true);
+  });
+
+  test('createSheetSnapInFlightGuard：同一过渡中连续点击幂等去重，完成/中断/超时后均可恢复', () => {
+    jest.useFakeTimers();
+    try {
+      const guard = createSheetSnapInFlightGuard();
+      const snap = jest.fn();
+
+      // 连续点击 3 次仅执行 1 次
+      expect(guard.tryStart(snap)).toBe(true);
+      expect(guard.isInFlight()).toBe(true);
+      expect(guard.tryStart(snap)).toBe(false);
+      expect(guard.tryStart(snap)).toBe(false);
+      expect(snap).toHaveBeenCalledTimes(1);
+
+      // 过渡完成或被中断 settle() 后立刻恢复
+      guard.settle();
+      expect(guard.isInFlight()).toBe(false);
+      expect(guard.tryStart(snap)).toBe(true);
+      expect(snap).toHaveBeenCalledTimes(2);
+
+      // 若原生未回调 onChange，兜底超时后自动恢复不锁死
+      jest.advanceTimersByTime(COBROWSER_SHEET_SNAP_IN_FLIGHT_TIMEOUT_MS + 10);
+      expect(guard.isInFlight()).toBe(false);
+      expect(guard.tryStart(snap)).toBe(true);
+      expect(snap).toHaveBeenCalledTimes(3);
+
+      guard.settle();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

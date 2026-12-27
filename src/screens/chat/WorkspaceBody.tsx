@@ -815,7 +815,11 @@ export function WorkspaceBody({
           <ActivityIndicator size="small" color={colors.textSecondary} />
         </View>
         <Reanimated.View style={[styles.bottomFadeOverhang, fadeAnimStyle]} pointerEvents="none" />
-        <Reanimated.View style={[styles.bottomFade, fadeAnimStyle]} pointerEvents="none">
+        <Reanimated.View
+        style={[styles.bottomFade, fadeAnimStyle]}
+        pointerEvents="none"
+        testID="collab-workspace-bottom-fade"
+      >
           <LinearGradient
             colors={fadeColors}
             locations={FADE_LOCATIONS}
@@ -968,7 +972,11 @@ export function WorkspaceBody({
           放在渐变带**之前**渲染无所谓 —— 两者同 zIndex、不重叠，各管一段。 */}
       <Reanimated.View style={[styles.bottomFadeOverhang, fadeAnimStyle]} pointerEvents="none" />
       {/* 工作区底部的渐变遮罩：在正文之上、走马灯之下（zIndex 4 vs 5）。 */}
-      <Reanimated.View style={[styles.bottomFade, fadeAnimStyle]} pointerEvents="none">
+      <Reanimated.View
+        style={[styles.bottomFade, fadeAnimStyle]}
+        pointerEvents="none"
+        testID="collab-workspace-bottom-fade"
+      >
         <LinearGradient
           colors={fadeColors}
           locations={FADE_LOCATIONS}
