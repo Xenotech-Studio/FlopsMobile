@@ -704,7 +704,8 @@ describe('CobrowserWorkspacePage', () => {
     });
     await flushMicrotasks();
 
-    expect(callOrder).toEqual(['v2', 'devices', 'v1']);
+    expect(callOrder.slice(0, 2).sort()).toEqual(['devices', 'v2']);
+    expect(callOrder[2]).toBe('v1');
     expect(collectAllText(tree)).toContain('V1 Legacy Executor');
     expect(collectAllText(tree)).not.toContain('Forbidden V1 Shared');
 
@@ -729,6 +730,294 @@ describe('CobrowserWorkspacePage', () => {
     } finally {
       jest.useRealTimers();
     }
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('并发阻断重放：设备目录先返 401/403/500 且 v2 永不返回时，立刻令旧缓存与旧按钮回调失效并 abort v2', async () => {
+    for (const failStatus of [401, 403, 500] as const) {
+      openUrlSpy.mockClear();
+      (Clipboard.setString as jest.Mock).mockClear();
+
+      let round = 1;
+      const neverSettlingV2 = createDeferred<Response>();
+      const round2Devices = createDeferred<Response>();
+      let round2V2Signal: AbortSignal | undefined;
+
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (round === 1) {
+          if (url.includes('/api/cobrowser/shared_tabs')) {
+            return Promise.resolve(
+              makeJsonResponse({
+                ok: true,
+                shared_tabs: [
+                  {
+                    shared_tab_id: 'stab-cached',
+                    conversation_id: 'conv-1',
+                    canonical_url: 'https://cached.example.com/item',
+                    title: 'Cached Authorized Tab',
+                    instances: [{ device_id: 'dev-mac', state: 'live' }],
+                  },
+                ],
+                shared_selection: { shared_tab_id: 'stab-cached', revision: 1 },
+              }),
+            );
+          }
+          return Promise.resolve(makeJsonResponse({ devices: [OWNED_V2_MAC] }));
+        }
+        if (url.includes('/api/cobrowser/shared_tabs')) {
+          round2V2Signal = init?.signal as AbortSignal | undefined;
+          return neverSettlingV2.promise;
+        }
+        return round2Devices.promise;
+      });
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWorkspacePage
+            conversationId="conv-1"
+            isFocused
+            topInset={80}
+            bottomInset={100}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      await flushMicrotasks();
+
+      // 保存刷新前按钮的旧 onPress 闭包，模拟渲染间隙或缓存回调误触
+      const staleOpenPress = findPressableByTestId(tree, 'cobrowser-open-local-btn')[0].props.onPress;
+      const staleCopyPress = findPressableByTestId(tree, 'cobrowser-copy-url-btn')[0].props.onPress;
+
+      round = 2;
+      await act(async () => {
+        findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+      });
+
+      // 仅设备目录返回 401/403/500，v2 永不 resolve/reject
+      round2Devices.resolve(makeJsonResponse({ detail: `Status ${failStatus}` }, failStatus));
+      await flushMicrotasks();
+
+      // 必须立刻 abort v2，且 UI 立刻清除旧缓存、绝不等 v2
+      expect(round2V2Signal?.aborted).toBe(true);
+      expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
+      expect(findHostByTestId(tree, 'cobrowser-copy-url-btn')).toHaveLength(0);
+      expect(collectAllText(tree)).not.toContain('Cached Authorized Tab');
+      if (failStatus === 401) {
+        expect(findHostByTestId(tree, 'cobrowser-auth-state')).toHaveLength(1);
+      } else if (failStatus === 403) {
+        expect(findHostByTestId(tree, 'cobrowser-forbidden-state')).toHaveLength(1);
+      } else {
+        expect(findHostByTestId(tree, 'cobrowser-device-verify-error')).toHaveLength(1);
+      }
+
+      // 触发旧按钮闭包也必须被 authEpoch + tabsRef 双重拦下
+      await act(async () => {
+        await staleOpenPress();
+        staleCopyPress();
+      });
+      expect(openUrlSpy).not.toHaveBeenCalled();
+      expect(Clipboard.setString).not.toHaveBeenCalled();
+
+      await act(async () => {
+        tree.unmount();
+      });
+    }
+  });
+
+  test('并发阻断重放：设备目录先成功移除原设备且 v2 永不返回，旧缓存立刻过滤不可点；手动重试恢复且旧轮晚到不撤销新状态', async () => {
+    let round = 1;
+    const round2V2 = createDeferred<Response>();
+    const round2Devices = createDeferred<Response>();
+
+    fetchMock.mockImplementation((url: string) => {
+      if (round === 1) {
+        if (url.includes('/api/cobrowser/shared_tabs')) {
+          return Promise.resolve(
+            makeJsonResponse({
+              ok: true,
+              shared_tabs: [
+                {
+                  shared_tab_id: 'stab-1',
+                  conversation_id: 'conv-1',
+                  canonical_url: 'https://owned.example.com/a',
+                  title: 'Round1 Tab',
+                  instances: [{ device_id: 'dev-mac', state: 'live' }],
+                },
+              ],
+              shared_selection: { shared_tab_id: 'stab-1', revision: 1 },
+            }),
+          );
+        }
+        return Promise.resolve(makeJsonResponse({ devices: [OWNED_V2_MAC] }));
+      }
+      if (round === 2) {
+        if (url.includes('/api/cobrowser/shared_tabs')) return round2V2.promise;
+        return round2Devices.promise;
+      }
+      // round === 3：恢复正常
+      if (url.includes('/api/cobrowser/shared_tabs')) {
+        return Promise.resolve(
+          makeJsonResponse({
+            ok: true,
+            shared_tabs: [
+              {
+                shared_tab_id: 'stab-recovered',
+                conversation_id: 'conv-1',
+                canonical_url: 'https://recovered.example.com/ok',
+                title: 'Recovered Tab',
+                instances: [{ device_id: 'dev-mac', state: 'live' }],
+              },
+            ],
+            shared_selection: { shared_tab_id: 'stab-recovered', revision: 3 },
+          }),
+        );
+      }
+      return Promise.resolve(makeJsonResponse({ devices: [OWNED_V2_MAC] }));
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWorkspacePage
+          conversationId="conv-1"
+          isFocused
+          topInset={80}
+          bottomInset={100}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    const staleOpenPress = findPressableByTestId(tree, 'cobrowser-open-local-btn')[0].props.onPress;
+    expect(collectAllText(tree)).toContain('Round1 Tab');
+
+    // 第 2 轮：设备目录先成功返回 []（原设备已不在目录中），v2 保持挂起永不返回
+    round = 2;
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+    });
+    round2Devices.resolve(makeJsonResponse({ devices: [] }));
+    await flushMicrotasks();
+
+    // 不等 v2 返回，旧缓存立刻被过滤且不可打开/复制，旧按钮回调也被拒绝
+    expect(findHostByTestId(tree, 'cobrowser-source-unverifiable')).toHaveLength(1);
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
+    expect(findHostByTestId(tree, 'cobrowser-copy-url-btn')).toHaveLength(0);
+    expect(collectAllText(tree)).not.toContain('Round1 Tab');
+    await act(async () => {
+      await staleOpenPress();
+    });
+    expect(openUrlSpy).not.toHaveBeenCalled();
+
+    // 第 3 轮：在 round2V2 仍挂起的情况下，用户手动点「重试」恢复成功
+    round = 3;
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-retry-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+    expect(collectAllText(tree)).toContain('Recovered Tab');
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(1);
+
+    // 随后第 2 轮遗留的 v2 突然晚到返回 401 → 必须被请求代次 seq 丢弃，绝不撤销第 3 轮恢复态
+    round2V2.resolve(makeJsonResponse({ detail: 'Stale Round2 401' }, 401));
+    await flushMicrotasks();
+    expect(collectAllText(tree)).toContain('Recovered Tab');
+    expect(findHostByTestId(tree, 'cobrowser-auth-state')).toHaveLength(0);
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(1);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('并发阻断重放：v2 先返 401/403 且设备目录永不返回时，立刻失效旧缓存并 abort 目录请求；v1 回退返 403 同理', async () => {
+    let round = 1;
+    const round2DevicesNever = createDeferred<Response>();
+    const round2V2 = createDeferred<Response>();
+    let round2DevicesSignal: AbortSignal | undefined;
+
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (round === 1) {
+        if (url.includes('/api/cobrowser/shared_tabs')) {
+          return Promise.resolve(
+            makeJsonResponse({
+              ok: true,
+              shared_tabs: [
+                {
+                  shared_tab_id: 'stab-1',
+                  conversation_id: 'conv-1',
+                  canonical_url: 'https://owned.example.com/v2',
+                  title: 'V2 Cached Tab',
+                  instances: [{ device_id: 'dev-mac', state: 'live' }],
+                },
+              ],
+              shared_selection: { shared_tab_id: 'stab-1', revision: 1 },
+            }),
+          );
+        }
+        return Promise.resolve(makeJsonResponse({ devices: [OWNED_V2_MAC] }));
+      }
+      if (round === 2) {
+        if (url.includes('/api/local_executor/devices')) {
+          round2DevicesSignal = init?.signal as AbortSignal | undefined;
+          return round2DevicesNever.promise;
+        }
+        return round2V2.promise;
+      }
+      // round === 3：测试 v1 回退时返回 403 立刻清旧态
+      if (url.includes('/api/cobrowser/shared_tabs')) {
+        return Promise.resolve(makeJsonResponse({ detail: 'Not Found' }, 404));
+      }
+      if (url.includes('/api/local_executor/devices')) {
+        return Promise.resolve(makeJsonResponse({ devices: [OWNED_LEGACY_PC] }));
+      }
+      if (url.includes('/api/cobrowser/windows')) {
+        return Promise.resolve(makeJsonResponse({ detail: 'V1 Forbidden' }, 403));
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWorkspacePage
+          conversationId="conv-1"
+          isFocused
+          topInset={80}
+          bottomInset={100}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    expect(collectAllText(tree)).toContain('V2 Cached Tab');
+
+    // 第 2 轮：v2 先返 403，设备目录永不返回 → 立刻清空旧缓存并 abort 设备目录请求
+    round = 2;
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-refresh-btn')[0].props.onPress();
+    });
+    round2V2.resolve(makeJsonResponse({ detail: 'V2 Forbidden' }, 403));
+    await flushMicrotasks();
+
+    expect(round2DevicesSignal?.aborted).toBe(true);
+    expect(findHostByTestId(tree, 'cobrowser-forbidden-state')).toHaveLength(1);
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
+    expect(collectAllText(tree)).not.toContain('V2 Cached Tab');
+
+    // 第 3 轮：v2 404 → 顺序回退 v1 返回 403 → 同样进入 forbidden-state 且无任何可打开项
+    round = 3;
+    await act(async () => {
+      findPressableByTestId(tree, 'cobrowser-retry-btn')[0].props.onPress();
+    });
+    await flushMicrotasks();
+    expect(findHostByTestId(tree, 'cobrowser-forbidden-state')).toHaveLength(1);
+    expect(findHostByTestId(tree, 'cobrowser-open-local-btn')).toHaveLength(0);
 
     await act(async () => {
       tree.unmount();
