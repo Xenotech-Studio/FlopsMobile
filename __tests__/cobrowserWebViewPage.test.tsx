@@ -25,6 +25,7 @@ import {
   COBROWSER_TOOLBAR_AUTO_HIDE_MS,
   CobrowserStatusPage,
   CobrowserWebViewPage,
+  resolveCobrowserAddressSubmitInput,
   type CobrowserStatusPageProps,
 } from '../src/screens/chat/CobrowserWebViewPage';
 import { COBROWSER_THEME_MESSAGE_TYPE } from '../src/utils/cobrowserPageTheme';
@@ -2401,6 +2402,128 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     await act(async () => {
       tree.unmount();
     });
+  });
+
+  test('resolveCobrowserAddressSubmitInput 明确优先级且同组件复用跨账号切换时异步旧编辑回调被彻底阻断', async () => {
+    // 明确优先级：nativeEvent.text（含空串与 IME 上屏文本） > 同步 liveDraft ref
+    expect(resolveCobrowserAddressSubmitInput('https://ime.example.com/测试', 'https://old')).toBe(
+      'https://ime.example.com/测试',
+    );
+    expect(resolveCobrowserAddressSubmitInput('', 'https://old')).toBe('');
+    expect(resolveCobrowserAddressSubmitInput(undefined, 'https://sync-ref.example.com')).toBe(
+      'https://sync-ref.example.com',
+    );
+    expect(resolveCobrowserAddressSubmitInput(null, 'https://sync-ref.example.com')).toBe(
+      'https://sync-ref.example.com',
+    );
+
+    const kbDismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(jest.fn());
+    const tabA = makeTab('https://acct-a.example.com/start');
+    const tabB = makeTab('https://acct-b.example.com/home');
+    let tree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tabA}
+            accountKey="acctA|https://flops.test"
+            conversationId="conv-A"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            toolbarToggleNonce={0}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabA}
+            accountKey="acctA|https://flops.test"
+            conversationId="conv-A"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            toolbarToggleNonce={1}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      await act(async () => {
+        tree.root.findByProps({ testID: 'cobrowser-address-bar' }).props.onPress();
+      });
+      const inputA = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      const staleOnChangeA = inputA.props.onChangeText as (v: string) => void;
+      const staleOnSubmitA = inputA.props.onSubmitEditing as (e?: {
+        nativeEvent?: { text?: string };
+      }) => void;
+      await act(async () => {
+        staleOnChangeA('https://acct-a.example.com/draft');
+      });
+
+      // 同组件实例原地切换为 acctB + conv-B（相同 tabKey）
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabB}
+            accountKey="acctB|https://flops.test"
+            conversationId="conv-B"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            toolbarToggleNonce={0}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabB}
+            accountKey="acctB|https://flops.test"
+            conversationId="conv-B"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            toolbarToggleNonce={1}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      await act(async () => {
+        tree.root.findByProps({ testID: 'cobrowser-address-bar' }).props.onPress();
+      });
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.value).toBe(
+        'https://acct-b.example.com/home',
+      );
+
+      // 重放切换前保留的旧回调 -> 绝不污染 acctB
+      await act(async () => {
+        staleOnChangeA('https://acct-a.example.com/leaked');
+        staleOnSubmitA({ nativeEvent: { text: 'https://acct-a.example.com/leaked' } });
+      });
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.value).toBe(
+        'https://acct-b.example.com/home',
+      );
+      expect(
+        (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source as { uri: string }).uri,
+      ).toBe('https://acct-b.example.com/home');
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      kbDismissSpy.mockRestore();
+    }
   });
 });
 

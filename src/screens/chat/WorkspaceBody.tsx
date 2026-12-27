@@ -334,6 +334,7 @@ export function WorkspaceBody({
             a.ownerIdentity === b.ownerIdentity &&
             a.authEpoch === b.authEpoch &&
             a.processExitEpoch === b.processExitEpoch &&
+            a.editSessionEpoch === b.editSessionEpoch &&
             a.hasSheetTopY === b.hasSheetTopY &&
             a.sheetTopYMax === b.sheetTopYMax &&
             a.topInset === b.topInset &&

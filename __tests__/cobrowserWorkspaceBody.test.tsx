@@ -1264,4 +1264,405 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       tree.unmount();
     });
   });
+
+  test('托管地址栏同 React 批次输入+回车/无事件/虚拟前往按钮/中文输入法组合态与 URL 校验优先级', async () => {
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(FOUR_RAW_TABS, { remoteSelectedKey: 'shared:t1' }),
+    );
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 2,
+      layout: {
+        active_mode: 'cobrowser',
+        cobrowser: { open: true },
+        cowriter: { doc_ids: ['doc-1'], active_doc_id: 'doc-1' },
+      },
+    })!;
+    const liveSheetY = { value: 520 } as SharedValue<number>;
+    const kbDismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(jest.fn());
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(
+          <WorkspaceBody
+            layout={layout}
+            conversationId="conv-99"
+            workspaceVisible
+            topInset={84}
+            bottomInset={96}
+            viewportBottomInset={310}
+            sheetTopY={liveSheetY}
+            sheetTopYMax={700}
+          />,
+        );
+      });
+
+      const openHostedEditor = async () => {
+        await act(async () => {
+          findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+        });
+        await act(async () => {
+          findPressable(tree, 'cobrowser-address-bar').props.onPress();
+        });
+      };
+
+      const latestT1Uri = () =>
+        (mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0].latestProps.source as {
+          uri: string;
+        }).uri;
+
+      expect(latestT1Uri()).toBe('https://1.example.com/start');
+
+      // 1) 同 React 批次探针 A：onChangeText 与原生 onSubmitEditing(nativeEvent.text) 紧邻触发（中间无 re-render），
+      //    必须提交最新网址，绝不可提交旧 addressDraft 闭包（https://1.example.com/start）
+      await openHostedEditor();
+      const inputA = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      expect(inputA.props.value).toBe('https://1.example.com/start');
+      await act(async () => {
+        inputA.props.onChangeText('https://1.example.com/same-batch-native');
+        inputA.props.onSubmitEditing({
+          nativeEvent: { text: 'https://1.example.com/same-batch-native' },
+        });
+      });
+      expect(latestT1Uri()).toBe('https://1.example.com/same-batch-native');
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+
+      // 2) 同 React 批次探针 B：onChangeText + 无 nativeEvent.text 的 onSubmitEditing() -> 命中同步 addressDraftRef
+      await openHostedEditor();
+      const inputB = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      await act(async () => {
+        inputB.props.onChangeText('https://1.example.com/same-batch-no-event');
+        inputB.props.onSubmitEditing();
+      });
+      expect(latestT1Uri()).toBe('https://1.example.com/same-batch-no-event');
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+
+      // 3) 同 React 批次探针 C：onChangeText + 虚拟「前往」按钮 onPress（无提交事件文本）-> 命中同步 addressDraftRef
+      await openHostedEditor();
+      const inputC = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      const goBtnC = findPressable(tree, 'cobrowser-address-go-btn');
+      await act(async () => {
+        inputC.props.onChangeText('https://1.example.com/same-batch-go-btn');
+        goBtnC.props.onPress();
+      });
+      expect(latestT1Uri()).toBe('https://1.example.com/same-batch-go-btn');
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+
+      // 4) 中文输入法组合态直接回车上屏：onChangeText 尚停留在带空格拼音中间态，
+      //    原生 onSubmitEditing.nativeEvent.text 携带最终上屏汉字 -> 原生事件文本优先于旧 ref 并正确编码加载
+      await openHostedEditor();
+      const inputIme = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      await act(async () => {
+        inputIme.props.onChangeText('https://1.example.com/ce shi');
+        inputIme.props.onSubmitEditing({
+          nativeEvent: { text: 'https://1.example.com/测试' },
+        });
+      });
+      expect(latestT1Uri()).toBe('https://1.example.com/%E6%B5%8B%E8%AF%95');
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+
+      // 5) 同批次清空为 ""（nativeEvent.text === ''）不得错误回退加载旧地址；同批次输入危险协议同样被拦截
+      await openHostedEditor();
+      const inputEmpty = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      await act(async () => {
+        inputEmpty.props.onChangeText('');
+        inputEmpty.props.onSubmitEditing({ nativeEvent: { text: '' } });
+      });
+      expect(latestT1Uri()).toBe('https://1.example.com/%E6%B5%8B%E8%AF%95');
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-error' }).length).toBeGreaterThan(
+        0,
+      );
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' }).length).toBeGreaterThan(
+        0,
+      );
+
+      const inputDanger = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      await act(async () => {
+        // eslint-disable-next-line no-script-url
+        inputDanger.props.onChangeText('javascript:alert(1)');
+        inputDanger.props.onSubmitEditing({
+          // eslint-disable-next-line no-script-url
+          nativeEvent: { text: 'javascript:alert(1)' },
+        });
+      });
+      expect(latestT1Uri()).toBe('https://1.example.com/%E6%B5%8B%E8%AF%95');
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-error' }).length).toBeGreaterThan(
+        0,
+      );
+
+      // 修正为合法地址后同批次提交恢复成功
+      const inputRecovered = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      await act(async () => {
+        inputRecovered.props.onChangeText('example.org/after-error');
+        inputRecovered.props.onSubmitEditing({
+          nativeEvent: { text: 'example.org/after-error' },
+        });
+      });
+      expect(latestT1Uri()).toBe('https://example.org/after-error');
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      kbDismissSpy.mockRestore();
+    }
+  });
+
+  test('托管地址栏中途取消、重开代次隔离、切账号/会话与撤权恢复：异步旧输入/提交绝不污染新会话', async () => {
+    const tabAccountA = [{ id: 't1', title: 'A 账号页', url: 'https://a.example.com/start' }];
+    const tabAccountB = [{ id: 't1', title: 'B 账号页', url: 'https://b.example.com/home' }];
+    const tabAccountBRestored = [
+      { id: 't1', title: 'B 账号恢复页', url: 'https://b.example.com/restored' },
+    ];
+
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(tabAccountA, {
+        accountKey: 'acctA|https://flops.test',
+        conversationId: 'conv-A',
+        remoteSelectedKey: 'shared:t1',
+      }),
+    );
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 2,
+      layout: {
+        active_mode: 'cobrowser',
+        cobrowser: { open: true },
+        cowriter: { doc_ids: ['doc-1'], active_doc_id: 'doc-1' },
+      },
+    })!;
+    const liveSheetY = { value: 520 } as SharedValue<number>;
+    const kbDismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(jest.fn());
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(
+          <WorkspaceBody
+            layout={layout}
+            conversationId="conv-A"
+            workspaceVisible
+            topInset={84}
+            bottomInset={96}
+            viewportBottomInset={310}
+            sheetTopY={liveSheetY}
+            sheetTopYMax={700}
+          />,
+        );
+      });
+
+      const latestT1Uri = () =>
+        (mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][
+          mockSimWebViewsByTestId['cobrowser-webview-shared:t1'].length - 1
+        ].latestProps.source as { uri: string }).uri;
+
+      // 1) 打开编辑会话 #1，输入草稿并保留全部回调引用
+      await act(async () => {
+        findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+      });
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      const input1 = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      const goBtn1 = findPressable(tree, 'cobrowser-address-go-btn');
+      const cancelBtn1 = findPressable(tree, 'cobrowser-address-cancel-btn');
+      const staleOnChange1 = input1.props.onChangeText as (v: string) => void;
+      const staleOnSubmit1 = input1.props.onSubmitEditing as (e?: {
+        nativeEvent?: { text?: string };
+      }) => void;
+      const staleGoPress1 = goBtn1.props.onPress as () => void;
+      const staleCancelPress1 = cancelBtn1.props.onPress as () => void;
+
+      // 同批次：先输入草稿 -> 点取消 -> 同批次紧跟迟到的 onChangeText / onSubmitEditing / 前往按钮
+      await act(async () => {
+        staleOnChange1('https://a.example.com/cancelled-draft');
+        staleCancelPress1();
+        staleOnChange1('https://a.example.com/after-cancel-race');
+        staleOnSubmit1({ nativeEvent: { text: 'https://a.example.com/after-cancel-race' } });
+        staleGoPress1();
+      });
+      expect(latestT1Uri()).toBe('https://a.example.com/start');
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+
+      // 2) 重新打开编辑会话 #2：草稿必须已清空复位为当前网址，且会话 #1 的异步旧回调绝不能覆盖/取消/提交会话 #2
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      const input2 = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      expect(input2.props.value).toBe('https://a.example.com/start');
+
+      await act(async () => {
+        staleOnChange1('https://a.example.com/stale-epoch1');
+        staleOnSubmit1({ nativeEvent: { text: 'https://a.example.com/stale-epoch1' } });
+        staleGoPress1();
+        staleCancelPress1();
+      });
+      expect(latestT1Uri()).toBe('https://a.example.com/start');
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.value).toBe(
+        'https://a.example.com/start',
+      );
+
+      // 保留 A 账号编辑会话 #2 的全部回调引用后，切换至 B 账号 + 新会话（相同 tabKey = shared:t1）
+      const acctAOnChange = input2.props.onChangeText as (v: string) => void;
+      const acctAOnSubmit = input2.props.onSubmitEditing as (e?: {
+        nativeEvent?: { text?: string };
+      }) => void;
+      const acctAGoPress = findPressable(tree, 'cobrowser-address-go-btn').props
+        .onPress as () => void;
+      const acctACancelPress = findPressable(tree, 'cobrowser-address-cancel-btn').props
+        .onPress as () => void;
+
+      await act(async () => {
+        acctAOnChange('https://a.example.com/secret-draft');
+      });
+
+      mockUseCobrowserTabs.mockReturnValue(
+        makeHookState(tabAccountB, {
+          accountKey: 'acctB|https://flops.test',
+          conversationId: 'conv-B',
+          remoteSelectedKey: 'shared:t1',
+        }),
+      );
+      await act(async () => {
+        tree.update(
+          <WorkspaceBody
+            layout={layout}
+            conversationId="conv-B"
+            workspaceVisible
+            topInset={84}
+            bottomInset={96}
+            viewportBottomInset={310}
+            sheetTopY={liveSheetY}
+            sheetTopYMax={700}
+          />,
+        );
+      });
+      expect(latestT1Uri()).toBe('https://b.example.com/home');
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+
+      // 在 B 账号打开托管地址栏编辑后，重放 A 账号保留的异步旧输入/提交/取消回调 -> 绝不污染 B 账号
+      await act(async () => {
+        findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+      });
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.value).toBe(
+        'https://b.example.com/home',
+      );
+
+      await act(async () => {
+        acctAOnChange('https://evil-from-a.example.com');
+        acctAOnSubmit({ nativeEvent: { text: 'https://evil-from-a.example.com' } });
+        acctAGoPress();
+        acctACancelPress();
+      });
+      expect(latestT1Uri()).toBe('https://b.example.com/home');
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.value).toBe(
+        'https://b.example.com/home',
+      );
+
+      // 3) 授权撤销后恢复：保留撤权前 B 账号编辑回调，撤权（无实例/不可加载）再恢复为新 revision，旧回调依然被拒绝
+      const preRevokeInput = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      const preRevokeOnSubmit = preRevokeInput.props.onSubmitEditing as (e?: {
+        nativeEvent?: { text?: string };
+      }) => void;
+      const preRevokeGoPress = findPressable(tree, 'cobrowser-address-go-btn').props
+        .onPress as () => void;
+
+      const revokedMerged = mergeCobrowserTabs({
+        conversationId: 'conv-B',
+        devices: CATALOG,
+        devicesVerified: true,
+        sharedTabs: [
+          {
+            shared_tab_id: 't1',
+            conversation_id: 'conv-B',
+            canonical_url: 'https://b.example.com/home',
+            title: 'B 账号页（已撤权无实例）',
+            instances: [],
+          },
+        ],
+        legacyWindows: [],
+      });
+      const revokedTabByKey: Record<string, CobrowserTabItem> = {};
+      for (const t of revokedMerged.tabs) revokedTabByKey[t.key] = t;
+      mockUseCobrowserTabs.mockReturnValue(
+        makeHookState([], {
+          accountKey: 'acctB|https://flops.test',
+          conversationId: 'conv-B',
+          tabs: revokedMerged.tabs,
+          tabKeys: revokedMerged.tabs.map((t) => t.key),
+          tabByKey: revokedTabByKey,
+          remoteSelectedKey: 'shared:t1',
+        }),
+      );
+      await act(async () => {
+        tree.update(
+          <WorkspaceBody
+            layout={layout}
+            conversationId="conv-B"
+            workspaceVisible
+            topInset={84}
+            bottomInset={96}
+            viewportBottomInset={310}
+            sheetTopY={liveSheetY}
+            sheetTopYMax={700}
+          />,
+        );
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+
+      // 恢复授权（新 URL / revision）
+      mockUseCobrowserTabs.mockReturnValue(
+        makeHookState(tabAccountBRestored, {
+          accountKey: 'acctB|https://flops.test',
+          conversationId: 'conv-B',
+          remoteSelectedKey: 'shared:t1',
+        }),
+      );
+      await act(async () => {
+        tree.update(
+          <WorkspaceBody
+            layout={layout}
+            conversationId="conv-B"
+            workspaceVisible
+            topInset={84}
+            bottomInset={96}
+            viewportBottomInset={310}
+            sheetTopY={liveSheetY}
+            sheetTopYMax={700}
+          />,
+        );
+      });
+      expect(latestT1Uri()).toBe('https://b.example.com/restored');
+
+      // 在恢复后的新编辑会话中重放撤权前回调 -> 必须拒绝；新编辑会话自身同批次提交正常生效
+      await act(async () => {
+        findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+      });
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      await act(async () => {
+        preRevokeOnSubmit({ nativeEvent: { text: 'https://b.example.com/pre-revoke-stale' } });
+        preRevokeGoPress();
+      });
+      expect(latestT1Uri()).toBe('https://b.example.com/restored');
+
+      const freshInputB = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      await act(async () => {
+        freshInputB.props.onChangeText('https://b.example.com/final-ok');
+        freshInputB.props.onSubmitEditing({
+          nativeEvent: { text: 'https://b.example.com/final-ok' },
+        });
+      });
+      expect(latestT1Uri()).toBe('https://b.example.com/final-ok');
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      kbDismissSpy.mockRestore();
+    }
+  });
 });

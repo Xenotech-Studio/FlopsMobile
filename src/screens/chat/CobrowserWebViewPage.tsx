@@ -158,14 +158,27 @@ export type CobrowserWebViewPageProps = {
   viewportBottomInset: number;
 };
 
+/**
+ * 解析地址栏提交时的最终输入文本（明确优先级）：
+ * 1. 若原生 `onSubmitEditing` 事件携带字符串 `nativeEvent.text`（包括空串 `""` 与中文输入法组合态直接回车上屏的最新原生文本），优先采用该原生文本；
+ * 2. 若无原生事件文本（例如点击虚拟「前往」按钮或未带 `nativeEvent.text` 的提交回调），回退到由 `onChangeText` 同步写入的 `addressDraftRef.current`，避免同 React 批次旧 state 闭包提交旧网址。
+ */
+export function resolveCobrowserAddressSubmitInput(
+  submittedText: unknown,
+  liveDraft: string,
+): string {
+  return typeof submittedText === 'string' ? submittedText : liveDraft;
+}
+
 export type CobrowserBottomDockHandlers = {
   ownerIdentity: string;
   authEpoch: number;
   processExitEpoch: number;
+  editSessionEpoch: number;
   onToolbarCardLayout: (e: { nativeEvent: { layout: { height: number } } }) => void;
-  onAddressDraftChange: (next: string) => void;
-  onSubmitAddress: () => void;
-  onCancelAddressEditor: () => void;
+  onAddressDraftChange: (next: string, expectedEditEpoch?: number) => void;
+  onSubmitAddress: (submittedText?: string, expectedEditEpoch?: number) => void;
+  onCancelAddressEditor: (expectedEditEpoch?: number) => void;
   onOpenAddressEditor: () => void;
   onGoBack: () => void;
   onGoForward: () => void;
@@ -182,6 +195,7 @@ export type CobrowserBottomDockProps = {
   ownerIdentity: string;
   authEpoch: number;
   processExitEpoch: number;
+  editSessionEpoch: number;
   activeSheetTopY: SharedValue<number>;
   hasSheetTopY: boolean;
   sheetTopYMax: number;
@@ -369,6 +383,16 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     );
   };
 
+  const isDockEditActionCurrent = () => {
+    const h = props.handlersRef.current;
+    return (
+      h.ownerIdentity === props.ownerIdentity &&
+      h.authEpoch === props.authEpoch &&
+      h.processExitEpoch === props.processExitEpoch &&
+      h.editSessionEpoch === props.editSessionEpoch
+    );
+  };
+
   return (
     <>
       {infoOpen ? (
@@ -487,10 +511,16 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                 style={styles.addressInput}
                 value={props.addressDraft}
                 onChangeText={(v) => {
-                  if (isDockActionCurrent()) props.handlersRef.current.onAddressDraftChange(v);
+                  if (isDockEditActionCurrent()) {
+                    props.handlersRef.current.onAddressDraftChange(v, props.editSessionEpoch);
+                  }
                 }}
-                onSubmitEditing={() => {
-                  if (isDockActionCurrent()) props.handlersRef.current.onSubmitAddress();
+                onSubmitEditing={(e) => {
+                  if (isDockEditActionCurrent()) {
+                    const nativeText =
+                      typeof e?.nativeEvent?.text === 'string' ? e.nativeEvent.text : undefined;
+                    props.handlersRef.current.onSubmitAddress(nativeText, props.editSessionEpoch);
+                  }
                 }}
                 placeholder="输入 http(s) 网址（仅本机访问）"
                 placeholderTextColor={colors.placeholder}
@@ -506,7 +536,9 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
               <TouchableOpacity
                 style={styles.addressSubmitBtn}
                 onPress={() => {
-                  if (isDockActionCurrent()) props.handlersRef.current.onSubmitAddress();
+                  if (isDockEditActionCurrent()) {
+                    props.handlersRef.current.onSubmitAddress(undefined, props.editSessionEpoch);
+                  }
                 }}
                 activeOpacity={0.7}
                 testID="cobrowser-address-go-btn"
@@ -516,7 +548,9 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
               <TouchableOpacity
                 style={styles.iconBtn}
                 onPress={() => {
-                  if (isDockActionCurrent()) props.handlersRef.current.onCancelAddressEditor();
+                  if (isDockEditActionCurrent()) {
+                    props.handlersRef.current.onCancelAddressEditor(props.editSessionEpoch);
+                  }
                 }}
                 activeOpacity={0.7}
                 accessibilityLabel="取消编辑网址"
@@ -975,10 +1009,10 @@ export function CobrowserWebViewPage({
   canGoBackRef.current = canGoBack;
   const canGoForwardRef = useRef(canGoForward);
   canGoForwardRef.current = canGoForward;
+  // addressEditingRef / addressDraftRef 由全部写入口同步维护，禁止在 render 体无条件回写旧 state，
+  // 从而保证同 React 批次内的 onChangeText -> onSubmitEditing / 取消 / 切换绝不读到过期值。
   const addressEditingRef = useRef(addressEditing);
-  addressEditingRef.current = addressEditing;
   const addressDraftRef = useRef(addressDraft);
-  addressDraftRef.current = addressDraft;
   const infoOpenRef = useRef(infoOpen);
   infoOpenRef.current = infoOpen;
   const workspaceVisibleRef = useRef(workspaceVisible);
@@ -1006,6 +1040,9 @@ export function CobrowserWebViewPage({
   const prevPageActiveRef = useRef(isPageActive);
   const pausedMediaWhileInactiveRef = useRef(!isPageActive);
 
+  // 地址编辑会话代次：每次进入/退出/取消/提交/切换账号或撤权时同步递增，
+  // 彻底阻断中途取消后或跨编辑会话/跨账号的异步旧输入/提交事件污染当前会话。
+  const editSessionEpochRef = useRef(0);
   // 授权/归属/URL代次：只要账号、会话、标签、可加载授权状态、provenance、generation、revision 或 URL 任一变化即同步递增，
   // 彻底阻断旧按钮闭包跨账号、跨会话、跨撤权恢复或跨 URL 变更重放。
   const lastActionFingerprintRef = useRef(actionFingerprint);
@@ -1013,19 +1050,33 @@ export function CobrowserWebViewPage({
   if (lastActionFingerprintRef.current !== actionFingerprint) {
     lastActionFingerprintRef.current = actionFingerprint;
     authEpochRef.current += 1;
+    if (!canLoad) {
+      editSessionEpochRef.current += 1;
+      addressEditingRef.current = false;
+      addressEditingSV.value = false;
+      addressDraftRef.current = '';
+      preservedDraftRef.current = null;
+    }
   }
   // 渲染进程退出/恢复代次：进程退出或恢复时同步递增，阻断退出前渲染的旧按钮闭包在崩溃后重建 WebView。
   const processExitEpochRef = useRef(0);
+  // 响应再次点击底部当前网站胶囊的去重游标（放在 ownerIdentity 切换守卫之前，确保切账号/会话同步清零）
+  const lastToolbarToggleNonceRef = useRef(toolbarToggleNonce);
 
   // 渲染期同步失效守卫：账号 / 会话 / 标签身份变化时立刻清除旧延迟弹窗与旧进程退出态
   const lastOwnerIdentityRef = useRef(ownerIdentity);
   if (lastOwnerIdentityRef.current !== ownerIdentity) {
     lastOwnerIdentityRef.current = ownerIdentity;
     lastCanonicalUrlRef.current = canonicalLoadUrl;
+    lastToolbarToggleNonceRef.current = 0;
     processExitEpochRef.current += 1;
+    editSessionEpochRef.current += 1;
     processTerminatedRef.current = null;
     pendingDeferredNavRef.current = null;
     webErrorRef.current = null;
+    addressEditingRef.current = false;
+    addressEditingSV.value = false;
+    addressDraftRef.current = '';
     setActiveLoadUrl(canonicalLoadUrl);
     setCurrentUrl(canonicalLoadUrl || tab.urlInfo.displayUrl);
     setCanGoBack(false);
@@ -1039,6 +1090,7 @@ export function CobrowserWebViewPage({
     setEphemeralNotice(null);
     setToolbarOpen(false);
     setAddressEditing(false);
+    setAddressDraft('');
     setAddressError(null);
     setInfoOpen(false);
     preservedDraftRef.current = null;
@@ -1056,22 +1108,29 @@ export function CobrowserWebViewPage({
   }
   const renderAuthEpoch = authEpochRef.current;
   const renderProcessExitEpoch = processExitEpochRef.current;
+  const renderEditSessionEpoch = editSessionEpochRef.current;
 
   // 响应再次点击底部当前网站胶囊：切换临时地址栏显示/收起（仅前台活跃且可加载时生效）
-  const lastToolbarToggleNonceRef = useRef(toolbarToggleNonce);
   useEffect(() => {
-    if (toolbarToggleNonce <= 0 || toolbarToggleNonce === lastToolbarToggleNonceRef.current) return;
+    if (toolbarToggleNonce <= 0) {
+      lastToolbarToggleNonceRef.current = 0;
+      return;
+    }
+    if (toolbarToggleNonce === lastToolbarToggleNonceRef.current) return;
     lastToolbarToggleNonceRef.current = toolbarToggleNonce;
     if (!canLoadRef.current || !isPageActiveRef.current) return;
     setToolbarOpen((prev) => {
       if (prev) {
         if (addressEditingRef.current) {
+          editSessionEpochRef.current += 1;
           addressInputRef.current?.blur();
           Keyboard.dismiss();
         }
         addressEditingRef.current = false;
         addressEditingSV.value = false;
+        addressDraftRef.current = '';
         setAddressEditing(false);
+        setAddressDraft('');
         setAddressError(null);
         setInfoOpen(false);
         return false;
@@ -1084,6 +1143,9 @@ export function CobrowserWebViewPage({
   // 失焦、收起工作区、权限撤销或 App 退后台时立即收起底部临时地址栏与编辑/信息态并释放输入焦点
   useEffect(() => {
     if (!isPageActive || !canLoad) {
+      if (addressEditingRef.current || !canLoad) {
+        editSessionEpochRef.current += 1;
+      }
       if (addressEditingRef.current) {
         addressInputRef.current?.blur();
       }
@@ -1093,8 +1155,10 @@ export function CobrowserWebViewPage({
       handleSettleSnapGuard();
       addressEditingRef.current = false;
       addressEditingSV.value = false;
+      addressDraftRef.current = '';
       setToolbarOpen(false);
       setAddressEditing(false);
+      setAddressDraft('');
       setAddressError(null);
       setInfoOpen(false);
     }
@@ -1181,9 +1245,12 @@ export function CobrowserWebViewPage({
     addressInputRef.current?.blur();
     Keyboard.dismiss();
     requestEditingSpaceSafely();
+    editSessionEpochRef.current += 1;
     addressEditingRef.current = false;
     addressEditingSV.value = false;
+    addressDraftRef.current = '';
     setAddressEditing(false);
+    setAddressDraft('');
     setAddressError(null);
     const noticeText = '当前可视空间不足，已收起网址编辑并保留输入草稿。';
     setEphemeralNotice({
@@ -1495,6 +1562,10 @@ export function CobrowserWebViewPage({
       mountedRef.current = false;
       authEpochRef.current += 1;
       processExitEpochRef.current += 1;
+      editSessionEpochRef.current += 1;
+      addressEditingRef.current = false;
+      addressDraftRef.current = '';
+      preservedDraftRef.current = null;
       try {
         lastWebViewInstanceRef.current?.stopLoading();
       } catch {
@@ -1518,7 +1589,13 @@ export function CobrowserWebViewPage({
         return false;
       }
       if (addressEditingRef.current) {
+        editSessionEpochRef.current += 1;
+        preservedDraftRef.current = null;
+        addressEditingRef.current = false;
+        addressEditingSV.value = false;
+        addressDraftRef.current = '';
         setAddressEditing(false);
+        setAddressDraft('');
         setAddressError(null);
         return true;
       }
@@ -1533,7 +1610,7 @@ export function CobrowserWebViewPage({
       return false;
     });
     return () => sub.remove();
-  }, [isPageActive, canLoad]);
+  }, [isPageActive, canLoad, addressEditingSV]);
 
   /**
    * 统一用户交互回调守卫：每次按钮/提交/确认触发时当刻核对
@@ -1629,6 +1706,7 @@ export function CobrowserWebViewPage({
       preserved && preserved.ownerIdentity === ownerIdentity && preserved.baseUrl === liveBaseUrl
         ? preserved.draft
         : liveBaseUrl;
+    editSessionEpochRef.current += 1;
     addressDraftRef.current = nextDraft;
     setAddressDraft(nextDraft);
     setAddressError(null);
@@ -1651,69 +1729,99 @@ export function CobrowserWebViewPage({
     addressEditingSV,
   ]);
 
-  const handleCancelAddressEditor = useCallback(() => {
-    if (!mountedRef.current || ownerIdentity !== ownerIdentityRef.current) return;
-    preservedDraftRef.current = null;
-    addressInputRef.current?.blur();
-    Keyboard.dismiss();
-    addressEditingRef.current = false;
-    addressEditingSV.value = false;
-    setAddressEditing(false);
-    setAddressError(null);
-    setToolbarInteractionTick((n) => n + 1);
-  }, [ownerIdentity, addressEditingSV]);
+  const handleCancelAddressEditor = useCallback(
+    (expectedEditEpoch?: number) => {
+      if (
+        !mountedRef.current ||
+        ownerIdentity !== ownerIdentityRef.current ||
+        renderAuthEpoch !== authEpochRef.current
+      ) {
+        return;
+      }
+      if (!addressEditingRef.current) return;
+      if (expectedEditEpoch !== undefined && expectedEditEpoch !== editSessionEpochRef.current) {
+        return;
+      }
+      editSessionEpochRef.current += 1;
+      preservedDraftRef.current = null;
+      addressInputRef.current?.blur();
+      Keyboard.dismiss();
+      addressEditingRef.current = false;
+      addressEditingSV.value = false;
+      addressDraftRef.current = '';
+      setAddressDraft('');
+      setAddressEditing(false);
+      setAddressError(null);
+      setToolbarInteractionTick((n) => n + 1);
+    },
+    [ownerIdentity, renderAuthEpoch, addressEditingSV],
+  );
 
-  const handleSubmitAddress = useCallback(() => {
-    if (!isUserActionCurrent()) return;
-    const parsed = normalizeAddressBarInput(addressDraft);
-    if (!parsed.canLoadInWebView || !parsed.loadUrl) {
-      setAddressError(parsed.explanation);
-      return;
-    }
-    const nextUrl = parsed.loadUrl;
-    const liveCanonical = tabRef.current.urlInfo.loadUrl;
-    if (processTerminatedRef.current !== null) {
-      processExitEpochRef.current += 1;
-      processTerminatedRef.current = null;
-    }
-    preservedDraftRef.current = null;
-    addressInputRef.current?.blur();
-    Keyboard.dismiss();
-    pendingDeferredNavRef.current = null;
-    webErrorRef.current = null;
-    addressEditingRef.current = false;
-    addressEditingSV.value = false;
-    setAddressEditing(false);
-    setAddressError(null);
-    setToolbarOpen(false);
-    setWebError(null);
-    setEphemeralNotice(null);
-    setPendingRemoteUrl(null);
-    setPendingDeferredNav(null);
-    setProcessTerminated(null);
-    setUserNavigatedLocally(nextUrl !== liveCanonical);
-    const nextBinding = createDocumentBinding(nextUrl, { pending: true });
-    docThemeBindingRef.current = nextBinding;
-    setSampledSurfaceState({
+  const handleSubmitAddress = useCallback(
+    (submittedText?: string, expectedEditEpoch?: number) => {
+      if (!isUserActionCurrent()) return;
+      if (!addressEditingRef.current) return;
+      if (expectedEditEpoch !== undefined && expectedEditEpoch !== editSessionEpochRef.current) {
+        return;
+      }
+      const rawInput = resolveCobrowserAddressSubmitInput(submittedText, addressDraftRef.current);
+      const parsed = normalizeAddressBarInput(rawInput);
+      if (!parsed.canLoadInWebView || !parsed.loadUrl) {
+        if (addressDraftRef.current !== rawInput) {
+          addressDraftRef.current = rawInput;
+          setAddressDraft(rawInput);
+        }
+        setAddressError(parsed.explanation);
+        return;
+      }
+      const nextUrl = parsed.loadUrl;
+      const liveCanonical = tabRef.current.urlInfo.loadUrl;
+      if (processTerminatedRef.current !== null) {
+        processExitEpochRef.current += 1;
+        processTerminatedRef.current = null;
+      }
+      editSessionEpochRef.current += 1;
+      preservedDraftRef.current = null;
+      addressInputRef.current?.blur();
+      Keyboard.dismiss();
+      pendingDeferredNavRef.current = null;
+      webErrorRef.current = null;
+      addressEditingRef.current = false;
+      addressEditingSV.value = false;
+      addressDraftRef.current = '';
+      setAddressDraft('');
+      setAddressEditing(false);
+      setAddressError(null);
+      setToolbarOpen(false);
+      setWebError(null);
+      setEphemeralNotice(null);
+      setPendingRemoteUrl(null);
+      setPendingDeferredNav(null);
+      setProcessTerminated(null);
+      setUserNavigatedLocally(nextUrl !== liveCanonical);
+      const nextBinding = createDocumentBinding(nextUrl, { pending: true });
+      docThemeBindingRef.current = nextBinding;
+      setSampledSurfaceState({
+        ownerIdentity,
+        instanceIdentity,
+        docEpoch: nextBinding.docEpoch,
+        surface: null,
+      });
+      if (nextUrl === activeLoadUrlRef.current) {
+        setReloadNonce((n) => n + 1);
+      } else {
+        setActiveLoadUrl(nextUrl);
+        setCurrentUrl(nextUrl);
+      }
+    },
+    [
+      isUserActionCurrent,
       ownerIdentity,
       instanceIdentity,
-      docEpoch: nextBinding.docEpoch,
-      surface: null,
-    });
-    if (nextUrl === activeLoadUrlRef.current) {
-      setReloadNonce((n) => n + 1);
-    } else {
-      setActiveLoadUrl(nextUrl);
-      setCurrentUrl(nextUrl);
-    }
-  }, [
-    isUserActionCurrent,
-    addressDraft,
-    ownerIdentity,
-    instanceIdentity,
-    createDocumentBinding,
-    addressEditingSV,
-  ]);
+      createDocumentBinding,
+      addressEditingSV,
+    ],
+  );
 
   const handleResetToCanonical = useCallback(() => {
     if (!isUserActionCurrent()) return;
@@ -1722,8 +1830,16 @@ export function CobrowserWebViewPage({
       processExitEpochRef.current += 1;
       processTerminatedRef.current = null;
     }
+    if (addressEditingRef.current) {
+      editSessionEpochRef.current += 1;
+    }
+    preservedDraftRef.current = null;
     pendingDeferredNavRef.current = null;
     webErrorRef.current = null;
+    addressEditingRef.current = false;
+    addressEditingSV.value = false;
+    addressDraftRef.current = '';
+    setAddressDraft('');
     setAddressEditing(false);
     setAddressError(null);
     setToolbarOpen(false);
@@ -1747,7 +1863,14 @@ export function CobrowserWebViewPage({
     } else {
       setActiveLoadUrl(canonicalLoadUrl);
     }
-  }, [isUserActionCurrent, canonicalLoadUrl, ownerIdentity, instanceIdentity, createDocumentBinding]);
+  }, [
+    isUserActionCurrent,
+    canonicalLoadUrl,
+    ownerIdentity,
+    instanceIdentity,
+    createDocumentBinding,
+    addressEditingSV,
+  ]);
 
   const handleReloadOrStop = useCallback(() => {
     if (!isUserActionCurrent()) return;
@@ -2440,11 +2563,19 @@ export function CobrowserWebViewPage({
   const isCleartextHttp = currentUrlInfo.isCleartextHttp;
   const hasQueryOrFragment = currentUrlInfo.hasQueryOrFragment;
 
-  const handleAddressDraftChange = useCallback((v: string) => {
-    addressDraftRef.current = v;
-    setAddressDraft(v);
-    setAddressError((prev) => (prev ? null : prev));
-  }, []);
+  const handleAddressDraftChange = useCallback(
+    (v: string, expectedEditEpoch?: number) => {
+      if (!isUserActionCurrent()) return;
+      if (!addressEditingRef.current) return;
+      if (expectedEditEpoch !== undefined && expectedEditEpoch !== editSessionEpochRef.current) {
+        return;
+      }
+      addressDraftRef.current = v;
+      setAddressDraft(v);
+      setAddressError((prev) => (prev ? null : prev));
+    },
+    [isUserActionCurrent],
+  );
   const handleToggleInfo = useCallback(() => {
     setInfoOpen((v) => !v);
     setToolbarInteractionTick((n) => n + 1);
@@ -2461,6 +2592,7 @@ export function CobrowserWebViewPage({
     ownerIdentity,
     authEpoch: renderAuthEpoch,
     processExitEpoch: renderProcessExitEpoch,
+    editSessionEpoch: renderEditSessionEpoch,
     onToolbarCardLayout: handleToolbarCardLayout,
     onAddressDraftChange: handleAddressDraftChange,
     onSubmitAddress: handleSubmitAddress,
@@ -2480,6 +2612,7 @@ export function CobrowserWebViewPage({
     ownerIdentity,
     authEpoch: renderAuthEpoch,
     processExitEpoch: renderProcessExitEpoch,
+    editSessionEpoch: renderEditSessionEpoch,
     onToolbarCardLayout: handleToolbarCardLayout,
     onAddressDraftChange: handleAddressDraftChange,
     onSubmitAddress: handleSubmitAddress,
@@ -2502,6 +2635,7 @@ export function CobrowserWebViewPage({
       ownerIdentity,
       authEpoch: renderAuthEpoch,
       processExitEpoch: renderProcessExitEpoch,
+      editSessionEpoch: renderEditSessionEpoch,
       activeSheetTopY,
       hasSheetTopY,
       sheetTopYMax,
@@ -2543,6 +2677,7 @@ export function CobrowserWebViewPage({
     ownerIdentity,
     renderAuthEpoch,
     renderProcessExitEpoch,
+    renderEditSessionEpoch,
     activeSheetTopY,
     hasSheetTopY,
     sheetTopYMax,
