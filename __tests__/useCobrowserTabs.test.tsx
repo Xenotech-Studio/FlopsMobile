@@ -1,0 +1,421 @@
+/**
+ * useCobrowserTabs 并发授权、独立请求即时结算与会话/账号切换回归测试：
+ *  - 设备目录 401/403/500 先返回而 v2 挂起永不结束时，立即同步清空旧缓存并 abort 在途请求；
+ *  - 设备目录移除原设备而 v2 挂起或 503 时，立即同步重过滤旧缓存，绝不残留失权标签；
+ *  - v2 返回 403 而设备目录挂起时，立即失效旧缓存并 abort；
+ *  - 不与 v1 并发；仅在旧版服务端（v2 404）或 v2 空且存在仅支持 v1 的自有设备时顺序回退 v1；
+ *  - 账号/会话切换当帧同步清空可见标签，SSE 事件实时收敛，无实例 canonical 保守保留为不可加载态。
+ */
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
+);
+jest.mock('../src/lib/srp', () => ({}));
+jest.mock('../src/lib/kUserStorage', () => ({ getStoredKUser: async () => null }));
+jest.mock('../src/debug/conversationLoadProfile', () => ({ convProfileLog: jest.fn() }));
+
+const mockGetDevices = jest.fn();
+const mockGetSharedTabs = jest.fn();
+const mockGetWindows = jest.fn();
+
+jest.mock('../src/api', () => {
+  class CobrowserApiError extends Error {
+    status: number;
+    code: string;
+    detail?: string;
+    constructor(message: string, opts: { status: number; code: string; detail?: string }) {
+      super(message);
+      this.name = 'CobrowserApiError';
+      this.status = opts.status;
+      this.code = opts.code;
+      this.detail = opts.detail;
+    }
+  }
+  return {
+    CobrowserApiError,
+    getLocalExecutorDevices: (...args: unknown[]) => mockGetDevices(...args),
+    getCobrowserSharedTabs: (...args: unknown[]) => mockGetSharedTabs(...args),
+    getCobrowserWindows: (...args: unknown[]) => mockGetWindows(...args),
+  };
+});
+
+let mockSessionValue: {
+  user_id: string;
+  server_base_url: string;
+  access_token: string;
+} | null = {
+  user_id: 'u1',
+  server_base_url: 'https://flops.test/',
+  access_token: 'tok-1',
+};
+
+let mockStreamConnected = true;
+
+jest.mock('../src/context/SessionContext', () => ({
+  useSession: () => ({ session: mockSessionValue }),
+}));
+
+jest.mock('../src/context/ConversationContext', () => ({
+  useConversationsStatus: () => ({ streamConnected: mockStreamConnected }),
+}));
+
+import React from 'react';
+import TestRenderer, { act } from 'react-test-renderer';
+import { CobrowserApiError } from '../src/api';
+import { useCobrowserTabs, type UseCobrowserTabsResult } from '../src/hooks/useCobrowserTabs';
+import {
+  notifyCobrowserSharedSelection,
+  notifyCobrowserSharedTabsChanged,
+} from '../src/utils/cobrowserBus';
+
+type Deferred<T> = {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (err: unknown) => void;
+};
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+const OWNED_V2_DEVICE = {
+  device_id: 'dev-mac',
+  device_name: 'MacBook Pro',
+  online: true,
+  shared: false,
+  capabilities: ['executor.browser', 'executor.browser.shared_tabs.v2'],
+};
+
+const OWNED_LEGACY_DEVICE = {
+  device_id: 'dev-old',
+  device_name: 'Old Mac',
+  online: true,
+  shared: false,
+  capabilities: ['executor.browser'],
+};
+
+describe('useCobrowserTabs: 独立并发结算、fail-closed 与协议回退', () => {
+  let latest: UseCobrowserTabsResult;
+
+  function Harness({
+    conversationId,
+    enabled = true,
+  }: {
+    conversationId: string | null;
+    enabled?: boolean;
+  }) {
+    latest = useCobrowserTabs({ conversationId, enabled });
+    return null;
+  }
+
+  beforeEach(() => {
+    mockGetDevices.mockReset();
+    mockGetSharedTabs.mockReset();
+    mockGetWindows.mockReset();
+    mockSessionValue = {
+      user_id: 'u1',
+      server_base_url: 'https://flops.test/',
+      access_token: 'tok-1',
+    };
+    mockStreamConnected = true;
+  });
+
+  test('目录先返回 403 而 v2 永不结束时，立即清空旧缓存并 abort 在途 v2 请求', async () => {
+    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+    mockGetSharedTabs.mockResolvedValueOnce({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://docs.example.com/a',
+          title: 'Doc A',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't1', revision: 1 },
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(<Harness conversationId="conv-1" />);
+    });
+    await flushMicrotasks();
+
+    expect(latest.tabKeys).toEqual(['shared:t1']);
+    expect(mockGetWindows).not.toHaveBeenCalled();
+
+    // 第二轮刷新：目录先 403，v2 永不返回
+    const devDeferred = createDeferred<unknown>();
+    const v2Deferred = createDeferred<unknown>();
+    let capturedV2Signal: AbortSignal | undefined;
+    mockGetDevices.mockImplementationOnce(() => devDeferred.promise);
+    mockGetSharedTabs.mockImplementationOnce((_s: unknown, _cid: unknown, opts?: { signal?: AbortSignal }) => {
+      capturedV2Signal = opts?.signal;
+      return v2Deferred.promise;
+    });
+
+    act(() => {
+      latest.refresh({ silent: true });
+    });
+    expect(latest.tabKeys).toEqual(['shared:t1']);
+
+    // 目录 403 到达：不等 v2，立即清空旧缓存并 abort
+    devDeferred.reject(new CobrowserApiError('Forbidden', { status: 403, code: 'forbidden' }));
+    await flushMicrotasks();
+
+    expect(latest.tabs).toEqual([]);
+    expect(latest.tabKeys).toEqual([]);
+    expect(latest.forbiddenError).toContain('Forbidden');
+    expect(capturedV2Signal?.aborted).toBe(true);
+
+    // 晚到的 v2 响应绝不可复活已失效数据
+    v2Deferred.resolve({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://docs.example.com/a',
+          title: 'Doc A',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+    });
+    await flushMicrotasks();
+    expect(latest.tabs).toEqual([]);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('目录移除原设备而同轮 v2 挂起或 503 时，立即重过滤旧缓存绝不保留失权标签', async () => {
+    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+    mockGetSharedTabs.mockResolvedValueOnce({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://docs.example.com/a',
+          title: 'Doc A',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't1', revision: 1 },
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(<Harness conversationId="conv-1" />);
+    });
+    await flushMicrotasks();
+    expect(latest.tabKeys).toEqual(['shared:t1']);
+
+    // 目录先返回空列表，v2 先挂起后 503
+    const devDeferred = createDeferred<{ devices: unknown[] }>();
+    const v2Deferred = createDeferred<unknown>();
+    mockGetDevices.mockImplementationOnce(() => devDeferred.promise);
+    mockGetSharedTabs.mockImplementationOnce(() => v2Deferred.promise);
+
+    act(() => {
+      latest.refresh({ silent: true });
+    });
+
+    devDeferred.resolve({ devices: [] });
+    await flushMicrotasks();
+    // 即使 v2 还在挂起，旧缓存已同步清零
+    expect(latest.tabs).toEqual([]);
+    expect(latest.unverifiableDeviceCount).toBe(1);
+
+    v2Deferred.reject(new CobrowserApiError('Service Unavailable', { status: 503, code: 'http_error' }));
+    await flushMicrotasks();
+    expect(latest.tabs).toEqual([]);
+    expect(latest.error).toContain('Service Unavailable');
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('v2 先返回 403 而目录挂起时，立即失效旧缓存并 abort 目录请求', async () => {
+    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+    mockGetSharedTabs.mockResolvedValueOnce({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://docs.example.com/a',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(<Harness conversationId="conv-1" />);
+    });
+    await flushMicrotasks();
+    expect(latest.tabKeys).toEqual(['shared:t1']);
+
+    const devDeferred = createDeferred<unknown>();
+    const v2Deferred = createDeferred<unknown>();
+    let capturedDevSignal: AbortSignal | undefined;
+    mockGetDevices.mockImplementationOnce((_s: unknown, opts?: { signal?: AbortSignal }) => {
+      capturedDevSignal = opts?.signal;
+      return devDeferred.promise;
+    });
+    mockGetSharedTabs.mockImplementationOnce(() => v2Deferred.promise);
+
+    act(() => {
+      latest.refresh({ silent: true });
+    });
+
+    v2Deferred.reject(new CobrowserApiError('No permission', { status: 403, code: 'forbidden' }));
+    await flushMicrotasks();
+
+    expect(latest.tabs).toEqual([]);
+    expect(latest.forbiddenError).toContain('No permission');
+    expect(capturedDevSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('v2 空且存在仅 v1 自有设备时顺序回退 v1（绝不与 v2 并发）', async () => {
+    const devDeferred = createDeferred<{ devices: unknown[] }>();
+    const v2Deferred = createDeferred<{ shared_tabs: unknown[] }>();
+    mockGetDevices.mockImplementationOnce(() => devDeferred.promise);
+    mockGetSharedTabs.mockImplementationOnce(() => v2Deferred.promise);
+    mockGetWindows.mockResolvedValueOnce({
+      windows: [
+        {
+          window_id: 'dev-old:w1',
+          executor_id: 'dev-old',
+          owner_conversation_id: 'conv-legacy',
+          url: 'https://legacy.example.com',
+          title: 'Legacy Page',
+        },
+      ],
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(<Harness conversationId="conv-legacy" />);
+    });
+    expect(mockGetWindows).not.toHaveBeenCalled();
+
+    devDeferred.resolve({ devices: [OWNED_LEGACY_DEVICE] });
+    await flushMicrotasks();
+    expect(mockGetWindows).not.toHaveBeenCalled();
+
+    v2Deferred.resolve({ shared_tabs: [] });
+    await flushMicrotasks();
+    expect(mockGetWindows).toHaveBeenCalledTimes(1);
+    expect(latest.tabKeys).toEqual(['legacy:dev-old:w1']);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('账号 / 会话切换同步清空可见态，SSE 事件实时推进 selection 与增量刷新', async () => {
+    jest.useFakeTimers();
+    try {
+      mockGetDevices.mockResolvedValue({ devices: [OWNED_V2_DEVICE] });
+      mockGetSharedTabs.mockResolvedValueOnce({
+        shared_tabs: [
+          {
+            shared_tab_id: 't1',
+            conversation_id: 'conv-1',
+            canonical_url: 'https://a.example.com',
+            title: 'A',
+            instances: [{ device_id: 'dev-mac' }],
+          },
+          {
+            shared_tab_id: 't2',
+            conversation_id: 'conv-1',
+            canonical_url: 'https://b.example.com',
+            title: 'B',
+            instances: [{ device_id: 'dev-mac' }],
+          },
+        ],
+        shared_selection: { shared_tab_id: 't1', revision: 1 },
+      });
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(<Harness conversationId="conv-1" />);
+      });
+      await flushMicrotasks();
+      expect(latest.remoteSelectedKey).toBe('shared:t1');
+
+      // SSE 推进远端激活标签
+      act(() => {
+        notifyCobrowserSharedSelection({
+          conversationId: 'conv-1',
+          sharedTabId: 't2',
+          revision: 2,
+        });
+      });
+      expect(latest.remoteSelectedKey).toBe('shared:t2');
+
+      // SSE 通知标签变更，经 120ms 防抖静默刷新
+      mockGetSharedTabs.mockResolvedValueOnce({
+        shared_tabs: [
+          {
+            shared_tab_id: 't2',
+            conversation_id: 'conv-1',
+            canonical_url: 'https://b.example.com',
+            title: 'B',
+            instances: [],
+          },
+        ],
+        shared_selection: { shared_tab_id: 't2', revision: 2 },
+      });
+      act(() => {
+        notifyCobrowserSharedTabsChanged('conv-1');
+      });
+      act(() => {
+        jest.advanceTimersByTime(150);
+      });
+      await flushMicrotasks();
+      expect(latest.tabKeys).toEqual(['shared:t2']);
+      expect(latest.tabByKey['shared:t2']?.provenance).toBe('unverifiable_no_instance');
+
+      // 切换账号：挂起新请求，但可见态必须当帧立即清零
+      const nextDev = createDeferred<unknown>();
+      const nextV2 = createDeferred<unknown>();
+      mockGetDevices.mockImplementationOnce(() => nextDev.promise);
+      mockGetSharedTabs.mockImplementationOnce(() => nextV2.promise);
+      mockSessionValue = {
+        user_id: 'u2',
+        server_base_url: 'https://flops.test/',
+        access_token: 'tok-2',
+      };
+      await act(async () => {
+        tree.update(<Harness conversationId="conv-1" />);
+      });
+      expect(latest.tabs).toEqual([]);
+      expect(latest.tabKeys).toEqual([]);
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});

@@ -5,8 +5,7 @@
 import {
   EMPTY_COBROWSER_SELECTION,
   authorizedCobrowserActionSignature,
-  canCopyCobrowserTabUrl,
-  canOpenCobrowserTabLocally,
+  canLoadCobrowserTabInWebView,
   cobrowserTabMatchesActionSnapshot,
   isSharedDeviceId,
   mergeCobrowserTabs,
@@ -302,13 +301,11 @@ describe('mergeCobrowserTabs: 来源核验区分与无实例 canonical 保守禁
       ['legacy:dev-mac:win-1', 'authorized_device'],
     ]);
 
-    // 只有 authorized_device 才允许打开与复制；unverifiable_no_instance 保守禁用
-    expect(canOpenCobrowserTabLocally(res.tabs[0])).toBe(true);
-    expect(canCopyCobrowserTabUrl(res.tabs[0])).toBe(true);
-    expect(canOpenCobrowserTabLocally(res.tabs[1])).toBe(false);
-    expect(canCopyCobrowserTabUrl(res.tabs[1])).toBe(false);
-    expect(canOpenCobrowserTabLocally(res.tabs[2])).toBe(false);
-    expect(canCopyCobrowserTabUrl(res.tabs[2])).toBe(false);
+    // 只有 authorized_device 且 URL 合法时才允许挂载应用内 WebView；unverifiable_no_instance 与内部页保守禁用
+    expect(canLoadCobrowserTabInWebView(res.tabs[0])).toBe(true);
+    expect(res.tabs[0].urlInfo.loadUrl).toBe('https://github.com/flow/flops');
+    expect(canLoadCobrowserTabInWebView(res.tabs[1])).toBe(false);
+    expect(canLoadCobrowserTabInWebView(res.tabs[2])).toBe(false);
 
     // 明确未授权（stab-shared + stab-headless + legacy-shared = 3）与设备缺席无法验证（stab-absent-dev + legacy-missing = 2）严格分开
     expect(res.excludedUnauthorizedCount).toBe(3);

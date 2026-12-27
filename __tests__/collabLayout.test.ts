@@ -319,3 +319,54 @@ test('resolveEffectiveCollabLayout：纯聊天无协同布局时通过本地开�
   const docLayout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, { seq: 1, layout: bucket() })!;
   expect(resolveEffectiveCollabLayout(docLayout, true)).toBe(docLayout);
 });
+
+test('多标签 CoBrowser 展开为底部走马灯独立点点，且 activeCollabTabKey 跟随远端激活标签', () => {
+  const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+    seq: 2,
+    layout: {
+      active_mode: 'cobrowser',
+      cowriter: { doc_ids: ['d1'], active_doc_id: 'd1' },
+      cobrowser: { open: true },
+    },
+  })!;
+
+  // 存在 2 个真实 CoBrowser 标签页时，每个标签各自占走马灯独立一项
+  expect(collabTabs(layout, ['shared:t1', 'shared:t2', 'shared:t1'])).toEqual([
+    { mode: 'cowriter', id: 'd1', key: 'cowriter:d1' },
+    { mode: 'cocoder', id: '', key: 'cocoder:' },
+    { mode: 'cobrowser', id: 'shared:t1', key: 'cobrowser:shared:t1' },
+    { mode: 'cobrowser', id: 'shared:t2', key: 'cobrowser:shared:t2' },
+  ]);
+
+  expect(
+    activeCollabTabKey(layout, {
+      tabIds: ['shared:t1', 'shared:t2'],
+      remoteActiveTabId: 'shared:t2',
+    }),
+  ).toBe('cobrowser:shared:t2');
+
+  // 远端选中项不在列表中时回落到首个真实浏览器标签
+  expect(
+    activeCollabTabKey(layout, {
+      tabIds: ['shared:t1', 'shared:t2'],
+      remoteActiveTabId: 'shared:missing',
+    }),
+  ).toBe('cobrowser:shared:t1');
+
+  // 无真实标签时保留 1 个状态槽，不制造假标签
+  expect(collabTabs(layout, [])).toEqual([
+    { mode: 'cowriter', id: 'd1', key: 'cowriter:d1' },
+    { mode: 'cocoder', id: '', key: 'cocoder:' },
+    { mode: 'cobrowser', id: '', key: 'cobrowser:' },
+  ]);
+  expect(activeCollabTabKey(layout, { tabIds: [] })).toBe('cobrowser:');
+
+  // 切换独立浏览器标签绝不写回服务端
+  expect(
+    buildCollabSelectTabBody(layout, {
+      mode: 'cobrowser',
+      id: 'shared:t2',
+      key: 'cobrowser:shared:t2',
+    }),
+  ).toBeNull();
+});

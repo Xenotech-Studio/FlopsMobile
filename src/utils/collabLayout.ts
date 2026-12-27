@@ -235,17 +235,32 @@ export function collabTabKey(mode: MobileCollabMode, id: string): string {
 
 /**
  * 布局态 → 扁平 tab 序列（顺序即 MOBILE_COLLAB_MODES）：
- * cowriter 铺开 docIds、coplanner 铺开 projectIds、cocoder/cobrowser 各一项占位。
+ *  - coplanner 铺开 projectIds；
+ *  - cowriter 铺开 docIds；
+ *  - cocoder 占一项占位；
+ *  - cobrowser：当存在真实 CoBrowser 标签（`cobrowserTabIds` 非空）时，**每个标签页各自作为
+ *    走马灯点点里的独立一项**（与文档/项目标签同构）；暂无标签或处于加载/错误/未验证态时
+ *    保留 1 个 mode 级状态槽（id 为空串），绝不凭空制造假标签。
  */
-export function collabTabs(state: CollabLayoutState): CollabTabRef[] {
+export function collabTabs(
+  state: CollabLayoutState,
+  cobrowserTabIds?: readonly string[],
+): CollabTabRef[] {
   const out: CollabTabRef[] = [];
   const push = (mode: MobileCollabMode, id: string) =>
     out.push({ mode, id, key: collabTabKey(mode, id) });
+  const normalizedBrowserIds = normalizeIds(cobrowserTabIds);
   for (const mode of MOBILE_COLLAB_MODES) {
     if (mode === 'cowriter') {
       for (const id of state.cowriter?.docIds ?? []) push(mode, id);
     } else if (mode === 'coplanner') {
       for (const id of state.coplanner?.projectIds ?? []) push(mode, id);
+    } else if (mode === 'cobrowser') {
+      if (normalizedBrowserIds.length > 0) {
+        for (const id of normalizedBrowserIds) push(mode, id);
+      } else {
+        push(mode, '');
+      }
     } else {
       push(mode, '');
     }
@@ -255,10 +270,21 @@ export function collabTabs(state: CollabLayoutState): CollabTabRef[] {
 
 /**
  * 服务端此刻聚焦的那一项在序列里的 key —— 本地跟随的目标是 **(activeMode, activeId) 二元组**：
- * 桌面端换 mode、或同一 mode 内换焦点文档，手机端都要跟着跳到对应 tab。
+ * 桌面端换 mode、同一 mode 内换焦点文档，或桌面端切换 CoBrowser 共享标签（`remoteActiveTabId`），
+ * 手机端都要跟着跳到对应 tab。
  * 恒返回 collabTabs 里存在的一项（前提是 collabLayoutActive 为真）。
  */
-export function activeCollabTabKey(state: CollabLayoutState): string {
+export function activeCollabTabKey(
+  state: CollabLayoutState,
+  cobrowser?: { tabIds?: readonly string[]; remoteActiveTabId?: string | null },
+): string {
+  const browserIds = normalizeIds(cobrowser?.tabIds);
+  const browserActiveKey = () => {
+    const wanted = String(cobrowser?.remoteActiveTabId ?? '').trim();
+    if (wanted && browserIds.includes(wanted)) return collabTabKey('cobrowser', wanted);
+    if (browserIds.length > 0) return collabTabKey('cobrowser', browserIds[0]);
+    return collabTabKey('cobrowser', '');
+  };
   const mode = state.activeMode;
   if (mode === 'cowriter' && state.cowriter) {
     return collabTabKey('cowriter', state.cowriter.activeDocId);
@@ -266,11 +292,12 @@ export function activeCollabTabKey(state: CollabLayoutState): string {
   if (mode === 'coplanner' && state.coplanner) {
     return collabTabKey('coplanner', state.coplanner.activeProjectId);
   }
-  if (mode === 'cocoder' || mode === 'cobrowser') return collabTabKey(mode, '');
+  if (mode === 'cobrowser') return browserActiveKey();
+  if (mode === 'cocoder') return collabTabKey('cocoder', '');
   /* default，或 active_mode 指着一个空桶：落到首个有内容的项（同 activeAfterClear 的优先级）。 */
   if (state.cowriter) return collabTabKey('cowriter', state.cowriter.activeDocId);
   if (state.coplanner) return collabTabKey('coplanner', state.coplanner.activeProjectId);
-  if (state.cobrowser) return collabTabKey('cobrowser', '');
+  if (state.cobrowser) return browserActiveKey();
   return collabTabKey('cocoder', '');
 }
 

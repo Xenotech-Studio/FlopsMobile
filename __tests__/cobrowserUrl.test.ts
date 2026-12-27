@@ -1,7 +1,13 @@
 /**
- * CoBrowser URL 安全校验、远端网络含义区分、内嵌 userinfo 拦截、完整 URL 展示与本地打开边界测试。
+ * CoBrowser 应用内 WebView URL 安全校验、远端网络语义区分、内嵌 userinfo 拦截、
+ * 地址栏输入规整、页面内导航/弹窗拦截与 iOS ATS HTTPS 升级测试。
  */
-import { classifyCobrowserUrl, openCobrowserUrlLocally } from '../src/utils/cobrowserUrl';
+import {
+  classifyCobrowserUrl,
+  decideWebViewNavigation,
+  normalizeAddressBarInput,
+  upgradeHttpToHttpsUrl,
+} from '../src/utils/cobrowserUrl';
 
 describe('classifyCobrowserUrl: 安全白名单与危险协议拦截', () => {
   test.each([
@@ -22,33 +28,30 @@ describe('classifyCobrowserUrl: 安全白名单与危险协议拦截', () => {
     'https://example.com/\u0000evil',
     'not-a-url',
     '//evil.example.com/phish',
-  ])('禁止非 http(s) 或危险地址：%s', (raw) => {
+  ])('禁止非 http(s) 或危险地址在应用内 WebView 加载：%s', (raw) => {
     const info = classifyCobrowserUrl(raw);
-    expect(info.canOpenLocally).toBe(false);
-    expect(info.canCopyUrl).toBe(false);
-    expect(info.openUrl).toBeNull();
+    expect(info.canLoadInWebView).toBe(false);
+    expect(info.loadUrl).toBeNull();
     expect(info.kind).toBe('dangerous');
   });
 
-  test('空地址不可打开且不抛错', () => {
+  test('空地址不可加载且不抛错', () => {
     for (const raw of ['', '   ', null, undefined]) {
       const info = classifyCobrowserUrl(raw);
       expect(info.kind).toBe('empty');
-      expect(info.canOpenLocally).toBe(false);
-      expect(info.canCopyUrl).toBe(false);
-      expect(info.openUrl).toBeNull();
+      expect(info.canLoadInWebView).toBe(false);
+      expect(info.loadUrl).toBeNull();
     }
   });
 });
 
 describe('classifyCobrowserUrl: 桌面内部页与敏感路径脱敏', () => {
-  test('flops://newtab 明确识别为桌面默认页且不可本地打开', () => {
+  test('flops://newtab 明确识别为桌面默认页且禁止 WebView 加载', () => {
     const info = classifyCobrowserUrl('flops://newtab');
     expect(info.kind).toBe('internal');
     expect(info.isNewtab).toBe(true);
-    expect(info.canOpenLocally).toBe(false);
-    expect(info.canCopyUrl).toBe(false);
-    expect(info.openUrl).toBeNull();
+    expect(info.canLoadInWebView).toBe(false);
+    expect(info.loadUrl).toBeNull();
     expect(info.explanation).toContain('默认页');
   });
 
@@ -63,40 +66,40 @@ describe('classifyCobrowserUrl: 桌面内部页与敏感路径脱敏', () => {
     'devtools://devtools/bundled/inspector.html',
     'chrome-extension://abcdef/popup.html',
     'view-source:https://example.com',
-  ])('内部页 %s 不可打开且不暴露敏感 query/路径', (raw) => {
+  ])('内部页 %s 禁止加载且不暴露敏感 query/路径', (raw) => {
     const info = classifyCobrowserUrl(raw);
     expect(info.kind).toBe('internal');
     expect(info.isNewtab).toBe(false);
-    expect(info.canOpenLocally).toBe(false);
-    expect(info.canCopyUrl).toBe(false);
+    expect(info.canLoadInWebView).toBe(false);
+    expect(info.loadUrl).toBeNull();
     expect(info.displayUrl).not.toContain('bank');
     expect(info.displayUrl).not.toContain('passwords');
   });
 });
 
-describe('classifyCobrowserUrl: userinfo 拦截与 query/fragment 完整展示', () => {
-  test('拒绝直接打开和复制带 user:pass@ 的 URL，并在展示文本中剥离 userinfo', () => {
+describe('classifyCobrowserUrl: userinfo 拦截与 query/fragment 完整保留', () => {
+  test('拒绝加载含 user:pass@ 的 URL，并在展示文本中剥离 userinfo', () => {
     const info = classifyCobrowserUrl('https://alice:super-secret@example.com/dashboard?tab=1');
     expect(info.kind).toBe('credentials_embedded');
-    expect(info.canOpenLocally).toBe(false);
-    expect(info.canCopyUrl).toBe(false);
-    expect(info.openUrl).toBeNull();
+    expect(info.canLoadInWebView).toBe(false);
+    expect(info.loadUrl).toBeNull();
     expect(info.displayUrl).not.toContain('alice');
     expect(info.displayUrl).not.toContain('super-secret');
     expect(info.displayUrl).toBe('https://example.com/dashboard?tab=1');
     expect(info.explanation).toContain('userinfo');
   });
 
-  test('含长路径、query 与 fragment 的完整 URL 不擅自截断且不宣称无凭据', () => {
+  test('含长路径、query 与 fragment 的完整 URL 完整保留而不擅自截断', () => {
     const longUrl =
       'https://docs.example.com/workspace/project-alpha/item-1234567890/review/very-long-segment-name?token=ephemeral_abc_1234567890&view=full#section-details-999';
     const info = classifyCobrowserUrl(longUrl);
     expect(info.kind).toBe('public_https');
-    expect(info.canOpenLocally).toBe(true);
+    expect(info.canLoadInWebView).toBe(true);
     expect(info.hasQueryOrFragment).toBe(true);
-    expect(info.openUrl).toBe(longUrl);
+    expect(info.loadUrl).toBe(longUrl);
     expect(info.displayUrl).toBe(longUrl);
-    expect(info.explanation).toContain('完整链接');
+    expect(info.explanation).toContain('应用内本地加载');
+    expect(info.explanation).toContain('独立登录态');
     expect(info.explanation).not.toContain('无凭据');
   });
 });
@@ -114,12 +117,11 @@ describe('classifyCobrowserUrl: localhost / 内网相对远端语义', () => {
     'http://2130706433:3000/',
     'http://0x7f000001:3000/',
     'http://host.docker.internal:8000',
-  ])('远端本机回环地址 %s 禁用直接本地打开并说明指向手机自身问题', (raw) => {
+  ])('远端本机回环地址 %s 禁止在手机本地 WebView 加载并说明指向手机自身问题', (raw) => {
     const info = classifyCobrowserUrl(raw);
     expect(info.kind).toBe('remote_loopback');
-    expect(info.canOpenLocally).toBe(false);
-    expect(info.openUrl).toBeNull();
-    expect(info.canCopyUrl).toBe(true);
+    expect(info.canLoadInWebView).toBe(false);
+    expect(info.loadUrl).toBeNull();
     expect(info.explanation).toContain('远端电脑');
     expect(info.explanation).toContain('手机自身');
   });
@@ -136,69 +138,93 @@ describe('classifyCobrowserUrl: localhost / 内网相对远端语义', () => {
     'http://macbook.local:5173',
     'https://wiki.internal/docs',
     'http://gitlab:8080/org/repo',
-  ])('内网/局域网地址 %s 精简说明相对远端网络与连通性，不写死“只有同一Wi-Fi/VPN”', (raw) => {
+  ])('内网/局域网地址 %s 允许手机本地尝试加载并诚实说明相对远端网络', (raw) => {
     const info = classifyCobrowserUrl(raw);
     expect(info.kind).toBe('remote_lan');
-    expect(info.canOpenLocally).toBe(true);
-    expect(info.openUrl).toBeTruthy();
+    expect(info.canLoadInWebView).toBe(true);
+    expect(info.loadUrl).toBeTruthy();
     expect(info.badge).toContain('内网');
     expect(info.explanation).toContain('内网/局域网');
-    expect(info.explanation).toContain('网络连通性');
+    expect(info.explanation).toContain('当前网络');
     expect(info.explanation).not.toContain('仅当手机连在同一 Wi-Fi');
-    expect(info.explanation).toContain('不共享电脑登录态');
+    expect(info.explanation).toContain('不共享电脑 Cookie');
   });
 
-  test('公网 HTTPS / HTTP 地址允许本地打开并清晰说明本机独立访问与不复用电脑 Cookie', () => {
+  test('公网 HTTPS / HTTP 地址允许应用内 WebView 加载并说明本地独立会话隔离', () => {
     const httpsInfo = classifyCobrowserUrl('https://docs.example.com/guide');
     expect(httpsInfo.kind).toBe('public_https');
-    expect(httpsInfo.canOpenLocally).toBe(true);
+    expect(httpsInfo.canLoadInWebView).toBe(true);
     expect(httpsInfo.hasQueryOrFragment).toBe(false);
-    expect(httpsInfo.openUrl).toBe('https://docs.example.com/guide');
+    expect(httpsInfo.loadUrl).toBe('https://docs.example.com/guide');
     expect(httpsInfo.badge).toBeNull();
-    expect(httpsInfo.explanation).toContain('手机系统浏览器');
-    expect(httpsInfo.explanation).toContain('完整链接');
-    expect(httpsInfo.explanation).toContain('本地登录态');
-    expect(httpsInfo.explanation).toContain('不复用电脑 Cookie');
+    expect(httpsInfo.explanation).toContain('应用内本地加载');
+    expect(httpsInfo.explanation).toContain('独立登录态与 Cookie');
+    expect(httpsInfo.explanation).toContain('不附带 Flops 授权');
 
     const httpInfo = classifyCobrowserUrl('http://example.com/page');
     expect(httpInfo.kind).toBe('public_http');
     expect(httpInfo.isCleartextHttp).toBe(true);
-    expect(httpInfo.canOpenLocally).toBe(true);
+    expect(httpInfo.canLoadInWebView).toBe(true);
     expect(httpInfo.badge).toBe('HTTP');
+    expect(httpInfo.explanation).toContain('iOS 系统策略');
   });
 });
 
-describe('openCobrowserUrlLocally: 真正打开前二次守卫与失败兜底', () => {
-  test('公网地址按完整用户可见 URL 原样调用 opener', async () => {
-    const opener = jest.fn().mockResolvedValue(undefined);
-    const res = await openCobrowserUrlLocally('https://example.com/path?a=1#h', opener);
-    expect(res).toEqual({ ok: true, openedUrl: 'https://example.com/path?a=1#h' });
-    expect(opener).toHaveBeenCalledTimes(1);
-    expect(opener).toHaveBeenCalledWith('https://example.com/path?a=1#h');
-  });
+describe('normalizeAddressBarInput & decideWebViewNavigation & upgradeHttpToHttpsUrl', () => {
+  test('地址栏无协议域名自动补 https://，但仍严格拦截危险协议、内部页、localhost、userinfo 与空白', () => {
+    const ok = normalizeAddressBarInput('docs.example.com/start');
+    expect(ok.canLoadInWebView).toBe(true);
+    expect(ok.loadUrl).toBe('https://docs.example.com/start');
 
-  test('危险 scheme / 内部页 / localhost / 含 userinfo 地址绝不调用系统 opener', async () => {
-    const opener = jest.fn().mockResolvedValue(undefined);
-    for (const bad of [
+    const blockedCases = [
       'javascript:alert(1)',
       'flops://newtab',
       'http://localhost:3000',
+      'localhost:5173',
       'https://u:p@example.com/',
-    ]) {
-      const res = await openCobrowserUrlLocally(bad, opener);
-      expect(res.ok).toBe(false);
-      if (!res.ok) expect(res.reason).toBe('blocked');
+      'file:///etc/passwd',
+      'not a valid url',
+      '//evil.example.com',
+    ];
+    for (const input of blockedCases) {
+      expect(normalizeAddressBarInput(input).canLoadInWebView).toBe(false);
     }
-    expect(opener).not.toHaveBeenCalled();
   });
 
-  test('系统无可用浏览器或 Linking.openURL 抛错时返回友好提示', async () => {
-    const opener = jest.fn().mockRejectedValue(new Error('No Activity found to handle Intent'));
-    const res = await openCobrowserUrlLocally('https://example.com/', opener);
-    expect(res.ok).toBe(false);
-    if (!res.ok) {
-      expect(res.reason).toBe('open_failed');
-      expect(res.message).toContain('默认浏览器');
-    }
+  test('decideWebViewNavigation：主框架/弹窗严守白名单，子框架仅额外允许 about:blank / about:srcdoc', () => {
+    expect(decideWebViewNavigation('https://example.com/a', { isTopFrame: true })).toEqual({
+      allow: true,
+      normalizedUrl: 'https://example.com/a',
+    });
+    expect(decideWebViewNavigation('about:blank', { isTopFrame: true }).allow).toBe(false);
+    expect(decideWebViewNavigation('about:blank', { isTopFrame: false, isPopup: false })).toEqual({
+      allow: true,
+      normalizedUrl: 'about:blank',
+    });
+    expect(decideWebViewNavigation('about:srcdoc', { isTopFrame: false, isPopup: false })).toEqual({
+      allow: true,
+      normalizedUrl: 'about:srcdoc',
+    });
+    expect(decideWebViewNavigation('about:blank', { isTopFrame: false, isPopup: true }).allow).toBe(
+      false,
+    );
+    expect(decideWebViewNavigation('flops://auth', { isTopFrame: false }).allow).toBe(false);
+    expect(decideWebViewNavigation('javascript:alert(1)', { isTopFrame: false }).allow).toBe(false);
+    expect(decideWebViewNavigation('http://127.0.0.1:8080/', { isTopFrame: false }).allow).toBe(
+      false,
+    );
+    expect(
+      decideWebViewNavigation('https://user:pass@example.com/', { isTopFrame: true, isPopup: true })
+        .allow,
+    ).toBe(false);
+  });
+
+  test('upgradeHttpToHttpsUrl 仅对可加载的明文 http:// 升级为 https://', () => {
+    expect(upgradeHttpToHttpsUrl('http://example.com/a?x=1#h')).toBe(
+      'https://example.com/a?x=1#h',
+    );
+    expect(upgradeHttpToHttpsUrl('https://example.com/a')).toBeNull();
+    expect(upgradeHttpToHttpsUrl('http://localhost:3000/a')).toBeNull();
+    expect(upgradeHttpToHttpsUrl('javascript:alert(1)')).toBeNull();
   });
 });

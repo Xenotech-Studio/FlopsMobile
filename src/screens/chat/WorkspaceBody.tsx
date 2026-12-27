@@ -6,16 +6,17 @@
  *  - cowriter：每篇打开着的 FlowDoc 一页，走 DocBodyView 只读渲染；
  *  - coplanner：每个打开着的 FlowTask 项目一页（复用项目页的 TaskFlowChartView 画流程图，
  *    只读；进场自动缩到全图并居中，可双指缩放、任意方向拖）；
- *  - cocoder / cobrowser：各一页占位（服务端 layout 只给 active_mode，没有对象数据），
- *    内容显示暂不支持，但页面在序列里 —— 桌面端切过去时手机端跟着停到占位页，能划回文档。
+ *  - cocoder：一页占位（服务端 layout 只给 active_mode，没有对象数据）；
+ *  - cobrowser：对话中每个已授权的真实 CoBrowser 标签页各自作为底部走马灯中的一个独立点点，
+ *    上区直接内置 WebView 本地加载网页；无标签/加载/授权校验失败时保留 1 个状态槽，不制造假标签。
  *
  * 贴在 sheet 顶沿的胶囊指示器 = 当前页展开成「图标 + 名字」，其余收成小圆点（可点直达）。
  *
  * 【翻页手势】翻页轨道是**自绘**的（不是 PagerView，理由见下面 trackX 那段），所以两条路
  * 跑的是同一份 worklet、手感一模一样：
  *  - 拖底部那条指示器 —— **所有页都生效**，内容 1:1 跟着手指平移，松手吸附最近页；
- *  - 整幅横滑 —— 除 coplanner 外都生效。流程图整幅都是可拖可捏的画布，整幅横滑跟它抢
- *    同一个方向，抢赢了是误翻页、抢输了画布拖不动，所以那一页只留指示器那条路。
+ *  - 整幅横滑 —— 除 coplanner / cobrowser 外都生效。流程图画布与网页内横滚/手势跟整幅横滑
+ *    抢同一方向，所以这两类页面只留底部指示器那条路。
  *
  * 边界：**只读**（不编辑文档内容），但切换是**双向**的：
  *  - 服务端换焦点（agent 又改了另一篇 / 桌面端切了 mode）→ 本地跟随 (activeMode, activeId)
@@ -56,7 +57,8 @@ import { shadowSoft, shadowToggleThumb } from '../../theme/shadows';
 import { docsTreeStore } from '../docs/docsTreeStore';
 import { DocBodyView } from '../docs/DocBodyView';
 import { TaskFlowChartView } from '../../components/TaskFlowChartView';
-import { CobrowserWorkspacePage } from './CobrowserWorkspacePage';
+import { useCobrowserTabs } from '../../hooks/useCobrowserTabs';
+import { CobrowserStatusPage, CobrowserWebViewPage } from './CobrowserWebViewPage';
 import {
   activeCollabTabKey,
   collabTabKey,
@@ -177,31 +179,100 @@ export function WorkspaceBody({
   const { session } = useSession();
   const { projects } = useTask();
 
-  const tabs = useMemo(() => collabTabs(layout), [layout]);
+  const cobrowser = useCobrowserTabs({
+    conversationId: conversationId ?? null,
+    enabled: !pending,
+  });
+  const { refresh: refreshCobrowser } = cobrowser;
+  const handleCobrowserRefresh = useCallback(() => {
+    refreshCobrowser();
+  }, [refreshCobrowser]);
+
+  const titleOwnerKey = `${cobrowser.accountKey}::${cobrowser.conversationId}`;
+  const [liveBrowserTitleState, setLiveBrowserTitleState] = useState<{
+    ownerKey: string;
+    titles: Record<string, string>;
+  }>({ ownerKey: titleOwnerKey, titles: {} });
+  const liveBrowserTitles = useMemo(
+    () => (liveBrowserTitleState.ownerKey === titleOwnerKey ? liveBrowserTitleState.titles : {}),
+    [liveBrowserTitleState, titleOwnerKey],
+  );
+  const handleLiveBrowserTitleChange = useCallback(
+    (tabKey: string, title: string) => {
+      const clean = title.trim();
+      if (!clean) return;
+      setLiveBrowserTitleState((prev) => {
+        const base = prev.ownerKey === titleOwnerKey ? prev.titles : {};
+        if (base[tabKey] === clean && prev.ownerKey === titleOwnerKey) return prev;
+        return { ownerKey: titleOwnerKey, titles: { ...base, [tabKey]: clean } };
+      });
+    },
+    [titleOwnerKey],
+  );
+
+  const tabs = useMemo(
+    () => collabTabs(layout, cobrowser.tabKeys),
+    [layout, cobrowser.tabKeys],
+  );
   const tabKeys = useMemo(() => tabs.map((t) => t.key), [tabs]);
   /** tabs 的 ref 镜像：setSelectedKey 要按 key 反查 tab，但不该把 tabs 列进它的依赖 ——
    *  布局每变一次就重建回调，PagerView / 指示器跟着白重渲染一轮。 */
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  /** CoBrowser 槽位当前最合适的落地页（优先远端选中标签，其次首个真实标签，空则回落状态槽）。 */
+  const preferredCobrowserKey = useMemo(() => {
+    if (cobrowser.remoteSelectedKey && cobrowser.tabKeys.includes(cobrowser.remoteSelectedKey)) {
+      return collabTabKey('cobrowser', cobrowser.remoteSelectedKey);
+    }
+    if (cobrowser.tabKeys.length > 0) {
+      return collabTabKey('cobrowser', cobrowser.tabKeys[0]);
+    }
+    return collabTabKey('cobrowser', '');
+  }, [cobrowser.remoteSelectedKey, cobrowser.tabKeys]);
+  const preferredCobrowserKeyRef = useRef(preferredCobrowserKey);
+  preferredCobrowserKeyRef.current = preferredCobrowserKey;
   /** 服务端此刻的焦点（mode + id 二元组压成的 key）。 */
-  const activeKey = useMemo(() => activeCollabTabKey(layout), [layout]);
-  const [selectedKey, setSelectedKeyRaw] = useFollowedSelection(activeKey, tabKeys);
+  const activeKey = useMemo(
+    () =>
+      activeCollabTabKey(layout, {
+        tabIds: cobrowser.tabKeys,
+        remoteActiveTabId: cobrowser.remoteSelectedKey,
+      }),
+    [layout, cobrowser.tabKeys, cobrowser.remoteSelectedKey],
+  );
+  const [selectedKey, setSelectedKeyRaw] = useFollowedSelection(
+    activeKey,
+    tabKeys,
+    preferredCobrowserKey,
+  );
   const lastFocusNonceRef = useRef(0);
   useEffect(() => {
     if (!focusModeRequest || focusModeRequest.nonce <= 0) return;
     if (focusModeRequest.nonce === lastFocusNonceRef.current) return;
     lastFocusNonceRef.current = focusModeRequest.nonce;
+    if (focusModeRequest.mode === 'cobrowser') {
+      const preferred = preferredCobrowserKeyRef.current;
+      if (tabsRef.current.some((t) => t.key === preferred)) {
+        setSelectedKeyRaw(preferred);
+        return;
+      }
+      const firstBrowser = tabsRef.current.find((t) => t.mode === 'cobrowser');
+      if (firstBrowser) {
+        setSelectedKeyRaw(firstBrowser.key);
+      }
+      return;
+    }
     const targetKey = collabTabKey(focusModeRequest.mode, '');
     if (tabsRef.current.some((t) => t.key === targetKey)) {
       setSelectedKeyRaw(targetKey);
     }
   }, [focusModeRequest, setSelectedKeyRaw]);
-  /** 用户主动切：先本地切显示（跟手、不等网络），再把意图回写给服务端。 */
+  /** 用户主动切：先本地切显示（跟手、不等网络），再把意图回写给服务端（cobrowser 纯本地不回写）。 */
   const setSelectedKey = useCallback(
     (key: string) => {
       setSelectedKeyRaw(key);
       const tab = tabsRef.current.find((t) => t.key === key);
-      if (tab) onSelectTab?.(tab);
+      if (tab && tab.mode !== 'cobrowser') onSelectTab?.(tab);
     },
     [setSelectedKeyRaw, onSelectTab],
   );
@@ -287,9 +358,15 @@ export function WorkspaceBody({
         return names[tab.id] || docItems[tab.id]?.name?.trim() || MODE_LABEL.cowriter;
       }
       if (tab.mode === 'coplanner') return projectNameOf(tab.id);
+      if (tab.mode === 'cobrowser') {
+        if (tab.id) {
+          return liveBrowserTitles[tab.id] || cobrowser.tabByKey[tab.id]?.title || MODE_LABEL.cobrowser;
+        }
+        return MODE_LABEL.cobrowser;
+      }
       return MODE_LABEL[tab.mode];
     },
-    [names, docItems, projectNameOf],
+    [names, docItems, projectNameOf, liveBrowserTitles, cobrowser.tabByKey],
   );
 
   const displayedTitle = !pending && tabs[selectedIndex] ? labelOf(tabs[selectedIndex]) : '';
@@ -419,13 +496,13 @@ export function WorkspaceBody({
     [commitPage, trackX, dragStartX, pageWidthSV, pageCountSV],
   );
   /**
-   * 【coplanner 页把整幅横滑让给画布】—— 只有这一页分叉，而且只关**整幅**那一份。
+   * 【coplanner / cobrowser 页把整幅横滑让给内容】—— 只关**整幅**那一份，不影响底部指示器。
    *
-   * 流程图整幅都是可拖可捏的画布，整幅横滑跟它抢同一个方向：抢赢了是误翻页、抢输了画布
-   * 拖不动。指示器那份不受影响 —— 它在底部一条独立的带子上、跟画布不重叠，所以**所有页
-   * （含 coplanner）都能拖指示器翻页**，这正是用户要的"对所有类型的页面都生效"。
+   * 流程图画布与网页内横向滚动/手势会与整幅横滑抢同一方向；底部指示器独立悬浮在 sheet 顶沿，
+   * 不与画布或网页重叠，所有页（含每个独立的浏览器标签页）都可以拖指示器或点圆点切换。
    */
-  const carouselSwipeOnPager = tabs[selectedIndex]?.mode !== 'coplanner';
+  const currentMode = tabs[selectedIndex]?.mode;
+  const carouselSwipeOnPager = currentMode !== 'coplanner' && currentMode !== 'cobrowser';
   const indicatorPan = useMemo(() => buildCarouselPan(), [buildCarouselPan]);
   const contentPan = useMemo(
     () => buildCarouselPan().enabled(carouselSwipeOnPager),
@@ -533,14 +610,38 @@ export function WorkspaceBody({
                       colors={colors}
                     />
                   ) : tab.mode === 'cobrowser' ? (
-                    <CobrowserWorkspacePage
-                      conversationId={conversationId ?? null}
-                      isFocused={i === selectedIndex}
-                      useDocumentPageWidth={useDocumentPageWidth}
-                      topInset={contentTopInset}
-                      bottomInset={bottomInset + INDICATOR_RESERVE}
-                      viewportBottomInset={viewportBottomInset + INDICATOR_RESERVE}
-                    />
+                    tab.id && cobrowser.tabByKey[tab.id] ? (
+                      <CobrowserWebViewPage
+                        tab={cobrowser.tabByKey[tab.id]}
+                        accountKey={cobrowser.accountKey}
+                        isFocused={i === selectedIndex}
+                        deviceSummary={cobrowser.deviceSummary}
+                        refreshError={cobrowser.error}
+                        refreshing={cobrowser.refreshing}
+                        onRefreshTabs={handleCobrowserRefresh}
+                        onLiveTitleChange={handleLiveBrowserTitleChange}
+                        topInset={contentTopInset}
+                        viewportBottomInset={viewportBottomInset + INDICATOR_RESERVE}
+                      />
+                    ) : (
+                      <CobrowserStatusPage
+                        hasSession={cobrowser.hasSession}
+                        conversationId={cobrowser.conversationId}
+                        hasLoaded={cobrowser.hasLoaded}
+                        loading={cobrowser.loading}
+                        refreshing={cobrowser.refreshing}
+                        authExpired={cobrowser.authExpired}
+                        forbiddenError={cobrowser.forbiddenError}
+                        deviceVerifyError={cobrowser.deviceVerifyError}
+                        error={cobrowser.error}
+                        deviceSummary={cobrowser.deviceSummary}
+                        excludedUnauthorizedCount={cobrowser.excludedUnauthorizedCount}
+                        unverifiableDeviceCount={cobrowser.unverifiableDeviceCount}
+                        onRefresh={handleCobrowserRefresh}
+                        topInset={contentTopInset}
+                        viewportBottomInset={viewportBottomInset + INDICATOR_RESERVE}
+                      />
+                    )
                   ) : tab.mode === 'cowriter' ? (
                     <DocBodyView
                       docId={tab.id}
@@ -622,14 +723,29 @@ type Styles = ReturnType<typeof createStyles>;
  * 渲染期同步纠正（React 官方「props 变了调整 state」模式），不用 effect：
  * 免得先用旧选中渲染一帧、再跳到新的。
  */
-function useFollowedSelection(activeKey: string, keys: string[]): [string, (key: string) => void] {
+function useFollowedSelection(
+  activeKey: string,
+  keys: string[],
+  preferredCobrowserKey?: string,
+): [string, (key: string) => void] {
   const [local, setLocal] = useState(activeKey);
   const lastActiveRef = useRef(activeKey);
   if (lastActiveRef.current !== activeKey) {
     lastActiveRef.current = activeKey;
     if (local !== activeKey) setLocal(activeKey);
   }
-  return [keys.includes(local) ? local : activeKey, setLocal];
+  if (keys.includes(local)) {
+    return [local, setLocal];
+  }
+  if (
+    local.startsWith('cobrowser:') &&
+    preferredCobrowserKey &&
+    keys.includes(preferredCobrowserKey)
+  ) {
+    if (local !== preferredCobrowserKey) setLocal(preferredCobrowserKey);
+    return [preferredCobrowserKey, setLocal];
+  }
+  return [activeKey, setLocal];
 }
 
 /* ───────────────────── 指示器：当前页胶囊 + 其余小圆点 ───────────────────── */
@@ -682,7 +798,7 @@ function TabIndicator({
         <Reanimated.View style={[styles.tabStripRow, dragStyle]}>
           {tabs.map((tab) =>
             tab.key === selectedKey ? (
-              <View key={tab.key} style={styles.pill}>
+              <View key={tab.key} style={styles.pill} testID={`collab-tab-pill-${tab.key}`}>
                 <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
                 <Text numberOfLines={1} style={styles.pillText}>
                   {labelOf(tab)}
@@ -695,6 +811,7 @@ function TabIndicator({
                 activeOpacity={0.6}
                 hitSlop={HIT_SLOP}
                 style={styles.dotHit}
+                testID={`collab-tab-dot-${tab.key}`}
               >
                 <View style={styles.dot} />
               </TouchableOpacity>

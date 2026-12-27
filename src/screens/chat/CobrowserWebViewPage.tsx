@@ -1,0 +1,1425 @@
+/**
+ * CobrowserWebViewPage & CobrowserStatusPage —— 对话分屏上区的 CoBrowser 应用内浏览器页。
+ *
+ * 产品与安全约束：
+ *  1. 每个已授权的真实 CoBrowser 标签页对应一个独立 CobrowserWebViewPage（在 WorkspaceBody
+ *     底部走马灯中各自占一个点点），直接在上区内置 WebView 加载网页，不跳系统 Safari/Chrome，
+ *     也不保留多余列表壳；
+ *  2. 严格本地隔离：WebView 仅加载 http(s) 网页，使用手机本地独立 Cookie / 登录态，
+ *     `sharedCookiesEnabled={false}`、绝不附加 Flops Bearer token 或复用桌面端 Cookie；
+ *  3. 严禁干扰远端：地址栏跳转、前进/后退、刷新、弹窗页内打开均纯留在手机本机，
+ *     绝不写回桌面端或 Agent 的当前标签状态，也不凭空制造服务端共享标签；
+ *  4. 安全白名单：对 `unverifiable_no_instance`、`internal`（`flops://` 等）、
+ *     `remote_loopback`（`localhost`/127.x/::1）、`credentials_embedded`（`user:pass@`）与
+ *     `dangerous` 协议绝不挂载 `<WebView>`；页面内导航与弹窗统一走 `decideWebViewNavigation` 拦截。
+ */
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  BackHandler,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import Ionicons from 'react-native-vector-icons/Ionicons';
+import { WebView, type WebViewNavigation } from 'react-native-webview';
+import { useAppTheme } from '../../context/ThemeContext';
+import type { AppColors } from '../../theme/appColors';
+import {
+  canLoadCobrowserTabInWebView,
+  type CobrowserDeviceSummary,
+  type CobrowserTabItem,
+} from '../../utils/cobrowserTabs';
+import {
+  classifyCobrowserUrl,
+  decideWebViewNavigation,
+  normalizeAddressBarInput,
+  upgradeHttpToHttpsUrl,
+} from '../../utils/cobrowserUrl';
+
+export type CobrowserWebViewPageProps = {
+  tab: CobrowserTabItem;
+  /** 账号隔离键（含 user_id / server_base_url），切换账号时重建 WebView 实例。 */
+  accountKey: string;
+  /** 当前走马灯是否正停在这一页（控制 Android 返回键拦截与前景聚焦状态）。 */
+  isFocused: boolean;
+  /** 当前账号下桌面设备状态摘要。 */
+  deviceSummary: CobrowserDeviceSummary;
+  /** 后台静默刷新失败时的非侵入提示。 */
+  refreshError?: string | null;
+  /** 是否正在后台刷新标签快照。 */
+  refreshing?: boolean;
+  /** 手动刷新标签列表与设备授权状态。 */
+  onRefreshTabs: () => void;
+  /** 网页实时标题回调（供底部走马灯胶囊显示当前网页标题）。 */
+  onLiveTitleChange?: (tabKey: string, title: string) => void;
+  /** 顶部浮动 header 高度。 */
+  topInset: number;
+  /** 当前可见区底部占用高度（含 sheet 当前档 + 走马灯指示器）。 */
+  viewportBottomInset: number;
+};
+
+export type CobrowserStatusPageProps = {
+  hasSession: boolean;
+  conversationId: string;
+  hasLoaded: boolean;
+  loading: boolean;
+  refreshing: boolean;
+  authExpired: boolean;
+  forbiddenError: string | null;
+  deviceVerifyError: string | null;
+  error: string | null;
+  deviceSummary: CobrowserDeviceSummary;
+  excludedUnauthorizedCount: number;
+  unverifiableDeviceCount: number;
+  onRefresh: () => void;
+  topInset: number;
+  viewportBottomInset: number;
+};
+
+type WebErrorState = {
+  description: string;
+  isAtsCleartext: boolean;
+  httpsFallbackUrl: string | null;
+};
+
+type InlineNotice = {
+  tone: 'info' | 'warn';
+  text: string;
+  actionLabel?: string;
+  onAction?: () => void;
+};
+
+function nonLoadableIcon(tab: CobrowserTabItem): React.ComponentProps<typeof Ionicons>['name'] {
+  if (tab.provenance === 'unverifiable_no_instance') return 'help-circle-outline';
+  switch (tab.urlInfo.kind) {
+    case 'remote_loopback':
+      return 'laptop-outline';
+    case 'internal':
+      return tab.urlInfo.isNewtab ? 'browsers-outline' : 'construct-outline';
+    case 'credentials_embedded':
+      return 'key-outline';
+    case 'dangerous':
+      return 'shield-outline';
+    default:
+      return 'globe-outline';
+  }
+}
+
+function formatDeviceLine(tab: CobrowserTabItem): string {
+  if (tab.provenance === 'unverifiable_no_instance') {
+    return '来源设备：无活跃设备实例（无法核验归属）';
+  }
+  if (tab.urlInfo.kind === 'internal' && tab.urlInfo.isNewtab && tab.devices.length === 0) {
+    return '桌面端通用默认页（未绑定特定电脑）';
+  }
+  if (tab.devices.length === 0) {
+    return '未关联到已授权桌面设备';
+  }
+  if (tab.devices.length === 1) {
+    const d = tab.devices[0];
+    return `来源设备：${d.deviceName}（${d.online ? '在线' : '离线'}）`;
+  }
+  const onlineNames = tab.devices.filter((d) => d.online).map((d) => d.deviceName);
+  if (onlineNames.length > 0) {
+    return `来源设备：${onlineNames.join('、')} 在线（共 ${tab.devices.length} 台）`;
+  }
+  return `来源设备：${tab.devices.map((d) => d.deviceName).join('、')}（均离线）`;
+}
+
+function compactUrlLabel(rawUrl: string): string {
+  const info = classifyCobrowserUrl(rawUrl);
+  if (info.host) {
+    try {
+      const parsed = new URL(info.loadUrl || rawUrl);
+      const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+      return `${parsed.host}${path}`;
+    } catch {
+      return info.host;
+    }
+  }
+  return info.displayUrl || rawUrl;
+}
+
+function isLikelyIosAtsError(code: unknown, description: string, isCleartextHttp: boolean): boolean {
+  if (Platform.OS !== 'ios' || !isCleartextHttp) return false;
+  if (code === -1022) return true;
+  const lower = description.toLowerCase();
+  return lower.includes('app transport security') || lower.includes('transport security');
+}
+
+export function CobrowserWebViewPage({
+  tab,
+  accountKey,
+  isFocused,
+  deviceSummary,
+  refreshError,
+  refreshing = false,
+  onRefreshTabs,
+  onLiveTitleChange,
+  topInset,
+  viewportBottomInset,
+}: CobrowserWebViewPageProps) {
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
+
+  const canLoad = canLoadCobrowserTabInWebView(tab);
+  const canonicalLoadUrl = canLoad ? tab.urlInfo.loadUrl : null;
+
+  const webViewRef = useRef<WebView | null>(null);
+  const lastWebViewInstanceRef = useRef<WebView | null>(null);
+  const setWebViewRef = useCallback((node: WebView | null) => {
+    if (!node && lastWebViewInstanceRef.current) {
+      try {
+        lastWebViewInstanceRef.current.stopLoading();
+      } catch {
+        // ignore unmount race
+      }
+    }
+    lastWebViewInstanceRef.current = node;
+    webViewRef.current = node;
+  }, []);
+  const lastCanonicalUrlRef = useRef<string | null>(canonicalLoadUrl);
+
+  const [activeLoadUrl, setActiveLoadUrl] = useState<string | null>(canonicalLoadUrl);
+  const [currentUrl, setCurrentUrl] = useState<string>(canonicalLoadUrl || tab.urlInfo.displayUrl);
+  const [canGoBack, setCanGoBack] = useState(false);
+  const [canGoForward, setCanGoForward] = useState(false);
+  const [loading, setLoading] = useState(Boolean(canonicalLoadUrl));
+  const [progress, setProgress] = useState(0);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [webError, setWebError] = useState<WebErrorState | null>(null);
+  const [userNavigatedLocally, setUserNavigatedLocally] = useState(false);
+  const [pendingRemoteUrl, setPendingRemoteUrl] = useState<string | null>(null);
+
+  const [addressEditing, setAddressEditing] = useState(false);
+  const [addressDraft, setAddressDraft] = useState('');
+  const [addressError, setAddressError] = useState<string | null>(null);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [ephemeralNotice, setEphemeralNotice] = useState<InlineNotice | null>(null);
+  const [dismissedContextHint, setDismissedContextHint] = useState(false);
+
+  const canGoBackRef = useRef(canGoBack);
+  canGoBackRef.current = canGoBack;
+  const addressEditingRef = useRef(addressEditing);
+  addressEditingRef.current = addressEditing;
+
+  // 远端 canonical_url 变化处理：
+  // - 若用户未在本机手动跳转到其他页，直接跟随新的已验证网址；
+  // - 若用户正在本机浏览其他页面，不粗暴打断，弹出非侵入提示供一键“同步查看”。
+  useEffect(() => {
+    if (canonicalLoadUrl === lastCanonicalUrlRef.current) return;
+    lastCanonicalUrlRef.current = canonicalLoadUrl;
+
+    if (!canonicalLoadUrl) {
+      setActiveLoadUrl(null);
+      setCurrentUrl(tab.urlInfo.displayUrl);
+      setCanGoBack(false);
+      setCanGoForward(false);
+      setLoading(false);
+      setWebError(null);
+      setPendingRemoteUrl(null);
+      setUserNavigatedLocally(false);
+      return;
+    }
+
+    if (!userNavigatedLocally || !activeLoadUrl) {
+      setActiveLoadUrl(canonicalLoadUrl);
+      setCurrentUrl(canonicalLoadUrl);
+      setWebError(null);
+      setPendingRemoteUrl(null);
+      setDismissedContextHint(false);
+    } else if (canonicalLoadUrl !== activeLoadUrl && canonicalLoadUrl !== currentUrl) {
+      setPendingRemoteUrl(canonicalLoadUrl);
+    } else {
+      setPendingRemoteUrl(null);
+    }
+  }, [canonicalLoadUrl, tab.urlInfo.displayUrl, userNavigatedLocally, activeLoadUrl, currentUrl]);
+
+  // 卸载时主动停止 WebView 加载，释放资源
+  useEffect(
+    () => () => {
+      try {
+        webViewRef.current?.stopLoading();
+      } catch {
+        // ignore unmount race
+      }
+    },
+    [],
+  );
+
+  // Android 物理返回键：聚焦在当前浏览器页时优先关闭地址栏编辑或执行网页后退
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !isFocused || !canLoad) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (addressEditingRef.current) {
+        setAddressEditing(false);
+        setAddressError(null);
+        return true;
+      }
+      if (canGoBackRef.current && webViewRef.current) {
+        webViewRef.current.goBack();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [isFocused, canLoad]);
+
+  const currentUrlInfo = useMemo(
+    () => classifyCobrowserUrl(currentUrl || activeLoadUrl || ''),
+    [currentUrl, activeLoadUrl],
+  );
+
+  // 严禁任何 Flops 授权头或桌面凭据进入 WebView 请求
+  const webViewSource = useMemo(
+    () => (activeLoadUrl ? { uri: activeLoadUrl } : undefined),
+    [activeLoadUrl],
+  );
+
+  const handleOpenAddressEditor = useCallback(() => {
+    setAddressDraft(currentUrl || activeLoadUrl || '');
+    setAddressError(null);
+    setInfoOpen(false);
+    setAddressEditing(true);
+  }, [currentUrl, activeLoadUrl]);
+
+  const handleCancelAddressEditor = useCallback(() => {
+    setAddressEditing(false);
+    setAddressError(null);
+  }, []);
+
+  const handleSubmitAddress = useCallback(() => {
+    const parsed = normalizeAddressBarInput(addressDraft);
+    if (!parsed.canLoadInWebView || !parsed.loadUrl) {
+      setAddressError(parsed.explanation);
+      return;
+    }
+    const nextUrl = parsed.loadUrl;
+    setAddressEditing(false);
+    setAddressError(null);
+    setWebError(null);
+    setEphemeralNotice(null);
+    setPendingRemoteUrl(null);
+    setUserNavigatedLocally(nextUrl !== canonicalLoadUrl);
+    if (nextUrl === activeLoadUrl) {
+      setReloadNonce((n) => n + 1);
+    } else {
+      setActiveLoadUrl(nextUrl);
+      setCurrentUrl(nextUrl);
+    }
+  }, [addressDraft, activeLoadUrl, canonicalLoadUrl]);
+
+  const handleResetToCanonical = useCallback(() => {
+    if (!canonicalLoadUrl) return;
+    setAddressEditing(false);
+    setAddressError(null);
+    setWebError(null);
+    setEphemeralNotice(null);
+    setPendingRemoteUrl(null);
+    setUserNavigatedLocally(false);
+    setCurrentUrl(canonicalLoadUrl);
+    if (canonicalLoadUrl === activeLoadUrl) {
+      setReloadNonce((n) => n + 1);
+    } else {
+      setActiveLoadUrl(canonicalLoadUrl);
+    }
+  }, [canonicalLoadUrl, activeLoadUrl]);
+
+  const handleReloadOrStop = useCallback(() => {
+    if (loading) {
+      webViewRef.current?.stopLoading();
+      setLoading(false);
+      return;
+    }
+    setWebError(null);
+    setEphemeralNotice(null);
+    if (webViewRef.current) {
+      webViewRef.current.reload();
+    } else {
+      setReloadNonce((n) => n + 1);
+    }
+  }, [loading]);
+
+  const handleRetryAfterError = useCallback(() => {
+    setWebError(null);
+    setReloadNonce((n) => n + 1);
+  }, []);
+
+  const handleUpgradeToHttps = useCallback((httpsUrl: string) => {
+    setWebError(null);
+    setEphemeralNotice({
+      tone: 'info',
+      text: '已改用 HTTPS 在本机重新加载（不影响电脑端）。',
+    });
+    setUserNavigatedLocally(true);
+    setActiveLoadUrl(httpsUrl);
+    setCurrentUrl(httpsUrl);
+  }, []);
+
+  const handleShouldStartLoadWithRequest = useCallback(
+    (req: { url: string; isTopFrame?: boolean }) => {
+      const decision = decideWebViewNavigation(req.url, {
+        isTopFrame: req.isTopFrame !== false,
+        isPopup: false,
+      });
+      if (!decision.allow) {
+        setEphemeralNotice({
+          tone: 'warn',
+          text: `已拦截跳转：${decision.reason}`,
+        });
+        return false;
+      }
+      return true;
+    },
+    [],
+  );
+
+  const handleOpenWindow = useCallback((event: { nativeEvent?: { targetUrl?: string } }) => {
+    const targetUrl = String(event?.nativeEvent?.targetUrl || '').trim();
+    const decision = decideWebViewNavigation(targetUrl, {
+      isTopFrame: true,
+      isPopup: true,
+    });
+    if (!decision.allow || !decision.normalizedUrl) {
+      setEphemeralNotice({
+        tone: 'warn',
+        text: `已拦截弹窗地址：${decision.allow ? '无法加载' : decision.reason}`,
+      });
+      return;
+    }
+    setWebError(null);
+    setUserNavigatedLocally(true);
+    setActiveLoadUrl(decision.normalizedUrl);
+    setCurrentUrl(decision.normalizedUrl);
+    setEphemeralNotice({
+      tone: 'info',
+      text: '新窗口已在当前标签页内打开（仅留本机，不影响桌面端）。',
+    });
+  }, []);
+
+  const handleNavigationStateChange = useCallback(
+    (navState: WebViewNavigation) => {
+      setCanGoBack(Boolean(navState.canGoBack));
+      setCanGoForward(Boolean(navState.canGoForward));
+      setLoading(Boolean(navState.loading));
+      const nextUrl = typeof navState.url === 'string' ? navState.url.trim() : '';
+      if (nextUrl) {
+        setCurrentUrl(nextUrl);
+        if (canonicalLoadUrl && nextUrl !== canonicalLoadUrl) {
+          setUserNavigatedLocally(true);
+        }
+      }
+      const nextTitle = typeof navState.title === 'string' ? navState.title.trim() : '';
+      if (nextTitle && nextTitle !== nextUrl) {
+        onLiveTitleChange?.(tab.key, nextTitle);
+      }
+    },
+    [canonicalLoadUrl, onLiveTitleChange, tab.key],
+  );
+
+  const handleLoadStart = useCallback(() => {
+    setLoading(true);
+    setProgress(0.12);
+    setWebError(null);
+  }, []);
+
+  const handleLoadProgress = useCallback((e: { nativeEvent: { progress: number } }) => {
+    const p = Number(e?.nativeEvent?.progress ?? 0);
+    setProgress(Number.isFinite(p) ? Math.max(0, Math.min(1, p)) : 0);
+  }, []);
+
+  const handleLoadEnd = useCallback(() => {
+    setLoading(false);
+    setProgress(1);
+  }, []);
+
+  const handleWebError = useCallback(
+    (e: { nativeEvent?: { description?: string; code?: number; url?: string } }) => {
+      const desc = String(e?.nativeEvent?.description || '网页加载失败').trim();
+      const code = e?.nativeEvent?.code;
+      const failedUrl = String(e?.nativeEvent?.url || activeLoadUrl || '').trim();
+      const failedInfo = classifyCobrowserUrl(failedUrl);
+      const isAts = isLikelyIosAtsError(code, desc, failedInfo.isCleartextHttp);
+      setLoading(false);
+      setWebError({
+        description: isAts
+          ? 'iOS 系统网络安全策略（ATS）已阻止加载此公网明文 HTTP 网页。'
+          : failedInfo.kind === 'remote_lan'
+            ? `无法访问该内网/局域网地址（${desc}）。该地址相对远端电脑所在网络，请确认手机当前网络是否可达。`
+            : desc,
+        isAtsCleartext: isAts,
+        httpsFallbackUrl: isAts ? upgradeHttpToHttpsUrl(failedUrl) : null,
+      });
+    },
+    [activeLoadUrl],
+  );
+
+  const handleHttpError = useCallback(
+    (e: { nativeEvent?: { statusCode?: number } }) => {
+      const statusCode = e?.nativeEvent?.statusCode;
+      if (statusCode && statusCode >= 400) {
+        setEphemeralNotice({
+          tone: 'warn',
+          text: `页面返回 HTTP ${statusCode}（使用手机本地独立会话，如需登录请直接在页面内登录）。`,
+        });
+      }
+    },
+    [],
+  );
+
+  const handleProcessTerminate = useCallback(() => {
+    setWebError(null);
+    setReloadNonce((n) => n + 1);
+  }, []);
+
+  // ── 不可在应用内 WebView 加载的标签（严禁挂载 <WebView>） ──
+  if (!canLoad || !activeLoadUrl || !webViewSource) {
+    const isUnverifiable = tab.provenance === 'unverifiable_no_instance';
+    const badgeText = isUnverifiable ? '无法验证来源' : tab.urlInfo.badge;
+    const explanationText = isUnverifiable
+      ? '该共享标签目前没有活跃设备实例，现有服务端接口未返回来源设备字段，无法核验归属，已保守停用应用内加载。请在电脑端重新打开该标签后再刷新。'
+      : tab.urlInfo.explanation;
+
+    return (
+      <View
+        style={[
+          styles.blockedWrap,
+          { paddingTop: topInset + 16, paddingBottom: viewportBottomInset + 16 },
+        ]}
+        testID={
+          isUnverifiable ? 'cobrowser-webview-unverifiable' : `cobrowser-webview-blocked-${tab.urlInfo.kind}`
+        }
+      >
+        <View style={styles.blockedCard}>
+          <Ionicons
+            name={nonLoadableIcon(tab)}
+            size={36}
+            color={colors.textSecondary}
+            style={styles.blockedIcon}
+          />
+          <Text style={styles.blockedTitle} numberOfLines={2}>
+            {tab.title}
+          </Text>
+          {badgeText ? (
+            <View style={styles.badgePill}>
+              <Text style={styles.badgePillText}>{badgeText}</Text>
+            </View>
+          ) : null}
+          {tab.urlInfo.displayUrl ? (
+            <Text style={styles.blockedUrl} selectable testID="cobrowser-blocked-url">
+              {tab.urlInfo.displayUrl}
+            </Text>
+          ) : null}
+          <Text style={styles.blockedExplanation}>{explanationText}</Text>
+          <Text style={styles.blockedMeta}>{formatDeviceLine(tab)}</Text>
+          <TouchableOpacity
+            style={styles.actionBtn}
+            onPress={onRefreshTabs}
+            disabled={refreshing}
+            activeOpacity={0.7}
+            testID="cobrowser-blocked-refresh-btn"
+          >
+            {refreshing ? (
+              <ActivityIndicator size="small" color={colors.textPrimary} />
+            ) : (
+              <Text style={styles.actionBtnText}>刷新状态</Text>
+            )}
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
+
+  // 上下文提示优先级：远端新地址 > 拦截/弹窗提示 > 后台刷新报错 > 首次内网/HTTP 诚实提示
+  const activeBanner: InlineNotice | null = pendingRemoteUrl
+    ? {
+        tone: 'info',
+        text: '桌面端已将此标签跳转到新地址',
+        actionLabel: '同步查看',
+        onAction: handleResetToCanonical,
+      }
+    : ephemeralNotice
+      ? ephemeralNotice
+      : refreshError
+        ? {
+            tone: 'warn',
+            text: `标签同步刷新失败：${refreshError}`,
+            actionLabel: '重试',
+            onAction: onRefreshTabs,
+          }
+        : !dismissedContextHint && currentUrlInfo.kind === 'remote_lan'
+          ? {
+              tone: 'info',
+              text: '内网地址（相对远端电脑网络），手机本地独立加载，不共享电脑 Cookie。',
+            }
+          : !dismissedContextHint && currentUrlInfo.kind === 'public_http'
+            ? {
+                tone: 'info',
+                text: '明文 HTTP 网页，本机独立会话加载（iOS 策略可能限制公网 HTTP）。',
+              }
+            : null;
+
+  const showResetOrigin =
+    Boolean(canonicalLoadUrl) && (userNavigatedLocally || currentUrl !== canonicalLoadUrl);
+  const allDevicesOffline = !tab.hasOnlineDevice && deviceSummary.kind === 'all_offline';
+
+  return (
+    <View
+      style={[
+        styles.container,
+        { paddingTop: topInset, paddingBottom: viewportBottomInset },
+      ]}
+      testID={`cobrowser-webview-page-${tab.key}`}
+    >
+      {/* ── 紧凑内置浏览器工具栏 ── */}
+      <View style={styles.toolbar}>
+        {addressEditing ? (
+          <View style={styles.addressEditRow}>
+            <TextInput
+              style={styles.addressInput}
+              value={addressDraft}
+              onChangeText={(v) => {
+                setAddressDraft(v);
+                if (addressError) setAddressError(null);
+              }}
+              onSubmitEditing={handleSubmitAddress}
+              placeholder="输入 http(s) 网址（仅本机访问）"
+              placeholderTextColor={colors.placeholder}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="url"
+              returnKeyType="go"
+              selectTextOnFocus
+              autoFocus
+              testID="cobrowser-address-input"
+            />
+            <TouchableOpacity
+              style={styles.addressSubmitBtn}
+              onPress={handleSubmitAddress}
+              activeOpacity={0.7}
+              testID="cobrowser-address-go-btn"
+            >
+              <Text style={styles.addressSubmitText}>前往</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.iconBtn}
+              onPress={handleCancelAddressEditor}
+              activeOpacity={0.7}
+              testID="cobrowser-address-cancel-btn"
+            >
+              <Ionicons name="close" size={18} color={colors.textSecondary} />
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <View style={styles.toolbarRow}>
+            <TouchableOpacity
+              style={[styles.iconBtn, !canGoBack && styles.iconBtnDisabled]}
+              onPress={() => webViewRef.current?.goBack()}
+              disabled={!canGoBack}
+              activeOpacity={0.6}
+              accessibilityLabel="后退"
+              testID="cobrowser-back-btn"
+            >
+              <Ionicons
+                name="chevron-back"
+                size={18}
+                color={canGoBack ? colors.textPrimary : colors.placeholder}
+              />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.iconBtn, !canGoForward && styles.iconBtnDisabled]}
+              onPress={() => webViewRef.current?.goForward()}
+              disabled={!canGoForward}
+              activeOpacity={0.6}
+              accessibilityLabel="前进"
+              testID="cobrowser-forward-btn"
+            >
+              <Ionicons
+                name="chevron-forward"
+                size={18}
+                color={canGoForward ? colors.textPrimary : colors.placeholder}
+              />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.addressPill}
+              onPress={handleOpenAddressEditor}
+              activeOpacity={0.75}
+              testID="cobrowser-address-bar"
+            >
+              <Ionicons
+                name={
+                  currentUrlInfo.kind === 'remote_lan'
+                    ? 'wifi-outline'
+                    : currentUrlInfo.isCleartextHttp
+                      ? 'warning-outline'
+                      : 'lock-closed-outline'
+                }
+                size={12}
+                color={
+                  currentUrlInfo.isCleartextHttp ? colors.textSecondary : colors.textMuted
+                }
+              />
+              <Text style={styles.addressPillText} numberOfLines={1}>
+                {compactUrlLabel(currentUrl || activeLoadUrl)}
+              </Text>
+            </TouchableOpacity>
+
+            {showResetOrigin ? (
+              <TouchableOpacity
+                style={styles.resetOriginBtn}
+                onPress={handleResetToCanonical}
+                activeOpacity={0.7}
+                accessibilityLabel="回到原标签页网址"
+                testID="cobrowser-reset-origin-btn"
+              >
+                <Text style={styles.resetOriginText}>原页</Text>
+              </TouchableOpacity>
+            ) : null}
+
+            <TouchableOpacity
+              style={styles.iconBtn}
+              onPress={handleReloadOrStop}
+              activeOpacity={0.6}
+              accessibilityLabel={loading ? '停止加载' : '刷新网页'}
+              testID="cobrowser-reload-btn"
+            >
+              <Ionicons
+                name={loading ? 'close' : 'refresh'}
+                size={17}
+                color={colors.textPrimary}
+              />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.iconBtn, infoOpen && styles.iconBtnActive]}
+              onPress={() => setInfoOpen((v) => !v)}
+              activeOpacity={0.6}
+              accessibilityLabel="查看网址与本地隔离说明"
+              testID="cobrowser-info-btn"
+            >
+              <Ionicons
+                name="information-circle-outline"
+                size={18}
+                color={infoOpen ? colors.textPrimary : colors.textSecondary}
+              />
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {addressError ? (
+          <Text style={styles.addressErrorText} testID="cobrowser-address-error">
+            {addressError}
+          </Text>
+        ) : null}
+
+        {/* 2px 加载进度条 */}
+        <View style={styles.progressTrack}>
+          {loading ? (
+            <View
+              style={[
+                styles.progressBar,
+                { width: `${Math.max(8, Math.round(progress * 100))}%` },
+              ]}
+            />
+          ) : null}
+        </View>
+      </View>
+
+      {/* ── 可展开的诚实信息面板（完整未截断 URL + 设备来源 + 本地独立登录态说明） ── */}
+      {infoOpen ? (
+        <ScrollView
+          style={styles.infoPanel}
+          contentContainerStyle={styles.infoPanelContent}
+          testID="cobrowser-info-panel"
+        >
+          <Text style={styles.infoHeading}>当前访问地址（完整）</Text>
+          <Text style={styles.infoUrl} selectable testID="cobrowser-info-full-url">
+            {currentUrlInfo.displayUrl || currentUrl}
+          </Text>
+          {canonicalLoadUrl && currentUrl !== canonicalLoadUrl ? (
+            <>
+              <Text style={styles.infoHeading}>电脑端原标签地址</Text>
+              <Text style={styles.infoUrl} selectable>
+                {canonicalLoadUrl}
+              </Text>
+            </>
+          ) : null}
+          <Text style={styles.infoMeta}>{formatDeviceLine(tab)}</Text>
+          {allDevicesOffline ? (
+            <Text style={styles.infoMeta}>
+              桌面设备当前离线，但网页仍可在手机本地独立加载。
+            </Text>
+          ) : null}
+          <Text style={styles.infoNotice}>
+            页面在手机应用内本地加载，使用手机本地独立登录态与 Cookie，不共享电脑端登录态，不附带 Flops 授权；手机端地址栏跳转与浏览仅留在本地，不改动电脑端标签或 Agent 状态。
+          </Text>
+          {currentUrlInfo.hasQueryOrFragment ? (
+            <Text style={styles.infoNotice}>
+              提示：当前网址包含参数或锚点（query/fragment），可能含有站点状态或临时凭证，请确认后再访问。
+            </Text>
+          ) : null}
+          <View style={styles.infoActions}>
+            <TouchableOpacity
+              style={styles.infoActionBtn}
+              onPress={onRefreshTabs}
+              disabled={refreshing}
+              activeOpacity={0.7}
+            >
+              <Text style={styles.infoActionText}>
+                {refreshing ? '正在同步标签…' : '同步桌面标签状态'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.infoActionBtn}
+              onPress={() => setInfoOpen(false)}
+              activeOpacity={0.7}
+            >
+              <Text style={styles.infoActionText}>收起</Text>
+            </TouchableOpacity>
+          </View>
+        </ScrollView>
+      ) : null}
+
+      {/* ── 非侵入上下文提示条（LAN / HTTP / 拦截 / 远端跳页） ── */}
+      {activeBanner ? (
+        <View
+          style={[
+            styles.banner,
+            activeBanner.tone === 'warn' ? styles.bannerWarn : styles.bannerInfo,
+          ]}
+          testID="cobrowser-notice-banner"
+        >
+          <Text style={styles.bannerText} numberOfLines={2}>
+            {activeBanner.text}
+          </Text>
+          <View style={styles.bannerRight}>
+            {activeBanner.actionLabel && activeBanner.onAction ? (
+              <TouchableOpacity
+                onPress={activeBanner.onAction}
+                activeOpacity={0.7}
+                style={styles.bannerActionBtn}
+                testID="cobrowser-banner-action-btn"
+              >
+                <Text style={styles.bannerActionText}>{activeBanner.actionLabel}</Text>
+              </TouchableOpacity>
+            ) : null}
+            <TouchableOpacity
+              onPress={() => {
+                if (pendingRemoteUrl) setPendingRemoteUrl(null);
+                else if (ephemeralNotice) setEphemeralNotice(null);
+                else setDismissedContextHint(true);
+              }}
+              activeOpacity={0.7}
+              style={styles.bannerCloseBtn}
+              accessibilityLabel="关闭提示"
+            >
+              <Ionicons name="close" size={14} color={colors.textSecondary} />
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : null}
+
+      {/* ── 主网页视口 ── */}
+      <View style={styles.webStage}>
+        <WebView
+          key={`${accountKey}::${tab.key}::${reloadNonce}`}
+          ref={setWebViewRef}
+          source={webViewSource}
+          style={styles.webView}
+          originWhitelist={['https://*', 'http://*']}
+          sharedCookiesEnabled={false}
+          thirdPartyCookiesEnabled={true}
+          allowFileAccess={false}
+          allowFileAccessFromFileURLs={false}
+          allowUniversalAccessFromFileURLs={false}
+          geolocationEnabled={false}
+          javaScriptEnabled={true}
+          domStorageEnabled={true}
+          setSupportMultipleWindows={true}
+          allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
+          allowsInlineMediaPlayback={true}
+          onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
+          onOpenWindow={handleOpenWindow}
+          onNavigationStateChange={handleNavigationStateChange}
+          onLoadStart={handleLoadStart}
+          onLoadProgress={handleLoadProgress}
+          onLoadEnd={handleLoadEnd}
+          onError={handleWebError}
+          onHttpError={handleHttpError}
+          onContentProcessDidTerminate={handleProcessTerminate}
+          testID={`cobrowser-webview-${tab.key}`}
+        />
+
+        {webError ? (
+          <View style={styles.errorOverlay} testID="cobrowser-webview-error-overlay">
+            <Ionicons
+              name="cloud-offline-outline"
+              size={34}
+              color={colors.textSecondary}
+              style={styles.blockedIcon}
+            />
+            <Text style={styles.blockedTitle}>页面未能加载</Text>
+            <Text style={styles.blockedExplanation}>{webError.description}</Text>
+            <View style={styles.errorActions}>
+              {webError.httpsFallbackUrl ? (
+                <TouchableOpacity
+                  style={styles.actionBtnPrimary}
+                  onPress={() => handleUpgradeToHttps(webError.httpsFallbackUrl!)}
+                  activeOpacity={0.75}
+                  testID="cobrowser-https-upgrade-btn"
+                >
+                  <Text style={styles.actionBtnPrimaryText}>改用 HTTPS 重试</Text>
+                </TouchableOpacity>
+              ) : null}
+              <TouchableOpacity
+                style={styles.actionBtn}
+                onPress={handleRetryAfterError}
+                activeOpacity={0.75}
+                testID="cobrowser-webview-retry-btn"
+              >
+                <Text style={styles.actionBtnText}>重试</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+export function CobrowserStatusPage({
+  hasSession,
+  conversationId,
+  hasLoaded,
+  loading,
+  refreshing,
+  authExpired,
+  forbiddenError,
+  deviceVerifyError,
+  error,
+  deviceSummary,
+  excludedUnauthorizedCount,
+  unverifiableDeviceCount,
+  onRefresh,
+  topInset,
+  viewportBottomInset,
+}: CobrowserStatusPageProps) {
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
+
+  const containerStyle = [
+    styles.blockedWrap,
+    { paddingTop: topInset + 16, paddingBottom: viewportBottomInset + 16 },
+  ];
+
+  if (!hasSession || authExpired) {
+    return (
+      <View style={containerStyle} testID="cobrowser-auth-state">
+        <View style={styles.blockedCard}>
+          <Ionicons name="lock-closed-outline" size={36} color={colors.textSecondary} style={styles.blockedIcon} />
+          <Text style={styles.blockedTitle}>需要重新登录</Text>
+          <Text style={styles.blockedExplanation}>
+            {authExpired
+              ? error || '登录状态已过期，请重新登录账号后再查看当前对话的浏览器标签页。'
+              : '请先登录 Flops 账号，再查看当前对话关联的 CoBrowser 标签页。'}
+          </Text>
+        </View>
+      </View>
+    );
+  }
+
+  if (!conversationId) {
+    return (
+      <View style={containerStyle} testID="cobrowser-no-conversation">
+        <View style={styles.blockedCard}>
+          <Ionicons name="globe-outline" size={36} color={colors.placeholder} style={styles.blockedIcon} />
+          <Text style={styles.blockedTitle}>暂无会话</Text>
+          <Text style={styles.blockedExplanation}>
+            发送消息创建对话后，这里会同步展示该对话关联的 CoBrowser 网页标签。
+          </Text>
+        </View>
+      </View>
+    );
+  }
+
+  if (loading && !hasLoaded) {
+    return (
+      <View style={containerStyle} testID="cobrowser-loading">
+        <ActivityIndicator size="small" color={colors.textSecondary} />
+        <Text style={styles.loadingText}>正在验证设备授权并同步浏览器标签…</Text>
+      </View>
+    );
+  }
+
+  if (forbiddenError) {
+    return (
+      <View style={containerStyle} testID="cobrowser-forbidden-state">
+        <View style={styles.blockedCard}>
+          <Ionicons name="shield-outline" size={36} color={colors.textSecondary} style={styles.blockedIcon} />
+          <Text style={styles.blockedTitle}>无权访问浏览器标签</Text>
+          <Text style={styles.blockedExplanation}>{forbiddenError}</Text>
+          <TouchableOpacity
+            style={styles.actionBtn}
+            onPress={onRefresh}
+            disabled={refreshing}
+            activeOpacity={0.7}
+            testID="cobrowser-status-refresh-btn"
+          >
+            <Text style={styles.actionBtnText}>{refreshing ? '刷新中…' : '重新检查'}</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
+
+  if (deviceVerifyError) {
+    return (
+      <View style={containerStyle} testID="cobrowser-device-verify-error">
+        <View style={styles.blockedCard}>
+          <Ionicons name="warning-outline" size={36} color={colors.textSecondary} style={styles.blockedIcon} />
+          <Text style={styles.blockedTitle}>暂时无法验证设备授权</Text>
+          <Text style={styles.blockedExplanation}>
+            {deviceVerifyError}。为避免展示或加载未授权设备的标签页，当前已暂不加载网页。
+          </Text>
+          <TouchableOpacity
+            style={styles.actionBtn}
+            onPress={onRefresh}
+            disabled={refreshing}
+            activeOpacity={0.7}
+            testID="cobrowser-status-refresh-btn"
+          >
+            <Text style={styles.actionBtnText}>{refreshing ? '重试中…' : '重试验证'}</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
+
+  if (error) {
+    return (
+      <View style={containerStyle} testID="cobrowser-error">
+        <View style={styles.blockedCard}>
+          <Ionicons name="cloud-offline-outline" size={36} color={colors.textSecondary} style={styles.blockedIcon} />
+          <Text style={styles.blockedTitle}>获取浏览器标签失败</Text>
+          <Text style={styles.blockedExplanation}>{error}</Text>
+          <TouchableOpacity
+            style={styles.actionBtn}
+            onPress={onRefresh}
+            disabled={refreshing}
+            activeOpacity={0.7}
+            testID="cobrowser-status-refresh-btn"
+          >
+            <Text style={styles.actionBtnText}>{refreshing ? '重试中…' : '重试'}</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
+
+  if (unverifiableDeviceCount > 0) {
+    return (
+      <View style={containerStyle} testID="cobrowser-source-unverifiable">
+        <View style={styles.blockedCard}>
+          <Ionicons name="help-circle-outline" size={36} color={colors.textSecondary} style={styles.blockedIcon} />
+          <Text style={styles.blockedTitle}>存在无法核验来源的标签</Text>
+          <Text style={styles.blockedExplanation}>
+            已检测到 {unverifiableDeviceCount} 个标签所关联的设备不在当前设备列表中（可能是设备离线过期或状态变更），已保守停用应用内加载。
+          </Text>
+          <TouchableOpacity
+            style={styles.actionBtn}
+            onPress={onRefresh}
+            disabled={refreshing}
+            activeOpacity={0.7}
+            testID="cobrowser-status-refresh-btn"
+          >
+            <Text style={styles.actionBtnText}>{refreshing ? '刷新中…' : '刷新检查'}</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
+
+  if (excludedUnauthorizedCount > 0) {
+    return (
+      <View style={containerStyle} testID="cobrowser-unauthorized-filtered">
+        <View style={styles.blockedCard}>
+          <Ionicons name="shield-checkmark-outline" size={36} color={colors.textSecondary} style={styles.blockedIcon} />
+          <Text style={styles.blockedTitle}>暂无已授权的浏览器标签</Text>
+          <Text style={styles.blockedExplanation}>
+            已隐藏 {excludedUnauthorizedCount} 个来自共享或无浏览器授权设备的标签页。
+          </Text>
+          <TouchableOpacity
+            style={styles.actionBtn}
+            onPress={onRefresh}
+            disabled={refreshing}
+            activeOpacity={0.7}
+            testID="cobrowser-status-refresh-btn"
+          >
+            <Text style={styles.actionBtnText}>{refreshing ? '刷新中…' : '刷新'}</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
+
+  const emptyHint =
+    deviceSummary.kind === 'no_browser_device'
+      ? '当前账号下暂无具备 CoBrowser 能力的桌面设备。在电脑端打开浏览器标签后，每个标签页都会作为独立页签出现在这里并直接内置加载。'
+      : deviceSummary.kind === 'all_offline'
+        ? '已授权桌面设备当前离线，且该对话暂无已同步的浏览器标签页。'
+        : '当前对话还没有打开的 CoBrowser 标签页。在电脑端或由 Agent 打开网页后，每个标签页都会作为底部走马灯中的独立页签直接加载。';
+
+  return (
+    <View style={containerStyle} testID="cobrowser-empty">
+      <View style={styles.blockedCard}>
+        <Ionicons name="globe-outline" size={38} color={colors.placeholder} style={styles.blockedIcon} />
+        <Text style={styles.blockedTitle}>暂无浏览器标签页</Text>
+        <Text style={styles.blockedExplanation}>{emptyHint}</Text>
+        <TouchableOpacity
+          style={styles.actionBtn}
+          onPress={onRefresh}
+          disabled={refreshing}
+          activeOpacity={0.7}
+          testID="cobrowser-status-refresh-btn"
+        >
+          <Text style={styles.actionBtnText}>{refreshing ? '刷新中…' : '刷新'}</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+}
+
+function createStyles(c: AppColors) {
+  return StyleSheet.create({
+    container: {
+      flex: 1,
+      backgroundColor: c.drawerBackground,
+    },
+    toolbar: {
+      backgroundColor: c.drawerBackground,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: c.border,
+      paddingHorizontal: 8,
+      paddingTop: 4,
+    },
+    toolbarRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      minHeight: 36,
+      paddingBottom: 4,
+    },
+    addressEditRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      minHeight: 36,
+      paddingBottom: 4,
+    },
+    iconBtn: {
+      width: 30,
+      height: 30,
+      borderRadius: 15,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    iconBtnDisabled: {
+      opacity: 0.4,
+    },
+    iconBtnActive: {
+      backgroundColor: c.surface,
+    },
+    addressPill: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      height: 30,
+      paddingHorizontal: 10,
+      borderRadius: 15,
+      backgroundColor: c.surface,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+    },
+    addressPillText: {
+      flex: 1,
+      fontSize: 12,
+      color: c.textPrimary,
+    },
+    addressInput: {
+      flex: 1,
+      height: 32,
+      paddingHorizontal: 10,
+      borderRadius: 10,
+      backgroundColor: c.surface,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+      fontSize: 13,
+      color: c.textPrimary,
+      paddingVertical: 0,
+    },
+    addressSubmitBtn: {
+      height: 30,
+      paddingHorizontal: 10,
+      borderRadius: 10,
+      backgroundColor: c.surface,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    addressSubmitText: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: c.textPrimary,
+    },
+    addressErrorText: {
+      fontSize: 11,
+      color: '#D9534F',
+      paddingHorizontal: 6,
+      paddingBottom: 6,
+    },
+    resetOriginBtn: {
+      height: 26,
+      paddingHorizontal: 8,
+      borderRadius: 13,
+      backgroundColor: c.surface,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    resetOriginText: {
+      fontSize: 11,
+      fontWeight: '600',
+      color: c.textPrimary,
+    },
+    progressTrack: {
+      height: 2,
+      backgroundColor: 'transparent',
+      overflow: 'hidden',
+    },
+    progressBar: {
+      height: 2,
+      backgroundColor: c.textPrimary,
+      opacity: 0.65,
+    },
+    infoPanel: {
+      maxHeight: 220,
+      backgroundColor: c.surface,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: c.border,
+    },
+    infoPanelContent: {
+      paddingHorizontal: 14,
+      paddingVertical: 10,
+      gap: 6,
+    },
+    infoHeading: {
+      fontSize: 11,
+      fontWeight: '600',
+      color: c.textSecondary,
+    },
+    infoUrl: {
+      fontSize: 12,
+      color: c.textPrimary,
+      lineHeight: 17,
+    },
+    infoMeta: {
+      fontSize: 12,
+      color: c.textSecondary,
+      lineHeight: 17,
+    },
+    infoNotice: {
+      fontSize: 12,
+      color: c.textMuted,
+      lineHeight: 17,
+    },
+    infoActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      marginTop: 4,
+    },
+    infoActionBtn: {
+      paddingHorizontal: 10,
+      paddingVertical: 6,
+      borderRadius: 8,
+      backgroundColor: c.drawerBackground,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+    },
+    infoActionText: {
+      fontSize: 12,
+      fontWeight: '500',
+      color: c.textPrimary,
+    },
+    banner: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: 12,
+      paddingVertical: 6,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: c.border,
+      gap: 8,
+    },
+    bannerInfo: {
+      backgroundColor: c.surface,
+    },
+    bannerWarn: {
+      backgroundColor: c.surface,
+    },
+    bannerText: {
+      flex: 1,
+      fontSize: 11,
+      color: c.textSecondary,
+      lineHeight: 15,
+    },
+    bannerRight: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    bannerActionBtn: {
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      borderRadius: 10,
+      backgroundColor: c.drawerBackground,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+    },
+    bannerActionText: {
+      fontSize: 11,
+      fontWeight: '600',
+      color: c.textPrimary,
+    },
+    bannerCloseBtn: {
+      padding: 2,
+    },
+    webStage: {
+      flex: 1,
+      position: 'relative',
+      backgroundColor: c.surface,
+    },
+    webView: {
+      flex: 1,
+      backgroundColor: c.surface,
+    },
+    errorOverlay: {
+      ...StyleSheet.absoluteFillObject,
+      backgroundColor: c.drawerBackground,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingHorizontal: 28,
+    },
+    errorActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
+      marginTop: 14,
+    },
+    blockedWrap: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingHorizontal: 24,
+      backgroundColor: c.drawerBackground,
+    },
+    blockedCard: {
+      width: '100%',
+      maxWidth: 380,
+      alignItems: 'center',
+      paddingHorizontal: 18,
+      paddingVertical: 20,
+      borderRadius: 16,
+      backgroundColor: c.surface,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+    },
+    blockedIcon: {
+      marginBottom: 10,
+      opacity: 0.75,
+    },
+    blockedTitle: {
+      fontSize: 15,
+      fontWeight: '600',
+      color: c.textPrimary,
+      textAlign: 'center',
+      marginBottom: 6,
+    },
+    badgePill: {
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+      borderRadius: 10,
+      backgroundColor: c.drawerBackground,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+      marginBottom: 8,
+    },
+    badgePillText: {
+      fontSize: 11,
+      fontWeight: '600',
+      color: c.textSecondary,
+    },
+    blockedUrl: {
+      fontSize: 12,
+      color: c.textSecondary,
+      textAlign: 'center',
+      marginBottom: 8,
+      lineHeight: 17,
+    },
+    blockedExplanation: {
+      fontSize: 13,
+      color: c.textMuted,
+      textAlign: 'center',
+      lineHeight: 19,
+    },
+    blockedMeta: {
+      fontSize: 12,
+      color: c.placeholder,
+      textAlign: 'center',
+      marginTop: 8,
+    },
+    loadingText: {
+      fontSize: 13,
+      color: c.textMuted,
+      marginTop: 10,
+    },
+    actionBtn: {
+      marginTop: 14,
+      paddingHorizontal: 14,
+      paddingVertical: 8,
+      borderRadius: 10,
+      backgroundColor: c.drawerBackground,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+      minWidth: 88,
+      alignItems: 'center',
+    },
+    actionBtnText: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: c.textPrimary,
+    },
+    actionBtnPrimary: {
+      paddingHorizontal: 14,
+      paddingVertical: 8,
+      borderRadius: 10,
+      backgroundColor: c.textPrimary,
+      minWidth: 110,
+      alignItems: 'center',
+    },
+    actionBtnPrimaryText: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: c.surface,
+    },
+  });
+}

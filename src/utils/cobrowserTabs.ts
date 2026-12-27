@@ -611,18 +611,13 @@ export function refilterCachedCobrowserTabs(
   };
 }
 
-export function canOpenCobrowserTabLocally(tab: CobrowserTabItem): boolean {
-  return tab.provenance === 'authorized_device' && tab.urlInfo.canOpenLocally;
-}
-
-export function canCopyCobrowserTabUrl(tab: CobrowserTabItem): boolean {
-  return tab.provenance === 'authorized_device' && tab.urlInfo.canCopyUrl;
+export function canLoadCobrowserTabInWebView(tab: CobrowserTabItem): boolean {
+  return tab.provenance === 'authorized_device' && tab.urlInfo.canLoadInWebView;
 }
 
 /**
- * 精确核验当前最新授权标签是否与旧按钮回调捕获的快照完全一致（含完整 URL、query/fragment、
- * generation、canonicalRevision 与 provenance）。任意差异一律拒绝旧回调，绝不打开旧 URL，
- * 也不悄悄改跳新 URL。
+ * 精确核验当前最新授权标签是否与某次操作捕获的快照完全一致（含完整 URL、query/fragment、
+ * generation、canonicalRevision 与 provenance）。
  */
 export function cobrowserTabMatchesActionSnapshot(
   latest: CobrowserTabItem,
@@ -635,18 +630,18 @@ export function cobrowserTabMatchesActionSnapshot(
     latest.generation === captured.generation &&
     latest.canonicalRevision === captured.canonicalRevision &&
     latest.rawUrl === captured.rawUrl &&
-    latest.urlInfo.openUrl === captured.urlInfo.openUrl &&
+    latest.urlInfo.loadUrl === captured.urlInfo.loadUrl &&
     latest.urlInfo.displayUrl === captured.urlInfo.displayUrl
   );
 }
 
-/** 生成已授权可操作标签的指纹，用于检测失权、降级无实例、重授权或 URL/版本变化。 */
+/** 生成已授权可加载标签的指纹，用于检测失权、降级无实例、重授权或 URL/版本变化。 */
 export function authorizedCobrowserActionSignature(list: CobrowserTabItem[]): string {
   return list
     .filter((t) => t.provenance === 'authorized_device')
     .map(
       (t) =>
-        `${t.key}|${t.generation}|${t.canonicalRevision}|${t.rawUrl}|${t.urlInfo.openUrl ?? ''}|${t.devices
+        `${t.key}|${t.generation}|${t.canonicalRevision}|${t.rawUrl}|${t.urlInfo.loadUrl ?? ''}|${t.devices
           .map((d) => d.deviceId)
           .sort()
           .join(',')}`,
