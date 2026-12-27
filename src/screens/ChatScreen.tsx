@@ -194,6 +194,8 @@ import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { computeMessageBlocksCodeRefSuppression } from '../components/stableMarkdownTree';
 import { BlurHeaderBackground } from '../components/BlurHeaderBackground';
+import { SystemBars } from 'react-native-edge-to-edge';
+import type { CobrowserTopChromeTheme } from '../utils/cobrowserPageTheme';
 import { AnimatedBouncyGlassCard } from '../components/BouncyGlassCard';
 import {
   HEADER_CAPSULE_ICON_PRESS_OPACITY,
@@ -1953,6 +1955,11 @@ export function ChatScreen({
   } | null>(null);
   /** 同会话内收起工作区时保活已打开的 CoBrowser WebView（切会话/切账号/失权自动清零卸载）。 */
   const [cobrowserRetainedOwner, setCobrowserRetainedOwner] = useState<string | null>(null);
+  /** 当前展示网页上报且通过「App 浅/深模式相容性 + 对比度门控」的顶部延展色（按账号+会话隔离）。 */
+  const [cobrowserChromeState, setCobrowserChromeState] = useState<{
+    ownerKey: string;
+    chrome: CobrowserTopChromeTheme | null;
+  }>({ ownerKey: '', chrome: null });
   const collabWorkspaceOwnerKey =
     session && conversationId
       ? `${session.user_id}|${session.server_base_url}|${session.access_token}::${conversationId}`
@@ -1962,6 +1969,25 @@ export function ChatScreen({
   const handleCobrowserRetainedChange = useCallback(
     (retained: boolean) => {
       setCobrowserRetainedOwner(retained && collabWorkspaceOwnerKey ? collabWorkspaceOwnerKey : null);
+    },
+    [collabWorkspaceOwnerKey],
+  );
+  const handleCobrowserChromeChange = useCallback(
+    (chrome: CobrowserTopChromeTheme | null) => {
+      setCobrowserChromeState((prev) => {
+        const nextOwner = chrome && collabWorkspaceOwnerKey ? collabWorkspaceOwnerKey : '';
+        const nextChrome = nextOwner ? chrome : null;
+        if (
+          prev.ownerKey === nextOwner &&
+          prev.chrome?.hex === nextChrome?.hex &&
+          prev.chrome?.foregroundColor === nextChrome?.foregroundColor &&
+          prev.chrome?.statusBarStyle === nextChrome?.statusBarStyle &&
+          prev.chrome?.source === nextChrome?.source
+        ) {
+          return prev;
+        }
+        return { ownerKey: nextOwner, chrome: nextChrome };
+      });
     },
     [collabWorkspaceOwnerKey],
   );
@@ -2248,6 +2274,7 @@ export function ChatScreen({
     setLocalCobrowserOpen(false);
     setCollabFocusRequest(null);
     setCobrowserRetainedOwner(null);
+    setCobrowserChromeState({ ownerKey: '', chrome: null });
     /* 新会话的开合程度**当场**按它自己的本地记录定，不再等数据：
        没记录 / 记的是关着 → 全关（普通聊天页 + 入口胶囊）；记的是开着 → 展开到记下的那一档。 */
     const pref = readCollabSheetPref(conversationId);
@@ -2460,12 +2487,19 @@ export function ChatScreen({
       [defaults],
     );
   };
-  /** 工作区画布：底色从抽屉色插值到聊天页画布色，化完时已经是普通聊天页那块底。 */
+  const activeCobrowserChrome =
+    collabActive &&
+    Boolean(collabWorkspaceOwnerKey) &&
+    cobrowserChromeState.ownerKey === collabWorkspaceOwnerKey
+      ? cobrowserChromeState.chrome
+      : null;
+  const workspaceHeaderBaseHex = activeCobrowserChrome?.hex ?? colors.drawerBackground;
+  /** 工作区画布：底色从抽屉色（或当前相容网页顶色）插值到聊天页画布色，化完时已经是普通聊天页那块底。 */
   const collabWorkspaceCanvasStyle = useAnimatedStyle(() => ({
     backgroundColor: interpolateColor(
       collabDismissProgress.value,
       [0, 1],
-      [colors.drawerBackground, colors.chatScreenBackground],
+      [workspaceHeaderBaseHex, colors.chatScreenBackground],
     ),
   }));
   /** 顶栏底色的抽屉色那一层：跟工作区画布同一条曲线淡出，别在状态翻转时硬切。 */
@@ -7977,6 +8011,9 @@ export function ChatScreen({
           pointerEvents="box-only"
         />
       ) : null}
+      {activeCobrowserChrome && !collabSideBySide ? (
+        <SystemBars style={{ statusBar: activeCobrowserChrome.statusBarStyle }} />
+      ) : null}
       <View pointerEvents={collabActive && collabSideBySide ? 'box-none' : 'auto'} style={[styles.topBar, { paddingTop: insets.top + 8 }]}>
         {/* 渐变基色必须跟顶栏**背后那块画布**同色，否则实色段与画布错开一档、渐变尾巴
             也会浮出一层灰。普通聊天页背后是消息区（chatScreenBackground）；协同模式下
@@ -8005,7 +8042,7 @@ export function ChatScreen({
                 <BlurHeaderBackground
                   style={StyleSheet.absoluteFill}
                   topSolidHeight={insets.top + 8}
-                  gradientBaseHex={colors.drawerBackground}
+                  gradientBaseHex={workspaceHeaderBaseHex}
                 />
               </Reanimated.View>
             </Reanimated.View>
@@ -8037,7 +8074,14 @@ export function ChatScreen({
           ) : null}
         </View>
         <Reanimated.View pointerEvents="none" testID="chat-header-title" style={[styles.headerTitleWrap, collabActive && collabSideBySide && styles.collabHeaderTitle, collabTitleWidthStyle]}>
-          <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
+          <Text
+            style={[
+              styles.headerTitle,
+              activeCobrowserChrome ? { color: activeCobrowserChrome.foregroundColor } : null,
+            ]}
+            numberOfLines={1}
+            ellipsizeMode="tail"
+          >
             {collabActive && collabSideBySide ? workspaceTitle : (conversationId ? (conversationTitle || '新对话') : 'Flops')}
           </Text>
         </Reanimated.View>
@@ -8081,6 +8125,7 @@ export function ChatScreen({
               useDocumentPageWidth={collabSideBySide}
               workspaceVisible={collabActive}
               onCobrowserRetainedChange={handleCobrowserRetainedChange}
+              onCobrowserChromeChange={handleCobrowserChromeChange}
               onTitleChange={collabActive && collabSideBySide ? setWorkspaceTitle : undefined}
               /* 乐观展开、数据还没到：先转圈。见 collabWorkspacePending。 */
               pending={collabWorkspacePending}

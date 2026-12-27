@@ -334,6 +334,12 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t4']).toBeUndefined();
 
     const t1Record = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
+    // 底部临时地址栏默认收起，再次点击底部当前网站胶囊唤出后再编辑跳转
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+    expect(onSelectTab).not.toHaveBeenCalled();
     await act(async () => {
       findPressable(tree, 'cobrowser-address-bar').props.onPress();
     });
@@ -863,6 +869,119 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       enabled: false,
     });
     expect(mockSimWebViews).toHaveLength(0);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('每标签独立顶部延展色：切换浏览器标签即时跟随/回退，切文档、收起工作区或切换会话均清零', async () => {
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(FOUR_RAW_TABS, { remoteSelectedKey: 'shared:t1' }),
+    );
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 2,
+      layout: {
+        active_mode: 'cobrowser',
+        cobrowser: { open: true },
+        cowriter: { doc_ids: ['doc-1'], active_doc_id: 'doc-1' },
+      },
+    })!;
+    const onCobrowserChromeChange = jest.fn();
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-99"
+          workspaceVisible
+          onCobrowserChromeChange={onCobrowserChromeChange}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+
+    // t1 上报浅色（与默认浅色 App 相容）
+    const t1Wv = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
+    await act(async () => {
+      (t1Wv.latestProps.onMessage as (e: { nativeEvent: { data: string; url: string } }) => void)({
+        nativeEvent: {
+          data: JSON.stringify({
+            type: 'flops_cobrowser_theme',
+            url: 'https://1.example.com/start',
+            metaColor: '#fef3c7',
+            bodyColor: '#ffffff',
+          }),
+          url: 'https://1.example.com/start',
+        },
+      });
+    });
+    expect(onCobrowserChromeChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ hex: '#fef3c7', statusBarStyle: 'dark' }),
+    );
+
+    // 切到 t2 并上报暗色（浅色 App 下不相容）-> 立即回退 null
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cobrowser:shared:t2').props.onPress();
+    });
+    const t2Wv = mockSimWebViewsByTestId['cobrowser-webview-shared:t2'][0];
+    await act(async () => {
+      (t2Wv.latestProps.onMessage as (e: { nativeEvent: { data: string; url: string } }) => void)({
+        nativeEvent: {
+          data: JSON.stringify({
+            type: 'flops_cobrowser_theme',
+            url: 'https://2.example.com/start',
+            metaColor: '#0d1117',
+            bodyColor: '#0d1117',
+          }),
+          url: 'https://2.example.com/start',
+        },
+      });
+    });
+    expect(onCobrowserChromeChange).toHaveBeenLastCalledWith(null);
+
+    // 切回 t1 -> 立即恢复 t1 独立的浅色主题
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cobrowser:shared:t1').props.onPress();
+    });
+    expect(onCobrowserChromeChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ hex: '#fef3c7', statusBarStyle: 'dark' }),
+    );
+
+    // 切到文档页 -> 立即清零顶部网页色
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cowriter:doc-1').props.onPress();
+    });
+    expect(onCobrowserChromeChange).toHaveBeenLastCalledWith(null);
+
+    // 切回 t1 再收起工作区 -> 立即清零
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cobrowser:shared:t1').props.onPress();
+    });
+    expect(onCobrowserChromeChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ hex: '#fef3c7' }),
+    );
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-99"
+          workspaceVisible={false}
+          onCobrowserChromeChange={onCobrowserChromeChange}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+    expect(onCobrowserChromeChange).toHaveBeenLastCalledWith(null);
 
     await act(async () => {
       tree.unmount();

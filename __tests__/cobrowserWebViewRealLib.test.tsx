@@ -63,6 +63,21 @@ jest.mock('react-native-webview/lib/RNCWebViewNativeComponent', () => {
   };
 });
 
+jest.mock('react-native-reanimated', () => {
+  const ReactLib = require('react');
+  const { View } = require('react-native');
+  return {
+    __esModule: true,
+    default: {
+      View: ReactLib.forwardRef((props: Record<string, unknown>, ref: unknown) =>
+        ReactLib.createElement(View, { ...props, ref }),
+      ),
+    },
+    useSharedValue: (v: unknown) => ({ value: v }),
+    useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
+  };
+});
+
 jest.mock('react-native-vector-icons/Ionicons', () => {
   const ReactLib = require('react');
   return function MockIonicons(props: Record<string, unknown>) {

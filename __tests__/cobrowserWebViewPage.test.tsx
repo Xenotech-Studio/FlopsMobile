@@ -13,10 +13,12 @@ import React from 'react';
 import { Alert, AppState, BackHandler, Platform, Text, type AppStateStatus } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import {
+  COBROWSER_TOOLBAR_AUTO_HIDE_MS,
   CobrowserStatusPage,
   CobrowserWebViewPage,
   type CobrowserStatusPageProps,
 } from '../src/screens/chat/CobrowserWebViewPage';
+import { COBROWSER_THEME_MESSAGE_TYPE } from '../src/utils/cobrowserPageTheme';
 import { mergeCobrowserTabs, normalizeCobrowserDevices } from '../src/utils/cobrowserTabs';
 
 const mockWebViewPropsLog: Array<Record<string, unknown>> = [];
@@ -28,6 +30,23 @@ const mockWebViewInstances: Array<{
   injectJavaScript: jest.Mock;
 }> = [];
 
+let mockAppIsDark = false;
+
+jest.mock('react-native-reanimated', () => {
+  const ReactLib = require('react');
+  const { View } = require('react-native');
+  return {
+    __esModule: true,
+    default: {
+      View: ReactLib.forwardRef((props: Record<string, unknown>, ref: unknown) =>
+        ReactLib.createElement(View, { ...props, ref }),
+      ),
+    },
+    useSharedValue: (v: unknown) => ({ value: v }),
+    useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
+  };
+});
+
 jest.mock('react-native-vector-icons/Ionicons', () => {
   const ReactLib = require('react');
   return function MockIonicons(props: Record<string, unknown>) {
@@ -38,7 +57,10 @@ jest.mock('react-native-vector-icons/Ionicons', () => {
 jest.mock('../src/context/ThemeContext', () => ({
   useAppTheme: () => {
     const appColors = require('../src/theme/appColors');
-    return { colors: appColors.lightColors, isDark: false };
+    return {
+      colors: mockAppIsDark ? appColors.darkColors : appColors.lightColors,
+      isDark: mockAppIsDark,
+    };
   },
 }));
 
@@ -123,6 +145,7 @@ const ONLINE_SUMMARY = {
 
 describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏', () => {
   beforeEach(() => {
+    mockAppIsDark = false;
     mockWebViewPropsLog.length = 0;
     mockWebViewInstances.length = 0;
   });
@@ -173,7 +196,23 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     });
     expect(onLiveTitleChange).toHaveBeenCalledWith('shared:t1', 'Flops Guide');
 
-    // 展开信息面板，展示完整未截断 URL 与本地隔离诚实说明
+    // 底部临时地址栏默认收起；再次点击当前网站标签（toolbarToggleNonce 递增）后展开信息面板
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          isFocused
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          onLiveTitleChange={onLiveTitleChange}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
     act(() => {
       findPressable(tree, 'cobrowser-info-btn').props.onPress();
     });
@@ -302,7 +341,21 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       );
     });
 
-    // 打开地址栏并尝试输入 localhost → 拒绝加载并报错
+    // 先唤出默认收起的底部临时地址栏，再打开地址栏并尝试输入 localhost → 拒绝加载并报错
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab1}
+          accountKey="u1|https://flops.test"
+          isFocused
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
     act(() => {
       findPressable(tree, 'cobrowser-address-bar').props.onPress();
     });
@@ -846,7 +899,27 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         );
       });
 
-      // 本地跳到另一个页并开启 canGoBack/canGoForward，使「原页」「后退」「前进」「刷新」全部就绪
+      // 唤出底部临时地址栏，本地跳到另一个页并开启 canGoBack/canGoForward，使「原页」「后退」「前进」「刷新」全部就绪
+      let toggleNonce = 1;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabV1}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={toggleNonce}
+            retainedWebViewCount={3}
+            memoryWarningActive
+            onReleaseBackgroundTabs={onRelease}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
       act(() => {
         findPressable(tree, 'cobrowser-address-bar').props.onPress();
       });
@@ -874,7 +947,27 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         });
       });
 
-      // 捕获旧按钮闭包（释放确认弹窗、原页、刷新、后退、前进）
+      // 提交网址后临时地址栏自动让位收起；再次唤出捕获旧按钮闭包（释放确认弹窗、原页、刷新、后退、前进）
+      toggleNonce += 1;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabV1}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={toggleNonce}
+            retainedWebViewCount={3}
+            memoryWarningActive
+            onReleaseBackgroundTabs={onRelease}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
       const capturedResetOrigin = findPressable(tree, 'cobrowser-reset-origin-btn').props
         .onPress as () => void;
       const capturedReload = findPressable(tree, 'cobrowser-reload-btn').props
@@ -1006,6 +1099,23 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       });
 
       // 5) 权限撤销（unverifiable_no_instance）再恢复同 URL → 撤权前旧闭包永久失效，新按钮正常
+      toggleNonce += 1;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabV1}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={toggleNonce}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
       const preRevokeReload = findPressable(tree, 'cobrowser-reload-btn').props
         .onPress as () => void;
       const tabRevoked = makeTab('https://u1.example.com/page?v=1#top', {
@@ -1061,6 +1171,23 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       });
       expect(latestWvAfterRecover.reload).not.toHaveBeenCalled();
 
+      toggleNonce += 1;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabV1}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={toggleNonce}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
       await act(async () => {
         findPressable(tree, 'cobrowser-reload-btn').props.onPress();
       });
@@ -1077,6 +1204,23 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       });
       act(() => {
         findPressable(tree, 'cobrowser-address-go-btn').props.onPress();
+      });
+      toggleNonce += 1;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabV1}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={toggleNonce}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
       });
       const resetOriginV1 = findPressable(tree, 'cobrowser-reset-origin-btn').props
         .onPress as () => void;
@@ -1153,6 +1297,252 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       appStateSpy.mockRestore();
       alertSpy.mockRestore();
     }
+  });
+
+  test('沉浸式底部临时地址栏：默认收起、点击唤出并定时自动收起，编辑/信息态暂停计时，失焦或再点立即收起', async () => {
+    jest.useFakeTimers();
+    try {
+      const tab = makeTab('https://docs.example.com/immersive');
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={0}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+
+      // 默认收起，不占顶部也不挡网页
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+
+      // 首次再次点击当前 tab（nonce 0 -> 1）唤出底部临时地址栏
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={1}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+
+      // 无操作到达自动收起时长后自动隐藏
+      await act(async () => {
+        jest.advanceTimersByTime(COBROWSER_TOOLBAR_AUTO_HIDE_MS + 50);
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+
+      // 再次唤出并进入地址编辑态：长时间也不应自动收起
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={2}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      act(() => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      await act(async () => {
+        jest.advanceTimersByTime(COBROWSER_TOOLBAR_AUTO_HIDE_MS * 3);
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' }).length).toBeGreaterThan(0);
+
+      // 取消编辑后恢复定时收起
+      act(() => {
+        findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+      });
+      await act(async () => {
+        jest.advanceTimersByTime(COBROWSER_TOOLBAR_AUTO_HIDE_MS + 50);
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+
+      // 再次唤出并展开信息面板：同样暂停自动收起；再次点击当前 tab（nonce 3 -> 4）立即收起
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={3}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      act(() => {
+        findPressable(tree, 'cobrowser-info-btn').props.onPress();
+      });
+      await act(async () => {
+        jest.advanceTimersByTime(COBROWSER_TOOLBAR_AUTO_HIDE_MS * 2);
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={4}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('顶部背景色采样与 App 深浅相容门控：实时更新、忽略无关消息、切换深浅主题即刻重判、错误/崩溃回退 null', async () => {
+    const tab = makeTab('https://docs.example.com/themed');
+    const onTopChromeThemeChange = jest.fn();
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          onTopChromeThemeChange={onTopChromeThemeChange}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+
+    const emitWebMsg = async (data: unknown) => {
+      const latest = mockWebViewPropsLog[mockWebViewPropsLog.length - 1];
+      await act(async () => {
+        (latest.onMessage as (e: { nativeEvent: { data: string; url: string } }) => void)({
+          nativeEvent: {
+            data: typeof data === 'string' ? data : JSON.stringify(data),
+            url: 'https://docs.example.com/themed',
+          },
+        });
+      });
+    };
+
+    // 1) App 浅色模式 + 浅色网页 -> 跟随网页浅色
+    await emitWebMsg({
+      type: COBROWSER_THEME_MESSAGE_TYPE,
+      url: 'https://docs.example.com/themed',
+      metaColor: '#fef3c7',
+      bodyColor: '#ffffff',
+    });
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
+      'shared:t1',
+      expect.objectContaining({
+        hex: '#fef3c7',
+        isLight: true,
+        statusBarStyle: 'dark',
+        source: 'theme-color',
+      }),
+    );
+
+    // 2) 网页发来无关 postMessage 不应清掉当前已采样颜色
+    await emitWebMsg({ type: 'site_custom_event', payload: 'hello' });
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
+      'shared:t1',
+      expect.objectContaining({ hex: '#fef3c7' }),
+    );
+
+    // 3) 网页动态切为深色 -> App 浅色模式下不跟随，回退 null
+    await emitWebMsg({
+      type: COBROWSER_THEME_MESSAGE_TYPE,
+      url: 'https://docs.example.com/themed',
+      metaColor: '#0d1117',
+      bodyColor: '#0d1117',
+    });
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+    // 4) App 切换为深色模式 -> 同一已采样深色表面立刻通过相容判定，无需重载网页
+    mockAppIsDark = true;
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          onTopChromeThemeChange={onTopChromeThemeChange}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
+      'shared:t1',
+      expect.objectContaining({
+        hex: '#0d1117',
+        isLight: false,
+        statusBarStyle: 'light',
+      }),
+    );
+
+    // 5) 加载失败 -> 立即回退 null
+    await act(async () => {
+      (
+        mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onError as (e: {
+          nativeEvent: { description: string; code: number; url: string };
+        }) => void
+      )({
+        nativeEvent: { description: 'net::ERR_TIMED_OUT', code: -7, url: 'https://docs.example.com/themed' },
+      });
+    });
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+    await act(async () => {
+      tree.unmount();
+    });
   });
 });
 

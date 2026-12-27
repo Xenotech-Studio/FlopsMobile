@@ -61,6 +61,7 @@ import { DocBodyView } from '../docs/DocBodyView';
 import { TaskFlowChartView } from '../../components/TaskFlowChartView';
 import { useCobrowserTabs } from '../../hooks/useCobrowserTabs';
 import { canLoadCobrowserTabInWebView } from '../../utils/cobrowserTabs';
+import type { CobrowserTopChromeTheme } from '../../utils/cobrowserPageTheme';
 import {
   createEmptyCobrowserWebViewPool,
   reconcileCobrowserWebViewPool,
@@ -99,6 +100,8 @@ export type WorkspaceBodyProps = {
   workspaceVisible?: boolean;
   /** 通知外层当前是否存在需要保活的已挂载 CoBrowser WebView（供同会话收起再重开保留现场）。 */
   onCobrowserRetainedChange?: (hasRetained: boolean) => void;
+  /** 通知外层当前活跃浏览器标签的相容顶栏配色（仅当与当前 App 深浅主题相容且可读时非空）。 */
+  onCobrowserChromeChange?: (chrome: CobrowserTopChromeTheme | null) => void;
   /**
    * 工作区里任何一次触摸开始时调一下（调用方用来收键盘）。
    *
@@ -183,6 +186,7 @@ export function WorkspaceBody({
   pending,
   workspaceVisible = true,
   onCobrowserRetainedChange,
+  onCobrowserChromeChange,
   onUserTouch,
   onSelectTab,
   onTitleChange,
@@ -238,6 +242,54 @@ export function WorkspaceBody({
         if (base[tabKey] === clean && prev.ownerKey === titleOwnerKey) return prev;
         return { ownerKey: titleOwnerKey, titles: { ...base, [tabKey]: clean } };
       });
+    },
+    [titleOwnerKey],
+  );
+
+  /** 每标签独立的相容顶栏配色（按 titleOwnerKey 隔离，避免跨账号/跨会话串色）。 */
+  const [browserChromeState, setBrowserChromeState] = useState<{
+    ownerKey: string;
+    themes: Record<string, CobrowserTopChromeTheme | null>;
+  }>({ ownerKey: titleOwnerKey, themes: {} });
+  const browserThemes = useMemo(
+    () => (browserChromeState.ownerKey === titleOwnerKey ? browserChromeState.themes : {}),
+    [browserChromeState, titleOwnerKey],
+  );
+  const handleCobrowserTopChromeChange = useCallback(
+    (tabKey: string, theme: CobrowserTopChromeTheme | null) => {
+      setBrowserChromeState((prev) => {
+        const base = prev.ownerKey === titleOwnerKey ? prev.themes : {};
+        const cur = base[tabKey] ?? null;
+        if (
+          prev.ownerKey === titleOwnerKey &&
+          cur?.hex === theme?.hex &&
+          cur?.statusBarStyle === theme?.statusBarStyle &&
+          cur?.foregroundColor === theme?.foregroundColor &&
+          cur?.source === theme?.source
+        ) {
+          return prev;
+        }
+        return { ownerKey: titleOwnerKey, themes: { ...base, [tabKey]: theme } };
+      });
+    },
+    [titleOwnerKey],
+  );
+
+  /** 再次点击底部当前网站胶囊时唤出/收起该标签页的底部临时地址栏。 */
+  const [toolbarToggleState, setToolbarToggleState] = useState<{
+    ownerKey: string;
+    tabId: string;
+    nonce: number;
+  }>({ ownerKey: titleOwnerKey, tabId: '', nonce: 0 });
+  const handlePressActiveTab = useCallback(
+    (tab: CollabTabRef) => {
+      if (tab.mode !== 'cobrowser' || !tab.id) return;
+      if (titleOwnerKey !== titleOwnerKeyRef.current || !workspaceVisibleRef.current) return;
+      setToolbarToggleState((prev) => ({
+        ownerKey: titleOwnerKey,
+        tabId: tab.id,
+        nonce: prev.ownerKey === titleOwnerKey ? prev.nonce + 1 : 1,
+      }));
     },
     [titleOwnerKey],
   );
@@ -530,6 +582,20 @@ export function WorkspaceBody({
     onTitleChange?.(displayedTitle);
   }, [workspaceVisible, displayedTitle, onTitleChange]);
 
+  const activeCobrowserChrome =
+    workspaceVisible && !pending && selectedTab?.mode === 'cobrowser' && selectedTab.id
+      ? browserThemes[selectedTab.id] ?? null
+      : null;
+  useEffect(() => {
+    onCobrowserChromeChange?.(activeCobrowserChrome);
+  }, [activeCobrowserChrome, onCobrowserChromeChange]);
+  useEffect(
+    () => () => {
+      onCobrowserChromeChange?.(null);
+    },
+    [onCobrowserChromeChange],
+  );
+
   /* ─────────────────────────── 自绘翻页轨道 ─────────────────────────── */
   /**
    * 【为什么不用 PagerView 了】要的是「拖底部指示器时，上面的内容 1:1 跟着平移」。
@@ -793,6 +859,15 @@ export function WorkspaceBody({
                         refreshing={cobrowser.refreshing}
                         onRefreshTabs={handleCobrowserRefresh}
                         onLiveTitleChange={handleLiveBrowserTitleChange}
+                        onTopChromeThemeChange={handleCobrowserTopChromeChange}
+                        toolbarToggleNonce={
+                          toolbarToggleState.ownerKey === titleOwnerKey &&
+                          toolbarToggleState.tabId === tab.id
+                            ? toolbarToggleState.nonce
+                            : 0
+                        }
+                        sheetTopY={sheetTopY}
+                        sheetTopYMax={sheetTopYMax}
                         topInset={contentTopInset}
                         viewportBottomInset={viewportBottomInset + INDICATOR_RESERVE}
                       />
@@ -880,6 +955,7 @@ export function WorkspaceBody({
         selectedKey={selectedKey}
         labelOf={labelOf}
         onSelect={setSelectedKey}
+        onPressActiveTab={handlePressActiveTab}
         pan={indicatorPan}
         dragStyle={indicatorDragStyle}
         animStyle={indicatorAnimStyle}
@@ -934,6 +1010,7 @@ function TabIndicator({
   selectedKey,
   labelOf,
   onSelect,
+  onPressActiveTab,
   pan,
   dragStyle,
   animStyle,
@@ -944,6 +1021,7 @@ function TabIndicator({
   selectedKey: string;
   labelOf: (tab: CollabTabRef) => string;
   onSelect: (key: string) => void;
+  onPressActiveTab?: (tab: CollabTabRef) => void;
   pan: ReturnType<typeof Gesture.Pan>;
   dragStyle: ReturnType<typeof useAnimatedStyle>;
   animStyle: ReturnType<typeof useAnimatedStyle>;
@@ -974,12 +1052,31 @@ function TabIndicator({
         <Reanimated.View style={[styles.tabStripRow, dragStyle]}>
           {tabs.map((tab) =>
             tab.key === selectedKey ? (
-              <View key={tab.key} style={styles.pill} testID={`collab-tab-pill-${tab.key}`}>
-                <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
-                <Text numberOfLines={1} style={styles.pillText}>
-                  {labelOf(tab)}
-                </Text>
-              </View>
+              tab.mode === 'cobrowser' && tab.id ? (
+                <TouchableOpacity
+                  key={tab.key}
+                  style={styles.pill}
+                  onPress={() => onPressActiveTab?.(tab)}
+                  activeOpacity={0.75}
+                  hitSlop={HIT_SLOP}
+                  accessibilityRole="button"
+                  accessibilityLabel={labelOf(tab)}
+                  accessibilityHint="再次点击展开或收起底部地址栏与网页操作"
+                  testID={`collab-tab-pill-${tab.key}`}
+                >
+                  <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
+                  <Text numberOfLines={1} style={styles.pillText}>
+                    {labelOf(tab)}
+                  </Text>
+                </TouchableOpacity>
+              ) : (
+                <View key={tab.key} style={styles.pill} testID={`collab-tab-pill-${tab.key}`}>
+                  <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
+                  <Text numberOfLines={1} style={styles.pillText}>
+                    {labelOf(tab)}
+                  </Text>
+                </View>
+              )
             ) : (
               <TouchableOpacity
                 key={tab.key}

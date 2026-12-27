@@ -250,7 +250,10 @@ describe('真实 WorkspaceBody + useCobrowserTabs 全链路旧回调重放与跨
       uri: 'https://conv1-secret.example.com/',
     });
 
-    // 打开信息面板，捕获 conv-1 的「同步桌面标签状态」按钮回调
+    // 先点击底部当前网站胶囊唤出临时地址栏，再打开信息面板捕获 conv-1 的「同步桌面标签状态」按钮回调
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
     await act(async () => {
       findPressable(tree, 'cobrowser-info-btn').props.onPress();
     });
@@ -412,7 +415,10 @@ describe('真实 WorkspaceBody + useCobrowserTabs 全链路旧回调重放与跨
       'https://alpha-returned.example.com/',
     );
 
-    // 当前新「同步桌面标签状态」按钮正常工作
+    // 当前新「同步桌面标签状态」按钮正常工作（先再次点击当前网站胶囊唤出底部临时地址栏）
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
     await act(async () => {
       findPressable(tree, 'cobrowser-info-btn').props.onPress();
     });
