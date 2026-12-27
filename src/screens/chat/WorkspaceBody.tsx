@@ -288,6 +288,22 @@ export function WorkspaceBody({
     tabId: string;
     nonce: number;
   }>({ ownerKey: titleOwnerKey, tabId: '', nonce: 0 });
+  /** 活跃浏览器标签处于地址编辑态时临时让位底部标签行，释放真实可用空间防止窄视口/键盘遮挡地址栏。 */
+  const [cobrowserAddressEditingState, setCobrowserAddressEditingState] = useState<{
+    ownerKey: string;
+    tabId: string | null;
+  }>({ ownerKey: titleOwnerKey, tabId: null });
+  const handleCobrowserAddressEditingChange = useCallback(
+    (tabKey: string, editing: boolean) => {
+      setCobrowserAddressEditingState((prev) => {
+        const curTabId = prev.ownerKey === titleOwnerKey ? prev.tabId : null;
+        const nextTabId = editing ? tabKey : curTabId === tabKey ? null : curTabId;
+        if (prev.ownerKey === titleOwnerKey && prev.tabId === nextTabId) return prev;
+        return { ownerKey: titleOwnerKey, tabId: nextTabId };
+      });
+    },
+    [titleOwnerKey],
+  );
   const handlePressActiveTab = useCallback(
     (tab: CollabTabRef) => {
       if (tab.mode !== 'cobrowser' || !tab.id) return;
@@ -866,6 +882,7 @@ export function WorkspaceBody({
                         onRefreshTabs={handleCobrowserRefresh}
                         onLiveTitleChange={handleLiveBrowserTitleChange}
                         onTopChromeThemeChange={handleCobrowserTopChromeChange}
+                        onAddressEditingChange={handleCobrowserAddressEditingChange}
                         toolbarToggleNonce={
                           toolbarToggleState.ownerKey === titleOwnerKey &&
                           toolbarToggleState.tabId === tab.id
@@ -962,6 +979,13 @@ export function WorkspaceBody({
         labelOf={labelOf}
         onSelect={setSelectedKey}
         onPressActiveTab={handlePressActiveTab}
+        hidden={
+          workspaceVisible &&
+          !pending &&
+          cobrowserAddressEditingState.ownerKey === titleOwnerKey &&
+          Boolean(selectedTab?.mode === 'cobrowser' && selectedTab.id) &&
+          cobrowserAddressEditingState.tabId === selectedTab?.id
+        }
         pan={indicatorPan}
         dragStyle={indicatorDragStyle}
         animStyle={indicatorAnimStyle}
@@ -1017,6 +1041,7 @@ function TabIndicator({
   labelOf,
   onSelect,
   onPressActiveTab,
+  hidden = false,
   pan,
   dragStyle,
   animStyle,
@@ -1028,6 +1053,7 @@ function TabIndicator({
   labelOf: (tab: CollabTabRef) => string;
   onSelect: (key: string) => void;
   onPressActiveTab?: (tab: CollabTabRef) => void;
+  hidden?: boolean;
   pan: ReturnType<typeof Gesture.Pan>;
   dragStyle: ReturnType<typeof useAnimatedStyle>;
   animStyle: ReturnType<typeof useAnimatedStyle>;
@@ -1042,14 +1068,18 @@ function TabIndicator({
   const scrollable = tabs.length > MAX_STATIC_TABS;
   const body = (
     /* 外层只负责跟着 sheet 平移（transform 走 UI 线程，比逐帧改 top 省一次布局），
-       触摸交给里面那条同尺寸的 strip。 */
-    <Reanimated.View style={[styles.tabStripWrap, animStyle]} pointerEvents="box-none">
+       触摸交给里面那条同尺寸的 strip；地址编辑聚焦态下临时隐藏并关闭触摸，避免窄视口遮挡输入框。 */
+    <Reanimated.View
+      style={[styles.tabStripWrap, animStyle, hidden && styles.tabStripHidden]}
+      pointerEvents={hidden ? 'none' : 'box-none'}
+      testID="collab-tab-indicator"
+    >
       <ScrollView
         horizontal
-        scrollEnabled={scrollable}
+        scrollEnabled={scrollable && !hidden}
         /* 整条带子收触摸：它**就是**走马灯的拖拽条，胶囊两侧的空白也得能划。它只有 44pt
            高、又浮在 sheet 顶沿上方，挡掉的那一条画布可以接受。 */
-        pointerEvents="auto"
+        pointerEvents={hidden ? 'none' : 'auto'}
         showsHorizontalScrollIndicator={false}
         style={styles.tabStrip}
         contentContainerStyle={styles.tabStripContent}
@@ -1320,6 +1350,9 @@ function createStyles(c: AppColors) {
       right: 0,
       height: INDICATOR_STRIP_HEIGHT,
       zIndex: 5,
+    },
+    tabStripHidden: {
+      opacity: 0,
     },
     /** 浮在正文之上，不占正文的位（正文只给 header 让位）。 */
     tabStrip: { flex: 1 },

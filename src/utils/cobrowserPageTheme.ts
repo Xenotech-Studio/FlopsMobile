@@ -50,15 +50,20 @@ export type CobrowserDocumentThemeBinding = {
   token: string;
   expectedOrigin: string;
   expectedPath: string;
+  /** 仅保存在本机内存中的完整规范化 URL（含 query/hash），用于识别同 pathname 仅变 query/hash 的 SPA 路由切换；绝不写入日志或跨桥回传 */
+  expectedFullUrl: string;
   /** 首次载入该文档时的路径（用于兼容 iOS WKWebView SPA pushState 后 frameInfo.request.URL 仍停留在首载路径的情况） */
   initialDocPath: string;
   navigationPending: boolean;
 };
 
-/** 仅提取 http(s) URL 的规范化 origin 与 pathname（不保留 query/fragment/userinfo）。 */
+/**
+ * 解析 http(s) URL 的规范化 origin、pathname 与仅限本机内存比对的完整 URL（含 query/hash）。
+ * 绝不接受含 userinfo 或非 http(s) 协议的 URL；`normalizedFullUrl` 仅供本机内存判变，绝不跨桥或写日志。
+ */
 export function extractHttpOriginAndPath(
   rawUrl: unknown,
-): { origin: string; pathname: string; isBareOrigin: boolean } | null {
+): { origin: string; pathname: string; normalizedFullUrl: string; isBareOrigin: boolean } | null {
   if (typeof rawUrl !== 'string') return null;
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 2048) return null;
@@ -68,7 +73,12 @@ export function extractHttpOriginAndPath(
     if (u.username || u.password) return null;
     const origin = u.origin.toLowerCase();
     const isBareOrigin = /^https?:\/\/[^/?#]+$/i.test(trimmed);
-    return { origin, pathname: u.pathname || '/', isBareOrigin };
+    return {
+      origin,
+      pathname: u.pathname || '/',
+      normalizedFullUrl: `${origin}${u.pathname || '/'}${u.search}${u.hash}`,
+      isBareOrigin,
+    };
   } catch {
     return null;
   }
@@ -634,6 +644,7 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
     }
     var SKIP_TAGS = { IMG: 1, VIDEO: 1, CANVAS: 1, IFRAME: 1, SVG: 1, PICTURE: 1 };
     var activeToken = NEXT_TOKEN;
+    var boundHref = String(window.location && window.location.href || '');
     var lastSent = '';
     var timer = null;
     var settleTimer = null;
@@ -677,6 +688,10 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
     function sample() {
       try {
         if (window.top !== window.self) return;
+        // 若同文档 SPA 已发生 pushState/replaceState/hashchange（含仅变 query/hash），
+        // 在宿主下发新世代 token 前停止沿用旧 token 上报（boundHref 仅留探针闭包内，绝不上报跨桥）。
+        var currentHref = String(window.location && window.location.href || '');
+        if (boundHref && currentHref && currentHref !== boundHref) return;
         var origin = String(window.location && window.location.origin || '');
         if (!/^https?:\\/\\//i.test(origin)) return;
         var pathname = String(window.location && window.location.pathname || '/').slice(0, 512);
@@ -709,6 +724,7 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
 
     function updateToken(nextToken) {
       activeToken = nextToken;
+      boundHref = String(window.location && window.location.href || '');
       lastSent = '';
       if (timer) { clearTimeout(timer); timer = null; }
       if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }

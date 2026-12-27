@@ -129,6 +129,8 @@ export type CobrowserWebViewPageProps = {
   onLiveTitleChange?: (tabKey: string, title: string) => void;
   /** 网页顶部背景色相容判定结果回调（供顶部安全区/顶栏渐变与状态栏适配）。 */
   onTopChromeThemeChange?: (tabKey: string, theme: CobrowserTopChromeTheme | null) => void;
+  /** 通知外层当前标签是否正处于底部地址栏编辑聚焦态（编辑态下底部走马灯胶囊临时让位，避免窄视口/键盘遮挡与半截裁切）。 */
+  onAddressEditingChange?: (tabKey: string, editing: boolean) => void;
   /** 再次点击底部当前网站胶囊时递增：用于唤出或收起底部临时地址栏（默认收起）。 */
   toolbarToggleNonce?: number;
   /** 聊天 sheet 视觉顶沿（含键盘位移），供底部临时地址栏 1:1 跟随走马灯并避让键盘。 */
@@ -268,6 +270,7 @@ export function CobrowserWebViewPage({
   onRefreshTabs,
   onLiveTitleChange,
   onTopChromeThemeChange,
+  onAddressEditingChange,
   toolbarToggleNonce = 0,
   sheetTopY,
   sheetTopYMax = 0,
@@ -333,6 +336,7 @@ export function CobrowserWebViewPage({
       const info = extractHttpOriginAndPath(nextUrl);
       const expectedOrigin = info?.origin ?? '';
       const expectedPath = info?.pathname ?? '';
+      const expectedFullUrl = info?.normalizedFullUrl ?? '';
       const initialDocPath =
         opts.preserveInitialPath &&
         prevBinding &&
@@ -346,6 +350,7 @@ export function CobrowserWebViewPage({
         token: `d${epoch}_${rand}`,
         expectedOrigin,
         expectedPath,
+        expectedFullUrl,
         initialDocPath,
         navigationPending: opts.pending,
       };
@@ -360,6 +365,7 @@ export function CobrowserWebViewPage({
         token: `d1_${Math.random().toString(36).slice(2, 10)}`,
         expectedOrigin: info?.origin ?? '',
         expectedPath: info?.pathname ?? '',
+        expectedFullUrl: info?.normalizedFullUrl ?? '',
         initialDocPath: info?.pathname ?? '',
         navigationPending: true,
       };
@@ -595,6 +601,18 @@ export function CobrowserWebViewPage({
       onTopChromeThemeChange?.(tab.key, null);
     },
     [onTopChromeThemeChange, tab.key],
+  );
+
+  const isEditingAddressActive = isPageActive && canLoad && toolbarOpen && addressEditing;
+  useEffect(() => {
+    onAddressEditingChange?.(tab.key, isEditingAddressActive);
+  }, [onAddressEditingChange, tab.key, isEditingAddressActive]);
+
+  useEffect(
+    () => () => {
+      onAddressEditingChange?.(tab.key, false);
+    },
+    [onAddressEditingChange, tab.key],
   );
 
   const pauseTopFrameMediaBestEffort = useCallback(() => {
@@ -1226,11 +1244,11 @@ export function CobrowserWebViewPage({
         const nextInfo = extractHttpOriginAndPath(nextUrl);
         if (nextInfo) {
           const cur = docThemeBindingRef.current;
-          const urlChanged =
-            nextInfo.origin !== cur.expectedOrigin || nextInfo.pathname !== cur.expectedPath;
+          // 按本机完整 URL（含 query/hash，仅留内存不外传）判变，确保同 pathname 仅变 query/hash 的 SPA 路由也推进代次
+          const fullUrlChanged = nextInfo.normalizedFullUrl !== cur.expectedFullUrl;
           if (cur.navigationPending) {
-            // 正在加载中的重定向（如 302 跳转）：同步目标文档 origin/path，保持 pending 等 onLoadEnd 统一注入
-            if (urlChanged) {
+            // 正在加载中的重定向（如 302 跳转）：同步目标文档完整 URL，保持 pending 等 onLoadEnd 统一注入
+            if (fullUrlChanged) {
               const redirected = createDocumentBinding(nextUrl, { pending: true });
               docThemeBindingRef.current = redirected;
               setSampledSurfaceState({
@@ -1240,9 +1258,9 @@ export function CobrowserWebViewPage({
                 surface: null,
               });
             }
-          } else if (!navState.loading && urlChanged) {
-            // SPA 前端路由切换（history.pushState / popstate，不触发 onLoadStart/onLoadEnd）：
-            // 同步推进文档世代 + 签发新 probe token + 立刻在主帧重采，阻断旧路由延迟消息覆盖。
+          } else if (!navState.loading && fullUrlChanged) {
+            // SPA 同文档路由切换（iOS/Android pushState / replaceState / popstate / hashchange，含仅变 query/hash）：
+            // 同步推进路由采样代次 + 签发新 probe token + 立刻在主帧重采，阻断旧路由延迟消息覆盖并确保正向继续采样。
             const spaBinding = createDocumentBinding(
               nextUrl,
               { pending: false, preserveInitialPath: nextInfo.origin === cur.expectedOrigin },
@@ -1272,7 +1290,7 @@ export function CobrowserWebViewPage({
   );
 
   const handleLoadStart = useCallback(
-    (e?: { nativeEvent?: { url?: string } }) => {
+    (e?: { nativeEvent?: { url?: string; loading?: boolean } }) => {
       if (
         !mountedRef.current ||
         !canLoadRef.current ||
@@ -1281,15 +1299,54 @@ export function CobrowserWebViewPage({
       ) {
         return;
       }
-      setLoading(true);
-      setProgress(0.12);
-      setWebError(null);
-      // 每次顶层导航开始（含 A→B 与同 URL 重载）立即推进文档世代并清零旧色，阻断旧文档迟到消息覆盖
       const nextUrl =
         (typeof e?.nativeEvent?.url === 'string' ? e.nativeEvent.url.trim() : '') ||
         currentUrlRef.current ||
         activeLoadUrlRef.current ||
         '';
+      const nextInfo = extractHttpOriginAndPath(nextUrl);
+      const cur = docThemeBindingRef.current;
+
+      // Android 特有差异（实查 RNCWebViewClient.doUpdateVisitedHistory）：
+      // SPA pushState/replaceState/hashchange 会触发 TopLoadingStartEvent 且 loading=false（progress 仍为 100），
+      // 且后续不会触发 onPageFinished/onLoadEnd。此处识别该同文档路由切换并立即签发新代次 + 注入探针，
+      // 既让旧路由 token 立即失效，又防止 navigationPending 卡死导致正向采样中断。
+      const isAndroidSameDocSpaRoute =
+        e?.nativeEvent?.loading === false &&
+        !cur.navigationPending &&
+        nextInfo !== null &&
+        nextInfo.origin === cur.expectedOrigin &&
+        nextInfo.normalizedFullUrl !== cur.expectedFullUrl;
+
+      if (isAndroidSameDocSpaRoute) {
+        setCurrentUrl(nextUrl);
+        if (canonicalLoadUrl && nextUrl !== canonicalLoadUrl) {
+          setUserNavigatedLocally(true);
+        }
+        const spaBinding = createDocumentBinding(
+          nextUrl,
+          { pending: false, preserveInitialPath: true },
+          cur,
+        );
+        docThemeBindingRef.current = spaBinding;
+        setSampledSurfaceState({
+          ownerIdentity,
+          instanceIdentity,
+          docEpoch: spaBinding.docEpoch,
+          surface: null,
+        });
+        try {
+          webViewRef.current?.injectJavaScript(buildCobrowserThemeProbeJs(spaBinding.token));
+        } catch {
+          // ignore native race
+        }
+        return;
+      }
+
+      setLoading(true);
+      setProgress(0.12);
+      setWebError(null);
+      // 每次真实顶层导航开始（含 A→B 与同 URL 重载）立即推进文档世代并清零旧色，阻断旧文档迟到消息覆盖
       const nextBinding = createDocumentBinding(nextUrl, { pending: true });
       docThemeBindingRef.current = nextBinding;
       setSampledSurfaceState({
@@ -1299,7 +1356,7 @@ export function CobrowserWebViewPage({
         surface: null,
       });
     },
-    [ownerIdentity, instanceIdentity, createDocumentBinding],
+    [ownerIdentity, instanceIdentity, canonicalLoadUrl, createDocumentBinding],
   );
 
   const handleLoadProgress = useCallback(
@@ -1330,7 +1387,8 @@ export function CobrowserWebViewPage({
       }
       setLoading(false);
       setProgress(1);
-      // 文档加载完毕：核对最终落地 URL（覆盖服务端 302 重定向场景），关闭 pending 并在主帧注入绑定本世代 token 的只读探针
+      // 文档加载完毕：按本机完整 URL（含 query/hash）核对最终落地地址（覆盖 302 重定向与 iOS HistoryShim SPA 路由），
+      // 关闭 pending 并在主帧注入绑定本世代 token 的只读探针
       const loadedUrl =
         (typeof e?.nativeEvent?.url === 'string' ? e.nativeEvent.url.trim() : '') ||
         currentUrlRef.current ||
@@ -1338,12 +1396,14 @@ export function CobrowserWebViewPage({
         '';
       const loadedInfo = extractHttpOriginAndPath(loadedUrl);
       let activeBinding = docThemeBindingRef.current;
-      if (
-        loadedInfo &&
-        (loadedInfo.origin !== activeBinding.expectedOrigin ||
-          loadedInfo.pathname !== activeBinding.expectedPath)
-      ) {
-        activeBinding = createDocumentBinding(loadedUrl, { pending: false });
+      if (loadedInfo && loadedInfo.normalizedFullUrl !== activeBinding.expectedFullUrl) {
+        const isSameOriginSpa =
+          !activeBinding.navigationPending && loadedInfo.origin === activeBinding.expectedOrigin;
+        activeBinding = createDocumentBinding(
+          loadedUrl,
+          { pending: false, preserveInitialPath: isSameOriginSpa },
+          activeBinding,
+        );
         docThemeBindingRef.current = activeBinding;
         setSampledSurfaceState({
           ownerIdentity,

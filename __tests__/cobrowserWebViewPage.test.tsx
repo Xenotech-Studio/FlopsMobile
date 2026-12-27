@@ -1718,8 +1718,125 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       expect.objectContaining({ hex: '#f8fafc' }),
     );
 
-    // 5) SPA 前端路由切换（不触发 onLoadStart/onLoadEnd）：onNavigationStateChange 同步签发 tokenSpa 并重注探针，
-    //    兼容 iOS frameInfo.request.URL 仍停留首载路径 /page-b，同时拒绝旧 tokenB2 与同源 iframe
+    // 5) 同 pathname 仅变 query（?mode=a -> ?mode=b）与仅变 hash（#s1 -> #s2）的 SPA 路由切换：
+    //    5a) iOS 风格（onNavigationStateChange loading=false）：同 pathname 仅变 query 必须推进代次并废弃旧 tokenB2，
+    //        且桥接消息与注入脚本中绝不出现 query/hash；
+    await act(async () => {
+      (
+        mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onNavigationStateChange as (
+          s: Record<string, unknown>,
+        ) => void
+      )({
+        url: 'https://other.example.org/page-b?mode=light_secret',
+        title: 'Query Light',
+        canGoBack: true,
+        canGoForward: false,
+        loading: false,
+      });
+    });
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+    const tokenQueryA = extractLatestProbeToken();
+    expect(tokenQueryA).not.toBe(tokenB2);
+    // 注入脚本绝不含 query/hash
+    const lastInjectedJs = String(
+      mockWebViewInstances[mockWebViewInstances.length - 1].injectJavaScript.mock.calls.slice(-1)[0][0],
+    );
+    expect(lastInjectedJs).not.toContain('light_secret');
+
+    // 旧 tokenB2（相同 pathname /page-b，旧 query）无法覆盖新 query 路由
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenB2,
+        isTopFrame: true,
+        frameOrigin: 'https://other.example.org',
+        framePath: '/page-b',
+        metaColor: '#fef3c7',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://other.example.org/page-b?mode=light_secret',
+    );
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+    // 新 tokenQueryA 正向采样生效
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenQueryA,
+        isTopFrame: true,
+        frameOrigin: 'https://other.example.org',
+        framePath: '/page-b',
+        metaColor: '#fef3c7',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://other.example.org/page-b?mode=light_secret',
+    );
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
+      'shared:t1',
+      expect.objectContaining({ hex: '#fef3c7' }),
+    );
+
+    // 5b) Android 风格（doUpdateVisitedHistory -> onLoadStart loading=false，永不触发 onLoadEnd）：
+    //     同 pathname 仅变 query (?mode=light_secret -> ?mode=dark_secret#h2) 推进代次、废弃 tokenQueryA，
+    //     且不会卡死 navigationPending，新 tokenAndroidSpa 正向采样立刻生效！
+    await act(async () => {
+      (
+        mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadStart as (e: {
+          nativeEvent: { url: string; loading?: boolean };
+        }) => void
+      )({ nativeEvent: { url: 'https://other.example.org/page-b?mode=dark_secret#h2', loading: false } });
+    });
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+    const tokenAndroidSpa = extractLatestProbeToken();
+    expect(tokenAndroidSpa).not.toBe(tokenQueryA);
+
+    // 旧 tokenQueryA 迟到消息被拒（相同 origin+pathname！）
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenQueryA,
+        isTopFrame: true,
+        frameOrigin: 'https://other.example.org',
+        framePath: '/page-b',
+        metaColor: '#fef3c7',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://other.example.org',
+    );
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+    // 新 tokenAndroidSpa 正向采样（模拟 Android bare origin，无 onLoadEnd）正常更新
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenAndroidSpa,
+        isTopFrame: true,
+        frameOrigin: 'https://other.example.org',
+        framePath: '/page-b',
+        metaColor: '#eff6ff',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://other.example.org',
+    );
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
+      'shared:t1',
+      expect.objectContaining({ hex: '#eff6ff' }),
+    );
+
+    // 5c) SPA pathname 切换（不触发 onLoadStart/onLoadEnd）：onNavigationStateChange 同步签发 tokenSpa 并重注探针，
+    //    兼容 iOS frameInfo.request.URL 仍停留首载路径 /page-b，同时拒绝旧 tokenAndroidSpa 与同源 iframe
     await act(async () => {
       (
         mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onNavigationStateChange as (
@@ -1735,7 +1852,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     });
     expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
     const tokenSpa = extractLatestProbeToken();
-    expect(tokenSpa).not.toBe(tokenB2);
+    expect(tokenSpa).not.toBe(tokenAndroidSpa);
 
     await emitWebMsg(
       {
@@ -2003,6 +2120,112 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     expect(kbGeo.infoMaxHeight).toBe(0);
     expect(kbGeo.infoOpacity).toBe(0);
     expect(kbGeo.opacity).toBe(1);
+
+    // 5) 极窄空间 (sheetY=186，胶囊上方仅 38pt < 44pt)：浏览态严禁半截裁切，整体隐藏（height=0, opacity=0）；
+    //    点击编辑网址后通知外层让位底部胶囊，地址输入在真实可用空间 (102..178 = 76pt) 完整无裁切显示！
+    const onAddressEditingChange = jest.fn();
+    liveSheetTopY.value = 186;
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          onAddressEditingChange={onAddressEditingChange}
+          sheetTopY={liveSheetTopY as never}
+          sheetTopYMax={720}
+          topInset={96}
+          viewportBottomInset={310}
+        />,
+      );
+    });
+    const narrowBrowseDock = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
+    const narrowBrowseStyle = flattenStyle(narrowBrowseDock.props.style);
+    expect(narrowBrowseStyle.height).toBe(0);
+    expect(narrowBrowseStyle.opacity).toBe(0);
+
+    // 模拟在可用空间点开地址栏进入编辑聚焦态，再被键盘压到 sheetY=186 -> 完整呈现不裁半截不侵入顶栏
+    liveSheetTopY.value = 480;
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          onAddressEditingChange={onAddressEditingChange}
+          sheetTopY={liveSheetTopY as never}
+          sheetTopYMax={720}
+          topInset={96}
+          viewportBottomInset={310}
+        />,
+      );
+    });
+    act(() => {
+      findPressable(tree, 'cobrowser-address-bar').props.onPress();
+    });
+    expect(onAddressEditingChange).toHaveBeenLastCalledWith('shared:t1', true);
+
+    liveSheetTopY.value = 186;
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          onAddressEditingChange={onAddressEditingChange}
+          sheetTopY={liveSheetTopY as never}
+          sheetTopYMax={720}
+          topInset={96}
+          viewportBottomInset={310}
+        />,
+      );
+    });
+    const narrowEditDock = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
+    const narrowEditStyle = flattenStyle(narrowEditDock.props.style);
+    expect((narrowEditStyle.transform as Array<{ translateY?: number }>)[0].translateY).toBe(102);
+    expect(narrowEditStyle.height).toBe(76);
+    expect(narrowEditStyle.opacity).toBe(1);
+
+    // 6) 超窄极端压缩 (sheetY=140，连 sheet 顶沿到顶栏都仅 30pt < 44pt)：绝不虚构空间或半截裁切，整体隐藏
+    liveSheetTopY.value = 140;
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          onAddressEditingChange={onAddressEditingChange}
+          sheetTopY={liveSheetTopY as never}
+          sheetTopYMax={720}
+          topInset={96}
+          viewportBottomInset={310}
+        />,
+      );
+    });
+    const extremeEditDock = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
+    const extremeEditStyle = flattenStyle(extremeEditDock.props.style);
+    expect(extremeEditStyle.height).toBe(0);
+    expect(extremeEditStyle.opacity).toBe(0);
 
     await act(async () => {
       tree.unmount();

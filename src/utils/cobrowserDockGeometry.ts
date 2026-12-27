@@ -6,9 +6,15 @@
  *  1. 单一坐标源：两者均以工作区顶沿（y = 0）为原点，直接由 `sheetTopY` / `sheetTopYMax` 驱动，
  *     不再混用静态 `viewportBottomInset` 托底，保证向上/向下任意拖动 sheet 时网址栏始终紧贴
  *     底部网站标签行正上方、零分离；
- *  2. 严格边界约束：浮层盒严格限定在 `[topInset + DOCK_TOP_MARGIN, pillTopY - DOCK_PILL_GAP]`
- *     区间内，高档位或软键盘压缩视口时信息面板按实际剩余空间自动缩高并保持可滚动（或空间不足时
- *     自动折叠避让），数学保证绝不侵入顶部标题/按钮栏，也绝不盖住底部走马灯胶囊手势区。
+ *  2. 严禁半截裁切与虚构空间：
+ *     - 浏览态（`!addressEditing`）：锚定在底部胶囊正上方（`pillTopY - DOCK_PILL_GAP`），
+ *       仅当真实可用高度 `>= barHeight` 时完整显示（`visible = true, boxHeight >= barHeight`）；
+ *       空间不足时整体隐藏（`visible = false, boxHeight = 0, opacity = 0`），绝不裁成半截；
+ *     - 编辑聚焦态（`addressEditing`）：底部标签行临时让位，输入栏直接锚定在 sheet 顶沿上方
+ *       安全区（`effectiveSheetY - DOCK_SHEET_EDIT_GAP`），释放底部胶囊占用的 38pt 真实物理空间，
+ *       依然严守 `topInset + DOCK_TOP_MARGIN` 顶栏下沿红线；若连 sheet 顶沿到顶栏之间都放不下
+ *       完整单行地址栏，则诚实整体隐藏，绝不虚构空间、绝不侵入顶部标题栏、绝不半截裁切；
+ *  3. 信息面板按真实剩余空间动态限高并保持可滚动，不足最小可读高度（56pt）时自动折叠避让。
  */
 
 /** 底部走马灯胶囊高度（与 WorkspaceBody styles.pill 一致）。 */
@@ -24,8 +30,10 @@ export const COBROWSER_INDICATOR_SHEET_GAP = 10;
 export const COBROWSER_INDICATOR_RESERVE =
   COBROWSER_INDICATOR_SHEET_GAP + COBROWSER_TAB_PILL_HEIGHT + COBROWSER_INDICATOR_PAD;
 
-/** 底部临时地址栏底沿与底部网站标签胶囊上沿的间距。 */
+/** 浏览态底部临时地址栏底沿与底部网站标签胶囊上沿的间距。 */
 export const COBROWSER_DOCK_PILL_GAP = 8;
+/** 编辑聚焦态（底部标签行让位）地址栏底沿与 sheet 顶沿的安全间距。 */
+export const COBROWSER_DOCK_SHEET_EDIT_GAP = 8;
 /** 顶部标题/按钮栏下沿与临时地址栏/信息面板顶沿的最小安全间距。 */
 export const COBROWSER_DOCK_TOP_MARGIN = 6;
 /** 信息面板与地址栏卡片之间的间距。 */
@@ -61,18 +69,22 @@ export type CobrowserDockLayoutInput = {
 export type CobrowserDockLayout = {
   /** 浮层安全盒顶沿（恒 === topInset + COBROWSER_DOCK_TOP_MARGIN，永不侵入顶栏） */
   ceilingY: number;
-  /** 浮层安全盒底沿（同源紧贴 pillTopY - COBROWSER_DOCK_PILL_GAP，永不盖住底部胶囊） */
+  /** 浮层安全盒底沿（浏览态 === pillTopY - 8；编辑态让开胶囊后 === effectiveSheetY - 8） */
   anchorBottomY: number;
-  /** 安全盒高度（= max(0, anchorBottomY - ceilingY)） */
+  /** 安全盒实际高度：要么 >= barHeight 完整显示，要么 === 0 整体隐藏（数学保证零半截裁切） */
   boxHeight: number;
-  /** 信息面板当前允许的最大高度（0 表示空间不足已折叠避让） */
+  /** 当前空间是否足够完整呈现地址栏 */
+  visible: boolean;
+  /** 信息面板当前允许的最大高度（0 表示空间不足或未展开） */
   infoMaxHeight: number;
   /** 信息面板是否可见 */
   infoVisible: boolean;
-  /** 浮层整体不透明度（空间极度压缩时平滑淡出，避免截断残影） */
+  /** 浮层整体不透明度（visible=true 时恒为 1，visible=false 时恒为 0） */
   opacity: number;
-  /** 当前空间是否不足以完整容纳单行地址栏 */
+  /** 真实可用高度是否不足以完整容纳单行地址栏 */
   cramped: boolean;
+  /** 编辑态是否已上移/接管原底部胶囊区以换取真实可用输入空间 */
+  usesSheetSafeAnchor: boolean;
 };
 
 export function computeTabIndicatorLayout(
@@ -115,10 +127,18 @@ export function computeCobrowserDockLayout(
 
   let anchorBottomY: number;
   let indicatorOpacity = 1;
+  let usesSheetSafeAnchor = false;
+
   if (input.hasSheetTopY) {
     const ind = computeTabIndicatorLayout(input.sheetTopY, input.sheetTopYMax, input.topInset);
-    anchorBottomY = ind.pillTopY - COBROWSER_DOCK_PILL_GAP;
     indicatorOpacity = ind.opacity;
+    if (input.addressEditing) {
+      // 编辑聚焦态：底部标签行临时让位，地址栏直接锚定在 sheet 顶沿上方真实安全区（绝不侵入顶栏）
+      anchorBottomY = ind.effectiveSheetY - COBROWSER_DOCK_SHEET_EDIT_GAP;
+      usesSheetSafeAnchor = true;
+    } else {
+      anchorBottomY = ind.pillTopY - COBROWSER_DOCK_PILL_GAP;
+    }
   } else {
     anchorBottomY =
       typeof input.fallbackAnchorBottomY === 'number'
@@ -126,33 +146,32 @@ export function computeCobrowserDockLayout(
         : ceilingY + safeBarHeight + COBROWSER_DOCK_INFO_MAX_HEIGHT;
   }
 
-  const boxHeight = Math.max(0, anchorBottomY - ceilingY);
-  const rawInfoSpace = input.infoOpen
-    ? boxHeight - safeBarHeight - COBROWSER_DOCK_INFO_GAP
-    : 0;
+  const rawAvailableHeight = Math.max(0, anchorBottomY - ceilingY);
+  const cramped = rawAvailableHeight < safeBarHeight;
+  // 防半截硬约束：只有真实可用空间 >= 完整地址栏高度（且浏览态下底部胶囊未被压没）时才呈现；
+  // 极窄空间直接整体隐藏（boxHeight = 0, opacity = 0），绝不把地址栏裁成半截，也不虚构空间。
+  const visible = !cramped && (input.addressEditing ? true : indicatorOpacity > 0);
+  const boxHeight = visible ? rawAvailableHeight : 0;
+
+  const rawInfoSpace =
+    visible && input.infoOpen && !input.addressEditing
+      ? boxHeight - safeBarHeight - COBROWSER_DOCK_INFO_GAP
+      : 0;
   const infoMaxHeight =
-    input.infoOpen && rawInfoSpace >= COBROWSER_DOCK_INFO_MIN_HEIGHT
+    rawInfoSpace >= COBROWSER_DOCK_INFO_MIN_HEIGHT
       ? Math.min(COBROWSER_DOCK_INFO_MAX_HEIGHT, rawInfoSpace)
       : 0;
   const infoVisible = infoMaxHeight > 0;
-  const cramped = boxHeight < safeBarHeight;
-
-  let opacity = 1;
-  if (cramped) {
-    if (input.addressEditing && boxHeight >= 32) {
-      opacity = 1;
-    } else {
-      opacity = Math.max(0, Math.min(1, boxHeight / safeBarHeight)) * indicatorOpacity;
-    }
-  }
 
   return {
     ceilingY,
     anchorBottomY,
     boxHeight,
+    visible,
     infoMaxHeight,
     infoVisible,
-    opacity,
+    opacity: visible ? 1 : 0,
     cramped,
+    usesSheetSafeAnchor,
   };
 }

@@ -988,6 +988,20 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     // sheetY=660 -> pillTopY = 660 - 10 - 28 = 622，即使静态 viewportBottomInset 仍为 310 也紧贴不分离
     checkSyncedGap(622);
 
+    // 点开地址栏编辑态：底部 TabIndicator 临时让位（pointerEvents='none' + opacity=0），退出编辑后立即恢复
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-bar').props.onPress();
+    });
+    const indicatorEditing = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
+    expect(indicatorEditing.props.pointerEvents).toBe('none');
+    expect(flattenStyle(indicatorEditing.props.style).opacity).toBe(0);
+
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+    });
+    const indicatorRestored = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
+    expect(indicatorRestored.props.pointerEvents).toBe('box-none');
+
     // 切到 t2 并上报暗色（浅色 App 下不相容）-> 立即回退 null
     await act(async () => {
       findPressable(tree, 'collab-tab-dot-cobrowser:shared:t2').props.onPress();

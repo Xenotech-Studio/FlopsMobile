@@ -73,6 +73,7 @@ describe('cobrowserPageTheme', () => {
       token: 'd2_abc123',
       expectedOrigin: 'https://docs.example.com',
       expectedPath: '/guide',
+      expectedFullUrl: 'https://docs.example.com/guide?tab=a',
       initialDocPath: '/guide',
       navigationPending: false,
     };
@@ -169,15 +170,17 @@ describe('cobrowserPageTheme', () => {
       expect(doesThemeMessageMatchDocument(spaMsg, spaBinding, 'https://docs.example.com/other-iframe')).toBe(false);
     });
 
-    it('extractHttpOriginAndPath strips query/hash and rejects credentials or non-http(s)', () => {
+    it('extractHttpOriginAndPath preserves full URL only for local comparison and rejects credentials or non-http(s)', () => {
       expect(extractHttpOriginAndPath('https://Docs.Example.com/a/b?tok=1#h')).toEqual({
         origin: 'https://docs.example.com',
         pathname: '/a/b',
+        normalizedFullUrl: 'https://docs.example.com/a/b?tok=1#h',
         isBareOrigin: false,
       });
       expect(extractHttpOriginAndPath('https://docs.example.com')).toEqual({
         origin: 'https://docs.example.com',
         pathname: '/',
+        normalizedFullUrl: 'https://docs.example.com/',
         isBareOrigin: true,
       });
       expect(extractHttpOriginAndPath('https://user:pass@docs.example.com/')).toBeNull();
@@ -513,21 +516,30 @@ describe('cobrowserPageTheme', () => {
       expect(Object.keys(env.documentObj)).toEqual(docKeysBefore);
       expect(env.getObserverCount()).toBe(1);
 
-      // Schedule a mutation on old token, then switch SPA route & re-inject with new token:
-      // old pending timer MUST be cancelled and new payload must carry d2_spa!
-      env.triggerMutation();
-      env.locationObj.pathname = '/spa-next';
+      // Schedule a mutation on old token, then switch SPA route (including same-pathname query-only change):
+      // before host injects the new token, probe MUST stop posting under stale d1_first!
+      env.locationObj.search = '?view=secret_next';
+      env.locationObj.href = 'https://docs.example.com/guide?view=secret_next#private-anchor';
       env.bodyEl.__bg = 'rgb(254, 243, 199)';
+      env.triggerMutation();
+      env.flushTimers();
+      expect(env.posted).toHaveLength(1);
+
+      // Once host injects new token for the new query/route, probe refreshes boundHref and posts under d2_spa
+      // while STILL leaking zero query/hash over the bridge!
+      env.locationObj.pathname = '/spa-next';
+      env.locationObj.href = 'https://docs.example.com/spa-next?view=secret_next#private-anchor';
       vm.runInNewContext(buildCobrowserThemeProbeJs('d2_spa'), env.sandbox);
       expect(env.getObserverCount()).toBe(1);
       expect(env.posted).toHaveLength(2);
+      expect(env.posted[1]).not.toContain('secret_next');
+      expect(env.posted[1]).not.toContain('private-anchor');
       expect(JSON.parse(env.posted[1])).toMatchObject({
         token: 'd2_spa',
         framePath: '/spa-next',
         bodyColor: 'rgb(254, 243, 199)',
       });
       env.flushTimers();
-      // Flushing timers after updateToken emits no stale d1_first message
       for (const raw of env.posted.slice(1)) {
         expect(JSON.parse(raw).token).toBe('d2_spa');
       }
