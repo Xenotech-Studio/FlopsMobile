@@ -58,6 +58,12 @@ import { docsTreeStore } from '../docs/docsTreeStore';
 import { DocBodyView } from '../docs/DocBodyView';
 import { TaskFlowChartView } from '../../components/TaskFlowChartView';
 import { useCobrowserTabs } from '../../hooks/useCobrowserTabs';
+import { canLoadCobrowserTabInWebView } from '../../utils/cobrowserTabs';
+import {
+  createEmptyCobrowserWebViewPool,
+  reconcileCobrowserWebViewPool,
+  type CobrowserWebViewPoolState,
+} from '../../utils/cobrowserWebViewPool';
 import { CobrowserStatusPage, CobrowserWebViewPage } from './CobrowserWebViewPage';
 import {
   activeCollabTabKey,
@@ -82,6 +88,14 @@ export type WorkspaceBodyProps = {
    * 是"两个空模式"，比转圈更像出错。
    */
   pending?: boolean;
+  /**
+   * 工作区当前是否对用户可见（默认 true）。
+   * 当用户在同会话内临时收起/关闭分屏工作区（ChatScreen `collabActive=false`）时可置为 false，
+   * 以有界保留已打开的 CoBrowser WebView 现场，同时卸载非浏览器页、停用返回键拦截且绝不预加载未选网页。
+   */
+  workspaceVisible?: boolean;
+  /** 通知外层当前是否存在需要保活的已挂载 CoBrowser WebView（供同会话收起再重开保留现场）。 */
+  onCobrowserRetainedChange?: (hasRetained: boolean) => void;
   /**
    * 工作区里任何一次触摸开始时调一下（调用方用来收键盘）。
    *
@@ -164,6 +178,8 @@ export function WorkspaceBody({
   focusModeRequest,
   useDocumentPageWidth = false,
   pending,
+  workspaceVisible = true,
+  onCobrowserRetainedChange,
   onUserTouch,
   onSelectTab,
   onTitleChange,
@@ -245,12 +261,33 @@ export function WorkspaceBody({
     tabKeys,
     preferredCobrowserKey,
   );
+  /** 记住当前会话中用户最后停过的 CoBrowser 页签，便于收起工作区再经 ⋯ 重开时回到原页签。 */
+  const lastSelectedCobrowserKeyRef = useRef<{ ownerKey: string; key: string | null }>({
+    ownerKey: titleOwnerKey,
+    key: null,
+  });
+  if (lastSelectedCobrowserKeyRef.current.ownerKey !== titleOwnerKey) {
+    lastSelectedCobrowserKeyRef.current = { ownerKey: titleOwnerKey, key: null };
+  }
+  if (
+    workspaceVisible &&
+    selectedKey.startsWith('cobrowser:') &&
+    selectedKey !== 'cobrowser:' &&
+    tabKeys.includes(selectedKey)
+  ) {
+    lastSelectedCobrowserKeyRef.current = { ownerKey: titleOwnerKey, key: selectedKey };
+  }
   const lastFocusNonceRef = useRef(0);
   useEffect(() => {
     if (!focusModeRequest || focusModeRequest.nonce <= 0) return;
     if (focusModeRequest.nonce === lastFocusNonceRef.current) return;
     lastFocusNonceRef.current = focusModeRequest.nonce;
     if (focusModeRequest.mode === 'cobrowser') {
+      const remembered = lastSelectedCobrowserKeyRef.current.key;
+      if (remembered && tabsRef.current.some((t) => t.key === remembered)) {
+        setSelectedKeyRaw(remembered);
+        return;
+      }
       const preferred = preferredCobrowserKeyRef.current;
       if (tabsRef.current.some((t) => t.key === preferred)) {
         setSelectedKeyRaw(preferred);
@@ -279,6 +316,46 @@ export function WorkspaceBody({
   const selectedIndex = Math.max(
     0,
     tabs.findIndex((t) => t.key === selectedKey),
+  );
+  const selectedTab = tabs[selectedIndex];
+
+  /* ── CoBrowser WebView 懒挂载 + 有界 LRU 池（不预加载未选标签；切换/收起保留现场；切账号/失权同步销毁）── */
+  const loadableCobrowserTabIds = useMemo(
+    () => cobrowser.tabs.filter(canLoadCobrowserTabInWebView).map((t) => t.key),
+    [cobrowser.tabs],
+  );
+  const activeCobrowserTabId =
+    !pending && selectedTab?.mode === 'cobrowser' && selectedTab.id ? selectedTab.id : null;
+  const [webViewPool, setWebViewPool] = useState<CobrowserWebViewPoolState>(() =>
+    reconcileCobrowserWebViewPool(createEmptyCobrowserWebViewPool(titleOwnerKey), {
+      ownerKey: titleOwnerKey,
+      loadableTabIds: loadableCobrowserTabIds,
+      activeTabId: activeCobrowserTabId,
+      workspaceVisible: workspaceVisible && !pending,
+    }),
+  );
+  const effectiveWebViewPool = reconcileCobrowserWebViewPool(webViewPool, {
+    ownerKey: titleOwnerKey,
+    loadableTabIds: loadableCobrowserTabIds,
+    activeTabId: activeCobrowserTabId,
+    workspaceVisible: workspaceVisible && !pending,
+  });
+  if (effectiveWebViewPool !== webViewPool) {
+    setWebViewPool(effectiveWebViewPool);
+  }
+  const mountedCobrowserWebViewSet = useMemo(
+    () => new Set(effectiveWebViewPool.mruTabIds),
+    [effectiveWebViewPool.mruTabIds],
+  );
+  const hasRetainedCobrowserWebViews = effectiveWebViewPool.mruTabIds.length > 0;
+  useEffect(() => {
+    onCobrowserRetainedChange?.(hasRetainedCobrowserWebViews);
+  }, [hasRetainedCobrowserWebViews, onCobrowserRetainedChange]);
+  useEffect(
+    () => () => {
+      onCobrowserRetainedChange?.(false);
+    },
+    [onCobrowserRetainedChange],
   );
   /* ── 文档名解析：胶囊标签与正文大标题共用一份 ──
      树缓存（DocsScreen 加载后写进去的进程级单例）优先；缺项拉一次全树；仍拿不到的
@@ -369,10 +446,12 @@ export function WorkspaceBody({
     [names, docItems, projectNameOf, liveBrowserTitles, cobrowser.tabByKey],
   );
 
-  const displayedTitle = !pending && tabs[selectedIndex] ? labelOf(tabs[selectedIndex]) : '';
+  const displayedTitle =
+    workspaceVisible && !pending && tabs[selectedIndex] ? labelOf(tabs[selectedIndex]) : '';
   useEffect(() => {
+    if (!workspaceVisible) return;
     onTitleChange?.(displayedTitle);
-  }, [displayedTitle, onTitleChange]);
+  }, [workspaceVisible, displayedTitle, onTitleChange]);
 
   /* ─────────────────────────── 自绘翻页轨道 ─────────────────────────── */
   /**
@@ -589,13 +668,24 @@ export function WorkspaceBody({
             style={[styles.track, { width: pageWidth * Math.max(1, tabs.length) }, trackStyle]}
           >
             {tabs.map((tab, i) => {
-              /* 占位页（cocoder）是纯静态的，常驻着；文档 / 项目 / 浏览器页要拉网络，只挂**当前页与
-                 左右相邻页**。
-                 为什么必须带上相邻页：拖拽是 1:1 跟手的，下一页在手指还按着时就已经露在屏幕上，
-                 留空壳的话看到的是一页空白滑进来。窗口固定 ±1，再远的仍留空壳 —— 一次最多三个
-                 活跃页，是这套手感必须付的成本。 */
+              /* 挂载策略：
+                 - cobrowser（可加载网页）：严格按「首次选中才挂载 + 有界 LRU（最多 4 页）」驻留，
+                   绝不预加载未选标签，切页（如 1→4→1）及同会话收起再重开保留真实 WebView 现场，
+                   失权/切会话/切账号同步销毁；
+                 - cobrowser（不可加载提示卡 / 空状态槽）：纯静态视图，仅可见且当前聚焦时渲染；
+                 - cocoder 占位页：纯静态；
+                 - cowriter / coplanner：维持既有 ±1 窗口挂载，工作区隐藏时卸载省内存。 */
               const isPlaceholder = tab.mode === 'cocoder';
-              const mounted = isPlaceholder || Math.abs(i - selectedIndex) <= 1;
+              const cobrowserItem = tab.mode === 'cobrowser' && tab.id ? cobrowser.tabByKey[tab.id] : undefined;
+              const isLoadableBrowserTab = Boolean(
+                cobrowserItem && canLoadCobrowserTabInWebView(cobrowserItem),
+              );
+              const mounted =
+                tab.mode === 'cobrowser'
+                  ? isLoadableBrowserTab
+                    ? mountedCobrowserWebViewSet.has(tab.id)
+                    : workspaceVisible && i === selectedIndex
+                  : workspaceVisible && (isPlaceholder || Math.abs(i - selectedIndex) <= 1);
               return (
                 <View key={tab.key} style={[styles.page, { width: pageWidth }]} collapsable={false}>
                   {!mounted ? null : isPlaceholder ? (
@@ -610,11 +700,11 @@ export function WorkspaceBody({
                       colors={colors}
                     />
                   ) : tab.mode === 'cobrowser' ? (
-                    tab.id && cobrowser.tabByKey[tab.id] ? (
+                    cobrowserItem ? (
                       <CobrowserWebViewPage
-                        tab={cobrowser.tabByKey[tab.id]}
+                        tab={cobrowserItem}
                         accountKey={cobrowser.accountKey}
-                        isFocused={i === selectedIndex}
+                        isFocused={workspaceVisible && i === selectedIndex}
                         deviceSummary={cobrowser.deviceSummary}
                         refreshError={cobrowser.error}
                         refreshing={cobrowser.refreshing}

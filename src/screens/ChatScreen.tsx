@@ -1951,6 +1951,20 @@ export function ChatScreen({
     mode: 'cobrowser';
     nonce: number;
   } | null>(null);
+  /** 同会话内收起工作区时保活已打开的 CoBrowser WebView（切会话/切账号/失权自动清零卸载）。 */
+  const [cobrowserRetainedOwner, setCobrowserRetainedOwner] = useState<string | null>(null);
+  const collabWorkspaceOwnerKey =
+    session && conversationId
+      ? `${session.user_id}|${session.server_base_url}|${session.access_token}::${conversationId}`
+      : '';
+  const hasRetainedCobrowserWebView =
+    Boolean(collabWorkspaceOwnerKey) && cobrowserRetainedOwner === collabWorkspaceOwnerKey;
+  const handleCobrowserRetainedChange = useCallback(
+    (retained: boolean) => {
+      setCobrowserRetainedOwner(retained && collabWorkspaceOwnerKey ? collabWorkspaceOwnerKey : null);
+    },
+    [collabWorkspaceOwnerKey],
+  );
   const serverCollabAvailableRef = useRef(false);
   const collabPrefRef = useRef({
     convId: conversationId,
@@ -2233,6 +2247,7 @@ export function ChatScreen({
     setCollabLayoutHydrated(false);
     setLocalCobrowserOpen(false);
     setCollabFocusRequest(null);
+    setCobrowserRetainedOwner(null);
     /* 新会话的开合程度**当场**按它自己的本地记录定，不再等数据：
        没记录 / 记的是关着 → 全关（普通聊天页 + 入口胶囊）；记的是开着 → 展开到记下的那一档。 */
     const pref = readCollabSheetPref(conversationId);
@@ -8039,10 +8054,23 @@ export function ChatScreen({
       </View>
 
       {/* ── 协同工作模式：工作区主体（最底层，被 sheet 与 composer 盖住的部分靠 inset 让位）── */}
-      {collabActive ? (
+      {collabActive || hasRetainedCobrowserWebView ? (
         // Explicitly restore width on rotation: removing an animated view's
         // numeric width can leave the native workspace unbounded in portrait.
-        <Reanimated.View testID="collab-workspace" style={[styles.collabWorkspaceLayer, collabWorkspaceCanvasStyle, collabWorkspaceKeyboardStyle, collabLeftShellStyle, collabSideBySide ? styles.collabClip : styles.collabFullWidth]}>
+        <Reanimated.View
+          testID="collab-workspace"
+          pointerEvents={collabActive ? 'auto' : 'none'}
+          accessibilityElementsHidden={!collabActive}
+          importantForAccessibility={collabActive ? 'auto' : 'no-hide-descendants'}
+          style={[
+            styles.collabWorkspaceLayer,
+            collabWorkspaceCanvasStyle,
+            collabWorkspaceKeyboardStyle,
+            collabLeftShellStyle,
+            collabSideBySide ? styles.collabClip : styles.collabFullWidth,
+            !collabActive && styles.collabWorkspaceHidden,
+          ]}
+        >
           <DeferredWidthView controlledWidth={collabSideBySide ? 0 : undefined} contentStyle={collabLeftContentStyle}
             testID="collab-frozen-left" onContentLayout={e => onCollabContentLayout('left', e.nativeEvent.layout.width)}>
           <Reanimated.View style={[styles.collabWorkspaceInner, collabWorkspaceContentStyle]}>
@@ -8051,7 +8079,9 @@ export function ChatScreen({
               conversationId={conversationId || null}
               focusModeRequest={collabFocusRequest}
               useDocumentPageWidth={collabSideBySide}
-              onTitleChange={collabSideBySide ? setWorkspaceTitle : undefined}
+              workspaceVisible={collabActive}
+              onCobrowserRetainedChange={handleCobrowserRetainedChange}
+              onTitleChange={collabActive && collabSideBySide ? setWorkspaceTitle : undefined}
               /* 乐观展开、数据还没到：先转圈。见 collabWorkspacePending。 */
               pending={collabWorkspacePending}
               /**

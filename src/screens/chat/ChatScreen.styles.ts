@@ -180,6 +180,8 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   },
   /** 工作区层里再套一层：溶解过渡拿它做淡出 + 微缩，底色留在外层（外层要插值成聊天页画布色）。 */
   collabWorkspaceInner: { flex: 1 },
+  /** 同会话收起工作区但保活 CoBrowser WebView 时的隐藏态（配合 pointerEvents='none'）。 */
+  collabWorkspaceHidden: { opacity: 0 },
   collabColumnBackground: {
     borderRadius: 0, borderTopLeftRadius: 0, borderTopRightRadius: 0,
     borderWidth: 0, shadowOpacity: 0, elevation: 0,

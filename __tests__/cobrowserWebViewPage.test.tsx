@@ -154,7 +154,9 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     expect(wvProps.allowFileAccessFromFileURLs).toBe(false);
     expect(wvProps.allowUniversalAccessFromFileURLs).toBe(false);
     expect(wvProps.geolocationEnabled).toBe(false);
-    expect(wvProps.originWhitelist).toEqual(['https://*', 'http://*']);
+    expect(wvProps.originWhitelist).toEqual(['*']);
+    expect(wvProps.mediaPlaybackRequiresUserAction).toBe(true);
+    expect(wvProps.dataDetectorTypes).toBe('none');
 
     // 导航回调实时回传网页标题
     act(() => {

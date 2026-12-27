@@ -9,10 +9,21 @@
  *     `sharedCookiesEnabled={false}`、绝不附加 Flops Bearer token 或复用桌面端 Cookie；
  *  3. 严禁干扰远端：地址栏跳转、前进/后退、刷新、弹窗页内打开均纯留在手机本机，
  *     绝不写回桌面端或 Agent 的当前标签状态，也不凭空制造服务端共享标签；
- *  4. 安全白名单：对 `unverifiable_no_instance`、`internal`（`flops://` 等）、
- *     `remote_loopback`（`localhost`/127.x/::1）、`credentials_embedded`（`user:pass@`）与
- *     `dangerous` 协议绝不挂载 `<WebView>`；页面内导航与弹窗统一走 `decideWebViewNavigation` 拦截。
- */
+ *  4. 安全白名单与真实库导航接管边界（实查 `react-native-webview@13.16.1` JS 与两端原生代码）：
+ *     - **必须传 `originWhitelist={['*']}`**：实查 `WebViewShared.js` 的 `createOnShouldStartLoadWithRequest`，
+ *       当 `originWhitelist` 仅含 `http(s)` 时，任何非 `http(s)` URL（如 `mailto:` / `tel:` / `flops://` /
+ *       `intent://`）会先被库自身判为不匹配并直接调用 `Linking.canOpenURL` → `Linking.openURL` 外跳系统应用，
+ *       应用层 `onShouldStartLoadWithRequest` 根本收不到回调！设为 `['*']` 后库跳过 `Linking` 外跳路径，
+ *       将所有进入 `onShouldStartLoadWithRequest` 的导航统一交由本组件的 `decideWebViewNavigation` 严格拦截；
+ *     - **真实原生局限（不夸大覆盖面）**：
+ *       1) Android `RNCWebViewClient.shouldOverrideUrlLoading` 等待 JS 回调有 250ms 锁超时
+ *          （`SHOULD_OVERRIDE_URL_LOADING_TIMEOUT = 250`），若 JS 线程阻塞超时原生会默认放行（fail-open），
+ *          故本回调保持极轻 O(1) 同步判定并叠加 `allowFileAccess*={false}` 等原生 WebSettings 纵深防护；
+ *       2) 两端 `onShouldStartLoadWithRequest` 仅覆盖导航请求（iOS `decidePolicyForNavigationAction`、
+ *          Android `shouldOverrideUrlLoading`），不覆盖子资源加载（`<img>`/`<script>`/`fetch`/XHR），
+ *          且 Android 不透传 `isForMainFrame`（本组件按最严格主框架规则兜底）。
+ *     - 对 `unverifiable_no_instance`、`internal`、`remote_loopback`、`credentials_embedded` 与
+ *       `dangerous` 初始地址绝不挂载 `<WebView>`。 */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -40,6 +51,14 @@ import {
   normalizeAddressBarInput,
   upgradeHttpToHttpsUrl,
 } from '../../utils/cobrowserUrl';
+
+/**
+ * 交由 `react-native-webview` 的 `originWhitelist`：
+ * 必须使用 `['*']`，防止库层 `WebViewShared.createOnShouldStartLoadWithRequest` 在应用回调之前
+ * 对非 `http(s)` scheme（如 `mailto:`、`tel:`、`flops://`、`intent://`）调用 `Linking.openURL` 外跳系统应用；
+ * 所有真实导航拦截由 `onShouldStartLoadWithRequest`（走 `decideWebViewNavigation` 严格 http(s) 白名单）执行。
+ */
+export const COBROWSER_WEBVIEW_ORIGIN_WHITELIST: string[] = ['*'];
 
 export type CobrowserWebViewPageProps = {
   tab: CobrowserTabItem;
@@ -173,14 +192,9 @@ export function CobrowserWebViewPage({
   const webViewRef = useRef<WebView | null>(null);
   const lastWebViewInstanceRef = useRef<WebView | null>(null);
   const setWebViewRef = useCallback((node: WebView | null) => {
-    if (!node && lastWebViewInstanceRef.current) {
-      try {
-        lastWebViewInstanceRef.current.stopLoading();
-      } catch {
-        // ignore unmount race
-      }
+    if (node) {
+      lastWebViewInstanceRef.current = node;
     }
-    lastWebViewInstanceRef.current = node;
     webViewRef.current = node;
   }, []);
   const lastCanonicalUrlRef = useRef<string | null>(canonicalLoadUrl);
@@ -240,13 +254,15 @@ export function CobrowserWebViewPage({
     }
   }, [canonicalLoadUrl, tab.urlInfo.displayUrl, userNavigatedLocally, activeLoadUrl, currentUrl]);
 
-  // 卸载时主动停止 WebView 加载，释放资源
+  // 卸载时主动停止 WebView 加载，释放资源（借助 lastWebViewInstanceRef 避开 React 18/19 卸载前先置空 ref 的时序）
   useEffect(
     () => () => {
       try {
-        webViewRef.current?.stopLoading();
+        lastWebViewInstanceRef.current?.stopLoading();
       } catch {
         // ignore unmount race
+      } finally {
+        lastWebViewInstanceRef.current = null;
       }
     },
     [],
@@ -832,7 +848,7 @@ export function CobrowserWebViewPage({
           ref={setWebViewRef}
           source={webViewSource}
           style={styles.webView}
-          originWhitelist={['https://*', 'http://*']}
+          originWhitelist={COBROWSER_WEBVIEW_ORIGIN_WHITELIST}
           sharedCookiesEnabled={false}
           thirdPartyCookiesEnabled={true}
           allowFileAccess={false}
@@ -844,6 +860,8 @@ export function CobrowserWebViewPage({
           setSupportMultipleWindows={true}
           allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
           allowsInlineMediaPlayback={true}
+          mediaPlaybackRequiresUserAction={true}
+          dataDetectorTypes="none"
           onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
           onOpenWindow={handleOpenWindow}
           onNavigationStateChange={handleNavigationStateChange}
