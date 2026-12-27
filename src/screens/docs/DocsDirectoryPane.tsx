@@ -12,6 +12,7 @@ import type { SharedValue } from 'react-native-reanimated';
 import type { FlowDocTreeItem } from '../../api';
 import { BlurHeaderBackground } from '../../components/BlurHeaderBackground';
 import { DocsSidebar } from './DocsSidebar';
+import type { ConversationTitleLookup } from './flopsDraftSectionModel';
 
 /** hex(#rrggbb) → rgba（底部长缓渐变遮罩用）。 */
 function hexToRgba(hex: string, a: number): string {
@@ -42,6 +43,8 @@ export type DocsDirectoryPaneProps = {
   selectionTx?: SharedValue<number>;
   dismissFrom?: number;
   dismissTo?: number;
+  /** 本机已解密的对话标题映射（Docs 模式草稿区展示友好对话标题）。 */
+  conversationTitleById?: ConversationTitleLookup;
 };
 
 export function DocsDirectoryPane({
@@ -60,6 +63,7 @@ export function DocsDirectoryPane({
   selectionTx,
   dismissFrom,
   dismissTo,
+  conversationTitleById = null,
 }: DocsDirectoryPaneProps) {
   return (
     <View style={styles.fill}>
@@ -78,6 +82,7 @@ export function DocsDirectoryPane({
         dismissTo={dismissTo}
         contentTopInset={headerHeight}
         contentBottomInset={footerHeight}
+        conversationTitleById={conversationTitleById}
       />
 
       {/* 底部长缓渐变（从顶端就掉透明度、无纯色平台）。 */}

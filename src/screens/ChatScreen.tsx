@@ -20,6 +20,7 @@ import {
   type AnnotatedImageConfirmResult,
   type PendingImageMarkupTarget,
 } from '../components/imageViewer/PendingImageMarkupModal';
+import { ConversationDraftVisibilityModal } from '../components/ConversationDraftVisibilityModal';
 import {
   applyAnnotatedAttachmentReplacement,
   resolvePendingImagePreviewUri,
@@ -5344,9 +5345,14 @@ export function ChatScreen({
   type ConvMenuEntry =
     | ConvLeafAction
     | { id: string; title: string; displayInline: true; subactions: ConvLeafAction[] };
+  const [draftVisibilityModalOpen, setDraftVisibilityModalOpen] = useState(false);
+
   const convMenuActions = useMemo<ConvMenuEntry[]>(
     () => [
       { id: 'info', title: '对话信息', image: 'info.circle' },
+      ...(conversationId
+        ? [{ id: 'draft_visibility', title: '草稿区可见授权', image: 'folder' }]
+        : []),
       { id: 'diag', title: '复制诊断资料', image: 'doc.on.clipboard' },
       {
         id: 'voice',
@@ -5363,7 +5369,7 @@ export function ChatScreen({
         ],
       },
     ],
-    [ttsAutoplay],
+    [conversationId, ttsAutoplay],
   );
   /* Liquid Glass（iOS26）走我们自绘的 UIMenu builder（BouncyButton），它吃扁平数组 + sectionBreakBefore
      标记来分区段。把上面的嵌套结构摊平：displayInline 组的首项打 sectionBreakBefore，native 会在此起新
@@ -5397,6 +5403,7 @@ export function ChatScreen({
       setConvMenuCapsulePressed(false);
       consumeConvNativeMenuAction();
       if (id === 'info') handleConvInfo();
+      else if (id === 'draft_visibility') setDraftVisibilityModalOpen(true);
       else if (id === 'tts') persistTtsAutoplay(!ttsAutoplay);
       else if (id === 'broadcast') confirmEnableBroadcastMode();
       else if (id === 'diag') handleConvDiagCopy();
@@ -9220,6 +9227,7 @@ export function ChatScreen({
       onDismiss={() => { if (pendingComposerFocusRef.current) { pendingComposerFocusRef.current = false; composerAdapterRef.current?.focus(); } }} />
     <FlowDocPickerModal
       visible={composerPickerOpen}
+      conversationId={conversationId || ''}
       onClose={() => setComposerPickerOpen(false)}
       onPickDoc={(docId, name, docType) => {
         const ref = buildFlowDocFullRef(docId, name, docType);
@@ -9240,6 +9248,7 @@ export function ChatScreen({
     />
     <FlowDocPickerModal
       visible={editPickerOpen}
+      conversationId={conversationId || ''}
       onClose={() => setEditPickerOpen(false)}
       onPickDoc={(docId, name, docType) => {
         const ref = buildFlowDocFullRef(docId, name, docType);
@@ -9421,6 +9430,22 @@ export function ChatScreen({
             <Ionicons name="information-circle-outline" size={20} color={colors.textPrimary} />
             <Text style={styles.convMenuItemText}>对话信息</Text>
           </TouchableOpacity>
+          {conversationId ? (
+            <>
+              <View style={styles.convMenuDivider} />
+              <TouchableOpacity
+                style={styles.convMenuItem}
+                activeOpacity={0.6}
+                onPress={() => {
+                  closeConvMenu();
+                  setDraftVisibilityModalOpen(true);
+                }}
+              >
+                <Ionicons name="folder-outline" size={20} color={colors.textPrimary} />
+                <Text style={styles.convMenuItemText}>草稿区可见授权</Text>
+              </TouchableOpacity>
+            </>
+          ) : null}
           <View style={styles.convMenuDivider} />
           <TouchableOpacity
             style={styles.convMenuItem}
@@ -9456,6 +9481,11 @@ export function ChatScreen({
         </Reanimated.View>
       </>
     ) : null}
+    <ConversationDraftVisibilityModal
+      visible={draftVisibilityModalOpen}
+      conversationId={conversationId}
+      onClose={() => setDraftVisibilityModalOpen(false)}
+    />
     <PendingImageMarkupModal
       target={pendingImageMarkupTarget}
       onClose={() => setPendingImageMarkupTarget(null)}

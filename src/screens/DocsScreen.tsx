@@ -20,11 +20,13 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { useSession } from '../context/SessionContext';
+import { useConversations, usePinnedConversations } from '../context/ConversationContext';
 import { getFlowDocTree, type FlowDocTreeItem } from '../api';
 import { docsTreeStore } from './docs/docsTreeStore';
 import { CompactDocsPreviewOverlay } from './docs/CompactDocsPreviewOverlay';
 import { DocPreviewScreen } from './docs/DocPreviewScreen';
 import { DocsDirectoryPane } from './docs/DocsDirectoryPane';
+import { buildMobileConversationTitleMap } from './docs/flopsDraftSectionModel';
 import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 import Animated, {
   runOnJS,
@@ -446,6 +448,13 @@ export function DocsScreen() {
   /** 手机端目录底部渐变遮罩带高度：较长，但用从头就开始掉透明度的缓渐变（无纯色平台、不显得遮挡多）。 */
   const dirFooterHeight = insets.bottom + 72;
 
+  const convList = useConversations();
+  const { allPinnedConversations } = usePinnedConversations();
+  const conversationTitleById = useMemo(
+    () => buildMobileConversationTitleMap([...allPinnedConversations, ...convList]),
+    [allPinnedConversations, convList],
+  );
+
   if (!session) return null;
 
   /* ── iPad：三栏的中间 + 右栏（全局菜单侧栏在 DrawerShell 外层）。
@@ -471,6 +480,7 @@ export function DocsScreen() {
               headerHeight={headerHeight}
               footerHeight={dirFooterHeight}
               gradientBaseHex={colors.chatScreenBackground}
+              conversationTitleById={conversationTitleById}
               header={
                 <>
                   <View style={styles.headerLeft}>
@@ -568,6 +578,7 @@ export function DocsScreen() {
               selectionTx={previewTx}
               dismissFrom={maxTranslateX}
               dismissTo={winWidth}
+              conversationTitleById={conversationTitleById}
               header={<HamburgerButton />}
             />
           </Animated.View>

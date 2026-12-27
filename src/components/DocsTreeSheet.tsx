@@ -15,6 +15,7 @@ import { useAppTheme } from '../context/ThemeContext';
 import type { AppColors } from '../theme/appColors';
 import type { FlowDocTreeItem } from '../api';
 import { DocsSidebar } from '../screens/docs/DocsSidebar';
+import type { ConversationTitleLookup } from '../screens/docs/flopsDraftSectionModel';
 import { shadowSheet } from '../theme/shadows';
 
 export type DocsTreeSheetProps = {
@@ -27,6 +28,7 @@ export type DocsTreeSheetProps = {
   error: string | null;
   onRefresh: () => void;
   onSelect: (item: FlowDocTreeItem) => void;
+  conversationTitleById?: ConversationTitleLookup;
 };
 
 export function DocsTreeSheet({
@@ -39,6 +41,7 @@ export function DocsTreeSheet({
   error,
   onRefresh,
   onSelect,
+  conversationTitleById = null,
 }: DocsTreeSheetProps) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -100,6 +103,7 @@ export function DocsTreeSheet({
         error={error}
         onRefresh={onRefresh}
         onSelect={handleSelect}
+        conversationTitleById={conversationTitleById}
       />
     </BottomSheetModal>
   );

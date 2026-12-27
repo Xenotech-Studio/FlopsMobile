@@ -50,6 +50,8 @@ type Props = {
   hideTrailingIcons?: boolean;
   /** Pin 列表「包含折叠」筛选下用于轻度区分已折叠 Pin 项（不改变普通列表外观） */
   collapsed?: boolean;
+  /** 对话正处于持久化 deleting 恢复态（灰态禁用打开，显示删除中徽章） */
+  deleting?: boolean;
 };
 
 export function ConversationRow({
@@ -68,6 +70,7 @@ export function ConversationRow({
   pressDelayMs,
   hideTrailingIcons = false,
   collapsed = false,
+  deleting = false,
 }: Props) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -76,22 +79,23 @@ export function ConversationRow({
   const hasIndicator = Boolean(awaitingUser || running || bgRunning || unread);
   return (
     <Pressable
-      style={[styles.row, showPressedHighlight && styles.rowPressed]}
+      style={[styles.row, deleting && styles.rowDeleting, showPressedHighlight && styles.rowPressed]}
       onPressIn={() => {
         // Pin gesture state is read at press time, outside React render.
-        setShowPressedHighlight(!isRowTapSuppressed() && !suppressTap?.());
+        setShowPressedHighlight(!deleting && !isRowTapSuppressed() && !suppressTap?.());
       }}
       onPressOut={() => setShowPressedHighlight(false)}
       unstable_pressDelay={pressDelayMs}
       onPress={() => {
+        if (deleting) return;
         if (isRowTapSuppressed()) return;
         if (onRowPressOverride?.()) return;
         onPress();
       }}
-      onLongPress={onLongPress}
+      onLongPress={deleting ? undefined : onLongPress}
       android_ripple={{ color: colors.surfaceMuted }}
       accessibilityRole="button"
-      accessibilityLabel={collapsed ? `${title}，已折叠` : undefined}
+      accessibilityLabel={deleting ? `${title}，删除中` : collapsed ? `${title}，已折叠` : undefined}
       accessibilityActions={accessibilityActions}
       onAccessibilityAction={onAccessibilityAction}
     >
@@ -102,9 +106,14 @@ export function ConversationRow({
               <Ionicons name="eye-off-outline" size={14} color={colors.placeholder} />
             </View>
           ) : null}
-          <Text style={[styles.title, collapsed && styles.titleCollapsed]} numberOfLines={1}>
+          <Text style={[styles.title, (collapsed || deleting) && styles.titleCollapsed]} numberOfLines={1}>
             {title}
           </Text>
+          {deleting ? (
+            <View style={styles.deletingPill} testID="conversation-row-deleting-badge">
+              <Text style={styles.deletingPillText}>删除中</Text>
+            </View>
+          ) : null}
           {/* 优先级 等待用户回应 > agent 在跑 > 后台任务在跑 > 未读，与 Web/Desktop 一致。
               四种状态四个图标：说话气泡内三个点（等待用户回应，浅色白底深灰/深色纯白）/ 转圈（agent 正在答）/
               时钟（agent 没跑但挂着后台任务）/ 对勾（未读）。 */}
@@ -156,6 +165,14 @@ function createStyles(c: AppColors) {
     },
     /** 按下：背景压暗（比 activeOpacity 渐隐反馈更强）。iOS 用半透明黑叠色；Android 走 ripple。 */
     rowPressed: { backgroundColor: 'rgba(0,0,0,0.04)' },
+    rowDeleting: { opacity: 0.6 },
+    deletingPill: {
+      paddingHorizontal: 6,
+      paddingVertical: 1,
+      borderRadius: 4,
+      backgroundColor: 'rgba(220, 38, 38, 0.12)',
+    },
+    deletingPillText: { fontSize: 11, color: '#dc2626', fontWeight: '500' },
     main: { flex: 1, minWidth: 0 },
     titleRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
     /** 字号/字重跟任务行标题统一（LIST_ROW_TITLE_SIZE / 400） */

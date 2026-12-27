@@ -745,6 +745,11 @@ export type ConversationListItem = {
   locked_reason?: 'need_parent' | null;
   /** Search cannot use this encrypted title until local decryption succeeds. */
   search_title_unavailable?: boolean;
+  /** Phase 2 可恢复删除状态：后台正在清理草稿并完成终态删除，支持用户重试 */
+  deleting?: boolean;
+  deletion_state?: 'deleting' | string | null;
+  deletion_error?: string | null;
+  deletion_retryable?: boolean;
 };
 
 export type ConversationMessage = {
@@ -3914,11 +3919,47 @@ export type FlowDocTreeItem = {
   meta?: Record<string, unknown>;
 };
 
-export async function getFlowDocTree(session: Session): Promise<FlowDocTreeItem[]> {
+export type GetFlowDocTreeOptions = {
+  /** 聊天视角传入当前对话 ID；服务端据此执行草稿区跨对话授权过滤。 */
+  conversationId?: string | null;
+  /**
+   * 显式视角：
+   * - `'session'`：聊天内文档选择器/侧栏视角（即使 `conversationId` 为空也传 `scope=session`，严格隐藏草稿不回退全量）。
+   * - `'all'`（或不传且无 `conversationId`）：普通 Docs 模式，返回用户全部草稿。
+   */
+  scope?: 'session' | 'all';
+};
+
+export async function getFlowDocTree(
+  session: Session,
+  opts?: GetFlowDocTreeOptions,
+): Promise<FlowDocTreeItem[]> {
   const base = session.server_base_url;
-  const res = await fetchWithDebugLog(`${base}api/flowdoc/tx/tree`, {
+  const cid = String(opts?.conversationId ?? '').trim();
+  const isSessionScope = opts?.scope === 'session' || Boolean(cid);
+
+  const params: string[] = [];
+  if (cid) params.push(`conversation_id=${encodeURIComponent(cid)}`);
+  if (opts?.scope === 'session') params.push('scope=session');
+  const qs = params.length > 0 ? `?${params.join('&')}` : '';
+
+  const headers: Record<string, string> = { ...authHeaders(session.access_token) };
+  if (isSessionScope && cid) {
+    // 加密对话：附带当前对话 X-Flops-K-Conv-Wire 供服务端实时校验跨对话完整正文授权（fail-closed：取不到则省略）。
+    const kConv = getCachedKConv(cid);
+    if (kConv) {
+      try {
+        const pub = await getTransportPubkeyMobile(session.server_base_url);
+        headers['X-Flops-K-Conv-Wire'] = wrapKConvForWire(kConv, pub);
+      } catch {
+        /* fail-closed: omit wire header on transport key error */
+      }
+    }
+  }
+
+  const res = await fetchWithDebugLog(`${base}api/flowdoc/tx/tree${qs}`, {
     method: 'GET',
-    headers: authHeaders(session.access_token),
+    headers,
   });
   if (!res.ok) {
     const err = await res.text().catch(() => '');
@@ -3927,6 +3968,104 @@ export async function getFlowDocTree(session: Session): Promise<FlowDocTreeItem[
   const data = (await res.json()) as { ok?: boolean; tree?: FlowDocTreeItem[]; error?: string };
   if (data?.ok === false) throw new Error(data.error || '获取 FlowDoc 文档树失败');
   return Array.isArray(data?.tree) ? data.tree : [];
+}
+
+export type DraftVisibilityGrantItem = {
+  conversation_id: string;
+  title: string | null;
+  encrypted: boolean;
+  source: 'explicit' | 'migrated' | string;
+};
+
+function resolveMobileApiRoot(baseUrl: string): string {
+  const trimmed = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (trimmed === '/api' || trimmed.endsWith('/api')) return trimmed;
+  return `${trimmed}/api`;
+}
+
+export async function listConversationDraftVisibility(
+  session: Session,
+  conversationId: string,
+): Promise<DraftVisibilityGrantItem[]> {
+  const cid = String(conversationId || '').trim();
+  const apiRoot = resolveMobileApiRoot(session.server_base_url);
+  if (!cid || !apiRoot) return [];
+
+  const headers: Record<string, string> = { ...authHeaders(session.access_token) };
+  const kConv = getCachedKConv(cid);
+  if (kConv) {
+    try {
+      const pub = await getTransportPubkeyMobile(session.server_base_url);
+      headers['X-Flops-K-Conv-Wire'] = wrapKConvForWire(kConv, pub);
+    } catch {
+      /* fail-closed: omit wire header on transport key error */
+    }
+  }
+
+  const res = await fetchWithDebugLog(
+    `${apiRoot}/conversations/${encodeURIComponent(cid)}/draft-visibility`,
+    { method: 'GET', headers },
+  );
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    throw new Error(`获取草稿区可见授权失败: ${res.status} ${err}`);
+  }
+  const data = (await res.json()) as { ok?: boolean; grants?: DraftVisibilityGrantItem[]; error?: string };
+  if (data?.ok === false) throw new Error(data.error || '获取草稿区可见授权失败');
+  return Array.isArray(data?.grants) ? data.grants : [];
+}
+
+export async function grantConversationDraftVisibility(
+  session: Session,
+  conversationId: string,
+  targetConversationId: string,
+): Promise<void> {
+  const cid = String(conversationId || '').trim();
+  const tid = String(targetConversationId || '').trim();
+  const apiRoot = resolveMobileApiRoot(session.server_base_url);
+  if (!cid || !tid || !apiRoot) throw new Error('无效的对话参数');
+
+  const res = await fetchWithDebugLog(
+    `${apiRoot}/conversations/${encodeURIComponent(cid)}/draft-visibility`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders(session.access_token) },
+      body: JSON.stringify({ target_conversation_id: tid }),
+    },
+  );
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    throw new Error(`添加草稿区可见授权失败: ${res.status} ${err}`);
+  }
+}
+
+export async function revokeConversationDraftVisibility(
+  session: Session,
+  conversationId: string,
+  targetConversationId: string,
+): Promise<{ ok: boolean; revoked: boolean; conversation_access_retained?: boolean }> {
+  const cid = String(conversationId || '').trim();
+  const tid = String(targetConversationId || '').trim();
+  const apiRoot = resolveMobileApiRoot(session.server_base_url);
+  if (!cid || !tid || !apiRoot) throw new Error('无效的对话参数');
+
+  const res = await fetchWithDebugLog(
+    `${apiRoot}/conversations/${encodeURIComponent(cid)}/draft-visibility/${encodeURIComponent(tid)}`,
+    {
+      method: 'DELETE',
+      headers: authHeaders(session.access_token),
+    },
+  );
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    throw new Error(`移除草稿区可见授权失败: ${res.status} ${err}`);
+  }
+  return (await res.json()) as {
+    ok: boolean;
+    revoked: boolean;
+    conversation_access_retained?: boolean;
+  };
 }
 
 /** paper 文档的 arXiv HTML（经 Flops 代理 flowdoc-server /api/paper/fetch-arxiv-html）。

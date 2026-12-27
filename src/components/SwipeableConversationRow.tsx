@@ -497,6 +497,8 @@ type SwipeableConversationRowProps = {
   onExtraAccessibilityAction?: (actionName: string) => void;
   /** Pin 列表「包含折叠」筛选下用于轻度区分已折叠 Pin 项 */
   collapsed?: boolean;
+  /** 对话正处于持久化 deleting 恢复态 */
+  deleting?: boolean;
 };
 
 export const SwipeableConversationRow = React.memo(function SwipeableConversationRow({
@@ -520,6 +522,7 @@ export const SwipeableConversationRow = React.memo(function SwipeableConversatio
   extraAccessibilityActions,
   onExtraAccessibilityAction,
   collapsed = false,
+  deleting = false,
 }: SwipeableConversationRowProps) {
   const ctxController = useContext(ConversationSwipeContext);
   const controller = controllerProp ?? ctxController;
@@ -896,6 +899,7 @@ export const SwipeableConversationRow = React.memo(function SwipeableConversatio
               pressDelayMs={actions.length > 0 ? SWIPE_ROW_PRESS_DELAY_MS : undefined}
               hideTrailingIcons={pinTrailingIconsToEdge}
               collapsed={collapsed}
+              deleting={deleting}
             />
           </Animated.View>
           {/* 前景内右缘淡出带：位于固定右缘图标下方，右侧实色平台衬住图标、左侧 28pt 柔化差速长标题，收起态 opacity=0 */}

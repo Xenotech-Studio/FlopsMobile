@@ -11,6 +11,7 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useAppTheme } from '../../context/ThemeContext';
 import type { AppColors } from '../../theme/appColors';
 import type { FlowDocTreeItem } from '../../api';
+import { DocTreeIcon, isCooperateInboxNode } from './DocTreeIcons';
 
 const FOLDER_LIKE_TYPES = new Set(['folder', 'cooperateInbox']);
 
@@ -76,12 +77,25 @@ export function FolderView({
       ]}
     >
       <View style={styles.titleRow}>
-        <Ionicons
-          name="folder-outline"
-          size={28}
-          color={colors.textPrimary}
-          style={styles.titleIcon}
-        />
+        {isCooperateInboxNode(folder.type, folder.id) ? (
+          <DocTreeIcon
+            type={folder.type}
+            id={folder.id}
+            hasChildren={items.length > 0}
+            isExpanded={false}
+            isEmpty={items.length === 0}
+            size={28}
+            color={colors.textPrimary}
+            style={styles.titleIcon}
+          />
+        ) : (
+          <Ionicons
+            name="folder-outline"
+            size={28}
+            color={colors.textPrimary}
+            style={styles.titleIcon}
+          />
+        )}
         <Text style={styles.title} numberOfLines={2}>
           {folder.name?.trim() || defaultNameFor(folder.type)}
         </Text>

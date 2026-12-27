@@ -25,6 +25,12 @@ import type { AppColors } from '../../theme/appColors';
 import type { FlowDocTreeItem } from '../../api';
 import { LIST_ROW_TITLE_SIZE } from '../../theme/typography';
 import { DocTreeIcon, getDocTreeGlyph } from './DocTreeIcons';
+import {
+  FLOPS_DRAFTS_SECTION_TITLE,
+  partitionMobileDocsDrafts,
+  type ConversationTitleLookup,
+  type MobileDraftSectionMode,
+} from './flopsDraftSectionModel';
 
 const INDENT_PX = 14;
 /* 行内点击分界几何：箭头左缩进 + chevron 宽 + 「箭头→类型图标」空档(GAP)。
@@ -114,9 +120,10 @@ const DocTreeRow = React.memo(function DocTreeRow({
   const canExpand = isFolder || hasChildren;
   const iconColor = isFolder ? colors.textMuted : colors.textPrimary;
   /* 类型图标：有自定义 SVG 用 DocTreeIcon，否则（transcription/webpage/paper）回退 Ionicons。 */
-  const typeIcon = getDocTreeGlyph(item.type, hasChildren, isExpanded, isEmpty) ? (
+  const typeIcon = getDocTreeGlyph(item.type, hasChildren, isExpanded, isEmpty, item.id) ? (
     <DocTreeIcon
       type={item.type}
+      id={item.id}
       hasChildren={hasChildren}
       isExpanded={isExpanded}
       isEmpty={isEmpty}
@@ -242,6 +249,19 @@ export type DocsSidebarProps = {
   /** 列表内容上下额外内边距：手机端让内容延伸贯穿顶/底渐变遮罩，首尾项滚到遮罩下。 */
   contentTopInset?: number;
   contentBottomInset?: number;
+  /**
+   * 草稿区视角：
+   * - `'all'`（默认，Docs 模式）：正常用户目录后常驻「Flops草稿区」，默认折叠，列出用户全部草稿。
+   * - `'session'`（聊天内选择器/侧栏）：仅存在本对话可访问草稿时显示，空或无对话上下文时整段隐藏。
+   */
+  draftsSectionMode?: MobileDraftSectionMode;
+  currentConversationId?: string | null;
+  /** 客户端已解密的对话标题映射（用于 Docs 模式与聊天选择器展示友好标题）。 */
+  conversationTitleById?: ConversationTitleLookup;
+  /** 隐藏底部草稿区（如平铺搜索结果态，避免重复渲染底部草稿区）。 */
+  hideDraftsSection?: boolean;
+  /** 聊天视角下手动移除某个他对话草稿区可见授权的回调（不撤销对话内容访问授权）。 */
+  onRevokeDraftVisibility?: (targetSessionId: string) => void | Promise<void>;
 };
 
 export function DocsSidebar({
@@ -259,6 +279,11 @@ export function DocsSidebar({
   dismissTo = 1,
   contentTopInset,
   contentBottomInset,
+  draftsSectionMode = 'all',
+  currentConversationId = null,
+  conversationTitleById = null,
+  hideDraftsSection = false,
+  onRevokeDraftVisibility,
 }: DocsSidebarProps) {
   const { colors, isDark } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -268,6 +293,30 @@ export function DocsSidebar({
   const pressedBg = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)';
   /** 文件夹展开状态：默认全折叠（空 = 都没展开）。本地缓存，启动时读回。 */
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  /** 底部「Flops草稿区」：Docs 模式默认折叠；聊天模式有内容显示时默认展开（空/无上下文时整段隐藏）。 */
+  const [draftsSectionOpen, setDraftsSectionOpen] = useState(
+    () => draftsSectionMode !== 'all',
+  );
+  useEffect(() => {
+    setDraftsSectionOpen(draftsSectionMode !== 'all');
+  }, [draftsSectionMode]);
+  const [collapsedDraftGroups, setCollapsedDraftGroups] = useState<Record<string, boolean>>({});
+  const [revokingDraftSessionId, setRevokingDraftSessionId] = useState<string | null>(null);
+  const toggleDraftGroup = useCallback((sid: string) => {
+    setCollapsedDraftGroups((prev) => ({ ...prev, [sid]: !prev[sid] }));
+  }, []);
+  const handleRevokeDraftGroup = useCallback(
+    async (sid: string) => {
+      if (!onRevokeDraftVisibility || !sid) return;
+      setRevokingDraftSessionId(sid);
+      try {
+        await onRevokeDraftVisibility(sid);
+      } finally {
+        setRevokingDraftSessionId((cur) => (cur === sid ? null : cur));
+      }
+    },
+    [onRevokeDraftVisibility],
+  );
   /* 内容高度 / 可视高度：内容不到可视区 200% 时不显示滚动条（短列表不必要的进度条）。 */
   const [contentH, setContentH] = useState(0);
   const [layoutH, setLayoutH] = useState(0);
@@ -307,12 +356,28 @@ export function DocsSidebar({
     });
   }, []);
 
+  const draftPartition = useMemo(
+    () =>
+      partitionMobileDocsDrafts(items, {
+        mode: draftsSectionMode,
+        currentConversationId,
+        conversationTitleById,
+      }),
+    [items, draftsSectionMode, currentConversationId, conversationTitleById],
+  );
+
+  useEffect(() => {
+    if (selectedId && draftPartition.draftNodeIds.has(selectedId)) {
+      setDraftsSectionOpen(true);
+    }
+  }, [selectedId, draftPartition.draftNodeIds]);
+
   /** 未展开的文件夹底下所有后代都不显示。后端给的是 DFS 顺序 + level，
    *  一遇到未展开 folder（level=L），跳过后续 level>L 的项；下一次 level<=L 时恢复显示。 */
   const visibleItems = useMemo(() => {
     const out: FlowDocTreeItem[] = [];
     let hideUntilLevelAtOrBelow: number | null = null;
-    for (const it of items) {
+    for (const it of draftPartition.mainItems) {
       const level = it.level ?? 0;
       if (hideUntilLevelAtOrBelow != null) {
         if (level > hideUntilLevelAtOrBelow) continue;
@@ -331,7 +396,7 @@ export function DocsSidebar({
       }
     }
     return out;
-  }, [items, isExpandedFor]);
+  }, [draftPartition.mainItems, isExpandedFor]);
 
   const renderItem = useCallback(
     ({ item }: { item: FlowDocTreeItem }) => {
@@ -412,6 +477,104 @@ export function DocsSidebar({
             <View style={styles.emptyBox}>
               <Text style={styles.emptyText}>{emptyText}</Text>
             </View>
+          }
+          ListFooterComponent={
+            !hideDraftsSection && draftPartition.showSection ? (
+              <View style={styles.draftsSection}>
+                <TouchableOpacity
+                  activeOpacity={0.65}
+                  style={styles.draftsHeader}
+                  onPress={() => setDraftsSectionOpen((v) => !v)}
+                >
+                  <Ionicons
+                    name={draftsSectionOpen ? 'chevron-down' : 'chevron-forward'}
+                    size={13}
+                    color={colors.textMuted}
+                    style={styles.draftsChevron}
+                  />
+                  <Text style={styles.draftsTitle} numberOfLines={1}>
+                    {FLOPS_DRAFTS_SECTION_TITLE}
+                  </Text>
+                  {draftPartition.totalItems > 0 ? (
+                    <Text style={styles.draftsCount}>{draftPartition.totalItems}</Text>
+                  ) : null}
+                </TouchableOpacity>
+                {draftsSectionOpen ? (
+                  draftPartition.groups.length === 0 ? (
+                    <Text style={styles.draftsEmpty}>暂无对话草稿</Text>
+                  ) : (
+                    draftPartition.groups.map((group) => {
+                      const groupOpen = !collapsedDraftGroups[group.sessionId];
+                      return (
+                        <View key={group.sessionId} style={styles.draftsGroup}>
+                          <TouchableOpacity
+                            activeOpacity={0.65}
+                            style={styles.draftsGroupHeader}
+                            onPress={() => toggleDraftGroup(group.sessionId)}
+                          >
+                            <Ionicons
+                              name={groupOpen ? 'chevron-down' : 'chevron-forward'}
+                              size={12}
+                              color={colors.textMuted}
+                              style={styles.draftsChevron}
+                            />
+                            <Text style={styles.draftsGroupLabel} numberOfLines={1}>
+                              {group.label}
+                            </Text>
+                            {group.isCurrent ? (
+                              <View style={styles.draftsBadge}>
+                                <Text style={[styles.draftsBadgeText, styles.draftsBadgeTextCurrent]}>当前</Text>
+                              </View>
+                            ) : (
+                              <>
+                                {group.readOnly ? (
+                                  <View style={styles.draftsBadge}>
+                                    <Text style={styles.draftsBadgeText}>只读</Text>
+                                  </View>
+                                ) : null}
+                                {draftsSectionMode === 'session' && onRevokeDraftVisibility ? (
+                                  <TouchableOpacity
+                                    style={styles.draftsRevokeBtn}
+                                    disabled={revokingDraftSessionId === group.sessionId}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`移除 ${group.label} 草稿区可见性`}
+                                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                                    onPress={() => void handleRevokeDraftGroup(group.sessionId)}
+                                  >
+                                    <Text style={styles.draftsRevokeText}>
+                                      {revokingDraftSessionId === group.sessionId ? '移除中…' : '移除'}
+                                    </Text>
+                                  </TouchableOpacity>
+                                ) : null}
+                              </>
+                            )}
+                          </TouchableOpacity>
+                          {groupOpen
+                            ? group.items.map((dItem) => (
+                                <DocTreeRow
+                                  key={dItem.id}
+                                  item={{ ...dItem, level: (dItem.level ?? 1) + 1 }}
+                                  isExpanded={isExpandedFor(dItem.id, (dItem.level ?? 1) + 1)}
+                                  isSelected={selectedId === dItem.id}
+                                  colors={colors}
+                                  styles={styles}
+                                  selectedBg={selectedBg}
+                                  pressedBg={pressedBg}
+                                  selectionTx={selectionTx}
+                                  dismissFrom={dismissFrom}
+                                  dismissTo={dismissTo}
+                                  onToggle={toggleExpanded}
+                                  onSelect={onSelect}
+                                />
+                              ))
+                            : null}
+                        </View>
+                      );
+                    })
+                  )
+                ) : null}
+              </View>
+            ) : null
           }
         />
       )}
@@ -500,5 +663,75 @@ function createStyles(c: AppColors) {
       backgroundColor: c.surfaceMuted,
     },
     retryText: { fontSize: 12, color: c.textPrimary },
+    draftsSection: {
+      marginTop: 12,
+      paddingTop: 8,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: c.borderD4,
+    },
+    draftsHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingVertical: 8,
+      paddingHorizontal: 14,
+    },
+    draftsChevron: { marginRight: 6 },
+    draftsTitle: {
+      flex: 1,
+      fontSize: 12,
+      fontWeight: '600',
+      color: c.textMuted,
+    },
+    draftsCount: {
+      fontSize: 11,
+      color: c.textMuted,
+    },
+    draftsEmpty: {
+      fontSize: 12,
+      color: c.placeholder,
+      paddingLeft: 32,
+      paddingVertical: 6,
+    },
+    draftsGroup: { marginBottom: 2 },
+    draftsGroupHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingVertical: 6,
+      paddingLeft: 20,
+      paddingRight: 14,
+    },
+    draftsGroupLabel: {
+      flex: 1,
+      fontSize: 12,
+      fontWeight: '500',
+      color: c.textMuted,
+    },
+    draftsBadge: {
+      marginLeft: 6,
+      paddingHorizontal: 5,
+      paddingVertical: 1,
+      borderRadius: 4,
+      backgroundColor: c.surfaceMuted,
+    },
+    draftsBadgeText: {
+      fontSize: 10,
+      fontWeight: '500',
+      color: c.textMuted,
+    },
+    draftsBadgeTextCurrent: {
+      color: c.textPrimary,
+    },
+    draftsRevokeBtn: {
+      marginLeft: 6,
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+      borderRadius: 4,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.borderD4,
+    },
+    draftsRevokeText: {
+      fontSize: 11,
+      color: c.textMuted,
+    },
   });
 }
