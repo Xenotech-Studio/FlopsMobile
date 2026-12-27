@@ -809,6 +809,351 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       tree.unmount();
     });
   });
+
+  test('全面审计旧按钮闭包重放：App后台/切页/收起/进程退出/跨账号会话/撤权恢复/URL变化后均拒绝旧闭包，新前台按钮正常工作', async () => {
+    let appStateChangeCb: ((next: AppStateStatus) => void) | null = null;
+    const appStateSpy = jest.spyOn(AppState, 'addEventListener').mockImplementation(
+      ((eventType: string, cb: (next: AppStateStatus) => void) => {
+        if (eventType === 'change') appStateChangeCb = cb;
+        return { remove: jest.fn() };
+      }) as unknown as typeof AppState.addEventListener,
+    );
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const onRelease = jest.fn();
+
+    try {
+      const tabV1 = makeTab('https://u1.example.com/page?v=1#top', {
+        canonical_revision: 1,
+        generation: 1,
+      });
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tabV1}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            retainedWebViewCount={3}
+            memoryWarningActive
+            onReleaseBackgroundTabs={onRelease}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+
+      // 本地跳到另一个页并开启 canGoBack/canGoForward，使「原页」「后退」「前进」「刷新」全部就绪
+      act(() => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      act(() => {
+        tree.root
+          .findByProps({ testID: 'cobrowser-address-input' })
+          .props.onChangeText('https://local.example.com/draft');
+      });
+      const capturedSubmitAddress = findPressable(tree, 'cobrowser-address-go-btn').props
+        .onPress as () => void;
+      act(() => {
+        capturedSubmitAddress();
+      });
+      act(() => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onNavigationStateChange as (
+            s: Record<string, unknown>,
+          ) => void
+        )({
+          url: 'https://local.example.com/draft',
+          title: 'Local Draft',
+          canGoBack: true,
+          canGoForward: true,
+          loading: false,
+        });
+      });
+
+      // 捕获旧按钮闭包（释放确认弹窗、原页、刷新、后退、前进）
+      const capturedResetOrigin = findPressable(tree, 'cobrowser-reset-origin-btn').props
+        .onPress as () => void;
+      const capturedReload = findPressable(tree, 'cobrowser-reload-btn').props
+        .onPress as () => void;
+      const capturedBack = findPressable(tree, 'cobrowser-back-btn').props.onPress as () => void;
+      const capturedForward = findPressable(tree, 'cobrowser-forward-btn').props
+        .onPress as () => void;
+      act(() => {
+        findPressable(tree, 'cobrowser-banner-action-btn').props.onPress();
+      });
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+      const capturedAlertConfirm = (
+        alertSpy.mock.calls[0][2] as Array<{ text: string; onPress?: () => void }>
+      ).find((b) => b.text === '确认释放')!.onPress!;
+
+      const wv0 = mockWebViewInstances[0];
+      const count0 = mockWebViewInstances.length;
+
+      // 1) App 退后台：所有旧按钮闭包与已打开 Alert 的确认回调必须全部拒绝
+      await act(async () => {
+        appStateChangeCb!('background');
+      });
+      await act(async () => {
+        capturedResetOrigin();
+        capturedReload();
+        capturedBack();
+        capturedForward();
+        capturedSubmitAddress();
+        capturedAlertConfirm();
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+        uri: 'https://local.example.com/draft',
+      });
+      expect(wv0.reload).not.toHaveBeenCalled();
+      expect(wv0.goBack).not.toHaveBeenCalled();
+      expect(wv0.goForward).not.toHaveBeenCalled();
+      expect(onRelease).not.toHaveBeenCalled();
+      expect(mockWebViewInstances).toHaveLength(count0);
+
+      // 回到前台后测试 2) 切到非当前页（isFocused=false）与 3) 收起工作区（workspaceVisible=false）
+      await act(async () => {
+        appStateChangeCb!('active');
+      });
+      for (const hiddenProps of [
+        { isFocused: false, workspaceVisible: true },
+        { isFocused: true, workspaceVisible: false },
+      ]) {
+        await act(async () => {
+          tree.update(
+            <CobrowserWebViewPage
+              tab={tabV1}
+              accountKey="u1|https://flops.test"
+              conversationId="conv-1"
+              {...hiddenProps}
+              retainedWebViewCount={3}
+              memoryWarningActive
+              onReleaseBackgroundTabs={onRelease}
+              deviceSummary={ONLINE_SUMMARY}
+              onRefreshTabs={jest.fn()}
+              topInset={80}
+              viewportBottomInset={260}
+            />,
+          );
+        });
+        await act(async () => {
+          capturedResetOrigin();
+          capturedReload();
+          capturedBack();
+          capturedForward();
+          capturedAlertConfirm();
+        });
+        expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+          uri: 'https://local.example.com/draft',
+        });
+        expect(wv0.reload).not.toHaveBeenCalled();
+        expect(wv0.goBack).not.toHaveBeenCalled();
+        expect(wv0.goForward).not.toHaveBeenCalled();
+        expect(onRelease).not.toHaveBeenCalled();
+      }
+
+      // 恢复前台，测试 4) 进程退出后重放退出前捕获的旧「原页」「刷新」闭包绝不可重建 WebView；
+      // 而退出后新渲染的前台「回到原页」按钮可正常恢复！
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabV1}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            retainedWebViewCount={3}
+            memoryWarningActive
+            onReleaseBackgroundTabs={onRelease}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onRenderProcessGone as (e: {
+            nativeEvent: { didCrash: boolean };
+          }) => void
+        )({ nativeEvent: { didCrash: true } });
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-process-terminated' }).length).toBeGreaterThan(0);
+
+      // 重放退出前捕获的旧闭包：必须拒绝，绝不重建 WebView
+      await act(async () => {
+        capturedResetOrigin();
+        capturedReload();
+        capturedBack();
+        capturedForward();
+      });
+      expect(mockWebViewInstances).toHaveLength(count0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-process-terminated' }).length).toBeGreaterThan(0);
+
+      // 点击退出后新渲染的前台「回到原页」按钮（合法主动恢复）→ 成功恢复并重建 WebView
+      const freshRecoverOrigin = findPressable(tree, 'cobrowser-process-origin-btn').props
+        .onPress as () => void;
+      await act(async () => {
+        freshRecoverOrigin();
+      });
+      expect(mockWebViewInstances).toHaveLength(count0 + 1);
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+        uri: 'https://u1.example.com/page?v=1#top',
+      });
+
+      // 5) 权限撤销（unverifiable_no_instance）再恢复同 URL → 撤权前旧闭包永久失效，新按钮正常
+      const preRevokeReload = findPressable(tree, 'cobrowser-reload-btn').props
+        .onPress as () => void;
+      const tabRevoked = makeTab('https://u1.example.com/page?v=1#top', {
+        instances: [],
+        canonical_revision: 1,
+        generation: 1,
+      });
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabRevoked}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-webview-unverifiable' }).length).toBeGreaterThan(0);
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabV1}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      const latestWvAfterRecover = mockWebViewInstances[mockWebViewInstances.length - 1];
+      // 刚恢复授权进入加载态时，旧闭包既不能 stopLoading 也不能 reload
+      await act(async () => {
+        preRevokeReload();
+      });
+      expect(latestWvAfterRecover.stopLoading).not.toHaveBeenCalled();
+      expect(latestWvAfterRecover.reload).not.toHaveBeenCalled();
+
+      // 模拟恢复后的页面加载完成（loading=false），再次重放撤权前旧闭包仍被拒绝，新按钮正常触发 reload
+      await act(async () => {
+        (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as () => void)();
+      });
+      await act(async () => {
+        preRevokeReload();
+      });
+      expect(latestWvAfterRecover.reload).not.toHaveBeenCalled();
+
+      await act(async () => {
+        findPressable(tree, 'cobrowser-reload-btn').props.onPress();
+      });
+      expect(latestWvAfterRecover.reload).toHaveBeenCalledTimes(1);
+
+      // 6) URL query 变更（?v=1 → ?v=2）：旧「原页」闭包拒绝（既不跳旧 URL 也不暗中跳新 URL），新「同步查看」正常
+      act(() => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      act(() => {
+        tree.root
+          .findByProps({ testID: 'cobrowser-address-input' })
+          .props.onChangeText('https://local.example.com/other');
+      });
+      act(() => {
+        findPressable(tree, 'cobrowser-address-go-btn').props.onPress();
+      });
+      const resetOriginV1 = findPressable(tree, 'cobrowser-reset-origin-btn').props
+        .onPress as () => void;
+
+      const tabV2 = makeTab('https://u1.example.com/page?v=2#top', {
+        canonical_revision: 2,
+        generation: 1,
+      });
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabV2}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      await act(async () => {
+        resetOriginV1();
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+        uri: 'https://local.example.com/other',
+      });
+      // 新按钮正常同步到 ?v=2
+      await act(async () => {
+        findPressable(tree, 'cobrowser-banner-action-btn').props.onPress();
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+        uri: 'https://u1.example.com/page?v=2#top',
+      });
+
+      // 7) 跨账号/跨会话复用同一组件实例：旧账号 u1 的 resetOriginV1 绝不可让 u2 加载 u1 URL！
+      const tabU2 = makeTab('https://u2.example.com/clean', {
+        canonical_revision: 1,
+        generation: 1,
+      });
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tabU2}
+            accountKey="u2|https://flops.test"
+            conversationId="conv-2"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+        uri: 'https://u2.example.com/clean',
+      });
+      await act(async () => {
+        capturedResetOrigin();
+        resetOriginV1();
+        capturedSubmitAddress();
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+        uri: 'https://u2.example.com/clean',
+      });
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      appStateSpy.mockRestore();
+      alertSpy.mockRestore();
+    }
+  });
 });
 
 describe('CobrowserStatusPage: 各类状态槽位诚实展示', () => {

@@ -391,11 +391,29 @@ export function WorkspaceBody({
       sub?.remove?.();
     };
   }, [titleOwnerKey]);
+  const titleOwnerKeyRef = useRef(titleOwnerKey);
+  titleOwnerKeyRef.current = titleOwnerKey;
+  const workspaceVisibleRef = useRef(workspaceVisible);
+  workspaceVisibleRef.current = workspaceVisible;
+  const activeCobrowserTabIdRef = useRef(activeCobrowserTabId);
+  activeCobrowserTabIdRef.current = activeCobrowserTabId;
   const handleDismissMemoryWarning = useCallback(() => {
+    if (titleOwnerKey !== titleOwnerKeyRef.current || !workspaceVisibleRef.current) return;
     setMemoryWarningState({ ownerKey: titleOwnerKey, active: false });
   }, [titleOwnerKey]);
   const handleReleaseBackgroundCobrowserWebViews = useCallback(() => {
-    setWebViewPool((prev) => releaseBackgroundCobrowserWebViews(prev, activeCobrowserTabId));
+    if (
+      titleOwnerKey !== titleOwnerKeyRef.current ||
+      !workspaceVisibleRef.current ||
+      activeCobrowserTabId !== activeCobrowserTabIdRef.current
+    ) {
+      return;
+    }
+    setWebViewPool((prev) =>
+      prev.ownerKey === titleOwnerKey
+        ? releaseBackgroundCobrowserWebViews(prev, activeCobrowserTabId)
+        : prev,
+    );
     setMemoryWarningState({ ownerKey: titleOwnerKey, active: false });
   }, [activeCobrowserTabId, titleOwnerKey]);
   useEffect(() => {

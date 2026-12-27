@@ -462,8 +462,33 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       expect(alertSpy).toHaveBeenCalledTimes(1);
       expect(mockSimWebViews.filter((w) => w.mounted)).toHaveLength(5);
 
-      // 用户明确点击「确认释放」→ 释放 t1..t4（均调用 stopLoading），当前 t5 保留存活
-      const buttons = alertSpy.mock.calls[0][2] as Array<{ text: string; onPress?: () => void }>;
+      // 若在弹窗打开期间切到其他标签（t4），重放 t5 旧弹窗的「确认释放」必须被拒绝（不误杀 t5 或其他页）
+      const staleConfirmFromT5 = (
+        alertSpy.mock.calls[0][2] as Array<{ text: string; onPress?: () => void }>
+      ).find((b) => b.text === '确认释放')!.onPress!;
+      await act(async () => {
+        findPressable(tree, 'collab-tab-dot-cobrowser:shared:t4').props.onPress();
+      });
+      await act(async () => {
+        staleConfirmFromT5();
+      });
+      expect(mockSimWebViews.filter((w) => w.mounted)).toHaveLength(5);
+
+      // 切回 t5 重新点击「释放后台页」并确认 → 正常释放 t1..t4，保留当前 t5
+      await act(async () => {
+        findPressable(tree, 'collab-tab-dot-cobrowser:shared:t5').props.onPress();
+      });
+      const freshT5Page = tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t5' });
+      const freshReleaseBtn = freshT5Page.findAll(
+        (n) =>
+          n.props?.testID === 'cobrowser-banner-action-btn' &&
+          typeof n.props?.onPress === 'function',
+      )[0];
+      await act(async () => {
+        freshReleaseBtn.props.onPress();
+      });
+      expect(alertSpy).toHaveBeenCalledTimes(2);
+      const buttons = alertSpy.mock.calls[1][2] as Array<{ text: string; onPress?: () => void }>;
       const confirmBtn = buttons.find((b) => b.text === '确认释放');
       await act(async () => {
         confirmBtn?.onPress?.();
