@@ -68,6 +68,13 @@ import {
   releaseBackgroundCobrowserWebViews,
   type CobrowserWebViewPoolState,
 } from '../../utils/cobrowserWebViewPool';
+import {
+  COBROWSER_INDICATOR_RESERVE,
+  COBROWSER_INDICATOR_SHEET_GAP,
+  COBROWSER_INDICATOR_STRIP_HEIGHT,
+  COBROWSER_TAB_PILL_HEIGHT,
+  computeTabIndicatorLayout,
+} from '../../utils/cobrowserDockGeometry';
 import { CobrowserStatusPage, CobrowserWebViewPage } from './CobrowserWebViewPage';
 import {
   activeCollabTabKey,
@@ -583,7 +590,11 @@ export function WorkspaceBody({
   }, [workspaceVisible, displayedTitle, onTitleChange]);
 
   const activeCobrowserChrome =
-    workspaceVisible && !pending && selectedTab?.mode === 'cobrowser' && selectedTab.id
+    workspaceVisible &&
+    !pending &&
+    cobrowser.conversationId === (conversationId ?? '') &&
+    selectedTab?.mode === 'cobrowser' &&
+    selectedTab.id
       ? browserThemes[selectedTab.id] ?? null
       : null;
   useEffect(() => {
@@ -749,15 +760,10 @@ export function WorkspaceBody({
    *  顶到 header 还放不下（最高档 + 键盘把 sheet 顶过头）就顺势淡出：那会儿工作区已经被
    *  sheet 吃掉，硬钉在 header 下沿只会被 sheet 盖住半截。 */
   const indicatorAnimStyle = useAnimatedStyle(() => {
-    const sheetY = Math.min(sheetTopY.value, sheetTopYMax);
-    /* strip 顶沿：往回倒推「胶囊底沿离 sheet 顶沿 GAP」（胶囊在 strip 里居中，上下各 PAD）。 */
-    const wanted = sheetY - INDICATOR_SHEET_GAP - INDICATOR_PAD - PILL_HEIGHT;
-    /** 顶格位：胶囊上沿正好贴 header 下沿。 */
-    const minTop = topInset - INDICATOR_PAD;
-    const overflow = Math.max(0, minTop - wanted);
+    const ind = computeTabIndicatorLayout(sheetTopY.value, sheetTopYMax, topInset);
     return {
-      opacity: Math.max(0, 1 - overflow / PILL_HEIGHT),
-      transform: [{ translateY: Math.max(minTop, wanted) }],
+      opacity: ind.opacity,
+      transform: [{ translateY: ind.stripTop }],
     };
   });
   /** 底部渐变遮罩：下沿**正好停在** sheet 顶沿（不能越过，见 WORKSPACE_FADE_HEIGHT 的注释），
@@ -1224,14 +1230,13 @@ function PlaceholderPage({
   );
 }
 
-const PILL_HEIGHT = 28;
+const PILL_HEIGHT = COBROWSER_TAB_PILL_HEIGHT;
 /** strip 比胶囊高一圈：阴影要有地方落 —— ScrollView 会把超出自己边界的那部分裁掉。 */
-const INDICATOR_PAD = 8;
-const INDICATOR_STRIP_HEIGHT = PILL_HEIGHT + INDICATOR_PAD * 2;
+const INDICATOR_STRIP_HEIGHT = COBROWSER_INDICATOR_STRIP_HEIGHT;
 /** 胶囊底沿与 sheet 顶沿之间留的空。 */
-const INDICATOR_SHEET_GAP = 10;
+const INDICATOR_SHEET_GAP = COBROWSER_INDICATOR_SHEET_GAP;
 /** 整条走马灯从 sheet 顶沿往上占掉的高度：居中类内容要让开这一段。 */
-const INDICATOR_RESERVE = INDICATOR_SHEET_GAP + PILL_HEIGHT + INDICATOR_PAD;
+const INDICATOR_RESERVE = COBROWSER_INDICATOR_RESERVE;
 /** 越过两端还能拖多少：只跟三成，松手弹回。 */
 const TRACK_OVERDRAG = 0.3;
 /** 超过这个横向速度（pt/s）算「甩」：位移没够也朝那个方向进一页。 */

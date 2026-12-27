@@ -57,13 +57,21 @@ import {
 } from '../../utils/cobrowserTabs';
 import { COBROWSER_MEMORY_ADVISORY_THRESHOLD } from '../../utils/cobrowserWebViewPool';
 import {
-  COBROWSER_PAGE_THEME_PROBE_JS,
-  COBROWSER_THEME_MESSAGE_TYPE,
+  buildCobrowserThemeProbeJs,
+  doesThemeMessageMatchDocument,
   extractCobrowserSampledSurface,
+  extractHttpOriginAndPath,
+  parseStrictCobrowserThemeMessage,
   resolveCompatibleTopChromeTheme,
+  type CobrowserDocumentThemeBinding,
   type CobrowserSampledSurface,
   type CobrowserTopChromeTheme,
 } from '../../utils/cobrowserPageTheme';
+import {
+  COBROWSER_DOCK_DEFAULT_BAR_HEIGHT,
+  COBROWSER_DOCK_INFO_GAP,
+  computeCobrowserDockLayout,
+} from '../../utils/cobrowserDockGeometry';
 import {
   classifyCobrowserUrl,
   decideWebViewNavigation,
@@ -73,8 +81,6 @@ import {
 
 /** 底部临时地址栏无操作自动收起时长（ms）；编辑地址或展开信息面板时暂停计时。 */
 export const COBROWSER_TOOLBAR_AUTO_HIDE_MS = 4500;
-/** 底部走马灯胶囊上沿到 sheet 顶沿的预留距离（10pt gap + 28pt pill + 8pt 间距），临时地址栏浮在其正上方。 */
-const BOTTOM_DOCK_ABOVE_SHEET = 46;
 
 /**
  * 交由 `react-native-webview` 的 `originWhitelist`：
@@ -314,14 +320,69 @@ export function CobrowserWebViewPage({
   const [ephemeralNotice, setEphemeralNotice] = useState<InlineNotice | null>(null);
   const [dismissedContextHint, setDismissedContextHint] = useState(false);
   const [dismissedAdvisoryCount, setDismissedAdvisoryCount] = useState(0);
-  // 每标签独立的网页采样背景色（原始合成值，便于 App 切换深浅主题时无需重载即刻重判相容性）
+  // 每标签独立的网页采样背景色（绑定到账号+会话+WebView实例+真实文档世代，避免 A→B 迟到消息、同 URL 重载旧消息、iframe 或切账号覆盖）
+  const docEpochSeqRef = useRef(1);
+  const createDocumentBinding = useCallback(
+    (
+      nextUrl: string,
+      opts: { pending: boolean; preserveInitialPath?: boolean },
+      prevBinding?: CobrowserDocumentThemeBinding | null,
+    ): CobrowserDocumentThemeBinding => {
+      docEpochSeqRef.current += 1;
+      const epoch = docEpochSeqRef.current;
+      const info = extractHttpOriginAndPath(nextUrl);
+      const expectedOrigin = info?.origin ?? '';
+      const expectedPath = info?.pathname ?? '';
+      const initialDocPath =
+        opts.preserveInitialPath &&
+        prevBinding &&
+        prevBinding.expectedOrigin &&
+        prevBinding.expectedOrigin === expectedOrigin
+          ? prevBinding.initialDocPath
+          : expectedPath;
+      const rand = Math.random().toString(36).slice(2, 10);
+      return {
+        docEpoch: epoch,
+        token: `d${epoch}_${rand}`,
+        expectedOrigin,
+        expectedPath,
+        initialDocPath,
+        navigationPending: opts.pending,
+      };
+    },
+    [],
+  );
+  const docThemeBindingRef = useRef<CobrowserDocumentThemeBinding>(
+    (() => {
+      const info = extractHttpOriginAndPath(canonicalLoadUrl || '');
+      return {
+        docEpoch: 1,
+        token: `d1_${Math.random().toString(36).slice(2, 10)}`,
+        expectedOrigin: info?.origin ?? '',
+        expectedPath: info?.pathname ?? '',
+        initialDocPath: info?.pathname ?? '',
+        navigationPending: true,
+      };
+    })(),
+  );
   const [sampledSurfaceState, setSampledSurfaceState] = useState<{
     ownerIdentity: string;
     instanceIdentity: string;
+    docEpoch: number;
     surface: CobrowserSampledSurface | null;
-  }>({ ownerIdentity, instanceIdentity: `${ownerIdentity}::0`, surface: null });
+  }>({
+    ownerIdentity,
+    instanceIdentity: `${ownerIdentity}::0`,
+    docEpoch: 1,
+    surface: null,
+  });
 
   const hostHeightSV = useSharedValue(0);
+  const barHeightSV = useSharedValue(COBROWSER_DOCK_DEFAULT_BAR_HEIGHT);
+  const infoOpenSV = useSharedValue(infoOpen);
+  const addressEditingSV = useSharedValue(addressEditing);
+  infoOpenSV.value = infoOpen;
+  addressEditingSV.value = addressEditing;
   const fallbackSheetTopYSV = useSharedValue(0);
   const activeSheetTopY = sheetTopY ?? fallbackSheetTopYSV;
   const hasSheetTopY = Boolean(sheetTopY);
@@ -331,20 +392,57 @@ export function CobrowserWebViewPage({
     },
     [hostHeightSV],
   );
+  const handleToolbarCardLayout = useCallback(
+    (e: { nativeEvent: { layout: { height: number } } }) => {
+      const h = e.nativeEvent.layout.height;
+      if (Number.isFinite(h) && h > 0) {
+        barHeightSV.value = h;
+      }
+    },
+    [barHeightSV],
+  );
   const floatingDockAnimStyle = useAnimatedStyle(() => {
-    if (!hasSheetTopY || hostHeightSV.value <= 0) {
-      return { transform: [{ translateY: -(viewportBottomInset + 8) }] };
-    }
-    const sheetY = Math.min(activeSheetTopY.value, sheetTopYMax);
-    const desiredLift = Math.max(
-      viewportBottomInset + 8,
-      hostHeightSV.value - sheetY + BOTTOM_DOCK_ABOVE_SHEET,
-    );
-    const maxLift = Math.max(0, hostHeightSV.value - topInset - 56);
+    const fallbackBottom =
+      hostHeightSV.value > 0
+        ? hostHeightSV.value - viewportBottomInset - 8
+        : topInset + 320;
+    const dock = computeCobrowserDockLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY,
+      fallbackAnchorBottomY: fallbackBottom,
+      barHeight: barHeightSV.value,
+      infoOpen: infoOpenSV.value,
+      addressEditing: addressEditingSV.value,
+    });
     return {
-      transform: [{ translateY: -Math.min(maxLift, desiredLift) }],
+      transform: [{ translateY: dock.ceilingY }],
+      height: dock.boxHeight,
+      opacity: dock.opacity,
     };
-  }, [hasSheetTopY, activeSheetTopY, sheetTopYMax, viewportBottomInset, topInset, hostHeightSV]);
+  });
+  const infoPanelAnimStyle = useAnimatedStyle(() => {
+    const fallbackBottom =
+      hostHeightSV.value > 0
+        ? hostHeightSV.value - viewportBottomInset - 8
+        : topInset + 320;
+    const dock = computeCobrowserDockLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY,
+      fallbackAnchorBottomY: fallbackBottom,
+      barHeight: barHeightSV.value,
+      infoOpen: infoOpenSV.value,
+      addressEditing: addressEditingSV.value,
+    });
+    return {
+      maxHeight: dock.infoMaxHeight,
+      marginBottom: dock.infoVisible ? COBROWSER_DOCK_INFO_GAP : 0,
+      opacity: dock.infoVisible ? 1 : 0,
+    };
+  });
 
   const instanceIdentity = `${ownerIdentity}::${reloadNonce}`;
   const actionFingerprint = `${ownerIdentity}|${canLoad ? '1' : '0'}|${tab.provenance}|${tab.generation}|${tab.canonicalRevision}|${tab.rawUrl}|${tab.urlInfo.loadUrl ?? ''}`;
@@ -420,7 +518,14 @@ export function CobrowserWebViewPage({
     setAddressEditing(false);
     setAddressError(null);
     setInfoOpen(false);
-    setSampledSurfaceState({ ownerIdentity, instanceIdentity, surface: null });
+    const nextBinding = createDocumentBinding(canonicalLoadUrl || '', { pending: true });
+    docThemeBindingRef.current = nextBinding;
+    setSampledSurfaceState({
+      ownerIdentity,
+      instanceIdentity,
+      docEpoch: nextBinding.docEpoch,
+      surface: null,
+    });
   }
   const renderAuthEpoch = authEpochRef.current;
   const renderProcessExitEpoch = processExitEpochRef.current;
@@ -464,10 +569,11 @@ export function CobrowserWebViewPage({
     return () => clearTimeout(timer);
   }, [toolbarOpen, isPageActive, addressEditing, infoOpen, addressError, toolbarInteractionTick]);
 
-  // 当前标签与 App 深浅主题相容的顶部配色（加载出错 / 进程退出 / 不可加载时回退为 null）
+  // 当前标签与 App 深浅主题相容的顶部配色（加载出错 / 进程退出 / 不可加载 / 旧文档世代时回退为 null）
   const currentSampledSurface =
     sampledSurfaceState.ownerIdentity === ownerIdentity &&
-    sampledSurfaceState.instanceIdentity === instanceIdentity
+    sampledSurfaceState.instanceIdentity === instanceIdentity &&
+    sampledSurfaceState.docEpoch === docThemeBindingRef.current.docEpoch
       ? sampledSurfaceState.surface
       : null;
   const compatibleTopChrome = useMemo<CobrowserTopChromeTheme | null>(() => {
@@ -544,6 +650,14 @@ export function CobrowserWebViewPage({
     lastCanonicalUrlRef.current = canonicalLoadUrl;
 
     if (!canonicalLoadUrl) {
+      const clearedBinding = createDocumentBinding('', { pending: true });
+      docThemeBindingRef.current = clearedBinding;
+      setSampledSurfaceState({
+        ownerIdentity,
+        instanceIdentity,
+        docEpoch: clearedBinding.docEpoch,
+        surface: null,
+      });
       setActiveLoadUrl(null);
       setCurrentUrl(tab.urlInfo.displayUrl);
       setCanGoBack(false);
@@ -568,6 +682,14 @@ export function CobrowserWebViewPage({
     }
 
     if (!activeLoadUrl || (!userNavigatedLocally && !pendingRemoteUrl)) {
+      const nextBinding = createDocumentBinding(canonicalLoadUrl, { pending: true });
+      docThemeBindingRef.current = nextBinding;
+      setSampledSurfaceState({
+        ownerIdentity,
+        instanceIdentity,
+        docEpoch: nextBinding.docEpoch,
+        surface: null,
+      });
       setActiveLoadUrl(canonicalLoadUrl);
       setCurrentUrl(canonicalLoadUrl);
       setLoading(true);
@@ -585,6 +707,9 @@ export function CobrowserWebViewPage({
     currentUrl,
     pendingRemoteUrl,
     processTerminated,
+    ownerIdentity,
+    instanceIdentity,
+    createDocumentBinding,
   ]);
 
   // 若隐藏期间从撤权/不可加载恢复为可加载（当时为避免后台加载未设置 activeLoadUrl），回到前台活跃后再启动加载
@@ -592,11 +717,28 @@ export function CobrowserWebViewPage({
     if (!isPageActive || !canLoad || !canonicalLoadUrl || activeLoadUrl || processTerminated) {
       return;
     }
+    const nextBinding = createDocumentBinding(canonicalLoadUrl, { pending: true });
+    docThemeBindingRef.current = nextBinding;
+    setSampledSurfaceState({
+      ownerIdentity,
+      instanceIdentity,
+      docEpoch: nextBinding.docEpoch,
+      surface: null,
+    });
     setActiveLoadUrl(canonicalLoadUrl);
     setCurrentUrl(canonicalLoadUrl);
     setLoading(true);
     setPendingRemoteUrl(null);
-  }, [isPageActive, canLoad, canonicalLoadUrl, activeLoadUrl, processTerminated]);
+  }, [
+    isPageActive,
+    canLoad,
+    canonicalLoadUrl,
+    activeLoadUrl,
+    processTerminated,
+    ownerIdentity,
+    instanceIdentity,
+    createDocumentBinding,
+  ]);
 
   // 卸载时主动停止 WebView 加载并推进全部代次，阻断卸载后残留回调执行
   useEffect(() => {
@@ -732,14 +874,21 @@ export function CobrowserWebViewPage({
     setPendingDeferredNav(null);
     setProcessTerminated(null);
     setUserNavigatedLocally(nextUrl !== liveCanonical);
-    setSampledSurfaceState({ ownerIdentity, instanceIdentity, surface: null });
+    const nextBinding = createDocumentBinding(nextUrl, { pending: true });
+    docThemeBindingRef.current = nextBinding;
+    setSampledSurfaceState({
+      ownerIdentity,
+      instanceIdentity,
+      docEpoch: nextBinding.docEpoch,
+      surface: null,
+    });
     if (nextUrl === activeLoadUrlRef.current) {
       setReloadNonce((n) => n + 1);
     } else {
       setActiveLoadUrl(nextUrl);
       setCurrentUrl(nextUrl);
     }
-  }, [isUserActionCurrent, addressDraft, ownerIdentity, instanceIdentity]);
+  }, [isUserActionCurrent, addressDraft, ownerIdentity, instanceIdentity, createDocumentBinding]);
 
   const handleResetToCanonical = useCallback(() => {
     if (!isUserActionCurrent()) return;
@@ -759,14 +908,21 @@ export function CobrowserWebViewPage({
     setPendingDeferredNav(null);
     setProcessTerminated(null);
     setUserNavigatedLocally(false);
-    setSampledSurfaceState({ ownerIdentity, instanceIdentity, surface: null });
+    const nextBinding = createDocumentBinding(canonicalLoadUrl, { pending: true });
+    docThemeBindingRef.current = nextBinding;
+    setSampledSurfaceState({
+      ownerIdentity,
+      instanceIdentity,
+      docEpoch: nextBinding.docEpoch,
+      surface: null,
+    });
     setCurrentUrl(canonicalLoadUrl);
     if (canonicalLoadUrl === activeLoadUrlRef.current) {
       setReloadNonce((n) => n + 1);
     } else {
       setActiveLoadUrl(canonicalLoadUrl);
     }
-  }, [isUserActionCurrent, canonicalLoadUrl, ownerIdentity, instanceIdentity]);
+  }, [isUserActionCurrent, canonicalLoadUrl, ownerIdentity, instanceIdentity, createDocumentBinding]);
 
   const handleReloadOrStop = useCallback(() => {
     if (!isUserActionCurrent()) return;
@@ -791,6 +947,14 @@ export function CobrowserWebViewPage({
       setPendingDeferredNav(null);
       setActiveLoadUrl(target);
       setCurrentUrl(target);
+      const nextBinding = createDocumentBinding(target, { pending: true });
+      docThemeBindingRef.current = nextBinding;
+      setSampledSurfaceState({
+        ownerIdentity,
+        instanceIdentity,
+        docEpoch: nextBinding.docEpoch,
+        surface: null,
+      });
       setReloadNonce((n) => n + 1);
       return;
     }
@@ -802,12 +966,24 @@ export function CobrowserWebViewPage({
     webErrorRef.current = null;
     setWebError(null);
     setEphemeralNotice(null);
+    // 同 URL 重载也同步推进文档世代，阻断重载前旧文档残留定时器覆盖新文档
+    const reloadBinding = createDocumentBinding(
+      currentUrlRef.current || activeLoadUrlRef.current || canonicalLoadUrl || '',
+      { pending: true },
+    );
+    docThemeBindingRef.current = reloadBinding;
+    setSampledSurfaceState({
+      ownerIdentity,
+      instanceIdentity,
+      docEpoch: reloadBinding.docEpoch,
+      surface: null,
+    });
     if (webViewRef.current) {
       webViewRef.current.reload();
     } else {
       setReloadNonce((n) => n + 1);
     }
-  }, [isUserActionCurrent, ownerIdentity, instanceIdentity, loading]);
+  }, [isUserActionCurrent, ownerIdentity, instanceIdentity, loading, canonicalLoadUrl, createDocumentBinding]);
 
   const handleRecoverTerminatedProcess = useCallback(() => {
     if (!isUserActionCurrent({ requireTerminatedProcess: true })) return;
@@ -833,8 +1009,16 @@ export function CobrowserWebViewPage({
     setPendingDeferredNav(null);
     setActiveLoadUrl(safeTarget);
     setCurrentUrl(safeTarget);
+    const nextBinding = createDocumentBinding(safeTarget, { pending: true });
+    docThemeBindingRef.current = nextBinding;
+    setSampledSurfaceState({
+      ownerIdentity,
+      instanceIdentity,
+      docEpoch: nextBinding.docEpoch,
+      surface: null,
+    });
     setReloadNonce((n) => n + 1);
-  }, [isUserActionCurrent, processTerminated, ownerIdentity, instanceIdentity]);
+  }, [isUserActionCurrent, processTerminated, ownerIdentity, instanceIdentity, createDocumentBinding]);
 
   const handleApplyPendingDeferredNav = useCallback(() => {
     if (!isUserActionCurrent({ requireLiveProcess: true })) return;
@@ -859,17 +1043,36 @@ export function CobrowserWebViewPage({
     webErrorRef.current = null;
     setWebError(null);
     setUserNavigatedLocally(check.normalizedUrl !== tabRef.current.urlInfo.loadUrl);
+    const nextBinding = createDocumentBinding(check.normalizedUrl, { pending: true });
+    docThemeBindingRef.current = nextBinding;
+    setSampledSurfaceState({
+      ownerIdentity,
+      instanceIdentity,
+      docEpoch: nextBinding.docEpoch,
+      surface: null,
+    });
     setActiveLoadUrl(check.normalizedUrl);
     setCurrentUrl(check.normalizedUrl);
-  }, [isUserActionCurrent, pendingDeferredNav, ownerIdentity, instanceIdentity]);
+  }, [isUserActionCurrent, pendingDeferredNav, ownerIdentity, instanceIdentity, createDocumentBinding]);
 
   const handleRetryAfterError = useCallback(() => {
     if (!isUserActionCurrent({ requireLiveProcess: true })) return;
     if (!webErrorRef.current) return;
     webErrorRef.current = null;
     setWebError(null);
+    const nextBinding = createDocumentBinding(
+      currentUrlRef.current || activeLoadUrlRef.current || canonicalLoadUrl || '',
+      { pending: true },
+    );
+    docThemeBindingRef.current = nextBinding;
+    setSampledSurfaceState({
+      ownerIdentity,
+      instanceIdentity,
+      docEpoch: nextBinding.docEpoch,
+      surface: null,
+    });
     setReloadNonce((n) => n + 1);
-  }, [isUserActionCurrent]);
+  }, [isUserActionCurrent, ownerIdentity, instanceIdentity, canonicalLoadUrl, createDocumentBinding]);
 
   const handleUpgradeToHttps = useCallback(
     (httpsUrl: string) => {
@@ -886,10 +1089,18 @@ export function CobrowserWebViewPage({
         text: '已改用 HTTPS 在本机重新加载（不影响电脑端）。',
       });
       setUserNavigatedLocally(true);
+      const nextBinding = createDocumentBinding(check.loadUrl, { pending: true });
+      docThemeBindingRef.current = nextBinding;
+      setSampledSurfaceState({
+        ownerIdentity,
+        instanceIdentity,
+        docEpoch: nextBinding.docEpoch,
+        surface: null,
+      });
       setActiveLoadUrl(check.loadUrl);
       setCurrentUrl(check.loadUrl);
     },
-    [isUserActionCurrent],
+    [isUserActionCurrent, ownerIdentity, instanceIdentity, createDocumentBinding],
   );
 
   const handleShouldStartLoadWithRequest = useCallback(
@@ -975,6 +1186,14 @@ export function CobrowserWebViewPage({
       setWebError(null);
       setPendingDeferredNav(null);
       setUserNavigatedLocally(true);
+      const nextBinding = createDocumentBinding(decision.normalizedUrl, { pending: true });
+      docThemeBindingRef.current = nextBinding;
+      setSampledSurfaceState({
+        ownerIdentity,
+        instanceIdentity,
+        docEpoch: nextBinding.docEpoch,
+        surface: null,
+      });
       setActiveLoadUrl(decision.normalizedUrl);
       setCurrentUrl(decision.normalizedUrl);
       setEphemeralNotice({
@@ -982,7 +1201,7 @@ export function CobrowserWebViewPage({
         text: '新窗口已在当前标签页内打开（仅留本机，不影响桌面端）。',
       });
     },
-    [ownerIdentity, instanceIdentity],
+    [ownerIdentity, instanceIdentity, createDocumentBinding],
   );
 
   const handleNavigationStateChange = useCallback(
@@ -1004,13 +1223,52 @@ export function CobrowserWebViewPage({
         if (canonicalLoadUrl && nextUrl !== canonicalLoadUrl) {
           setUserNavigatedLocally(true);
         }
+        const nextInfo = extractHttpOriginAndPath(nextUrl);
+        if (nextInfo) {
+          const cur = docThemeBindingRef.current;
+          const urlChanged =
+            nextInfo.origin !== cur.expectedOrigin || nextInfo.pathname !== cur.expectedPath;
+          if (cur.navigationPending) {
+            // 正在加载中的重定向（如 302 跳转）：同步目标文档 origin/path，保持 pending 等 onLoadEnd 统一注入
+            if (urlChanged) {
+              const redirected = createDocumentBinding(nextUrl, { pending: true });
+              docThemeBindingRef.current = redirected;
+              setSampledSurfaceState({
+                ownerIdentity,
+                instanceIdentity,
+                docEpoch: redirected.docEpoch,
+                surface: null,
+              });
+            }
+          } else if (!navState.loading && urlChanged) {
+            // SPA 前端路由切换（history.pushState / popstate，不触发 onLoadStart/onLoadEnd）：
+            // 同步推进文档世代 + 签发新 probe token + 立刻在主帧重采，阻断旧路由延迟消息覆盖。
+            const spaBinding = createDocumentBinding(
+              nextUrl,
+              { pending: false, preserveInitialPath: nextInfo.origin === cur.expectedOrigin },
+              cur,
+            );
+            docThemeBindingRef.current = spaBinding;
+            setSampledSurfaceState({
+              ownerIdentity,
+              instanceIdentity,
+              docEpoch: spaBinding.docEpoch,
+              surface: null,
+            });
+            try {
+              webViewRef.current?.injectJavaScript(buildCobrowserThemeProbeJs(spaBinding.token));
+            } catch {
+              // ignore native race
+            }
+          }
+        }
       }
       const nextTitle = typeof navState.title === 'string' ? navState.title.trim() : '';
       if (nextTitle && nextTitle !== nextUrl) {
         onLiveTitleChange?.(tab.key, nextTitle);
       }
     },
-    [canonicalLoadUrl, onLiveTitleChange, tab.key, ownerIdentity, instanceIdentity],
+    [canonicalLoadUrl, onLiveTitleChange, tab.key, ownerIdentity, instanceIdentity, createDocumentBinding],
   );
 
   const handleLoadStart = useCallback(
@@ -1026,12 +1284,22 @@ export function CobrowserWebViewPage({
       setLoading(true);
       setProgress(0.12);
       setWebError(null);
-      const nextUrl = typeof e?.nativeEvent?.url === 'string' ? e.nativeEvent.url.trim() : '';
-      if (nextUrl && nextUrl !== currentUrlRef.current) {
-        setSampledSurfaceState({ ownerIdentity, instanceIdentity, surface: null });
-      }
+      // 每次顶层导航开始（含 A→B 与同 URL 重载）立即推进文档世代并清零旧色，阻断旧文档迟到消息覆盖
+      const nextUrl =
+        (typeof e?.nativeEvent?.url === 'string' ? e.nativeEvent.url.trim() : '') ||
+        currentUrlRef.current ||
+        activeLoadUrlRef.current ||
+        '';
+      const nextBinding = createDocumentBinding(nextUrl, { pending: true });
+      docThemeBindingRef.current = nextBinding;
+      setSampledSurfaceState({
+        ownerIdentity,
+        instanceIdentity,
+        docEpoch: nextBinding.docEpoch,
+        surface: null,
+      });
     },
-    [ownerIdentity, instanceIdentity],
+    [ownerIdentity, instanceIdentity, createDocumentBinding],
   );
 
   const handleLoadProgress = useCallback(
@@ -1050,27 +1318,8 @@ export function CobrowserWebViewPage({
     [ownerIdentity, instanceIdentity],
   );
 
-  const handleLoadEnd = useCallback(() => {
-    if (
-      !mountedRef.current ||
-      !canLoadRef.current ||
-      instanceIdentity !== instanceIdentityRef.current ||
-      ownerIdentity !== ownerIdentityRef.current
-    ) {
-      return;
-    }
-    setLoading(false);
-    setProgress(1);
-    // 页面加载完毕后补采一次只读主题色（兼容 SPA / 动态切页）
-    try {
-      webViewRef.current?.injectJavaScript(COBROWSER_PAGE_THEME_PROBE_JS);
-    } catch {
-      // ignore native race
-    }
-  }, [ownerIdentity, instanceIdentity]);
-
-  const handleWebMessage = useCallback(
-    (e: { nativeEvent?: { data?: string; url?: string } }) => {
+  const handleLoadEnd = useCallback(
+    (e?: { nativeEvent?: { url?: string } }) => {
       if (
         !mountedRef.current ||
         !canLoadRef.current ||
@@ -1079,39 +1328,74 @@ export function CobrowserWebViewPage({
       ) {
         return;
       }
-      const rawData = typeof e?.nativeEvent?.data === 'string' ? e.nativeEvent.data : '';
-      if (!rawData || rawData.length > 2048) return;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(rawData);
-      } catch {
-        return;
-      }
+      setLoading(false);
+      setProgress(1);
+      // 文档加载完毕：核对最终落地 URL（覆盖服务端 302 重定向场景），关闭 pending 并在主帧注入绑定本世代 token 的只读探针
+      const loadedUrl =
+        (typeof e?.nativeEvent?.url === 'string' ? e.nativeEvent.url.trim() : '') ||
+        currentUrlRef.current ||
+        activeLoadUrlRef.current ||
+        '';
+      const loadedInfo = extractHttpOriginAndPath(loadedUrl);
+      let activeBinding = docThemeBindingRef.current;
       if (
-        !parsed ||
-        typeof parsed !== 'object' ||
-        (parsed as { type?: unknown }).type !== COBROWSER_THEME_MESSAGE_TYPE
+        loadedInfo &&
+        (loadedInfo.origin !== activeBinding.expectedOrigin ||
+          loadedInfo.pathname !== activeBinding.expectedPath)
+      ) {
+        activeBinding = createDocumentBinding(loadedUrl, { pending: false });
+        docThemeBindingRef.current = activeBinding;
+        setSampledSurfaceState({
+          ownerIdentity,
+          instanceIdentity,
+          docEpoch: activeBinding.docEpoch,
+          surface: null,
+        });
+      } else {
+        activeBinding = { ...activeBinding, navigationPending: false };
+        docThemeBindingRef.current = activeBinding;
+      }
+      try {
+        webViewRef.current?.injectJavaScript(buildCobrowserThemeProbeJs(activeBinding.token));
+      } catch {
+        // ignore native race
+      }
+    },
+    [ownerIdentity, instanceIdentity, createDocumentBinding],
+  );
+
+  const handleWebMessage = useCallback(
+    (e: { nativeEvent?: { data?: string; url?: string } }) => {
+      if (
+        !mountedRef.current ||
+        !canLoadRef.current ||
+        webErrorRef.current !== null ||
+        processTerminatedRef.current !== null ||
+        instanceIdentity !== instanceIdentityRef.current ||
+        ownerIdentity !== ownerIdentityRef.current
       ) {
         return;
       }
-      const msgUrl =
-        typeof (parsed as { url?: unknown }).url === 'string'
-          ? String((parsed as { url: string }).url)
-          : String(e?.nativeEvent?.url || '');
-      if (msgUrl && !classifyCobrowserUrl(msgUrl).canLoadInWebView) {
+      // 1) 严格内容校验（仅纯 UI 配色数据，不作为安全边界；无关消息/非法结构直接忽略，不污染现有状态）
+      const validated = parseStrictCobrowserThemeMessage(e?.nativeEvent?.data);
+      if (!validated) return;
+      // 2) 严格核对当前文档世代 token、主帧标志与原生 frame URL/origin（拦截 A→B 迟到消息、同 URL 重载前旧消息、iframe 与切账号消息）
+      const binding = docThemeBindingRef.current;
+      if (!doesThemeMessageMatchDocument(validated, binding, e?.nativeEvent?.url)) {
         return;
       }
-      const surface = extractCobrowserSampledSurface(parsed);
+      const surface = extractCobrowserSampledSurface(validated);
       setSampledSurfaceState((prev) => {
         if (
           prev.ownerIdentity === ownerIdentity &&
           prev.instanceIdentity === instanceIdentity &&
+          prev.docEpoch === binding.docEpoch &&
           prev.surface?.hex === surface?.hex &&
           prev.surface?.source === surface?.source
         ) {
           return prev;
         }
-        return { ownerIdentity, instanceIdentity, surface };
+        return { ownerIdentity, instanceIdentity, docEpoch: binding.docEpoch, surface };
       });
     },
     [ownerIdentity, instanceIdentity],
@@ -1131,6 +1415,14 @@ export function CobrowserWebViewPage({
       const failedUrl = String(e?.nativeEvent?.url || activeLoadUrlRef.current || '').trim();
       const failedInfo = classifyCobrowserUrl(failedUrl);
       const isAts = isLikelyIosAtsError(code, desc, failedInfo.isCleartextHttp);
+      const clearedBinding = createDocumentBinding('', { pending: true });
+      docThemeBindingRef.current = clearedBinding;
+      setSampledSurfaceState({
+        ownerIdentity,
+        instanceIdentity,
+        docEpoch: clearedBinding.docEpoch,
+        surface: null,
+      });
       setLoading(false);
       setWebError({
         description: isAts
@@ -1142,7 +1434,7 @@ export function CobrowserWebViewPage({
         httpsFallbackUrl: isAts ? upgradeHttpToHttpsUrl(failedUrl) : null,
       });
     },
-    [ownerIdentity, instanceIdentity],
+    [ownerIdentity, instanceIdentity, createDocumentBinding],
   );
 
   const handleHttpError = useCallback(
@@ -1185,11 +1477,19 @@ export function CobrowserWebViewPage({
     processTerminatedRef.current = nextTerminated;
     pendingDeferredNavRef.current = null;
     webErrorRef.current = null;
+    const clearedBinding = createDocumentBinding('', { pending: true });
+    docThemeBindingRef.current = clearedBinding;
+    setSampledSurfaceState({
+      ownerIdentity,
+      instanceIdentity,
+      docEpoch: clearedBinding.docEpoch,
+      surface: null,
+    });
     setLoading(false);
     setWebError(null);
     setPendingDeferredNav(null);
     setProcessTerminated(nextTerminated);
-  }, [ownerIdentity, instanceIdentity]);
+  }, [ownerIdentity, instanceIdentity, createDocumentBinding]);
 
   // Android RenderProcessGone（区分 didCrash 崩溃与系统终止）：同步推进进程代次阻断退出前旧闭包，绝不在后台静默重建/重载
   const handleRenderProcessGone = useCallback(
@@ -1213,12 +1513,20 @@ export function CobrowserWebViewPage({
       processTerminatedRef.current = nextTerminated;
       pendingDeferredNavRef.current = null;
       webErrorRef.current = null;
+      const clearedBinding = createDocumentBinding('', { pending: true });
+      docThemeBindingRef.current = clearedBinding;
+      setSampledSurfaceState({
+        ownerIdentity,
+        instanceIdentity,
+        docEpoch: clearedBinding.docEpoch,
+        surface: null,
+      });
       setLoading(false);
       setWebError(null);
       setPendingDeferredNav(null);
       setProcessTerminated(nextTerminated);
     },
-    [ownerIdentity, instanceIdentity],
+    [ownerIdentity, instanceIdentity, createDocumentBinding],
   );
 
   const backgroundRetainedCount = Math.max(0, retainedWebViewCount - 1);
@@ -1527,7 +1835,7 @@ export function CobrowserWebViewPage({
             allowsInlineMediaPlayback={true}
             mediaPlaybackRequiresUserAction={true}
             dataDetectorTypes="none"
-            injectedJavaScript={COBROWSER_PAGE_THEME_PROBE_JS}
+            injectedJavaScriptForMainFrameOnly={true}
             onMessage={handleWebMessage}
             onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
             onOpenWindow={handleOpenWindow}
@@ -1577,7 +1885,7 @@ export function CobrowserWebViewPage({
         ) : null}
       </View>
 
-      {/* ── 底部悬浮临时地址与操作栏（默认收起，再次点底部网站标签胶囊唤出并短暂显示） ── */}
+      {/* ── 底部悬浮临时地址与操作栏（与底部标签胶囊同源跟随 sheet，严格限高在顶栏与胶囊之间） ── */}
       {toolbarOpen ? (
         <Reanimated.View
           style={[styles.floatingBottomDock, floatingDockAnimStyle]}
@@ -1585,11 +1893,19 @@ export function CobrowserWebViewPage({
           testID="cobrowser-bottom-toolbar"
         >
           {infoOpen ? (
-            <ScrollView
-              style={styles.infoPanel}
-              contentContainerStyle={styles.infoPanelContent}
-              testID="cobrowser-info-panel"
+            <Reanimated.View
+              style={[styles.infoPanelShell, infoPanelAnimStyle]}
+              pointerEvents="auto"
+              onStartShouldSetResponder={() => true}
+              testID="cobrowser-info-panel-shell"
             >
+              <ScrollView
+                style={styles.infoPanel}
+                contentContainerStyle={styles.infoPanelContent}
+                nestedScrollEnabled
+                keyboardShouldPersistTaps="handled"
+                testID="cobrowser-info-panel"
+              >
               <Text style={styles.infoHeading}>当前访问地址（完整）</Text>
               <Text style={styles.infoUrl} selectable testID="cobrowser-info-full-url">
                 {currentUrlInfo.displayUrl || currentUrl}
@@ -1654,10 +1970,17 @@ export function CobrowserWebViewPage({
                   <Text style={styles.infoActionText}>收起</Text>
                 </TouchableOpacity>
               </View>
-            </ScrollView>
+              </ScrollView>
+            </Reanimated.View>
           ) : null}
 
-          <View style={styles.bottomToolbarCard}>
+          <View
+            style={styles.bottomToolbarCard}
+            onLayout={handleToolbarCardLayout}
+            pointerEvents="auto"
+            onStartShouldSetResponder={() => true}
+            testID="cobrowser-bottom-toolbar-card"
+          >
             {addressEditing ? (
               <View style={styles.addressEditRow}>
                 <TextInput
@@ -2085,11 +2408,16 @@ function createStyles(c: AppColors) {
     },
     floatingBottomDock: {
       position: 'absolute',
+      top: 0,
       left: 10,
       right: 10,
-      bottom: 0,
       zIndex: 8,
-      gap: 6,
+      justifyContent: 'flex-end',
+      overflow: 'hidden',
+    },
+    infoPanelShell: {
+      overflow: 'hidden',
+      borderRadius: 16,
     },
     bottomToolbarCard: {
       backgroundColor: c.surface,
@@ -2201,7 +2529,7 @@ function createStyles(c: AppColors) {
       opacity: 0.65,
     },
     infoPanel: {
-      maxHeight: 220,
+      flexShrink: 1,
       backgroundColor: c.surface,
       borderRadius: 16,
       borderWidth: StyleSheet.hairlineWidth,

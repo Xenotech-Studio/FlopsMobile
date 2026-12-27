@@ -164,7 +164,7 @@ jest.mock('react-native-reanimated', () => {
     __esModule: true,
     default: { View },
     runOnJS: (fn: unknown) => fn,
-    useAnimatedStyle: () => ({}),
+    useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
     useSharedValue: (v: unknown) => ({ value: v }),
     withSpring: (v: unknown) => v,
   };
@@ -875,7 +875,23 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     });
   });
 
-  test('每标签独立顶部延展色：切换浏览器标签即时跟随/回退，切文档、收起工作区或切换会话均清零', async () => {
+  test('每标签独立顶部延展色与同源底部定位：切换标签/文档/收起/会话清零，且向下拖 sheet 网址栏与底部胶囊零分离', async () => {
+    const extractToken = (wv: { injectJavaScript: jest.Mock }): string => {
+      const calls = wv.injectJavaScript.mock.calls;
+      for (let i = calls.length - 1; i >= 0; i -= 1) {
+        const m = /var NEXT_TOKEN = '([^']+)';/.exec(String(calls[i][0] || ''));
+        if (m) return m[1];
+      }
+      throw new Error('Probe token not injected');
+    };
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+
     mockUseCobrowserTabs.mockReturnValue(
       makeHookState(FOUR_RAW_TABS, { remoteSelectedKey: 'shared:t1' }),
     );
@@ -888,6 +904,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       },
     })!;
     const onCobrowserChromeChange = jest.fn();
+    const liveSheetY = { value: 480 } as SharedValue<number>;
 
     let tree!: TestRenderer.ReactTestRenderer;
     await act(async () => {
@@ -900,22 +917,34 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
           topInset={84}
           bottomInset={96}
           viewportBottomInset={310}
-          sheetTopY={fakeSheetTopY}
-          sheetTopYMax={600}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={700}
         />,
       );
     });
 
-    // t1 上报浅色（与默认浅色 App 相容）
+    // t1 加载完成并上报浅色（绑定真实注入 token）
     const t1Wv = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
+    await act(async () => {
+      (t1Wv.latestProps.onLoadEnd as (e?: { nativeEvent?: { url?: string } }) => void)({
+        nativeEvent: { url: 'https://1.example.com/start' },
+      });
+    });
+    const t1Token = extractToken(t1Wv);
     await act(async () => {
       (t1Wv.latestProps.onMessage as (e: { nativeEvent: { data: string; url: string } }) => void)({
         nativeEvent: {
           data: JSON.stringify({
             type: 'flops_cobrowser_theme',
-            url: 'https://1.example.com/start',
+            token: t1Token,
+            isTopFrame: true,
+            frameOrigin: 'https://1.example.com',
+            framePath: '/start',
             metaColor: '#fef3c7',
+            headerColor: '',
             bodyColor: '#ffffff',
+            htmlColor: '',
+            colorScheme: 'light',
           }),
           url: 'https://1.example.com/start',
         },
@@ -925,19 +954,65 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       expect.objectContaining({ hex: '#fef3c7', statusBarStyle: 'dark' }),
     );
 
+    // 唤出底部临时地址栏，验证与 TabIndicator 同源定位：向下拖 sheet (480 -> 660) 恒保持 8pt 间距零分离
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+    const checkSyncedGap = (expectedPillTopY: number) => {
+      const dockNode = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
+      const dockStyle = flattenStyle(dockNode.props.style);
+      const dockTop = (dockStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0;
+      const dockHeight = Number(dockStyle.height ?? 0);
+      expect(dockTop).toBe(90); // topInset(84) + 6
+      expect(expectedPillTopY - (dockTop + dockHeight)).toBe(8);
+    };
+    // sheetY=480 -> pillTopY = 480 - 10 - 28 = 442
+    checkSyncedGap(442);
+
+    liveSheetY.value = 660;
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-99"
+          workspaceVisible
+          onCobrowserChromeChange={onCobrowserChromeChange}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={700}
+        />,
+      );
+    });
+    // sheetY=660 -> pillTopY = 660 - 10 - 28 = 622，即使静态 viewportBottomInset 仍为 310 也紧贴不分离
+    checkSyncedGap(622);
+
     // 切到 t2 并上报暗色（浅色 App 下不相容）-> 立即回退 null
     await act(async () => {
       findPressable(tree, 'collab-tab-dot-cobrowser:shared:t2').props.onPress();
     });
     const t2Wv = mockSimWebViewsByTestId['cobrowser-webview-shared:t2'][0];
     await act(async () => {
+      (t2Wv.latestProps.onLoadEnd as (e?: { nativeEvent?: { url?: string } }) => void)({
+        nativeEvent: { url: 'https://2.example.com/start' },
+      });
+    });
+    const t2Token = extractToken(t2Wv);
+    await act(async () => {
       (t2Wv.latestProps.onMessage as (e: { nativeEvent: { data: string; url: string } }) => void)({
         nativeEvent: {
           data: JSON.stringify({
             type: 'flops_cobrowser_theme',
-            url: 'https://2.example.com/start',
+            token: t2Token,
+            isTopFrame: true,
+            frameOrigin: 'https://2.example.com',
+            framePath: '/start',
             metaColor: '#0d1117',
+            headerColor: '',
             bodyColor: '#0d1117',
+            htmlColor: '',
+            colorScheme: 'dark',
           }),
           url: 'https://2.example.com/start',
         },
@@ -976,8 +1051,29 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
           topInset={84}
           bottomInset={96}
           viewportBottomInset={310}
-          sheetTopY={fakeSheetTopY}
-          sheetTopYMax={600}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={700}
+        />,
+      );
+    });
+    expect(onCobrowserChromeChange).toHaveBeenLastCalledWith(null);
+
+    // 切回可见后切换会话 -> 立即清零旧会话顶部网页色（即使 hook 尚未返回新会话列表也同步清零）
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(FOUR_RAW_TABS, { conversationId: 'conv-100', remoteSelectedKey: 'shared:t1' }),
+    );
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-100"
+          workspaceVisible
+          onCobrowserChromeChange={onCobrowserChromeChange}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={700}
         />,
       );
     });

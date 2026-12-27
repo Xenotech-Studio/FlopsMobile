@@ -17,6 +17,160 @@
  */
 
 export const COBROWSER_THEME_MESSAGE_TYPE = 'flops_cobrowser_theme';
+export const COBROWSER_THEME_MESSAGE_MAX_BYTES = 1024;
+const COBROWSER_PROBE_TOKEN_RE = /^[a-zA-Z0-9:_-]{1,64}$/;
+const COBROWSER_ALLOWED_MESSAGE_KEYS = new Set([
+  'type',
+  'token',
+  'isTopFrame',
+  'frameOrigin',
+  'framePath',
+  'metaColor',
+  'headerColor',
+  'bodyColor',
+  'htmlColor',
+  'colorScheme',
+]);
+
+export type ValidatedCobrowserThemeMessage = {
+  type: typeof COBROWSER_THEME_MESSAGE_TYPE;
+  token: string;
+  isTopFrame: true;
+  frameOrigin: string;
+  framePath: string;
+  metaColor: string;
+  headerColor: string;
+  bodyColor: string;
+  htmlColor: string;
+  colorScheme: 'light' | 'dark' | '';
+};
+
+export type CobrowserDocumentThemeBinding = {
+  docEpoch: number;
+  token: string;
+  expectedOrigin: string;
+  expectedPath: string;
+  /** 首次载入该文档时的路径（用于兼容 iOS WKWebView SPA pushState 后 frameInfo.request.URL 仍停留在首载路径的情况） */
+  initialDocPath: string;
+  navigationPending: boolean;
+};
+
+/** 仅提取 http(s) URL 的规范化 origin 与 pathname（不保留 query/fragment/userinfo）。 */
+export function extractHttpOriginAndPath(
+  rawUrl: unknown,
+): { origin: string; pathname: string; isBareOrigin: boolean } | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (u.username || u.password) return null;
+    const origin = u.origin.toLowerCase();
+    const isBareOrigin = /^https?:\/\/[^/?#]+$/i.test(trimmed);
+    return { origin, pathname: u.pathname || '/', isBareOrigin };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 严格内容校验：主题消息仅是纯 UI 配色数据，绝不可当作安全边界。
+ * 拒绝超长、非对象、未知字段、非顶层 frame、非合法 http(s) origin、超长颜色字段或带 query/hash 的路径。
+ */
+export function parseStrictCobrowserThemeMessage(
+  rawData: unknown,
+): ValidatedCobrowserThemeMessage | null {
+  if (typeof rawData !== 'string') return null;
+  if (!rawData || rawData.length > COBROWSER_THEME_MESSAGE_MAX_BYTES) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawData);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  if (rec.type !== COBROWSER_THEME_MESSAGE_TYPE) return null;
+
+  for (const key of Object.keys(rec)) {
+    if (!COBROWSER_ALLOWED_MESSAGE_KEYS.has(key)) return null;
+  }
+
+  if (rec.isTopFrame !== true) return null;
+  if (typeof rec.token !== 'string' || !COBROWSER_PROBE_TOKEN_RE.test(rec.token)) return null;
+
+  const originInfo = extractHttpOriginAndPath(rec.frameOrigin);
+  if (!originInfo || !originInfo.isBareOrigin) return null;
+
+  if (typeof rec.framePath !== 'string' || rec.framePath.length > 512) return null;
+  if (rec.framePath.includes('?') || rec.framePath.includes('#')) return null;
+  const framePath = rec.framePath || '/';
+  if (!framePath.startsWith('/')) return null;
+
+  const readColorField = (v: unknown): string | null => {
+    if (v === undefined || v === '') return '';
+    if (typeof v !== 'string' || v.length > 64) return null;
+    return v;
+  };
+  const metaColor = readColorField(rec.metaColor);
+  const headerColor = readColorField(rec.headerColor);
+  const bodyColor = readColorField(rec.bodyColor);
+  const htmlColor = readColorField(rec.htmlColor);
+  if (metaColor === null || headerColor === null || bodyColor === null || htmlColor === null) {
+    return null;
+  }
+
+  const rawScheme = rec.colorScheme ?? '';
+  if (rawScheme !== '' && rawScheme !== 'light' && rawScheme !== 'dark') return null;
+
+  return {
+    type: COBROWSER_THEME_MESSAGE_TYPE,
+    token: rec.token,
+    isTopFrame: true,
+    frameOrigin: originInfo.origin,
+    framePath,
+    metaColor,
+    headerColor,
+    bodyColor,
+    htmlColor,
+    colorScheme: rawScheme,
+  };
+}
+
+/**
+ * 校验一条通过严格结构验证的主题消息是否精确匹配当前顶层活跃文档世代与原生 frame 来源：
+ *  - 导航进行中（navigationPending）拒绝一切旧文档残留消息；
+ *  - token 必须严格等于当前文档世代的 probe token（阻断 A→B 迟到消息、同 URL 重载前旧消息、pre-SPA 定时消息与未注入 iframe）；
+ *  - 原生提供的 `nativeEventUrl`（iOS `frameInfo.request.URL` / Android `sourceOrigin` 或 `webView.getUrl()`）
+ *    必须为合法 http(s) 且 origin 与当前顶层文档一致；若原生提供完整路径（如 iOS），还需匹配当前路径或首载路径以拦截同源 iframe；
+ *  - 消息内的 `frameOrigin` 与 `framePath` 须与当前顶层文档一致。
+ */
+export function doesThemeMessageMatchDocument(
+  msg: ValidatedCobrowserThemeMessage,
+  binding: CobrowserDocumentThemeBinding | null | undefined,
+  nativeEventUrl: unknown,
+): boolean {
+  if (!binding || binding.navigationPending) return false;
+  if (!binding.token || !binding.expectedOrigin) return false;
+  if (msg.token !== binding.token) return false;
+  if (msg.frameOrigin !== binding.expectedOrigin) return false;
+  if (msg.framePath !== binding.expectedPath) return false;
+
+  const nativeInfo = extractHttpOriginAndPath(nativeEventUrl);
+  if (!nativeInfo) return false;
+  if (nativeInfo.origin !== binding.expectedOrigin) return false;
+  // iOS（及 Android fallback bridge）提供完整 frame URL；Android WEB_MESSAGE_LISTENER 仅提供 bare origin
+  if (!nativeInfo.isBareOrigin) {
+    if (
+      nativeInfo.pathname !== binding.expectedPath &&
+      nativeInfo.pathname !== binding.initialDocPath
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** 浅色模式下允许跟随网页色的最低相对亮度（WCAG sRGB L，约对应感知明度 L* >= 76）。 */
 export const COBROWSER_LIGHT_MODE_MIN_LUMINANCE = 0.5;
@@ -459,21 +613,30 @@ export function resolveCobrowserPageTheme(
 }
 
 /**
- * 仅只读采集网页 `<meta name="theme-color">` 与顶部/body/html 背景色的轻量注入脚本。
- * - 不修改网站 DOM，不污染 window 全局属性，不读取任何正文/表单/Cookie；
- * - 监听 `<head>` meta 变动、`<html>`/`<body>` class/style 变动及系统深浅色切换，防抖上报动态主题更新。
+ * 生成绑定到特定文档世代 `probeToken` 的只读网页顶部颜色采集脚本。
+ * - 仅在顶层文档（`window.top === window.self`）执行，跳过所有 iframe；
+ * - 不修改网站 DOM，不污染可枚举全局属性，不读取或上报正文/表单/Cookie/query/hash；
+ * - 监听 `<head>` meta 变动、`<html>`/`<body>` 样式变动、系统深浅色切换及 SPA `popstate`/`hashchange`；
+ * - 同一文档内再次注入（如 SPA 路由切换）会原子切换 activeToken、取消旧路由防抖计时并立即重采，
+ *   绝不重复注册 MutationObserver，也不会让旧文档/旧路由迟到消息覆盖新文档。
  */
-export const COBROWSER_PAGE_THEME_PROBE_JS = `(function(){
+export function buildCobrowserThemeProbeJs(probeToken: string): string {
+  const safeToken = COBROWSER_PROBE_TOKEN_RE.test(probeToken) ? probeToken : 'invalid';
+  return `(function(){
   try {
+    if (window.top !== window.self) return;
     if (!window.ReactNativeWebView || typeof window.ReactNativeWebView.postMessage !== 'function') return;
+    var NEXT_TOKEN = '${safeToken}';
     var PROBE_SYM = typeof Symbol === 'function' ? Symbol.for('flops.cobrowser.themeProbe') : null;
-    if (PROBE_SYM && document && typeof document[PROBE_SYM] === 'function') {
-      document[PROBE_SYM]();
+    if (PROBE_SYM && document && document[PROBE_SYM] && typeof document[PROBE_SYM].updateToken === 'function') {
+      document[PROBE_SYM].updateToken(NEXT_TOKEN);
       return;
     }
     var SKIP_TAGS = { IMG: 1, VIDEO: 1, CANVAS: 1, IFRAME: 1, SVG: 1, PICTURE: 1 };
+    var activeToken = NEXT_TOKEN;
     var lastSent = '';
     var timer = null;
+    var settleTimer = null;
 
     function readMetaThemeColor() {
       try {
@@ -484,7 +647,7 @@ export const COBROWSER_PAGE_THEME_PROBE_JS = `(function(){
           if (!content) continue;
           var media = (m.getAttribute('media') || '').trim();
           if (!media || (window.matchMedia && window.matchMedia(media).matches)) {
-            return content;
+            return content.slice(0, 64);
           }
         }
       } catch (e) {}
@@ -502,7 +665,7 @@ export const COBROWSER_PAGE_THEME_PROBE_JS = `(function(){
           if (!SKIP_TAGS[el.tagName]) {
             var bg = window.getComputedStyle(el).backgroundColor;
             if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
-              return bg;
+              return String(bg).slice(0, 64);
             }
           }
           el = el.parentElement;
@@ -513,16 +676,23 @@ export const COBROWSER_PAGE_THEME_PROBE_JS = `(function(){
 
     function sample() {
       try {
-        var bodyBg = document.body ? window.getComputedStyle(document.body).backgroundColor : '';
-        var htmlBg = document.documentElement ? window.getComputedStyle(document.documentElement).backgroundColor : '';
+        if (window.top !== window.self) return;
+        var origin = String(window.location && window.location.origin || '');
+        if (!/^https?:\\/\\//i.test(origin)) return;
+        var pathname = String(window.location && window.location.pathname || '/').slice(0, 512);
+        var bodyBg = document.body ? String(window.getComputedStyle(document.body).backgroundColor || '').slice(0, 64) : '';
+        var htmlBg = document.documentElement ? String(window.getComputedStyle(document.documentElement).backgroundColor || '').slice(0, 64) : '';
         var scheme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
         var payload = JSON.stringify({
           type: '${COBROWSER_THEME_MESSAGE_TYPE}',
-          url: String(window.location && window.location.href || ''),
+          token: activeToken,
+          isTopFrame: true,
+          frameOrigin: origin,
+          framePath: pathname,
           metaColor: readMetaThemeColor(),
           headerColor: readTopSurfaceColor(),
-          bodyColor: bodyBg || '',
-          htmlColor: htmlBg || '',
+          bodyColor: bodyBg,
+          htmlColor: htmlBg,
           colorScheme: scheme
         });
         if (payload !== lastSent) {
@@ -537,12 +707,21 @@ export const COBROWSER_PAGE_THEME_PROBE_JS = `(function(){
       timer = setTimeout(sample, 160);
     }
 
+    function updateToken(nextToken) {
+      activeToken = nextToken;
+      lastSent = '';
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
+      sample();
+      settleTimer = setTimeout(sample, 450);
+    }
+
     if (PROBE_SYM && document) {
-      try { document[PROBE_SYM] = sample; } catch (e) {}
+      try { document[PROBE_SYM] = { updateToken: updateToken, sample: sample }; } catch (e) {}
     }
 
     sample();
-    setTimeout(sample, 450);
+    settleTimer = setTimeout(sample, 450);
 
     if (typeof MutationObserver !== 'undefined') {
       try {
@@ -565,5 +744,12 @@ export const COBROWSER_PAGE_THEME_PROBE_JS = `(function(){
         else if (mq.addListener) mq.addListener(schedule);
       } catch (e) {}
     }
+    if (window.addEventListener) {
+      try {
+        window.addEventListener('popstate', schedule);
+        window.addEventListener('hashchange', schedule);
+      } catch (e) {}
+    }
   } catch (e) {}
 })();true;`;
+}

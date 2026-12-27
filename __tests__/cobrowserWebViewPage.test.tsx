@@ -1435,7 +1435,17 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     }
   });
 
-  test('顶部背景色采样与 App 深浅相容门控：实时更新、忽略无关消息、切换深浅主题即刻重判、错误/崩溃回退 null', async () => {
+  test('顶部背景色采样与文档世代/frame 绑定：A→B 迟到消息、同 URL 重载、SPA 切换、iframe/伪造消息与切账号隔离', async () => {
+    const extractLatestProbeToken = (instIdx = mockWebViewInstances.length - 1): string => {
+      const calls = mockWebViewInstances[instIdx].injectJavaScript.mock.calls;
+      for (let i = calls.length - 1; i >= 0; i -= 1) {
+        const js = String(calls[i][0] || '');
+        const m = /var NEXT_TOKEN = '([^']+)';/.exec(js);
+        if (m) return m[1];
+      }
+      throw new Error('Probe token not injected');
+    };
+
     const tab = makeTab('https://docs.example.com/themed');
     const onTopChromeThemeChange = jest.fn();
     let tree!: TestRenderer.ReactTestRenderer;
@@ -1456,24 +1466,46 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       );
     });
 
-    const emitWebMsg = async (data: unknown) => {
+    const emitWebMsg = async (data: unknown, nativeUrl = 'https://docs.example.com/themed') => {
       const latest = mockWebViewPropsLog[mockWebViewPropsLog.length - 1];
       await act(async () => {
         (latest.onMessage as (e: { nativeEvent: { data: string; url: string } }) => void)({
           nativeEvent: {
             data: typeof data === 'string' ? data : JSON.stringify(data),
-            url: 'https://docs.example.com/themed',
+            url: nativeUrl,
           },
         });
       });
     };
 
-    // 1) App 浅色模式 + 浅色网页 -> 跟随网页浅色
+    // 0) 仅主帧注入标志生效；页面未完成加载（navigationPending）前，任何消息均被拒绝
+    expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].injectedJavaScriptForMainFrameOnly).toBe(true);
+    expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].injectedJavaScript).toBeUndefined();
+
+    // 1) 文档 A 加载完成 -> 注入世代 token A -> 浅色网页被采纳
+    await act(async () => {
+      (
+        mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
+          nativeEvent?: { url?: string };
+        }) => void
+      )({ nativeEvent: { url: 'https://docs.example.com/themed' } });
+    });
+    const tokenA = extractLatestProbeToken();
+    const capturedOnMessageDocA = mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onMessage as (
+      e: { nativeEvent: { data: string; url: string } },
+    ) => void;
+
     await emitWebMsg({
       type: COBROWSER_THEME_MESSAGE_TYPE,
-      url: 'https://docs.example.com/themed',
+      token: tokenA,
+      isTopFrame: true,
+      frameOrigin: 'https://docs.example.com',
+      framePath: '/themed',
       metaColor: '#fef3c7',
+      headerColor: '',
       bodyColor: '#ffffff',
+      htmlColor: '',
+      colorScheme: 'light',
     });
     expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
       'shared:t1',
@@ -1485,23 +1517,245 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       }),
     );
 
-    // 2) 网页发来无关 postMessage 不应清掉当前已采样颜色
+    // 2) 无关 postMessage / 网页伪造无 token / 非顶层 iframe / 跨源与同源 iframe 均被拒绝且不污染当前主题
     await emitWebMsg({ type: 'site_custom_event', payload: 'hello' });
+    await emitWebMsg({
+      type: COBROWSER_THEME_MESSAGE_TYPE,
+      token: 'forged_unknown_token',
+      isTopFrame: true,
+      frameOrigin: 'https://docs.example.com',
+      framePath: '/themed',
+      metaColor: '#eff6ff',
+      headerColor: '',
+      bodyColor: '#ffffff',
+      htmlColor: '',
+      colorScheme: 'light',
+    });
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenA,
+        isTopFrame: false,
+        frameOrigin: 'https://docs.example.com',
+        framePath: '/themed',
+        metaColor: '#eff6ff',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://docs.example.com/themed',
+    );
+    // 跨源 iframe（nativeEvent.url 跨源）
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenA,
+        isTopFrame: true,
+        frameOrigin: 'https://docs.example.com',
+        framePath: '/themed',
+        metaColor: '#eff6ff',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://ads.evil.example/widget',
+    );
+    // 同源 iframe（iOS nativeEvent.url 落在不同路径 /ad-iframe.html）
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenA,
+        isTopFrame: true,
+        frameOrigin: 'https://docs.example.com',
+        framePath: '/themed',
+        metaColor: '#eff6ff',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://docs.example.com/ad-iframe.html',
+    );
     expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
       'shared:t1',
       expect.objectContaining({ hex: '#fef3c7' }),
     );
 
-    // 3) 网页动态切为深色 -> App 浅色模式下不跟随，回退 null
-    await emitWebMsg({
-      type: COBROWSER_THEME_MESSAGE_TYPE,
-      url: 'https://docs.example.com/themed',
-      metaColor: '#0d1117',
-      bodyColor: '#0d1117',
+    // 3) 同一 WebView 内 A -> B 导航：onLoadStart(B) 立刻清空旧色；A 的迟到消息在加载中与 B 加载完成后均无法覆盖 B
+    await act(async () => {
+      (
+        mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadStart as (e: {
+          nativeEvent: { url: string };
+        }) => void
+      )({ nativeEvent: { url: 'https://other.example.org/page-b' } });
     });
     expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
 
-    // 4) App 切换为深色模式 -> 同一已采样深色表面立刻通过相容判定，无需重载网页
+    // B 加载中，A 迟到消息抵达 -> 拒绝
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenA,
+        isTopFrame: true,
+        frameOrigin: 'https://docs.example.com',
+        framePath: '/themed',
+        metaColor: '#fef3c7',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://docs.example.com/themed',
+    );
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+    // B 加载完成，注入 tokenB，上报 #eff6ff（模拟 Android bare origin nativeEvent.url）
+    await act(async () => {
+      (
+        mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
+          nativeEvent?: { url?: string };
+        }) => void
+      )({ nativeEvent: { url: 'https://other.example.org/page-b' } });
+    });
+    const tokenB = extractLatestProbeToken();
+    expect(tokenB).not.toBe(tokenA);
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenB,
+        isTopFrame: true,
+        frameOrigin: 'https://other.example.org',
+        framePath: '/page-b',
+        metaColor: '#eff6ff',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://other.example.org',
+    );
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
+      'shared:t1',
+      expect.objectContaining({ hex: '#eff6ff' }),
+    );
+
+    // B 已完成后 A 的迟到消息（即使伪装 nativeUrl）仍因 tokenA !== tokenB 被拒绝，绝不覆盖 B
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenA,
+        isTopFrame: true,
+        frameOrigin: 'https://other.example.org',
+        framePath: '/page-b',
+        metaColor: '#fef3c7',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://other.example.org/page-b',
+    );
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
+      'shared:t1',
+      expect.objectContaining({ hex: '#eff6ff' }),
+    );
+
+    // 4) 同 URL 重载：立即清零旧色并推进世代；重载前旧 tokenB 无法再写入，新 tokenB2 正常生效
+    await act(async () => {
+      (
+        mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadStart as (e: {
+          nativeEvent: { url: string };
+        }) => void
+      )({ nativeEvent: { url: 'https://other.example.org/page-b' } });
+    });
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+    await act(async () => {
+      (
+        mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
+          nativeEvent?: { url?: string };
+        }) => void
+      )({ nativeEvent: { url: 'https://other.example.org/page-b' } });
+    });
+    const tokenB2 = extractLatestProbeToken();
+    expect(tokenB2).not.toBe(tokenB);
+
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenB,
+        isTopFrame: true,
+        frameOrigin: 'https://other.example.org',
+        framePath: '/page-b',
+        metaColor: '#fef3c7',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://other.example.org/page-b',
+    );
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenB2,
+        isTopFrame: true,
+        frameOrigin: 'https://other.example.org',
+        framePath: '/page-b',
+        metaColor: '#f8fafc',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+      },
+      'https://other.example.org/page-b',
+    );
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
+      'shared:t1',
+      expect.objectContaining({ hex: '#f8fafc' }),
+    );
+
+    // 5) SPA 前端路由切换（不触发 onLoadStart/onLoadEnd）：onNavigationStateChange 同步签发 tokenSpa 并重注探针，
+    //    兼容 iOS frameInfo.request.URL 仍停留首载路径 /page-b，同时拒绝旧 tokenB2 与同源 iframe
+    await act(async () => {
+      (
+        mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onNavigationStateChange as (
+          s: Record<string, unknown>,
+        ) => void
+      )({
+        url: 'https://other.example.org/spa-dark',
+        title: 'SPA Dark',
+        canGoBack: true,
+        canGoForward: false,
+        loading: false,
+      });
+    });
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+    const tokenSpa = extractLatestProbeToken();
+    expect(tokenSpa).not.toBe(tokenB2);
+
+    await emitWebMsg(
+      {
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: tokenSpa,
+        isTopFrame: true,
+        frameOrigin: 'https://other.example.org',
+        framePath: '/spa-dark',
+        metaColor: '#0d1117',
+        headerColor: '',
+        bodyColor: '#0d1117',
+        htmlColor: '',
+        colorScheme: 'dark',
+      },
+      'https://other.example.org/page-b',
+    );
+    // 浅色 App 下暗色网页回退 null
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+    // App 切为深色模式 -> 同一已采样 SPA 深色表面无需重载即刻通过相容门控
     mockAppIsDark = true;
     await act(async () => {
       tree.update(
@@ -1528,7 +1782,47 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       }),
     );
 
-    // 5) 加载失败 -> 立即回退 null
+    // 6) 切换账号 -> 立即清空旧色，旧账号捕获的 onMessage 回调绝不能覆盖新账号
+    mockAppIsDark = false;
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u2|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          onTopChromeThemeChange={onTopChromeThemeChange}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+    await act(async () => {
+      capturedOnMessageDocA({
+        nativeEvent: {
+          data: JSON.stringify({
+            type: COBROWSER_THEME_MESSAGE_TYPE,
+            token: tokenA,
+            isTopFrame: true,
+            frameOrigin: 'https://docs.example.com',
+            framePath: '/themed',
+            metaColor: '#fef3c7',
+            headerColor: '',
+            bodyColor: '#ffffff',
+            htmlColor: '',
+            colorScheme: 'light',
+          }),
+          url: 'https://docs.example.com/themed',
+        },
+      });
+    });
+    expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+    // 7) 加载失败 -> 立即回退 null
     await act(async () => {
       (
         mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onError as (e: {
@@ -1539,6 +1833,176 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       });
     });
     expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('底部临时地址栏与 sheetTopY 同源定位：向下拖动零分离、高档/键盘动态压缩信息面板不侵入顶栏、防触摸穿透', async () => {
+    const tab = makeTab('https://docs.example.com/layout');
+    const liveSheetTopY = { value: 500 };
+
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={0}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          sheetTopY={liveSheetTopY as never}
+          sheetTopYMax={720}
+          topInset={96}
+          viewportBottomInset={310}
+        />,
+      );
+    });
+
+    // 唤出底部临时地址栏并展开信息面板
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          sheetTopY={liveSheetTopY as never}
+          sheetTopYMax={720}
+          topInset={96}
+          viewportBottomInset={310}
+        />,
+      );
+    });
+    act(() => {
+      findPressable(tree, 'cobrowser-info-btn').props.onPress();
+    });
+
+    const readDockGeometry = () => {
+      const dockNode = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
+      const dockStyle = flattenStyle(dockNode.props.style);
+      const translateY = ((dockStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0);
+      const height = Number(dockStyle.height ?? 0);
+      const infoShellNode = tree.root.findAllByProps({ testID: 'cobrowser-info-panel-shell' })[0];
+      const infoStyle = flattenStyle(infoShellNode.props.style);
+      const cardNode = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar-card' })[0];
+      return {
+        dockNode,
+        infoShellNode,
+        cardNode,
+        translateY,
+        height,
+        anchorBottomY: translateY + height,
+        opacity: Number(dockStyle.opacity ?? 1),
+        infoMaxHeight: Number(infoStyle.maxHeight ?? 0),
+        infoOpacity: Number(infoStyle.opacity ?? 1),
+      };
+    };
+
+    // 1) 触摸防穿透校验：外层容器 box-none，卡片与信息面板壳均为 auto 且截留 responder
+    const midGeo = readDockGeometry();
+    expect(midGeo.dockNode.props.pointerEvents).toBe('box-none');
+    expect(midGeo.cardNode.props.pointerEvents).toBe('auto');
+    expect(midGeo.cardNode.props.onStartShouldSetResponder()).toBe(true);
+    expect(midGeo.infoShellNode.props.pointerEvents).toBe('auto');
+    expect(midGeo.infoShellNode.props.onStartShouldSetResponder()).toBe(true);
+    // sheetY=500 -> pillTopY=462 -> anchorBottomY=454 (与 pillTopY 恒差 8pt)
+    expect(midGeo.translateY).toBe(102);
+    expect(midGeo.anchorBottomY).toBe(454);
+
+    // 2) 向下拖动 sheet 至 peek (720)，即使静态 viewportBottomInset 仍为 310，底沿也同步下移到 674，零分离！
+    liveSheetTopY.value = 720;
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          sheetTopY={liveSheetTopY as never}
+          sheetTopYMax={720}
+          topInset={96}
+          viewportBottomInset={310}
+        />,
+      );
+    });
+    const peekGeo = readDockGeometry();
+    expect(peekGeo.translateY).toBe(102);
+    expect(peekGeo.anchorBottomY).toBe(674);
+    expect(peekGeo.infoMaxHeight).toBe(220);
+
+    // 3) 向上拖至高档位 (sheetY=290)：安全盒严守顶栏下方 (>=102)，信息面板动态缩高至 92pt 可滚动，不侵入顶栏
+    liveSheetTopY.value = 290;
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          sheetTopY={liveSheetTopY as never}
+          sheetTopYMax={720}
+          topInset={96}
+          viewportBottomInset={310}
+        />,
+      );
+    });
+    const highGeo = readDockGeometry();
+    expect(highGeo.translateY).toBe(102);
+    expect(highGeo.anchorBottomY).toBe(244);
+    expect(highGeo.infoMaxHeight).toBe(92);
+    expect(highGeo.infoOpacity).toBe(1);
+
+    // 4) 软键盘压缩视口 (sheetY=210)：信息面板自动折叠避让 (maxHeight=0, opacity=0)，地址栏仍完整可见
+    liveSheetTopY.value = 210;
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          sheetTopY={liveSheetTopY as never}
+          sheetTopYMax={720}
+          topInset={96}
+          viewportBottomInset={310}
+        />,
+      );
+    });
+    const kbGeo = readDockGeometry();
+    expect(kbGeo.translateY).toBe(102);
+    expect(kbGeo.anchorBottomY).toBe(164);
+    expect(kbGeo.infoMaxHeight).toBe(0);
+    expect(kbGeo.infoOpacity).toBe(0);
+    expect(kbGeo.opacity).toBe(1);
 
     await act(async () => {
       tree.unmount();

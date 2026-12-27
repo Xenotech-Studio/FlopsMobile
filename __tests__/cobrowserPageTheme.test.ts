@@ -3,12 +3,15 @@ import {
   COBROWSER_DARK_MODE_MAX_LUMINANCE,
   COBROWSER_LIGHT_MODE_MIN_LUMINANCE,
   COBROWSER_MIN_HEADER_CONTRAST,
-  COBROWSER_PAGE_THEME_PROBE_JS,
   COBROWSER_THEME_MESSAGE_TYPE,
+  buildCobrowserThemeProbeJs,
   compositeOverHex,
   contrastRatio,
+  doesThemeMessageMatchDocument,
   extractCobrowserSampledSurface,
+  extractHttpOriginAndPath,
   parseCssColor,
+  parseStrictCobrowserThemeMessage,
   relativeLuminance,
   resolveCobrowserPageTheme,
   resolveCompatibleTopChromeTheme,
@@ -64,13 +67,128 @@ describe('cobrowserPageTheme', () => {
     });
   });
 
+  describe('strict message schema & document/frame binding', () => {
+    const validBinding = {
+      docEpoch: 2,
+      token: 'd2_abc123',
+      expectedOrigin: 'https://docs.example.com',
+      expectedPath: '/guide',
+      initialDocPath: '/guide',
+      navigationPending: false,
+    };
+
+    function makeValidRaw(overrides: Record<string, unknown> = {}): string {
+      return JSON.stringify({
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        token: 'd2_abc123',
+        isTopFrame: true,
+        frameOrigin: 'https://docs.example.com',
+        framePath: '/guide',
+        metaColor: '#fef3c7',
+        headerColor: '',
+        bodyColor: '#ffffff',
+        htmlColor: '',
+        colorScheme: 'light',
+        ...overrides,
+      });
+    }
+
+    it('rejects oversized, non-top-frame, extra-key, query-bearing, or invalid-origin payloads', () => {
+      expect(parseStrictCobrowserThemeMessage(makeValidRaw())).not.toBeNull();
+      expect(parseStrictCobrowserThemeMessage('x'.repeat(1025))).toBeNull();
+      expect(parseStrictCobrowserThemeMessage('[]')).toBeNull();
+      expect(parseStrictCobrowserThemeMessage(makeValidRaw({ isTopFrame: false }))).toBeNull();
+      expect(parseStrictCobrowserThemeMessage(makeValidRaw({ extraEvilKey: '1' }))).toBeNull();
+      expect(parseStrictCobrowserThemeMessage(makeValidRaw({ token: '' }))).toBeNull();
+      expect(parseStrictCobrowserThemeMessage(makeValidRaw({ token: 'bad token!' }))).toBeNull();
+      expect(
+        parseStrictCobrowserThemeMessage(makeValidRaw({ frameOrigin: 'https://docs.example.com/path' })),
+      ).toBeNull();
+      expect(
+        parseStrictCobrowserThemeMessage(makeValidRaw({ frameOrigin: 'javascript://evil' })),
+      ).toBeNull();
+      expect(
+        parseStrictCobrowserThemeMessage(makeValidRaw({ framePath: '/guide?token=secret' })),
+      ).toBeNull();
+      expect(
+        parseStrictCobrowserThemeMessage(makeValidRaw({ framePath: '/guide#frag' })),
+      ).toBeNull();
+      expect(
+        parseStrictCobrowserThemeMessage(makeValidRaw({ metaColor: '#'.repeat(65) })),
+      ).toBeNull();
+      expect(
+        parseStrictCobrowserThemeMessage(makeValidRaw({ colorScheme: 'auto' })),
+      ).toBeNull();
+    });
+
+    it('enforces document generation token, navigationPending, and iOS/Android native frame URL rules', () => {
+      const msg = parseStrictCobrowserThemeMessage(makeValidRaw())!;
+
+      // iOS full frame URL match -> accept
+      expect(doesThemeMessageMatchDocument(msg, validBinding, 'https://docs.example.com/guide?q=1')).toBe(true);
+      // Android WEB_MESSAGE_LISTENER bare origin match -> accept
+      expect(doesThemeMessageMatchDocument(msg, validBinding, 'https://docs.example.com')).toBe(true);
+
+      // Navigation in progress (A -> B loading) -> reject
+      expect(
+        doesThemeMessageMatchDocument(msg, { ...validBinding, navigationPending: true }, 'https://docs.example.com/guide'),
+      ).toBe(false);
+
+      // Stale document token (late doc A / pre-reload / pre-SPA / forged without token) -> reject
+      expect(
+        doesThemeMessageMatchDocument(msg, { ...validBinding, token: 'd3_newtoken' }, 'https://docs.example.com/guide'),
+      ).toBe(false);
+
+      // Cross-origin iframe nativeEvent.url -> reject
+      expect(
+        doesThemeMessageMatchDocument(msg, validBinding, 'https://ads.other.com/widget'),
+      ).toBe(false);
+
+      // Same-origin iframe on iOS (different pathname) -> reject
+      expect(
+        doesThemeMessageMatchDocument(msg, validBinding, 'https://docs.example.com/embedded-iframe.html'),
+      ).toBe(false);
+
+      // Missing / non-http(s) nativeEvent.url -> reject
+      expect(doesThemeMessageMatchDocument(msg, validBinding, '')).toBe(false);
+      expect(doesThemeMessageMatchDocument(msg, validBinding, 'about:blank')).toBe(false);
+
+      // SPA pushState on iOS: native frameInfo.request.URL stays at initialDocPath while framePath updated
+      const spaBinding = {
+        ...validBinding,
+        docEpoch: 3,
+        token: 'd3_spa',
+        expectedPath: '/settings',
+        initialDocPath: '/guide',
+      };
+      const spaMsg = parseStrictCobrowserThemeMessage(
+        makeValidRaw({ token: 'd3_spa', framePath: '/settings' }),
+      )!;
+      expect(doesThemeMessageMatchDocument(spaMsg, spaBinding, 'https://docs.example.com/guide')).toBe(true);
+      expect(doesThemeMessageMatchDocument(spaMsg, spaBinding, 'https://docs.example.com/settings')).toBe(true);
+      expect(doesThemeMessageMatchDocument(spaMsg, spaBinding, 'https://docs.example.com/other-iframe')).toBe(false);
+    });
+
+    it('extractHttpOriginAndPath strips query/hash and rejects credentials or non-http(s)', () => {
+      expect(extractHttpOriginAndPath('https://Docs.Example.com/a/b?tok=1#h')).toEqual({
+        origin: 'https://docs.example.com',
+        pathname: '/a/b',
+        isBareOrigin: false,
+      });
+      expect(extractHttpOriginAndPath('https://docs.example.com')).toEqual({
+        origin: 'https://docs.example.com',
+        pathname: '/',
+        isBareOrigin: true,
+      });
+      expect(extractHttpOriginAndPath('https://user:pass@docs.example.com/')).toBeNull();
+      expect(extractHttpOriginAndPath('file:///etc/passwd')).toBeNull();
+    });
+  });
+
   describe('compositeOverHex & surface extraction', () => {
     it('composites semi-transparent colors over base canvas before judging', () => {
-      // 50% black over white -> #808080 (mid gray)
       expect(compositeOverHex({ r: 0, g: 0, b: 0, a: 0.5 }, '#ffffff')).toBe('#808080');
-      // 10% black over white -> #e6e6e6 (light gray)
       expect(compositeOverHex({ r: 0, g: 0, b: 0, a: 0.1 }, '#ffffff')).toBe('#e6e6e6');
-      // 20% white over #000000 -> #333333
       expect(compositeOverHex({ r: 255, g: 255, b: 255, a: 0.2 }, '#000000')).toBe('#333333');
     });
 
@@ -127,7 +245,6 @@ describe('cobrowserPageTheme', () => {
         );
       }
 
-      // Dark websites must NOT tint light-mode App header
       for (const darkHex of ['#000000', '#0d1117', '#111827', '#1e293b']) {
         expect(
           resolveCompatibleTopChromeTheme(
@@ -137,7 +254,6 @@ describe('cobrowserPageTheme', () => {
         ).toBeNull();
       }
 
-      // Mid-tone / saturated ambiguous colors must fall back safely to App light background
       for (const midHex of ['#808080', '#6b7280', '#3b82f6', '#f97316', '#9ca3af']) {
         expect(
           resolveCompatibleTopChromeTheme(
@@ -164,7 +280,6 @@ describe('cobrowserPageTheme', () => {
         );
       }
 
-      // Light websites must NOT tint dark-mode App header
       for (const lightHex of ['#ffffff', '#f8fafc', '#fef3c7', '#e5e7eb']) {
         expect(
           resolveCompatibleTopChromeTheme(
@@ -174,7 +289,6 @@ describe('cobrowserPageTheme', () => {
         ).toBeNull();
       }
 
-      // Mid-tones fall back safely to App dark background
       for (const midHex of ['#808080', '#64748b', '#3b82f6', '#71717a']) {
         expect(
           resolveCompatibleTopChromeTheme(
@@ -199,7 +313,6 @@ describe('cobrowserPageTheme', () => {
     });
 
     it('enforces WCAG AA contrast against custom header foreground ink', () => {
-      // #c0c0c0 has L ≈ 0.52 (passes luminance threshold), but contrast vs mid-gray ink #777777 is < 4.5
       expect(
         resolveCompatibleTopChromeTheme(
           { hex: '#c0c0c0', source: 'page-surface' },
@@ -209,7 +322,6 @@ describe('cobrowserPageTheme', () => {
     });
 
     it('composites semi-transparent header color first before applying compatibility gate', () => {
-      // rgba(0, 0, 0, 0.08) over #ffffff -> #ebebeb -> light compatible in light mode
       const lightRes = resolveCobrowserPageTheme(
         {
           type: COBROWSER_THEME_MESSAGE_TYPE,
@@ -220,7 +332,6 @@ describe('cobrowserPageTheme', () => {
       );
       expect(lightRes).toMatchObject({ hex: '#ebebeb', isLight: true, statusBarStyle: 'dark' });
 
-      // rgba(0, 0, 0, 0.6) over #ffffff -> #666666 -> mid-tone -> rejected in both modes
       expect(
         resolveCobrowserPageTheme(
           {
@@ -244,9 +355,13 @@ describe('cobrowserPageTheme', () => {
     });
   });
 
-  describe('COBROWSER_PAGE_THEME_PROBE_JS (simulated DOM execution)', () => {
+  describe('buildCobrowserThemeProbeJs (simulated DOM execution)', () => {
     function createSimulatedDom(opts: {
-      url: string;
+      origin: string;
+      pathname: string;
+      search?: string;
+      hash?: string;
+      isIframe?: boolean;
       metas?: Array<{ content: string; media?: string }>;
       prefersDark?: boolean;
       topElement?: { tagName: string; bg: string; parent?: { tagName: string; bg: string } };
@@ -256,7 +371,8 @@ describe('cobrowserPageTheme', () => {
       const posted: string[] = [];
       let observerInstances = 0;
       let observerCallback: (() => void) | null = null;
-      const timers: Array<{ fn: () => void; ms: number }> = [];
+      const timers = new Map<number, () => void>();
+      let nextTimerId = 1;
 
       const htmlEl = { tagName: 'HTML', __bg: opts.htmlBg ?? 'rgba(0, 0, 0, 0)' };
       const bodyEl = {
@@ -285,9 +401,17 @@ describe('cobrowserPageTheme', () => {
         elementFromPoint: () => topEl,
       };
 
+      const locationObj = {
+        origin: opts.origin,
+        pathname: opts.pathname,
+        search: opts.search ?? '?session_token=SUPER_SECRET',
+        hash: opts.hash ?? '#private-anchor',
+        href: `${opts.origin}${opts.pathname}${opts.search ?? '?session_token=SUPER_SECRET'}${opts.hash ?? '#private-anchor'}`,
+      };
+
       const windowObj: Record<string, unknown> = {
         innerWidth: 390,
-        location: { href: opts.url },
+        location: locationObj,
         ReactNativeWebView: {
           postMessage: (msg: string) => posted.push(msg),
         },
@@ -298,7 +422,10 @@ describe('cobrowserPageTheme', () => {
           matches: query.includes('dark') ? Boolean(opts.prefersDark) : !opts.prefersDark,
           addEventListener: jest.fn(),
         }),
+        addEventListener: jest.fn(),
       };
+      windowObj.self = windowObj;
+      windowObj.top = opts.isIframe ? { differentTop: true } : windowObj;
 
       class FakeMutationObserver {
         constructor(cb: () => void) {
@@ -313,11 +440,14 @@ describe('cobrowserPageTheme', () => {
         window: windowObj,
         document: documentObj,
         MutationObserver: FakeMutationObserver,
-        setTimeout: (fn: () => void, ms: number) => {
-          timers.push({ fn, ms });
-          return timers.length;
+        setTimeout: (fn: () => void) => {
+          const id = nextTimerId++;
+          timers.set(id, fn);
+          return id;
         },
-        clearTimeout: () => {},
+        clearTimeout: (id: number) => {
+          timers.delete(id);
+        },
       };
 
       return {
@@ -325,22 +455,24 @@ describe('cobrowserPageTheme', () => {
         posted,
         documentObj,
         windowObj,
+        locationObj,
         bodyEl,
-        metaNodes,
         getObserverCount: () => observerInstances,
+        flushTimers: () => {
+          const entries = Array.from(timers.entries());
+          timers.clear();
+          for (const [, fn] of entries) fn();
+        },
         triggerMutation: () => {
           observerCallback?.();
-          while (timers.length > 0) {
-            const next = timers.shift();
-            next?.fn();
-          }
         },
       };
     }
 
-    it('reads matching media meta theme-color, skips IMG top elements, leaks no cookies/title, and is idempotent', () => {
+    it('binds probe token, leaks zero query/hash/cookies/title, skips IMG, and updates token on SPA without duplicating observers', () => {
       const env = createSimulatedDom({
-        url: 'https://docs.example.com/guide',
+        origin: 'https://docs.example.com',
+        pathname: '/guide',
         prefersDark: false,
         metas: [
           { content: '#0d1117', media: '(prefers-color-scheme: dark)' },
@@ -357,34 +489,60 @@ describe('cobrowserPageTheme', () => {
       const windowKeysBefore = Object.keys(env.windowObj);
       const docKeysBefore = Object.keys(env.documentObj);
 
-      vm.runInNewContext(COBROWSER_PAGE_THEME_PROBE_JS, env.sandbox);
+      vm.runInNewContext(buildCobrowserThemeProbeJs('d1_first'), env.sandbox);
       expect(env.posted).toHaveLength(1);
-      const payload = JSON.parse(env.posted[0]);
-      expect(payload).toEqual({
+      const parsed = parseStrictCobrowserThemeMessage(env.posted[0]);
+      expect(parsed).toEqual({
         type: COBROWSER_THEME_MESSAGE_TYPE,
-        url: 'https://docs.example.com/guide',
+        token: 'd1_first',
+        isTopFrame: true,
+        frameOrigin: 'https://docs.example.com',
+        framePath: '/guide',
         metaColor: '#f8fafc',
         headerColor: 'rgb(241, 245, 249)',
         bodyColor: 'rgb(255, 255, 255)',
         htmlColor: 'rgba(0, 0, 0, 0)',
         colorScheme: 'light',
       });
+      // Zero sensitive data leakage
       expect(env.posted[0]).not.toContain('SECRET_SESSION_COOKIE');
       expect(env.posted[0]).not.toContain('Secret Page Title');
-      // Zero enumerable global / document pollution
+      expect(env.posted[0]).not.toContain('SUPER_SECRET');
+      expect(env.posted[0]).not.toContain('private-anchor');
       expect(Object.keys(env.windowObj)).toEqual(windowKeysBefore);
       expect(Object.keys(env.documentObj)).toEqual(docKeysBefore);
       expect(env.getObserverCount()).toBe(1);
 
-      // Re-injecting on the same document (e.g. onLoadEnd) must NOT register a duplicate observer
-      vm.runInNewContext(COBROWSER_PAGE_THEME_PROBE_JS, env.sandbox);
-      expect(env.getObserverCount()).toBe(1);
-
-      // Dynamic DOM theme update triggers debounced re-report
-      env.bodyEl.__bg = 'rgb(254, 243, 199)';
+      // Schedule a mutation on old token, then switch SPA route & re-inject with new token:
+      // old pending timer MUST be cancelled and new payload must carry d2_spa!
       env.triggerMutation();
+      env.locationObj.pathname = '/spa-next';
+      env.bodyEl.__bg = 'rgb(254, 243, 199)';
+      vm.runInNewContext(buildCobrowserThemeProbeJs('d2_spa'), env.sandbox);
+      expect(env.getObserverCount()).toBe(1);
       expect(env.posted).toHaveLength(2);
-      expect(JSON.parse(env.posted[1]).bodyColor).toBe('rgb(254, 243, 199)');
+      expect(JSON.parse(env.posted[1])).toMatchObject({
+        token: 'd2_spa',
+        framePath: '/spa-next',
+        bodyColor: 'rgb(254, 243, 199)',
+      });
+      env.flushTimers();
+      // Flushing timers after updateToken emits no stale d1_first message
+      for (const raw of env.posted.slice(1)) {
+        expect(JSON.parse(raw).token).toBe('d2_spa');
+      }
+    });
+
+    it('never runs or posts from inside an iframe (window.top !== window.self)', () => {
+      const env = createSimulatedDom({
+        origin: 'https://ads.example.com',
+        pathname: '/banner',
+        isIframe: true,
+        metas: [{ content: '#ffffff' }],
+      });
+      vm.runInNewContext(buildCobrowserThemeProbeJs('d1_iframe'), env.sandbox);
+      expect(env.posted).toHaveLength(0);
+      expect(env.getObserverCount()).toBe(0);
     });
   });
 });
