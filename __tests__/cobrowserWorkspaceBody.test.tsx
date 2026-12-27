@@ -106,7 +106,7 @@ jest.mock('react-native-webview', () => {
 });
 
 import React from 'react';
-import { Alert, AppState, Text } from 'react-native';
+import { Alert, AppState, Platform, Text } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import { WorkspaceBody } from '../src/screens/chat/WorkspaceBody';
 import {
@@ -394,7 +394,9 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     expect(t1Record.stopLoading).toHaveBeenCalled();
   });
 
-  test('第 5 个标签绝不静默销毁 t1 草稿；收到系统 memoryWarning 后仅在用户确认弹窗后才释放后台页', async () => {
+  test('第 5 个标签绝不静默销毁 t1 草稿；iOS memoryWarning 仅提示且须确认弹窗才释放，Android 不依赖 JS memoryWarning', async () => {
+    const origOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
     let memoryWarningCb: (() => void) | null = null;
     const appStateSpy = jest.spyOn(AppState, 'addEventListener').mockImplementation(
       ((eventType: string, cb: () => void) => {
@@ -475,7 +477,33 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       await act(async () => {
         tree.unmount();
       });
+
+      // Android 平台差异：RN Android 不向 JS 派发 AppState 'memoryWarning'，验证 Android 不会误注册它
+      Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+      appStateSpy.mockClear();
+      let androidTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        androidTree = TestRenderer.create(
+          <WorkspaceBody
+            layout={localLayout}
+            conversationId="conv-99"
+            topInset={84}
+            bottomInset={96}
+            viewportBottomInset={310}
+            sheetTopY={fakeSheetTopY}
+            sheetTopYMax={600}
+          />,
+        );
+      });
+      const registeredMemoryOnAndroid = appStateSpy.mock.calls.some(
+        (c) => c[0] === 'memoryWarning',
+      );
+      expect(registeredMemoryOnAndroid).toBe(false);
+      await act(async () => {
+        androidTree.unmount();
+      });
     } finally {
+      Object.defineProperty(Platform, 'OS', { value: origOS, configurable: true });
       appStateSpy.mockRestore();
       alertSpy.mockRestore();
     }
@@ -536,7 +564,22 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       expect.stringContaining("querySelectorAll('video,audio')"),
     );
 
-    // 隐藏期间远端把 t5 的 canonical_url 改到了新地址：隐藏 WebView 绝不可自动重新加载！
+    // 隐藏期间远端把 t5 的 canonical_url 改到了新地址，且隐藏 t5 收到 onOpenWindow 与后台 t1 收到 onRenderProcessGone：
+    // 三者均绝不可在后台触发加载或重建 WebView！
+    const t1 = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
+    const totalInstancesBeforeHiddenEvents = mockSimWebViews.length;
+    await act(async () => {
+      (t5.latestProps.onOpenWindow as (e: { nativeEvent: { targetUrl: string } }) => void)({
+        nativeEvent: { targetUrl: 'https://popup.example.com/hidden-tab5' },
+      });
+      (
+        t1.latestProps.onRenderProcessGone as (e: { nativeEvent: { didCrash: boolean } }) => void
+      )({ nativeEvent: { didCrash: true } });
+    });
+    expect(t5.currentUri).toBe('https://5.example.com/start');
+    expect(mockSimWebViews).toHaveLength(totalInstancesBeforeHiddenEvents);
+    expect(t1.mounted).toBe(false);
+
     const updatedFiveTabs = FIVE_RAW_TABS.map((t) =>
       t.id === 't5' ? { ...t, url: 'https://5.example.com/remote-changed-while-hidden' } : t,
     );
@@ -561,10 +604,11 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     });
     expect(t5.currentUri).toBe('https://5.example.com/start');
     expect(t5.history).toEqual(['https://5.example.com/start']);
+    expect(mockSimWebViews).toHaveLength(totalInstancesBeforeHiddenEvents);
 
     // 从纯聊天 ⋯ → 浏览器标签 重新打开：
     // 1) 焦点必须精确回到第 5 标签 t5（绝不回错到第 1 标签 t1！）
-    // 2) t5 仍保留原页与草稿，且呈现明确「同步查看」提示，用户主动点击后才同步到远端新地址
+    // 2) t5 仍保留原页与草稿，且先显示后台拦截的新窗口提示，关闭或点击才执行；不自动重载
     await act(async () => {
       tree.update(
         <WorkspaceBody
@@ -590,7 +634,24 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t3']).toBeUndefined();
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t4']).toBeUndefined();
 
+    // 切回 t1 查看：t1 保留崩溃退出事实（未后台重建），展示准确崩溃提示
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cobrowser:shared:t1').props.onPress();
+    });
+    expect(mockSimWebViews).toHaveLength(totalInstancesBeforeHiddenEvents);
+    expect(collectAllText(tree)).toContain('网页渲染进程异常崩溃');
+
+    // 切回 t5，先关闭后台新窗口提示后点击「同步查看」同步远端新地址
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cobrowser:shared:t5').props.onPress();
+    });
     const t5Page = tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t5' });
+    const closeBannerBtn = t5Page.findAll(
+      (n) => n.props?.accessibilityLabel === '关闭提示' && typeof n.props?.onPress === 'function',
+    )[0];
+    await act(async () => {
+      closeBannerBtn.props.onPress();
+    });
     const syncBtn = t5Page.findAll(
       (n) =>
         n.props?.testID === 'cobrowser-banner-action-btn' &&

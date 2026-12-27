@@ -28,6 +28,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   BackHandler,
   Platform,
   ScrollView,
@@ -36,6 +37,7 @@ import {
   TextInput,
   TouchableOpacity,
   View,
+  type AppStateStatus,
 } from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { WebView, type WebViewNavigation } from 'react-native-webview';
@@ -75,6 +77,8 @@ export type CobrowserWebViewPageProps = {
   tab: CobrowserTabItem;
   /** 账号隔离键（含 user_id / server_base_url），切换账号时重建 WebView 实例。 */
   accountKey: string;
+  /** 当前对话 ID（与 accountKey、tab.key 共同构成严格实例身份，拦截跨会话延迟事件）。 */
+  conversationId?: string;
   /** 当前走马灯是否正停在这一页且工作区可见（控制 Android 返回键、失焦媒体尽力暂停与远端跳页同步时机）。 */
   isFocused: boolean;
   /** 所属工作区当前是否对用户可见（收起态为 false：禁止因远端 canonical_url 变化在后台自动重载）。 */
@@ -132,6 +136,21 @@ type InlineNotice = {
   text: string;
   actionLabel?: string;
   onAction?: () => void;
+};
+
+type DeferredNavigationRequest = {
+  url: string;
+  ownerIdentity: string;
+  instanceIdentity: string;
+  kind: 'popup' | 'redirect';
+};
+
+type ProcessTerminatedState = {
+  ownerIdentity: string;
+  instanceIdentity: string;
+  /** crash: Android didCrash=true；system_killed: Android didCrash=false；unknown: iOS 不区分崩溃或系统回收 */
+  reason: 'crash' | 'system_killed' | 'unknown';
+  lastUrl: string;
 };
 
 function nonLoadableIcon(tab: CobrowserTabItem): React.ComponentProps<typeof Ionicons>['name'] {
@@ -192,9 +211,14 @@ function isLikelyIosAtsError(code: unknown, description: string, isCleartextHttp
   return lower.includes('app transport security') || lower.includes('transport security');
 }
 
+function isAppStateForeground(state: AppStateStatus | null | undefined): boolean {
+  return state !== 'background' && state !== 'inactive';
+}
+
 export function CobrowserWebViewPage({
   tab,
   accountKey,
+  conversationId = '',
   isFocused,
   workspaceVisible = true,
   retainedWebViewCount = 1,
@@ -212,9 +236,13 @@ export function CobrowserWebViewPage({
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
 
-  const isPageActive = workspaceVisible && isFocused;
+  const [appState, setAppState] = useState<AppStateStatus>(AppState.currentState || 'active');
+  const isAppActive = isAppStateForeground(appState);
+  const isPageActive = workspaceVisible && isFocused && isAppActive;
   const canLoad = canLoadCobrowserTabInWebView(tab);
   const canonicalLoadUrl = canLoad ? tab.urlInfo.loadUrl : null;
+
+  const ownerIdentity = `${accountKey}::${conversationId}::${tab.key}`;
 
   const webViewRef = useRef<WebView | null>(null);
   const lastWebViewInstanceRef = useRef<WebView | null>(null);
@@ -236,6 +264,10 @@ export function CobrowserWebViewPage({
   const [webError, setWebError] = useState<WebErrorState | null>(null);
   const [userNavigatedLocally, setUserNavigatedLocally] = useState(false);
   const [pendingRemoteUrl, setPendingRemoteUrl] = useState<string | null>(null);
+  const [pendingDeferredNav, setPendingDeferredNav] = useState<DeferredNavigationRequest | null>(
+    null,
+  );
+  const [processTerminated, setProcessTerminated] = useState<ProcessTerminatedState | null>(null);
 
   const [addressEditing, setAddressEditing] = useState(false);
   const [addressDraft, setAddressDraft] = useState('');
@@ -245,33 +277,97 @@ export function CobrowserWebViewPage({
   const [dismissedContextHint, setDismissedContextHint] = useState(false);
   const [dismissedAdvisoryCount, setDismissedAdvisoryCount] = useState(0);
 
+  const instanceIdentity = `${ownerIdentity}::${reloadNonce}`;
+
   const canGoBackRef = useRef(canGoBack);
   canGoBackRef.current = canGoBack;
   const addressEditingRef = useRef(addressEditing);
   addressEditingRef.current = addressEditing;
+  const workspaceVisibleRef = useRef(workspaceVisible);
+  workspaceVisibleRef.current = workspaceVisible;
+  const isFocusedRef = useRef(isFocused);
+  isFocusedRef.current = isFocused;
+  const canLoadRef = useRef(canLoad);
+  canLoadRef.current = canLoad;
+  const ownerIdentityRef = useRef(ownerIdentity);
+  ownerIdentityRef.current = ownerIdentity;
+  const instanceIdentityRef = useRef(instanceIdentity);
+  instanceIdentityRef.current = instanceIdentity;
+  const activeLoadUrlRef = useRef(activeLoadUrl);
+  activeLoadUrlRef.current = activeLoadUrl;
+  const currentUrlRef = useRef(currentUrl);
+  currentUrlRef.current = currentUrl;
   const isPageActiveRef = useRef(isPageActive);
   isPageActiveRef.current = isPageActive;
   const prevPageActiveRef = useRef(isPageActive);
+  const pausedMediaWhileInactiveRef = useRef(!isPageActive);
 
-  // 失焦或工作区收起时尽力暂停顶层 HTML5 音视频（绝不宣称能冻结全部后台脚本/网络/跨域媒体）
+  // 渲染期同步失效守卫：账号 / 会话 / 标签身份变化时立刻清除旧延迟弹窗与旧进程退出态
+  const lastOwnerIdentityRef = useRef(ownerIdentity);
+  if (lastOwnerIdentityRef.current !== ownerIdentity) {
+    lastOwnerIdentityRef.current = ownerIdentity;
+    lastCanonicalUrlRef.current = canonicalLoadUrl;
+    setActiveLoadUrl(canonicalLoadUrl);
+    setCurrentUrl(canonicalLoadUrl || tab.urlInfo.displayUrl);
+    setCanGoBack(false);
+    setCanGoForward(false);
+    setLoading(Boolean(canonicalLoadUrl));
+    setWebError(null);
+    setUserNavigatedLocally(false);
+    setPendingRemoteUrl(null);
+    setPendingDeferredNav(null);
+    setProcessTerminated(null);
+    setEphemeralNotice(null);
+  }
+
+  const pauseTopFrameMediaBestEffort = useCallback(() => {
+    if (!canLoadRef.current) return;
+    try {
+      webViewRef.current?.injectJavaScript(BEST_EFFORT_PAUSE_TOP_MEDIA_JS);
+    } catch {
+      // ignore native race
+    }
+  }, []);
+
+  // 监听 App 前后台切换：退后台时同步更新实时活跃态并尽力暂停顶层 HTML5 音视频
+  // （诚实边界：不能保证停止跨域 iframe 媒体、WebAudio、JS 脚本计时器或后台网络请求）
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      const wasActive = isPageActiveRef.current;
+      const nowActive =
+        workspaceVisibleRef.current && isFocusedRef.current && isAppStateForeground(nextState);
+      isPageActiveRef.current = nowActive;
+      if (wasActive && !nowActive && !pausedMediaWhileInactiveRef.current) {
+        pausedMediaWhileInactiveRef.current = true;
+        pauseTopFrameMediaBestEffort();
+      } else if (nowActive) {
+        pausedMediaWhileInactiveRef.current = false;
+      }
+      setAppState(nextState);
+    });
+    return () => {
+      sub?.remove?.();
+    };
+  }, [pauseTopFrameMediaBestEffort]);
+
+  // 失焦或工作区收起时尽力暂停顶层 HTML5 音视频（与 App 退后台共享同一去重标记）
   useEffect(() => {
     const wasActive = prevPageActiveRef.current;
     prevPageActiveRef.current = isPageActive;
-    if (wasActive && !isPageActive && canLoad) {
-      try {
-        webViewRef.current?.injectJavaScript(BEST_EFFORT_PAUSE_TOP_MEDIA_JS);
-      } catch {
-        // ignore native race
-      }
+    if (wasActive && !isPageActive && canLoad && !pausedMediaWhileInactiveRef.current) {
+      pausedMediaWhileInactiveRef.current = true;
+      pauseTopFrameMediaBestEffort();
+    } else if (isPageActive) {
+      pausedMediaWhileInactiveRef.current = false;
     }
-  }, [isPageActive, canLoad]);
+  }, [isPageActive, canLoad, pauseTopFrameMediaBestEffort]);
 
   // 远端 canonical_url 变化处理：
   //  1) 失效/降级为不可加载（canonicalLoadUrl=null）：无论可见与否均立即清空，严守 fail-closed；
-  //  2) 隐藏或后台（!isPageActive）：绝不在后台自动触发导航/网络重载，仅记为 pendingRemoteUrl，
-  //     等用户回到该页或恢复工作区后以明确的「同步查看」提示供用户决定；
-  //  3) 前台活跃（isPageActive）：若用户已本机跳离或存在待确认远端更新，同样以「同步查看」提示不打断，
-  //     仅在用户正实时停在未偏离的原页时跟随更新。
+  //  2) 隐藏/后台/非当前标签/App退后台（!isPageActive）：绝不在后台自动触发导航/网络重载，仅记为 pendingRemoteUrl，
+  //     等用户回到该页或恢复可见后以明确的「同步查看」提示供用户决定；
+  //  3) 前台活跃（isPageActive）：若进程已退出、用户已本机跳离或存在待确认远端更新，不自动重载，
+  //     仅在用户正实时停在未偏离的存活原页时跟随更新。
   useEffect(() => {
     if (canonicalLoadUrl === lastCanonicalUrlRef.current) return;
     lastCanonicalUrlRef.current = canonicalLoadUrl;
@@ -284,6 +380,8 @@ export function CobrowserWebViewPage({
       setLoading(false);
       setWebError(null);
       setPendingRemoteUrl(null);
+      setPendingDeferredNav(null);
+      setProcessTerminated(null);
       setUserNavigatedLocally(false);
       return;
     }
@@ -293,7 +391,7 @@ export function CobrowserWebViewPage({
       return;
     }
 
-    if (!isPageActiveRef.current) {
+    if (!isPageActiveRef.current || processTerminated !== null) {
       setPendingRemoteUrl(canonicalLoadUrl);
       return;
     }
@@ -314,6 +412,7 @@ export function CobrowserWebViewPage({
     activeLoadUrl,
     currentUrl,
     pendingRemoteUrl,
+    processTerminated,
   ]);
 
   // 卸载时主动停止 WebView 加载，释放资源（借助 lastWebViewInstanceRef 避开 React 18/19 卸载前先置空 ref 的时序）
@@ -330,9 +429,9 @@ export function CobrowserWebViewPage({
     [],
   );
 
-  // Android 物理返回键：聚焦在当前浏览器页时优先关闭地址栏编辑或执行网页后退
+  // Android 物理返回键：聚焦且前后台均活跃时优先关闭地址栏编辑或执行网页后退
   useEffect(() => {
-    if (Platform.OS !== 'android' || !isFocused || !canLoad) return;
+    if (Platform.OS !== 'android' || !isPageActive || !canLoad) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (addressEditingRef.current) {
         setAddressEditing(false);
@@ -346,7 +445,7 @@ export function CobrowserWebViewPage({
       return false;
     });
     return () => sub.remove();
-  }, [isFocused, canLoad]);
+  }, [isPageActive, canLoad]);
 
   const currentUrlInfo = useMemo(
     () => classifyCobrowserUrl(currentUrl || activeLoadUrl || ''),
@@ -383,6 +482,8 @@ export function CobrowserWebViewPage({
     setWebError(null);
     setEphemeralNotice(null);
     setPendingRemoteUrl(null);
+    setPendingDeferredNav(null);
+    setProcessTerminated(null);
     setUserNavigatedLocally(nextUrl !== canonicalLoadUrl);
     if (nextUrl === activeLoadUrl) {
       setReloadNonce((n) => n + 1);
@@ -399,6 +500,8 @@ export function CobrowserWebViewPage({
     setWebError(null);
     setEphemeralNotice(null);
     setPendingRemoteUrl(null);
+    setPendingDeferredNav(null);
+    setProcessTerminated(null);
     setUserNavigatedLocally(false);
     setCurrentUrl(canonicalLoadUrl);
     if (canonicalLoadUrl === activeLoadUrl) {
@@ -409,6 +512,18 @@ export function CobrowserWebViewPage({
   }, [canonicalLoadUrl, activeLoadUrl]);
 
   const handleReloadOrStop = useCallback(() => {
+    if (processTerminated) {
+      const target =
+        classifyCobrowserUrl(processTerminated.lastUrl).loadUrl || canonicalLoadUrl;
+      if (!target) return;
+      setProcessTerminated(null);
+      setWebError(null);
+      setPendingDeferredNav(null);
+      setActiveLoadUrl(target);
+      setCurrentUrl(target);
+      setReloadNonce((n) => n + 1);
+      return;
+    }
     if (loading) {
       webViewRef.current?.stopLoading();
       setLoading(false);
@@ -421,15 +536,62 @@ export function CobrowserWebViewPage({
     } else {
       setReloadNonce((n) => n + 1);
     }
-  }, [loading]);
+  }, [loading, processTerminated, canonicalLoadUrl]);
+
+  const handleRecoverTerminatedProcess = useCallback(() => {
+    if (
+      !processTerminated ||
+      !canLoadRef.current ||
+      !isPageActiveRef.current ||
+      processTerminated.ownerIdentity !== ownerIdentityRef.current
+    ) {
+      return;
+    }
+    const safeTarget =
+      classifyCobrowserUrl(processTerminated.lastUrl).loadUrl || canonicalLoadUrl;
+    if (!safeTarget) return;
+    setProcessTerminated(null);
+    setWebError(null);
+    setPendingDeferredNav(null);
+    setActiveLoadUrl(safeTarget);
+    setCurrentUrl(safeTarget);
+    setReloadNonce((n) => n + 1);
+  }, [processTerminated, canonicalLoadUrl]);
+
+  const handleApplyPendingDeferredNav = useCallback(() => {
+    if (
+      !pendingDeferredNav ||
+      !canLoadRef.current ||
+      !isPageActiveRef.current ||
+      pendingDeferredNav.ownerIdentity !== ownerIdentityRef.current ||
+      pendingDeferredNav.instanceIdentity !== instanceIdentityRef.current
+    ) {
+      setPendingDeferredNav(null);
+      return;
+    }
+    const check = decideWebViewNavigation(pendingDeferredNav.url, {
+      isTopFrame: true,
+      isPopup: pendingDeferredNav.kind === 'popup',
+    });
+    setPendingDeferredNav(null);
+    if (!check.allow || !check.normalizedUrl) return;
+    setWebError(null);
+    setProcessTerminated(null);
+    setUserNavigatedLocally(check.normalizedUrl !== canonicalLoadUrl);
+    setActiveLoadUrl(check.normalizedUrl);
+    setCurrentUrl(check.normalizedUrl);
+  }, [pendingDeferredNav, canonicalLoadUrl]);
 
   const handleRetryAfterError = useCallback(() => {
     setWebError(null);
+    setProcessTerminated(null);
     setReloadNonce((n) => n + 1);
   }, []);
 
   const handleUpgradeToHttps = useCallback((httpsUrl: string) => {
     setWebError(null);
+    setProcessTerminated(null);
+    setPendingDeferredNav(null);
     setEphemeralNotice({
       tone: 'info',
       text: '已改用 HTTPS 在本机重新加载（不影响电脑端）。',
@@ -441,47 +603,104 @@ export function CobrowserWebViewPage({
 
   const handleShouldStartLoadWithRequest = useCallback(
     (req: { url: string; isTopFrame?: boolean }) => {
+      if (
+        !canLoadRef.current ||
+        instanceIdentity !== instanceIdentityRef.current ||
+        ownerIdentity !== ownerIdentityRef.current
+      ) {
+        return false;
+      }
+      const isTopFrame = req.isTopFrame !== false;
       const decision = decideWebViewNavigation(req.url, {
-        isTopFrame: req.isTopFrame !== false,
+        isTopFrame,
         isPopup: false,
       });
       if (!decision.allow) {
-        setEphemeralNotice({
-          tone: 'warn',
-          text: `已拦截跳转：${decision.reason}`,
+        if (isPageActiveRef.current) {
+          setEphemeralNotice({
+            tone: 'warn',
+            text: `已拦截跳转：${decision.reason}`,
+          });
+        }
+        return false;
+      }
+      // 收起/非当前标签/App退后台时，阻止后台脚本发起新的顶层跳转，改为返回后由用户决定
+      if (
+        !isPageActiveRef.current &&
+        isTopFrame &&
+        decision.normalizedUrl &&
+        decision.normalizedUrl !== activeLoadUrlRef.current &&
+        decision.normalizedUrl !== currentUrlRef.current
+      ) {
+        setPendingDeferredNav({
+          url: decision.normalizedUrl,
+          ownerIdentity,
+          instanceIdentity,
+          kind: 'redirect',
         });
         return false;
       }
       return true;
     },
-    [],
+    [ownerIdentity, instanceIdentity],
   );
 
-  const handleOpenWindow = useCallback((event: { nativeEvent?: { targetUrl?: string } }) => {
-    const targetUrl = String(event?.nativeEvent?.targetUrl || '').trim();
-    const decision = decideWebViewNavigation(targetUrl, {
-      isTopFrame: true,
-      isPopup: true,
-    });
-    if (!decision.allow || !decision.normalizedUrl) {
-      setEphemeralNotice({
-        tone: 'warn',
-        text: `已拦截弹窗地址：${decision.allow ? '无法加载' : decision.reason}`,
+  const handleOpenWindow = useCallback(
+    (event: { nativeEvent?: { targetUrl?: string } }) => {
+      // 校验当前账号/会话/标签实例身份与授权，拦截过期实例延迟事件
+      if (
+        !canLoadRef.current ||
+        instanceIdentity !== instanceIdentityRef.current ||
+        ownerIdentity !== ownerIdentityRef.current
+      ) {
+        return;
+      }
+      const targetUrl = String(event?.nativeEvent?.targetUrl || '').trim();
+      const decision = decideWebViewNavigation(targetUrl, {
+        isTopFrame: true,
+        isPopup: true,
       });
-      return;
-    }
-    setWebError(null);
-    setUserNavigatedLocally(true);
-    setActiveLoadUrl(decision.normalizedUrl);
-    setCurrentUrl(decision.normalizedUrl);
-    setEphemeralNotice({
-      tone: 'info',
-      text: '新窗口已在当前标签页内打开（仅留本机，不影响桌面端）。',
-    });
-  }, []);
+      if (!decision.allow || !decision.normalizedUrl) {
+        if (isPageActiveRef.current) {
+          setEphemeralNotice({
+            tone: 'warn',
+            text: `已拦截弹窗地址：${decision.allow ? '无法加载' : decision.reason}`,
+          });
+        }
+        return;
+      }
+      // 收起、非当前标签或 App 退后台时绝不改动 source 触发后台加载，暂存待恢复后由用户显式打开
+      if (!isPageActiveRef.current) {
+        setPendingDeferredNav({
+          url: decision.normalizedUrl,
+          ownerIdentity,
+          instanceIdentity,
+          kind: 'popup',
+        });
+        return;
+      }
+      setWebError(null);
+      setPendingDeferredNav(null);
+      setUserNavigatedLocally(true);
+      setActiveLoadUrl(decision.normalizedUrl);
+      setCurrentUrl(decision.normalizedUrl);
+      setEphemeralNotice({
+        tone: 'info',
+        text: '新窗口已在当前标签页内打开（仅留本机，不影响桌面端）。',
+      });
+    },
+    [ownerIdentity, instanceIdentity],
+  );
 
   const handleNavigationStateChange = useCallback(
     (navState: WebViewNavigation) => {
+      if (
+        !canLoadRef.current ||
+        instanceIdentity !== instanceIdentityRef.current ||
+        ownerIdentity !== ownerIdentityRef.current
+      ) {
+        return;
+      }
       setCanGoBack(Boolean(navState.canGoBack));
       setCanGoForward(Boolean(navState.canGoForward));
       setLoading(Boolean(navState.loading));
@@ -497,30 +716,61 @@ export function CobrowserWebViewPage({
         onLiveTitleChange?.(tab.key, nextTitle);
       }
     },
-    [canonicalLoadUrl, onLiveTitleChange, tab.key],
+    [canonicalLoadUrl, onLiveTitleChange, tab.key, ownerIdentity, instanceIdentity],
   );
 
   const handleLoadStart = useCallback(() => {
+    if (
+      !canLoadRef.current ||
+      instanceIdentity !== instanceIdentityRef.current ||
+      ownerIdentity !== ownerIdentityRef.current
+    ) {
+      return;
+    }
     setLoading(true);
     setProgress(0.12);
     setWebError(null);
-  }, []);
+  }, [ownerIdentity, instanceIdentity]);
 
-  const handleLoadProgress = useCallback((e: { nativeEvent: { progress: number } }) => {
-    const p = Number(e?.nativeEvent?.progress ?? 0);
-    setProgress(Number.isFinite(p) ? Math.max(0, Math.min(1, p)) : 0);
-  }, []);
+  const handleLoadProgress = useCallback(
+    (e: { nativeEvent: { progress: number } }) => {
+      if (
+        !canLoadRef.current ||
+        instanceIdentity !== instanceIdentityRef.current ||
+        ownerIdentity !== ownerIdentityRef.current
+      ) {
+        return;
+      }
+      const p = Number(e?.nativeEvent?.progress ?? 0);
+      setProgress(Number.isFinite(p) ? Math.max(0, Math.min(1, p)) : 0);
+    },
+    [ownerIdentity, instanceIdentity],
+  );
 
   const handleLoadEnd = useCallback(() => {
+    if (
+      !canLoadRef.current ||
+      instanceIdentity !== instanceIdentityRef.current ||
+      ownerIdentity !== ownerIdentityRef.current
+    ) {
+      return;
+    }
     setLoading(false);
     setProgress(1);
-  }, []);
+  }, [ownerIdentity, instanceIdentity]);
 
   const handleWebError = useCallback(
     (e: { nativeEvent?: { description?: string; code?: number; url?: string } }) => {
+      if (
+        !canLoadRef.current ||
+        instanceIdentity !== instanceIdentityRef.current ||
+        ownerIdentity !== ownerIdentityRef.current
+      ) {
+        return;
+      }
       const desc = String(e?.nativeEvent?.description || '网页加载失败').trim();
       const code = e?.nativeEvent?.code;
-      const failedUrl = String(e?.nativeEvent?.url || activeLoadUrl || '').trim();
+      const failedUrl = String(e?.nativeEvent?.url || activeLoadUrlRef.current || '').trim();
       const failedInfo = classifyCobrowserUrl(failedUrl);
       const isAts = isLikelyIosAtsError(code, desc, failedInfo.isCleartextHttp);
       setLoading(false);
@@ -534,11 +784,18 @@ export function CobrowserWebViewPage({
         httpsFallbackUrl: isAts ? upgradeHttpToHttpsUrl(failedUrl) : null,
       });
     },
-    [activeLoadUrl],
+    [ownerIdentity, instanceIdentity],
   );
 
   const handleHttpError = useCallback(
     (e: { nativeEvent?: { statusCode?: number } }) => {
+      if (
+        !canLoadRef.current ||
+        instanceIdentity !== instanceIdentityRef.current ||
+        ownerIdentity !== ownerIdentityRef.current
+      ) {
+        return;
+      }
       const statusCode = e?.nativeEvent?.statusCode;
       if (statusCode && statusCode >= 400) {
         setEphemeralNotice({
@@ -547,17 +804,52 @@ export function CobrowserWebViewPage({
         });
       }
     },
-    [],
+    [ownerIdentity, instanceIdentity],
   );
 
-  const handleProcessTerminate = useCallback(() => {
+  // iOS WKWebView 进程终止（iOS 不区分崩溃与系统回收）：保留退出事实，绝不在后台静默重建/重载
+  const handleContentProcessDidTerminate = useCallback(() => {
+    if (
+      !canLoadRef.current ||
+      instanceIdentity !== instanceIdentityRef.current ||
+      ownerIdentity !== ownerIdentityRef.current
+    ) {
+      return;
+    }
+    setLoading(false);
     setWebError(null);
-    setEphemeralNotice({
-      tone: 'warn',
-      text: '系统因内存回收重启了该网页渲染进程，未提交的表单内容可能已丢失。',
+    setPendingDeferredNav(null);
+    setProcessTerminated({
+      ownerIdentity,
+      instanceIdentity,
+      reason: 'unknown',
+      lastUrl: currentUrlRef.current || activeLoadUrlRef.current || '',
     });
-    setReloadNonce((n) => n + 1);
-  }, []);
+  }, [ownerIdentity, instanceIdentity]);
+
+  // Android RenderProcessGone（区分 didCrash 崩溃与系统终止）：保留退出事实，绝不在后台静默重建/重载
+  const handleRenderProcessGone = useCallback(
+    (e: { nativeEvent?: { didCrash?: boolean } }) => {
+      if (
+        !canLoadRef.current ||
+        instanceIdentity !== instanceIdentityRef.current ||
+        ownerIdentity !== ownerIdentityRef.current
+      ) {
+        return;
+      }
+      const didCrash = e?.nativeEvent?.didCrash === true;
+      setLoading(false);
+      setWebError(null);
+      setPendingDeferredNav(null);
+      setProcessTerminated({
+        ownerIdentity,
+        instanceIdentity,
+        reason: didCrash ? 'crash' : 'system_killed',
+        lastUrl: currentUrlRef.current || activeLoadUrlRef.current || '',
+      });
+    },
+    [ownerIdentity, instanceIdentity],
+  );
 
   const backgroundRetainedCount = Math.max(0, retainedWebViewCount - 1);
   const handleRequestReleaseBackgroundTabs = useCallback(() => {
@@ -634,7 +926,18 @@ export function CobrowserWebViewPage({
     );
   }
 
-  // 上下文提示优先级：系统内存警告 > 远端新地址 > 拦截/弹窗/进程重启提示 > 后台刷新报错 > 多页驻留温和提示 > 内网/HTTP 提示
+  const activeDeferredNav =
+    pendingDeferredNav &&
+    pendingDeferredNav.ownerIdentity === ownerIdentity &&
+    pendingDeferredNav.instanceIdentity === instanceIdentity
+      ? pendingDeferredNav
+      : null;
+  const activeProcessTerminated =
+    processTerminated && processTerminated.ownerIdentity === ownerIdentity
+      ? processTerminated
+      : null;
+
+  // 上下文提示优先级：系统内存警告 > 后台拦截的新窗口/跳转请求 > 远端新地址 > 拦截/错误提示 > 后台刷新报错 > 多页驻留温和提示 > 内网/HTTP 提示
   const showMemoryWarningBanner = memoryWarningActive && backgroundRetainedCount > 0;
   const showCountAdvisoryBanner =
     !memoryWarningActive &&
@@ -649,40 +952,50 @@ export function CobrowserWebViewPage({
         actionLabel: onReleaseBackgroundTabs ? '释放后台页' : undefined,
         onAction: onReleaseBackgroundTabs ? handleRequestReleaseBackgroundTabs : undefined,
       }
-    : pendingRemoteUrl
+    : activeDeferredNav && !activeProcessTerminated
       ? {
           tone: 'info',
-          text: '桌面端已将此标签跳转到新地址',
-          actionLabel: '同步查看',
-          onAction: handleResetToCanonical,
+          text:
+            activeDeferredNav.kind === 'popup'
+              ? '后台期间网页请求打开新窗口（为保护当前草稿未在后台自动加载）'
+              : '后台期间网页请求跳转新地址（为保护当前草稿未在后台自动跳转）',
+          actionLabel: '打开',
+          onAction: handleApplyPendingDeferredNav,
         }
-      : ephemeralNotice
-        ? ephemeralNotice
-        : refreshError
-          ? {
-              tone: 'warn',
-              text: `标签同步刷新失败：${refreshError}`,
-              actionLabel: '重试',
-              onAction: onRefreshTabs,
-            }
-          : showCountAdvisoryBanner
+      : pendingRemoteUrl
+        ? {
+            tone: 'info',
+            text: '桌面端已将此标签跳转到新地址',
+            actionLabel: '同步查看',
+            onAction: handleResetToCanonical,
+          }
+        : ephemeralNotice
+          ? ephemeralNotice
+          : refreshError
             ? {
-                tone: 'info',
-                text: `当前对话已驻留 ${retainedWebViewCount} 个网页（均保留现场未自动回收）。可按需手动释放其他 ${backgroundRetainedCount} 个后台页。`,
-                actionLabel: onReleaseBackgroundTabs ? '释放后台页' : undefined,
-                onAction: onReleaseBackgroundTabs ? handleRequestReleaseBackgroundTabs : undefined,
+                tone: 'warn',
+                text: `标签同步刷新失败：${refreshError}`,
+                actionLabel: '重试',
+                onAction: onRefreshTabs,
               }
-            : !dismissedContextHint && currentUrlInfo.kind === 'remote_lan'
+            : showCountAdvisoryBanner
               ? {
                   tone: 'info',
-                  text: '内网地址（相对远端电脑网络），手机本地独立加载，不共享电脑 Cookie。',
+                  text: `当前对话已驻留 ${retainedWebViewCount} 个网页（均保留现场未自动回收）。可按需手动释放其他 ${backgroundRetainedCount} 个后台页。`,
+                  actionLabel: onReleaseBackgroundTabs ? '释放后台页' : undefined,
+                  onAction: onReleaseBackgroundTabs ? handleRequestReleaseBackgroundTabs : undefined,
                 }
-              : !dismissedContextHint && currentUrlInfo.kind === 'public_http'
+              : !dismissedContextHint && currentUrlInfo.kind === 'remote_lan'
                 ? {
                     tone: 'info',
-                    text: '明文 HTTP 网页，本机独立会话加载（iOS 策略可能限制公网 HTTP）。',
+                    text: '内网地址（相对远端电脑网络），手机本地独立加载，不共享电脑 Cookie。',
                   }
-                : null;
+                : !dismissedContextHint && currentUrlInfo.kind === 'public_http'
+                  ? {
+                      tone: 'info',
+                      text: '明文 HTTP 网页，本机独立会话加载（iOS 策略可能限制公网 HTTP）。',
+                    }
+                  : null;
 
   const showResetOrigin =
     Boolean(canonicalLoadUrl) && (userNavigatedLocally || currentUrl !== canonicalLoadUrl);
@@ -947,6 +1260,7 @@ export function CobrowserWebViewPage({
             <TouchableOpacity
               onPress={() => {
                 if (showMemoryWarningBanner) onDismissMemoryWarning?.();
+                else if (activeDeferredNav && !activeProcessTerminated) setPendingDeferredNav(null);
                 else if (pendingRemoteUrl) setPendingRemoteUrl(null);
                 else if (ephemeralNotice) setEphemeralNotice(null);
                 else if (showCountAdvisoryBanner) setDismissedAdvisoryCount(retainedWebViewCount);
@@ -962,41 +1276,92 @@ export function CobrowserWebViewPage({
         </View>
       ) : null}
 
-      {/* ── 主网页视口 ── */}
+      {/* ── 主网页视口（渲染进程退出后不再静默重建 WebView，改为显示准确退出提示并由用户主动恢复） ── */}
       <View style={styles.webStage}>
-        <WebView
-          key={`${accountKey}::${tab.key}::${reloadNonce}`}
-          ref={setWebViewRef}
-          source={webViewSource}
-          style={styles.webView}
-          originWhitelist={COBROWSER_WEBVIEW_ORIGIN_WHITELIST}
-          sharedCookiesEnabled={false}
-          thirdPartyCookiesEnabled={true}
-          allowFileAccess={false}
-          allowFileAccessFromFileURLs={false}
-          allowUniversalAccessFromFileURLs={false}
-          geolocationEnabled={false}
-          javaScriptEnabled={true}
-          domStorageEnabled={true}
-          setSupportMultipleWindows={true}
-          allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
-          allowsInlineMediaPlayback={true}
-          mediaPlaybackRequiresUserAction={true}
-          dataDetectorTypes="none"
-          onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
-          onOpenWindow={handleOpenWindow}
-          onNavigationStateChange={handleNavigationStateChange}
-          onLoadStart={handleLoadStart}
-          onLoadProgress={handleLoadProgress}
-          onLoadEnd={handleLoadEnd}
-          onError={handleWebError}
-          onHttpError={handleHttpError}
-          onContentProcessDidTerminate={handleProcessTerminate}
-          onRenderProcessGone={handleProcessTerminate}
-          testID={`cobrowser-webview-${tab.key}`}
-        />
+        {activeProcessTerminated ? (
+          <View style={styles.errorOverlay} testID="cobrowser-process-terminated">
+            <Ionicons
+              name="warning-outline"
+              size={34}
+              color={colors.textSecondary}
+              style={styles.blockedIcon}
+            />
+            <Text style={styles.blockedTitle}>
+              {activeProcessTerminated.reason === 'crash'
+                ? '网页渲染进程异常崩溃'
+                : activeProcessTerminated.reason === 'system_killed'
+                  ? '网页渲染进程已被系统终止'
+                  : '网页渲染进程已退出'}
+            </Text>
+            <Text style={styles.blockedExplanation}>
+              {activeProcessTerminated.reason === 'crash'
+                ? '该网页的渲染进程发生崩溃并已退出（未在后台自动重载）。未提交的表单内容可能已丢失，可点击下方按钮重新加载。'
+                : activeProcessTerminated.reason === 'system_killed'
+                  ? '该网页的渲染进程已被系统终止（可能因系统资源回收，未在后台自动重载）。未提交的表单内容可能已丢失，可点击下方按钮重新加载。'
+                  : '该网页的渲染进程已退出（可能是页面崩溃或系统资源回收，未在后台自动重载）。未提交的表单内容可能已丢失，可点击下方按钮重新加载。'}
+            </Text>
+            {activeProcessTerminated.lastUrl ? (
+              <Text style={styles.blockedUrl} selectable numberOfLines={3}>
+                {classifyCobrowserUrl(activeProcessTerminated.lastUrl).displayUrl ||
+                  activeProcessTerminated.lastUrl}
+              </Text>
+            ) : null}
+            <View style={styles.errorActions}>
+              <TouchableOpacity
+                style={styles.actionBtnPrimary}
+                onPress={handleRecoverTerminatedProcess}
+                activeOpacity={0.75}
+                testID="cobrowser-process-recover-btn"
+              >
+                <Text style={styles.actionBtnPrimaryText}>重新加载页面</Text>
+              </TouchableOpacity>
+              {canonicalLoadUrl && activeProcessTerminated.lastUrl !== canonicalLoadUrl ? (
+                <TouchableOpacity
+                  style={styles.actionBtn}
+                  onPress={handleResetToCanonical}
+                  activeOpacity={0.75}
+                  testID="cobrowser-process-origin-btn"
+                >
+                  <Text style={styles.actionBtnText}>回到原页</Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
+          </View>
+        ) : (
+          <WebView
+            key={instanceIdentity}
+            ref={setWebViewRef}
+            source={webViewSource}
+            style={styles.webView}
+            originWhitelist={COBROWSER_WEBVIEW_ORIGIN_WHITELIST}
+            sharedCookiesEnabled={false}
+            thirdPartyCookiesEnabled={true}
+            allowFileAccess={false}
+            allowFileAccessFromFileURLs={false}
+            allowUniversalAccessFromFileURLs={false}
+            geolocationEnabled={false}
+            javaScriptEnabled={true}
+            domStorageEnabled={true}
+            setSupportMultipleWindows={true}
+            allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
+            allowsInlineMediaPlayback={true}
+            mediaPlaybackRequiresUserAction={true}
+            dataDetectorTypes="none"
+            onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
+            onOpenWindow={handleOpenWindow}
+            onNavigationStateChange={handleNavigationStateChange}
+            onLoadStart={handleLoadStart}
+            onLoadProgress={handleLoadProgress}
+            onLoadEnd={handleLoadEnd}
+            onError={handleWebError}
+            onHttpError={handleHttpError}
+            onContentProcessDidTerminate={handleContentProcessDidTerminate}
+            onRenderProcessGone={handleRenderProcessGone}
+            testID={`cobrowser-webview-${tab.key}`}
+          />
+        )}
 
-        {webError ? (
+        {webError && !activeProcessTerminated ? (
           <View style={styles.errorOverlay} testID="cobrowser-webview-error-overlay">
             <Ionicons
               name="cloud-offline-outline"

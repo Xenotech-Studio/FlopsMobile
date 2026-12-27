@@ -30,6 +30,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   AppState,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -368,7 +369,11 @@ export function WorkspaceBody({
   const retainedCobrowserWebViewCount = effectiveWebViewPool.mruTabIds.length;
   const hasRetainedCobrowserWebViews = retainedCobrowserWebViewCount > 0;
 
-  // 系统内存压力警告：仅提示用户并给出手动「释放后台页」入口，绝不静默销毁用户网页现场
+  // 系统内存压力警告：
+  //  - iOS（RCTAppState.mm）会通过 AppState 'memoryWarning' 向 JS 派发内存警告；
+  //  - Android React Native 原生不向 JS 派发 'memoryWarning'（由 onTrimMemory 在原生层处理），
+  //    因此 Android 依赖软阈值提示（>6 页）、信息面板手动释放（含二次确认）及 onRenderProcessGone 退出恢复。
+  // 两端均绝不静默销毁用户网页现场。
   const [memoryWarningState, setMemoryWarningState] = useState<{
     ownerKey: string;
     active: boolean;
@@ -378,6 +383,7 @@ export function WorkspaceBody({
     memoryWarningState.active &&
     retainedCobrowserWebViewCount > 1;
   useEffect(() => {
+    if (Platform.OS !== 'ios') return;
     const sub = AppState.addEventListener('memoryWarning', () => {
       setMemoryWarningState({ ownerKey: titleOwnerKey, active: true });
     });
@@ -748,6 +754,7 @@ export function WorkspaceBody({
                       <CobrowserWebViewPage
                         tab={cobrowserItem}
                         accountKey={cobrowser.accountKey}
+                        conversationId={cobrowser.conversationId}
                         isFocused={workspaceVisible && i === selectedIndex}
                         workspaceVisible={workspaceVisible}
                         retainedWebViewCount={retainedCobrowserWebViewCount}

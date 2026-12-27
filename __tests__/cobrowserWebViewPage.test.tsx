@@ -10,7 +10,7 @@
  *  - CobrowserStatusPage 精确区分登录态、403、目录失败、无设备/离线/空态。
  */
 import React from 'react';
-import { Alert, BackHandler, Platform, Text } from 'react-native';
+import { Alert, AppState, BackHandler, Platform, Text, type AppStateStatus } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import {
   CobrowserStatusPage,
@@ -614,6 +614,200 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     } finally {
       alertSpy.mockRestore();
     }
+  });
+
+  test('隐藏态/非当前页/App退后台时 onOpenWindow 绝不更改 source 触发后台加载；恢复后由用户决定打开，且跨账号/会话过期回调被拒绝', async () => {
+    let appStateChangeCb: ((next: AppStateStatus) => void) | null = null;
+    const appStateSpy = jest.spyOn(AppState, 'addEventListener').mockImplementation(
+      ((eventType: string, cb: (next: AppStateStatus) => void) => {
+        if (eventType === 'change') appStateChangeCb = cb;
+        return { remove: jest.fn() };
+      }) as unknown as typeof AppState.addEventListener,
+    );
+
+    try {
+      const tab = makeTab('https://docs.example.com/draft');
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+
+      const capturedOldOnOpenWindow = mockWebViewPropsLog[mockWebViewPropsLog.length - 1]
+        .onOpenWindow as (e: { nativeEvent: { targetUrl: string } }) => void;
+
+      // 场景 1：App 退后台 → 尽力暂停顶层媒体，且此时 onOpenWindow 绝不修改 source 触发后台加载
+      expect(appStateChangeCb).not.toBeNull();
+      await act(async () => {
+        appStateChangeCb!('background');
+      });
+      expect(mockWebViewInstances[0].injectJavaScript).toHaveBeenCalledWith(
+        expect.stringContaining("querySelectorAll('video,audio')"),
+      );
+
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onOpenWindow as (e: {
+            nativeEvent: { targetUrl: string };
+          }) => void
+        )({ nativeEvent: { targetUrl: 'https://popup.example.com/bg-attempt' } });
+      });
+      // source 仍留在原草稿页，绝未触发后台加载
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+        uri: 'https://docs.example.com/draft',
+      });
+
+      // App 回到前台：仍保留原草稿页，并展示明确提示；点击「打开」才导航
+      await act(async () => {
+        appStateChangeCb!('active');
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+        uri: 'https://docs.example.com/draft',
+      });
+      expect(collectAllText(tree)).toContain('后台期间网页请求打开新窗口');
+
+      act(() => {
+        findPressable(tree, 'cobrowser-banner-action-btn').props.onPress();
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+        uri: 'https://popup.example.com/bg-attempt',
+      });
+
+      // 场景 2：切换到新账号 u2 后，旧实例捕获的 onOpenWindow 延迟回调必须被身份校验拒绝
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u2|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+        uri: 'https://docs.example.com/draft',
+      });
+
+      await act(async () => {
+        capturedOldOnOpenWindow({
+          nativeEvent: { targetUrl: 'https://evil-stale-popup.example.com/' },
+        });
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+        uri: 'https://docs.example.com/draft',
+      });
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      appStateSpy.mockRestore();
+    }
+  });
+
+  test('隐藏态 onRenderProcessGone（didCrash=true）与 iOS onContentProcessDidTerminate 绝不后台静默重建；显示时准确提示并仅由用户主动恢复', async () => {
+    const tab = makeTab('https://docs.example.com/work');
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    expect(mockWebViewInstances).toHaveLength(1);
+
+    // 切到隐藏态，触发 Android 崩溃退出（didCrash=true）
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused={false}
+          workspaceVisible={false}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    const onRenderGone = mockWebViewPropsLog[mockWebViewPropsLog.length - 1]
+      .onRenderProcessGone as (e: { nativeEvent: { didCrash: boolean } }) => void;
+    const renderCountBefore = mockWebViewInstances.length;
+    await act(async () => {
+      onRenderGone({ nativeEvent: { didCrash: true } });
+    });
+    // 绝不新建/重载 WebView 实例
+    expect(mockWebViewInstances).toHaveLength(renderCountBefore);
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-webview-shared:t1' })).toHaveLength(0);
+
+    // 恢复可见：展示准确的「异常崩溃」提示（绝不误称一定是内存回收），仍未自动重载
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-1"
+          isFocused
+          workspaceVisible
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    expect(mockWebViewInstances).toHaveLength(renderCountBefore);
+    const crashText = collectAllText(tree);
+    expect(crashText).toContain('网页渲染进程异常崩溃');
+    expect(crashText).not.toContain('系统因内存回收重启');
+
+    // 用户显式点击「重新加载页面」后才重建新 WebView 实例
+    await act(async () => {
+      findPressable(tree, 'cobrowser-process-recover-btn').props.onPress();
+    });
+    expect(mockWebViewInstances).toHaveLength(renderCountBefore + 1);
+
+    // 再测 iOS onContentProcessDidTerminate（不区分崩溃/系统回收）：不后台自动重建，文案准确说明两种可能
+    const onTerminate = mockWebViewPropsLog[mockWebViewPropsLog.length - 1]
+      .onContentProcessDidTerminate as () => void;
+    await act(async () => {
+      onTerminate();
+    });
+    expect(mockWebViewInstances).toHaveLength(renderCountBefore + 1);
+    const iosTermText = collectAllText(tree);
+    expect(iosTermText).toContain('网页渲染进程已退出');
+    expect(iosTermText).toContain('可能是页面崩溃或系统资源回收');
+
+    await act(async () => {
+      tree.unmount();
+    });
   });
 });
 
