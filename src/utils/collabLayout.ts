@@ -51,10 +51,16 @@ export type CoplannerSlot = {
   activeProjectId: string;
 };
 
+/** 服务端 cobrowser_layout.py 写入 `cobrowser: { open: true }`；无对象列表，仅标明该桶已开。 */
+export type CobrowserSlot = {
+  open: true;
+};
+
 export type CollabLayoutState = {
   activeMode: CollabLayoutMode;
   cowriter: CowriterSlot | null;
   coplanner: CoplannerSlot | null;
+  cobrowser: CobrowserSlot | null;
   /** 已应用的 cowriter_layout_seq。 */
   seq: number;
 };
@@ -63,6 +69,7 @@ export const EMPTY_COLLAB_LAYOUT: CollabLayoutState = {
   activeMode: 'default',
   cowriter: null,
   coplanner: null,
+  cobrowser: null,
   seq: 0,
 };
 
@@ -104,14 +111,23 @@ function coplannerFrom(raw: unknown): CoplannerSlot | null {
   return s ? { projectIds: s.ids, activeProjectId: s.active } : null;
 }
 
+/** 服务端 `_is_cobrowser_bucket_open` 的客户端镜像：非空 dict 且 `open !== false` 视为已开。 */
+function cobrowserFrom(raw: unknown): CobrowserSlot | null {
+  if (!isRecord(raw)) return null;
+  if (Object.keys(raw).length === 0) return null;
+  if (raw.open === false) return null;
+  return { open: true };
+}
+
 /**
- * 某个 mode 的桶被清空后，active 该落到哪儿：还有内容的桶优先（cowriter > coplanner），
+ * 某个 mode 的桶被清空后，active 该落到哪儿：还有内容的桶优先（cowriter > coplanner > cobrowser），
  * 都空则 default。与服务端 POST 端点里的 `_remaining` 规则同构 —— 关掉最后一篇文档时，
- * 若 coplanner 还开着就该露出 coplanner，而不是直接退回纯聊天。
+ * 若 coplanner / cobrowser 还开着就该露出对应模式，而不是直接退回纯聊天。
  */
 function activeAfterClear(next: CollabLayoutState): CollabLayoutMode {
   if (next.cowriter) return 'cowriter';
   if (next.coplanner) return 'coplanner';
+  if (next.cobrowser) return 'cobrowser';
   return 'default';
 }
 
@@ -156,7 +172,17 @@ export function applyCollabLayoutPayload(
       next.activeMode = next.coplanner ? 'coplanner' : activeAfterClear(next);
       return next;
     }
-    /* cocoder / cobrowser：手机端画不出内容，但 active_mode 要如实记下 —— 走马灯要停到
+    if (rawMode === 'cobrowser') {
+      if (layout.open === false) {
+        next.cobrowser = null;
+        next.activeMode = activeAfterClear(next);
+      } else {
+        next.cobrowser = { open: true };
+        next.activeMode = 'cobrowser';
+      }
+      return next;
+    }
+    /* cocoder：手机端画不出内容，但 active_mode 要如实记下 —— 走马灯要停到
        对应那页占位（见 activeCollabTabKey），而不是继续显示上一个 mode 的内容。 */
     next.activeMode = rawMode as CollabLayoutMode;
     return next;
@@ -165,6 +191,7 @@ export function applyCollabLayoutPayload(
   /* 分桶快照：全部 mode 权威。 */
   next.cowriter = cowriterFrom(layout.cowriter);
   next.coplanner = coplannerFrom(layout.coplanner);
+  next.cobrowser = cobrowserFrom(layout.cobrowser);
   const am = String(layout.active_mode ?? '').trim().toLowerCase();
   if (am === 'cowriter' && next.cowriter) next.activeMode = 'cowriter';
   else if (am === 'coplanner' && next.coplanner) next.activeMode = 'coplanner';
@@ -195,7 +222,7 @@ export function collabLayoutFromConversationMeta(
  * 具体停在哪个 tab 由 activeCollabTabKey + 本地跟随决定，不由这里挑。
  */
 export function collabLayoutActive(state: CollabLayoutState): boolean {
-  return !!state.cowriter || !!state.coplanner || state.activeMode !== 'default';
+  return !!state.cowriter || !!state.coplanner || !!state.cobrowser || state.activeMode !== 'default';
 }
 
 /** 走马灯里的一项：桶里有对象数据的铺 id，cocoder/cobrowser 只有 mode（id 为空串）。 */
@@ -243,6 +270,7 @@ export function activeCollabTabKey(state: CollabLayoutState): string {
   /* default，或 active_mode 指着一个空桶：落到首个有内容的项（同 activeAfterClear 的优先级）。 */
   if (state.cowriter) return collabTabKey('cowriter', state.cowriter.activeDocId);
   if (state.coplanner) return collabTabKey('coplanner', state.coplanner.activeProjectId);
+  if (state.cobrowser) return collabTabKey('cobrowser', '');
   return collabTabKey('cocoder', '');
 }
 
@@ -252,6 +280,7 @@ export function collabLayoutEqual(a: CollabLayoutState, b: CollabLayoutState): b
   if (a.activeMode !== b.activeMode) return false;
   if (!!a.cowriter !== !!b.cowriter) return false;
   if (!!a.coplanner !== !!b.coplanner) return false;
+  if (!!a.cobrowser !== !!b.cobrowser) return false;
   if (a.cowriter && b.cowriter) {
     if (a.cowriter.activeDocId !== b.cowriter.activeDocId) return false;
     if (a.cowriter.docIds.length !== b.cowriter.docIds.length) return false;
@@ -263,4 +292,36 @@ export function collabLayoutEqual(a: CollabLayoutState, b: CollabLayoutState): b
     if (a.coplanner.projectIds.some((id, i) => id !== b.coplanner!.projectIds[i])) return false;
   }
   return true;
+}
+
+/**
+ * 走马灯用户手动切页时，构造要回写给服务端 `POST /cowriter_layout` 的 body。
+ *
+ * 返回 null 表示「本次切换只留在手机端本地、不回写服务端」：
+ *  - `cobrowser`：服务端将其视为 BUCKETLESS_MODES，`mode_only: true` 会凭空新建 `cobrowser` 桶
+ *    并把桌面端强切进浏览器；手机端浏览 CoBrowser 必须纯只读，绝不改动远端当前模式或标签。
+ *  - `cowriter` / `coplanner` 目标 id 不在当前桶里时同样不写，避免误删其余打开项。
+ */
+export function buildCollabSelectTabBody(
+  layout: CollabLayoutState,
+  tab: CollabTabRef,
+): Record<string, unknown> | null {
+  if (tab.mode === 'cowriter') {
+    const docIds = layout.cowriter?.docIds ?? [];
+    if (!docIds.includes(tab.id)) return null;
+    return { layout_mode: 'cowriter', doc_ids: docIds, active_doc_id: tab.id };
+  }
+  if (tab.mode === 'coplanner') {
+    const projectIds = layout.coplanner?.projectIds ?? [];
+    if (!projectIds.includes(tab.id)) return null;
+    return {
+      layout_mode: 'coplanner',
+      project_ids: projectIds,
+      active_project_id: tab.id,
+    };
+  }
+  if (tab.mode === 'cobrowser') {
+    return null;
+  }
+  return { layout_mode: tab.mode, mode_only: true };
 }

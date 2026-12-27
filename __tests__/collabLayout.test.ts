@@ -7,6 +7,7 @@ import {
   EMPTY_COLLAB_LAYOUT,
   activeCollabTabKey,
   applyCollabLayoutPayload,
+  buildCollabSelectTabBody,
   collabLayoutActive,
   collabLayoutEqual,
   collabLayoutFromConversationMeta,
@@ -221,4 +222,81 @@ test('坏载荷不炸也不改状态', () => {
   expect(applyCollabLayoutPayload(base, { seq: 2 })).toBeNull();
   expect(applyCollabLayoutPayload(base, { seq: 'x', layout: bucket() })).toBeNull();
   expect(applyCollabLayoutPayload(base, { seq: 2, layout: 'nope' })).toBeNull();
+});
+
+test('cobrowser 桶快照解析：非 active_mode 也能保留 cobrowser 已开状态', () => {
+  const s = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+    seq: 4,
+    layout: {
+      active_mode: 'cowriter',
+      cowriter: { doc_ids: ['d1'], active_doc_id: 'd1' },
+      cobrowser: { open: true },
+    },
+  })!;
+  expect(s.activeMode).toBe('cowriter');
+  expect(s.cobrowser).toEqual({ open: true });
+  expect(collabLayoutActive(s)).toBe(true);
+
+  // 关闭 cowriter 后，active 回落到仍开着的 cobrowser（对齐服务端 _remaining）
+  const afterCloseDoc = applyCollabLayoutPayload(s, {
+    seq: 5,
+    layout: { layout_mode: 'cowriter', doc_ids: [] },
+  })!;
+  expect(afterCloseDoc.cowriter).toBeNull();
+  expect(afterCloseDoc.cobrowser).toEqual({ open: true });
+  expect(afterCloseDoc.activeMode).toBe('cobrowser');
+  expect(activeCollabTabKey(afterCloseDoc)).toBe('cobrowser:');
+  expect(collabLayoutActive(afterCloseDoc)).toBe(true);
+});
+
+test('cobrowser 桶：active_mode=default 但 cobrowser={open:true} 仍激活分屏并落焦浏览器', () => {
+  const s = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+    seq: 1,
+    layout: { active_mode: 'default', cobrowser: { open: true } },
+  })!;
+  expect(s.cobrowser).toEqual({ open: true });
+  expect(s.activeMode).toBe('cobrowser');
+  expect(collabLayoutActive(s)).toBe(true);
+  expect(activeCollabTabKey(s)).toBe('cobrowser:');
+});
+
+test('cobrowser 桶关闭：单槽 open:false 或快照不含 cobrowser 时归零且 collabLayoutEqual 能感知变化', () => {
+  const opened = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+    seq: 1,
+    layout: { active_mode: 'cobrowser', cobrowser: { open: true } },
+  })!;
+  const closedByDelta = applyCollabLayoutPayload(opened, {
+    seq: 2,
+    layout: { layout_mode: 'cobrowser', open: false },
+  })!;
+  expect(closedByDelta.cobrowser).toBeNull();
+  expect(closedByDelta.activeMode).toBe('default');
+  expect(collabLayoutActive(closedByDelta)).toBe(false);
+  expect(collabLayoutEqual(opened, closedByDelta)).toBe(false);
+
+  const closedBySnapshot = collabLayoutFromConversationMeta({ active_mode: 'default' }, 3);
+  expect(closedBySnapshot.cobrowser).toBeNull();
+  expect(collabLayoutActive(closedBySnapshot)).toBe(false);
+});
+
+test('buildCollabSelectTabBody：切到 cobrowser 绝不向服务端回写 mode_only，避免反向改动桌面端', () => {
+  const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+    seq: 1,
+    layout: bucket({ coplanner: { project_ids: ['p1'], active_project_id: 'p1' } }),
+  })!;
+  expect(buildCollabSelectTabBody(layout, { mode: 'cobrowser', id: '', key: 'cobrowser:' })).toBeNull();
+  expect(buildCollabSelectTabBody(layout, { mode: 'cowriter', id: 'd1', key: 'cowriter:d1' })).toEqual({
+    layout_mode: 'cowriter',
+    doc_ids: ['d1', 'd2'],
+    active_doc_id: 'd1',
+  });
+  expect(buildCollabSelectTabBody(layout, { mode: 'coplanner', id: 'p1', key: 'coplanner:p1' })).toEqual({
+    layout_mode: 'coplanner',
+    project_ids: ['p1'],
+    active_project_id: 'p1',
+  });
+  expect(buildCollabSelectTabBody(layout, { mode: 'cocoder', id: '', key: 'cocoder:' })).toEqual({
+    layout_mode: 'cocoder',
+    mode_only: true,
+  });
 });

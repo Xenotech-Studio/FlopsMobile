@@ -226,6 +226,7 @@ import { createBottomPinState } from '../utils/chatBottomPin';
 import { WorkspaceBody } from './chat/WorkspaceBody';
 import {
   applyCollabLayoutPayload,
+  buildCollabSelectTabBody,
   collabLayoutActive,
   collabLayoutEqual,
   collabLayoutFromConversationMeta,
@@ -1983,23 +1984,8 @@ export function ChatScreen({
       const cid = conversationIdRef.current;
       if (!session || !cid) return;
       const layout = collabLayoutRef.current;
-      let body: Record<string, unknown>;
-      if (tab.mode === 'cowriter') {
-        const docIds = layout.cowriter?.docIds ?? [];
-        if (!docIds.includes(tab.id)) return;
-        body = { layout_mode: 'cowriter', doc_ids: docIds, active_doc_id: tab.id };
-      } else if (tab.mode === 'coplanner') {
-        const projectIds = layout.coplanner?.projectIds ?? [];
-        if (!projectIds.includes(tab.id)) return;
-        body = {
-          layout_mode: 'coplanner',
-          project_ids: projectIds,
-          active_project_id: tab.id,
-        };
-      } else {
-        /* cocoder / cobrowser 在手机端只有占位页，没有"打开项"可发 —— 只表达换 mode。 */
-        body = { layout_mode: tab.mode, mode_only: true };
-      }
+      const body = buildCollabSelectTabBody(layout, tab);
+      if (!body) return;
       const gen = ++collabWriteGenRef.current;
       void postCowriterLayout(session, cid, body)
         .then((res) => {
@@ -8006,6 +7992,7 @@ export function ChatScreen({
           <Reanimated.View style={[styles.collabWorkspaceInner, collabWorkspaceContentStyle]}>
             <WorkspaceBody
               layout={collabLayout}
+              conversationId={conversationId || null}
               useDocumentPageWidth={collabSideBySide}
               onTitleChange={collabSideBySide ? setWorkspaceTitle : undefined}
               /* 乐观展开、数据还没到：先转圈。见 collabWorkspacePending。 */

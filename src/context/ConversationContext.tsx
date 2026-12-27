@@ -78,6 +78,10 @@ import { notifyRemoteMicBye, notifyRemoteMicInvite } from '../utils/remoteMicInv
 import { notifyConversationAccessRequest, notifyConversationTitlesRequest } from '../utils/conversationAccessBus';
 import { notifyCollabLayoutFrame } from '../utils/collabLayoutBus';
 import {
+  notifyCobrowserSharedSelection,
+  notifyCobrowserSharedTabsChanged,
+} from '../utils/cobrowserBus';
+import {
   buildSnapshot,
   clearSnapshot,
   ensureSnapshot,
@@ -823,6 +827,26 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
               ? (layout as Record<string, unknown>)
               : null,
         });
+        return;
+      }
+      if (type === 'cobrowser_shared_tabs_changed' && msg.conversation_id != null) {
+        /* 桌面端或 Agent 变更该对话的 CoBrowser 共享标签时，经 inbox SSE 通知手机端静默刷新。 */
+        notifyCobrowserSharedTabsChanged(String(msg.conversation_id));
+        return;
+      }
+      if (type === 'cobrowser_shared_selection' && msg.conversation_id != null) {
+        /* 仅用于手机端被动跟随远端选中态，手机端只读、不回写远端选中态。 */
+        const sel =
+          msg.selection && typeof msg.selection === 'object' && !Array.isArray(msg.selection)
+            ? (msg.selection as Record<string, unknown>)
+            : null;
+        if (sel) {
+          notifyCobrowserSharedSelection({
+            conversationId: String(msg.conversation_id),
+            sharedTabId: typeof sel.shared_tab_id === 'string' ? sel.shared_tab_id : '',
+            revision: Math.floor(Number(sel.revision)) || 0,
+          });
+        }
         return;
       }
       if (type === 'conversation_awaiting_user' && msg.conversation_id != null) {

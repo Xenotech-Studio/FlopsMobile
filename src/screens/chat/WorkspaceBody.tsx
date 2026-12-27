@@ -56,6 +56,7 @@ import { shadowSoft, shadowToggleThumb } from '../../theme/shadows';
 import { docsTreeStore } from '../docs/docsTreeStore';
 import { DocBodyView } from '../docs/DocBodyView';
 import { TaskFlowChartView } from '../../components/TaskFlowChartView';
+import { CobrowserWorkspacePage } from './CobrowserWorkspacePage';
 import {
   activeCollabTabKey,
   collabTabs,
@@ -66,6 +67,8 @@ import {
 
 export type WorkspaceBodyProps = {
   layout: CollabLayoutState;
+  /** 当前对话 ID（供 CoBrowser 只读拉取该对话的真实共享标签）。 */
+  conversationId?: string | null;
   /** 横屏分栏沿用 DocBodyView 的文档页宽度策略；上下布局保留聊天列限宽。 */
   useDocumentPageWidth?: boolean;
   /**
@@ -152,6 +155,7 @@ const MODE_LABEL: Record<MobileCollabMode, string> = {
 
 export function WorkspaceBody({
   layout,
+  conversationId,
   useDocumentPageWidth = false,
   pending,
   onUserTouch,
@@ -494,12 +498,12 @@ export function WorkspaceBody({
             style={[styles.track, { width: pageWidth * Math.max(1, tabs.length) }, trackStyle]}
           >
             {tabs.map((tab, i) => {
-              /* 占位页是纯静态的，常驻着；文档 / 项目页要拉网络、还带 WebView，只挂**当前页与
+              /* 占位页（cocoder）是纯静态的，常驻着；文档 / 项目 / 浏览器页要拉网络，只挂**当前页与
                  左右相邻页**。
                  为什么必须带上相邻页：拖拽是 1:1 跟手的，下一页在手指还按着时就已经露在屏幕上，
                  留空壳的话看到的是一页空白滑进来。窗口固定 ±1，再远的仍留空壳 —— 一次最多三个
-                 DocBodyView（WebView / 富文本重物），是这套手感必须付的成本。 */
-              const isPlaceholder = tab.mode === 'cocoder' || tab.mode === 'cobrowser';
+                 活跃页，是这套手感必须付的成本。 */
+              const isPlaceholder = tab.mode === 'cocoder';
               const mounted = isPlaceholder || Math.abs(i - selectedIndex) <= 1;
               return (
                 <View key={tab.key} style={[styles.page, { width: pageWidth }]} collapsable={false}>
@@ -513,6 +517,15 @@ export function WorkspaceBody({
                       bottomInset={viewportBottomInset + INDICATOR_RESERVE}
                       styles={styles}
                       colors={colors}
+                    />
+                  ) : tab.mode === 'cobrowser' ? (
+                    <CobrowserWorkspacePage
+                      conversationId={conversationId ?? null}
+                      isFocused={i === selectedIndex}
+                      useDocumentPageWidth={useDocumentPageWidth}
+                      topInset={contentTopInset}
+                      bottomInset={bottomInset + INDICATOR_RESERVE}
+                      viewportBottomInset={viewportBottomInset + INDICATOR_RESERVE}
                     />
                   ) : tab.mode === 'cowriter' ? (
                     <DocBodyView

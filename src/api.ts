@@ -2318,6 +2318,170 @@ export async function getLocalExecutorBgTaskDetail(
   return (await res.json()) as Record<string, unknown>;
 }
 
+export type CobrowserApiErrorCode =
+  | 'unauthorized'
+  | 'forbidden'
+  | 'route_not_found'
+  | 'bad_request'
+  | 'http_error';
+
+export class CobrowserApiError extends Error {
+  status: number;
+  code: CobrowserApiErrorCode;
+  detail?: string;
+
+  constructor(
+    message: string,
+    opts: { status: number; code: CobrowserApiErrorCode; detail?: string },
+  ) {
+    super(message);
+    this.name = 'CobrowserApiError';
+    this.status = opts.status;
+    this.code = opts.code;
+    this.detail = opts.detail;
+  }
+}
+
+async function parseCobrowserApiError(
+  res: Response,
+  fallbackPrefix: string,
+): Promise<CobrowserApiError> {
+  const status = res.status;
+  let detail = '';
+  try {
+    const body = (await res.json()) as { detail?: unknown; error?: unknown };
+    if (typeof body?.detail === 'string') detail = body.detail.trim();
+    else if (typeof body?.error === 'string') detail = body.error.trim();
+  } catch {
+    /* ignore non-JSON body */
+  }
+  if (status === 401) {
+    return new CobrowserApiError('登录状态已过期，请重新登录后查看浏览器标签', {
+      status,
+      code: 'unauthorized',
+      detail: detail || undefined,
+    });
+  }
+  if (status === 403) {
+    return new CobrowserApiError('当前账号无权查看该 CoBrowser 标签', {
+      status,
+      code: 'forbidden',
+      detail: detail || undefined,
+    });
+  }
+  if (status === 404) {
+    return new CobrowserApiError('当前服务端暂不支持该 CoBrowser 接口', {
+      status,
+      code: 'route_not_found',
+      detail: detail || undefined,
+    });
+  }
+  if (status === 400) {
+    return new CobrowserApiError(detail || `${fallbackPrefix}（请求参数无效）`, {
+      status,
+      code: 'bad_request',
+      detail: detail || undefined,
+    });
+  }
+  return new CobrowserApiError(`${fallbackPrefix}（${status}）`, {
+    status,
+    code: 'http_error',
+    detail: detail || undefined,
+  });
+}
+
+export type CobrowserSharedTabsResponse = {
+  ok: boolean;
+  shared_tabs: Array<Record<string, unknown>>;
+  shared_selection: { shared_tab_id: string; revision: number } | null;
+  shared_order_revision: number;
+};
+
+/**
+ * 只读拉取指定对话的 CoBrowser 共享标签（v2，对齐 server.py GET /api/cobrowser/shared_tabs）。
+ * 不修改远端标签、不触发实例创建、不传递或复用桌面端 Cookie。
+ */
+export async function getCobrowserSharedTabs(
+  session: Session,
+  conversationId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<CobrowserSharedTabsResponse> {
+  const cid = String(conversationId || '').trim();
+  if (!cid) {
+    return { ok: true, shared_tabs: [], shared_selection: null, shared_order_revision: 0 };
+  }
+  const base = ensureSlash(session.server_base_url);
+  const res = await fetchWithDebugLog(
+    `${base}api/cobrowser/shared_tabs?conversation_id=${encodeURIComponent(cid)}`,
+    {
+      method: 'GET',
+      headers: authHeaders(session.access_token),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    },
+    { omitResponseBody: true, omitRequestBody: true, redactUrl: true },
+  );
+  if (!res.ok) throw await parseCobrowserApiError(res, '获取 CoBrowser 标签失败');
+  const data = (await res.json()) as Record<string, unknown>;
+  const rawSelection =
+    data?.shared_selection &&
+    typeof data.shared_selection === 'object' &&
+    !Array.isArray(data.shared_selection)
+      ? (data.shared_selection as Record<string, unknown>)
+      : null;
+  return {
+    ok: data?.ok !== false,
+    shared_tabs: Array.isArray(data?.shared_tabs)
+      ? (data.shared_tabs as Array<Record<string, unknown>>)
+      : [],
+    shared_selection: rawSelection
+      ? {
+          shared_tab_id:
+            typeof rawSelection.shared_tab_id === 'string'
+              ? rawSelection.shared_tab_id.trim()
+              : '',
+          revision: Math.max(0, Math.floor(Number(rawSelection.revision) || 0)),
+        }
+      : null,
+    shared_order_revision: Math.max(0, Math.floor(Number(data?.shared_order_revision) || 0)),
+  };
+}
+
+export type CobrowserWindowsResponse = {
+  ok: boolean;
+  windows: Array<Record<string, unknown>>;
+};
+
+/**
+ * 只读拉取指定对话的 CoBrowser 窗口元数据（v1 兼容，对齐 server.py GET /api/cobrowser/windows）。
+ * 不创建/关闭窗口，不传递或复用桌面端 Cookie。
+ */
+export async function getCobrowserWindows(
+  session: Session,
+  conversationId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<CobrowserWindowsResponse> {
+  const cid = String(conversationId || '').trim();
+  if (!cid) return { ok: true, windows: [] };
+  const base = ensureSlash(session.server_base_url);
+  const res = await fetchWithDebugLog(
+    `${base}api/cobrowser/windows?conversation_id=${encodeURIComponent(cid)}`,
+    {
+      method: 'GET',
+      headers: authHeaders(session.access_token),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    },
+    { omitResponseBody: true, omitRequestBody: true, redactUrl: true },
+  );
+  if (!res.ok) throw await parseCobrowserApiError(res, '获取 CoBrowser 窗口失败');
+  const data = (await res.json()) as Record<string, unknown>;
+  return {
+    ok: data?.ok !== false,
+    windows: Array.isArray(data?.windows)
+      ? (data.windows as Array<Record<string, unknown>>)
+      : [],
+  };
+}
+
 export type CocoderReadFileResult = {
   ok: true;
   content: string;
