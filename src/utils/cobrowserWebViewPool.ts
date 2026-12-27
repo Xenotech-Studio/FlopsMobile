@@ -1,24 +1,24 @@
 /**
- * CoBrowser 应用内 WebView 的懒挂载与有界 LRU 驻留策略（纯函数，无 RN 依赖，可直接单测）。
+ * CoBrowser 应用内 WebView 的懒挂载与非静默驻留池（纯函数，无 RN 依赖，可直接单测）。
  *
- * 设计原则（对齐仓内 `src/flowdoc-native-input/visualMount.ts` 的有界 WebView 资源管理先例）：
- *  1. **绝不预加载未选中标签**：仅当 `workspaceVisible === true` 且用户（或远端聚焦）实际选中了
- *     某个已授权可加载的 CoBrowser 标签页时，才将该标签加入挂载池；未点开的标签绝不提前挂载
- *     `<WebView>`，避免向用户未访问的第三方站点发起隐私/网络请求。
- *  2. **有界 LRU 保留真实 WebView 现场**：每个 WKWebView / Android WebView 都占用独立渲染进程与内存，
- *     同时驻留上限固定为 `COBROWSER_MAX_MOUNTED_WEBVIEWS`（4）。在上限内切换标签（如 4 个标签
- *     1→4→1、切去文档再切回、或同会话内收起再重开工作区），已访问标签的真实 `<WebView>` 实例保持挂载，
- *     完整保留本地地址、原生前进/后退历史、滚动位置与未提交表单输入（绝不用单纯 URL 缓存冒充）。
- *  3. **诚实的内存权衡**：若单会话中用户陆续点开超过 4 个不同可加载标签，LRU 会回收最久未访问的
- *     后台标签 WebView；再次点回被回收的标签时，会按当前已验证的 `canonical_url` 重新挂载，不伪造
- *     历史栈或表单内容。
- *  4. **安全即时销毁**：`ownerKey`（账号/登录态/会话）变化时同步清空整个池；任何标签失权、
- *     变为无实例不可验证或被关闭时（不在 `loadableTabIds` 中）立即移出池并卸载对应 WebView，
- *     即便工作区当前处于收起隐藏态也同样立即销毁。
+ * 设计原则与诚实权衡：
+ *  1. **绝不预加载未选中标签**：仅当 `workspaceVisible === true` 且用户（或远端聚焦）实际选中某
+ *     已授权可加载的 CoBrowser 标签页时，才将该标签加入挂载池；未点开的标签绝不挂载 `<WebView>`，
+ *     避免向用户未访问的第三方站点发起隐私/网络请求。
+ *  2. **绝不武断静默淘汰用户输入**：不再设定固定的 4 标签 LRU 静默销毁上限，避免用户点开第 5 个
+ *     标签时悄悄清空第 1 个标签未提交的表单、滚动位置或本地浏览历史。用户已打开的现役网页实例均保留
+ *     真实 `<WebView>` 挂载。
+ *  3. **可解释的内存压力控制（用户显式决定）**：当同时驻留页数超过软提示阈值
+ *     `COBROWSER_MEMORY_ADVISORY_THRESHOLD`（6）或收到系统 `AppState` `'memoryWarning'` 内存警告时，
+ *     仅通过明确提示条提供「释放其他后台页」手动操作（调用 `releaseBackgroundCobrowserWebViews`），
+ *     由用户知情确认是否释放后台页，绝不私自静默销毁。
+ *  4. **安全即时销毁（不可让步）**：账号切换 / 登出 / 会话切换（`ownerKey` 变化）或权限撤销 /
+ *     设备移除 / 标签变为无实例不可验证（移出 `loadableTabIds`）时，即便工作区处于收起隐藏态也立即
+ *     清空或移出池并卸载对应 WebView。
  */
 
-/** 同会话内同时驻留的活跃 CoBrowser WebView 上限。 */
-export const COBROWSER_MAX_MOUNTED_WEBVIEWS = 4;
+/** 触发温和内存占用提示的驻留网页数软阈值（仅提示与提供手动释放，绝不静默淘汰）。 */
+export const COBROWSER_MEMORY_ADVISORY_THRESHOLD = 6;
 
 export type CobrowserWebViewPoolState = {
   ownerKey: string;
@@ -40,13 +40,11 @@ export function reconcileCobrowserWebViewPool(
     activeTabId: string | null;
     /** 工作区当前是否可见（收起态为 false：保留既有合法池、不预加载新页，但照常执行失权/切会话清理）。 */
     workspaceVisible: boolean;
-    maxMounted?: number;
   },
 ): CobrowserWebViewPoolState {
-  const maxMounted = Math.max(1, params.maxMounted ?? COBROWSER_MAX_MOUNTED_WEBVIEWS);
   const validSet = new Set(params.loadableTabIds);
 
-  // 账号/会话切换或空 owner：立即清空旧池
+  // 账号 / 会话切换：立即清空旧池，防止跨账号/跨会话残留
   const baseList =
     prev.ownerKey === params.ownerKey
       ? prev.mruTabIds.filter((id) => validSet.has(id))
@@ -56,9 +54,7 @@ export function reconcileCobrowserWebViewPool(
   const active = params.activeTabId ? params.activeTabId.trim() : '';
 
   if (params.workspaceVisible && active && validSet.has(active)) {
-    nextList = [active, ...baseList.filter((id) => id !== active)].slice(0, maxMounted);
-  } else if (nextList.length > maxMounted) {
-    nextList = nextList.slice(0, maxMounted);
+    nextList = [active, ...baseList.filter((id) => id !== active)];
   }
 
   if (
@@ -71,6 +67,28 @@ export function reconcileCobrowserWebViewPool(
 
   return {
     ownerKey: params.ownerKey,
+    mruTabIds: nextList,
+  };
+}
+
+/**
+ * 用户显式点击「释放其他后台页」时，仅保留当前查看页（`keepTabId`），释放其余后台 WebView。
+ * 绝不由系统静默调用，确保不会在用户不知情的情况下丢失后台页表单与浏览历史。
+ */
+export function releaseBackgroundCobrowserWebViews(
+  prev: CobrowserWebViewPoolState,
+  keepTabId: string | null,
+): CobrowserWebViewPoolState {
+  const keep = keepTabId ? keepTabId.trim() : '';
+  const nextList = keep && prev.mruTabIds.includes(keep) ? [keep] : [];
+  if (
+    prev.mruTabIds.length === nextList.length &&
+    prev.mruTabIds.every((id, idx) => id === nextList[idx])
+  ) {
+    return prev;
+  }
+  return {
+    ownerKey: prev.ownerKey,
     mruTabIds: nextList,
   };
 }

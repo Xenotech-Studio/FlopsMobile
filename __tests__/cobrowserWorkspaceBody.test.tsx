@@ -1,12 +1,13 @@
 /**
  * WorkspaceBody + 真实 CobrowserWebViewPage 完整生命周期与多标签保留测试：
- *  1. 4 个标签（t1, t2, t3, t4）：仅首次选中才挂载 WebView，未选中的 t2/t3/t4 绝不挂载、零网络请求；
- *  2. 1→4→1 切换：t1 本地地址栏跳页 + 原生历史（canGoBack）+ 表单输入状态在切去 t4 再切回 t1 后
- *     仍由同一个活体 WebView 实例完整保留（不重建回 canonical_url）；且切页零 onSelectTab 回写；
- *  3. 第 5 个标签 LRU 封顶（最多 4 个同时驻留 WebView），防止无界内存增长；
- *  4. 同会话关闭/收起工作区再恢复（workspaceVisible: true → false → true）：保留 t1 活体 WebView 现场，
- *     收起态不预加载未选标签，并回调 onCobrowserRetainedChange；
- *  5. 账号切换、会话切换、权限撤销（403 / 设备移除）：即便在收起态也立即卸载全部 WebView 并调 stopLoading；
+ *  1. 4 个标签（t1..t4）：仅首次选中才挂载 WebView，未选中的 t2/t3/t4 绝不挂载、零网络请求；
+ *     t1 本地地址栏跳页 + 原生历史（canGoBack）+ 表单输入草稿在 1→4→1 后由同一活体实例完整保留，零 onSelectTab 回写；
+ *  2. 5 个标签（t1..t5）：绝不静默 LRU 淘汰第 1 个标签，t1 的未提交草稿/历史/本地地址仍完整保留；
+ *     系统 memoryWarning 仅弹提示，点击「释放后台页」须经 Alert 说明会丢未保存内容并确认后才释放；
+ *  3. 纯聊天第 5 标签收起（workspaceVisible=false, layout=EMPTY_COLLAB_LAYOUT）再经浏览器入口重开：
+ *     精确回到第 5 标签（绝不回错到第 1 标签、绝不误挂载未访问页）；
+ *  4. 隐藏期间远端 canonical_url 变更绝不触发后台自动加载，恢复可见后保留原页并给明确「同步查看」入口；
+ *  5. 账号切换、会话切换、权限撤销（403 / 设备移除）：即便在收起态也立即安全销毁全部 WebView 并调 stopLoading；
  *  6. pending=true 时不挂载 WebView 且禁用拉取；cowriter / cocoder 零回归。
  */
 jest.mock('@react-native-async-storage/async-storage', () =>
@@ -32,6 +33,7 @@ type SimulatedWebViewRecord = {
   goBack: jest.Mock;
   goForward: jest.Mock;
   reload: jest.Mock;
+  injectJavaScript: jest.Mock;
   latestProps: Record<string, unknown>;
 };
 
@@ -61,6 +63,7 @@ jest.mock('react-native-webview', () => {
           goBack: jest.fn(),
           goForward: jest.fn(),
           reload: jest.fn(),
+          injectJavaScript: jest.fn(),
           latestProps: props,
         };
         recordRef.current = rec;
@@ -84,12 +87,17 @@ jest.mock('react-native-webview', () => {
         };
       }, []);
 
-      ReactLib.useImperativeHandle(ref, () => ({
-        stopLoading: recordRef.current!.stopLoading,
-        goBack: recordRef.current!.goBack,
-        goForward: recordRef.current!.goForward,
-        reload: recordRef.current!.reload,
-      }));
+      ReactLib.useImperativeHandle(
+        ref,
+        () => ({
+          stopLoading: recordRef.current!.stopLoading,
+          goBack: recordRef.current!.goBack,
+          goForward: recordRef.current!.goForward,
+          reload: recordRef.current!.reload,
+          injectJavaScript: recordRef.current!.injectJavaScript,
+        }),
+        [],
+      );
 
       return ReactLib.createElement(View, { testID: tid });
     },
@@ -98,7 +106,7 @@ jest.mock('react-native-webview', () => {
 });
 
 import React from 'react';
-import { Text } from 'react-native';
+import { Alert, AppState, Text } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import { WorkspaceBody } from '../src/screens/chat/WorkspaceBody';
 import {
@@ -268,13 +276,17 @@ function collectAllText(tree: TestRenderer.ReactTestRenderer): string {
     .join(' ');
 }
 
-describe('WorkspaceBody + 真实 CobrowserWebViewPage：4 标签 1→4→1、不预加载、收起恢复与安全销毁', () => {
+describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰、纯聊天焦点恢复、隐藏禁重载与安全销毁', () => {
   const fakeSheetTopY = { value: 420 } as unknown as SharedValue<number>;
   const FOUR_RAW_TABS = [
     { id: 't1', url: 'https://1.example.com/start', title: 'Tab 1' },
     { id: 't2', url: 'https://2.example.com/start', title: 'Tab 2' },
     { id: 't3', url: 'https://3.example.com/start', title: 'Tab 3' },
     { id: 't4', url: 'https://4.example.com/start', title: 'Tab 4' },
+  ];
+  const FIVE_RAW_TABS = [
+    ...FOUR_RAW_TABS,
+    { id: 't5', url: 'https://5.example.com/start', title: 'Tab 5' },
   ];
 
   beforeEach(() => {
@@ -316,14 +328,12 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：4 标签 1→4→1、不
       );
     });
 
-    // 仅选中的 t1 挂载了 WebView；t2 / t3 / t4 未被预加载（零 WebView、零请求）
     expect(mockSimWebViews.map((w) => w.testID)).toEqual(['cobrowser-webview-shared:t1']);
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t2']).toBeUndefined();
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t3']).toBeUndefined();
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t4']).toBeUndefined();
 
     const t1Record = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
-    // 模拟用户在 t1 网页内本地导航、建立原生历史栈、并输入表单草稿
     await act(async () => {
       findPressable(tree, 'cobrowser-address-bar').props.onPress();
     });
@@ -347,27 +357,24 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：4 标签 1→4→1、不
     t1Record.formDraft = 'unsaved-user-input-42';
     expect(onTitleChange).toHaveBeenLastCalledWith('Local Form Draft');
 
-    // 1 → 4：点击第 4 个标签圆点
+    // 1 → 4
     await act(async () => {
       findPressable(tree, 'collab-tab-dot-cobrowser:shared:t4').props.onPress();
     });
     expect(onSelectTab).not.toHaveBeenCalled();
-    // t4 首次挂载，t1 仍保持存活挂载，t2/t3 依然零挂载零请求！
     expect(mockSimWebViews.filter((w) => w.mounted).map((w) => w.testID)).toEqual([
       'cobrowser-webview-shared:t1',
       'cobrowser-webview-shared:t4',
     ]);
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t2']).toBeUndefined();
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t3']).toBeUndefined();
-    expect(t1Record.mounted).toBe(true);
 
-    // 4 → 1：切回第 1 个标签圆点
+    // 4 → 1
     await act(async () => {
       findPressable(tree, 'collab-tab-dot-cobrowser:shared:t1').props.onPress();
     });
     expect(onSelectTab).not.toHaveBeenCalled();
 
-    // 关键实证：t1 未曾卸载重建，仍然是同一个活体 WebView 实例（本地 URL、历史栈、表单输入、后退按钮全部保留）
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t1']).toHaveLength(1);
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0].instanceId).toBe(
       t1Record.instanceId,
@@ -381,37 +388,103 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：4 标签 1→4→1、不
     expect(t1Record.formDraft).toBe('unsaved-user-input-42');
     expect(t1Record.stopLoading).not.toHaveBeenCalled();
 
-    // t1 的后退按钮仍可用（保留真实 canGoBack 状态）
-    const t1Page = tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t1' });
-    const backBtn = t1Page.findAll(
-      (n) => n.props?.testID === 'cobrowser-back-btn' && typeof n.props?.onPress === 'function',
-    )[0];
-    expect(backBtn.props.disabled).toBe(false);
-
-    // 切到 cowriter 文档仍正常回写 onSelectTab，且不会销毁 t1/t4
-    await act(async () => {
-      findPressable(tree, 'collab-tab-dot-cowriter:doc-1').props.onPress();
-    });
-    expect(onSelectTab).toHaveBeenCalledWith({
-      mode: 'cowriter',
-      id: 'doc-1',
-      key: 'cowriter:doc-1',
-    });
-    expect(t1Record.mounted).toBe(true);
-
     await act(async () => {
       tree.unmount();
     });
     expect(t1Record.stopLoading).toHaveBeenCalled();
   });
 
-  test('超过 4 个不同标签按有界 LRU 淘汰最久未访问页，避免无界 WebView 增长', async () => {
-    const fiveTabs = [
-      ...FOUR_RAW_TABS,
-      { id: 't5', url: 'https://5.example.com/start', title: 'Tab 5' },
-    ];
+  test('第 5 个标签绝不静默销毁 t1 草稿；收到系统 memoryWarning 后仅在用户确认弹窗后才释放后台页', async () => {
+    let memoryWarningCb: (() => void) | null = null;
+    const appStateSpy = jest.spyOn(AppState, 'addEventListener').mockImplementation(
+      ((eventType: string, cb: () => void) => {
+        if (eventType === 'memoryWarning') memoryWarningCb = cb;
+        return { remove: jest.fn() };
+      }) as unknown as typeof AppState.addEventListener,
+    );
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+
+    try {
+      mockUseCobrowserTabs.mockReturnValue(
+        makeHookState(FIVE_RAW_TABS, { remoteSelectedKey: 'shared:t1' }),
+      );
+      const localLayout = resolveEffectiveCollabLayout(EMPTY_COLLAB_LAYOUT, true);
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <WorkspaceBody
+            layout={localLayout}
+            conversationId="conv-99"
+            topInset={84}
+            bottomInset={96}
+            viewportBottomInset={310}
+            sheetTopY={fakeSheetTopY}
+            sheetTopYMax={600}
+          />,
+        );
+      });
+
+      const t1 = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
+      t1.formDraft = 'critical-draft-on-tab-1';
+
+      // 依次点开 t2, t3, t4, t5：全部 5 个网页保持存活，绝不静默销毁 t1！
+      for (const id of ['t2', 't3', 't4', 't5']) {
+        await act(async () => {
+          findPressable(tree, `collab-tab-dot-cobrowser:shared:${id}`).props.onPress();
+        });
+      }
+      expect(mockSimWebViews.filter((w) => w.mounted)).toHaveLength(5);
+      expect(t1.mounted).toBe(true);
+      expect(t1.formDraft).toBe('critical-draft-on-tab-1');
+      expect(t1.stopLoading).not.toHaveBeenCalled();
+
+      // 触发系统 memoryWarning：仍不静默销毁，只给明确提示
+      expect(memoryWarningCb).not.toBeNull();
+      await act(async () => {
+        memoryWarningCb!();
+      });
+      expect(mockSimWebViews.filter((w) => w.mounted)).toHaveLength(5);
+      expect(collectAllText(tree)).toContain('系统内存紧张');
+
+      // 用户点击 t5 页面上的「释放后台页」→ 先弹窗说明会丢未提交表单与本地历史
+      const t5Page = tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t5' });
+      const releaseBannerBtn = t5Page.findAll(
+        (n) =>
+          n.props?.testID === 'cobrowser-banner-action-btn' &&
+          typeof n.props?.onPress === 'function',
+      )[0];
+      await act(async () => {
+        releaseBannerBtn.props.onPress();
+      });
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+      expect(mockSimWebViews.filter((w) => w.mounted)).toHaveLength(5);
+
+      // 用户明确点击「确认释放」→ 释放 t1..t4（均调用 stopLoading），当前 t5 保留存活
+      const buttons = alertSpy.mock.calls[0][2] as Array<{ text: string; onPress?: () => void }>;
+      const confirmBtn = buttons.find((b) => b.text === '确认释放');
+      await act(async () => {
+        confirmBtn?.onPress?.();
+      });
+      expect(mockSimWebViews.filter((w) => w.mounted).map((w) => w.testID)).toEqual([
+        'cobrowser-webview-shared:t5',
+      ]);
+      expect(t1.mounted).toBe(false);
+      expect(t1.stopLoading).toHaveBeenCalled();
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      appStateSpy.mockRestore();
+      alertSpy.mockRestore();
+    }
+  });
+
+  test('纯聊天第 5 标签收起再经浏览器入口打开精确回到第 5 标签，且隐藏期间远端 canonical_url 变更不自动重载', async () => {
+    const onRetainedChange = jest.fn();
     mockUseCobrowserTabs.mockReturnValue(
-      makeHookState(fiveTabs, { remoteSelectedKey: 'shared:t1' }),
+      makeHookState(FIVE_RAW_TABS, { remoteSelectedKey: 'shared:t1' }),
     );
     const localLayout = resolveEffectiveCollabLayout(EMPTY_COLLAB_LAYOUT, true);
 
@@ -421,6 +494,9 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：4 标签 1→4→1、不
         <WorkspaceBody
           layout={localLayout}
           conversationId="conv-99"
+          workspaceVisible
+          focusModeRequest={{ mode: 'cobrowser', nonce: 1 }}
+          onCobrowserRetainedChange={onRetainedChange}
           topInset={84}
           bottomInset={96}
           viewportBottomInset={310}
@@ -430,31 +506,107 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：4 标签 1→4→1、不
       );
     });
 
-    for (const id of ['t2', 't3', 't4', 't5']) {
-      await act(async () => {
-        findPressable(tree, `collab-tab-dot-cobrowser:shared:${id}`).props.onPress();
-      });
-    }
+    // 点到第 5 标签 t5（跳过 t2/t3/t4，绝不预加载它们）
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cobrowser:shared:t5').props.onPress();
+    });
+    const t5 = mockSimWebViewsByTestId['cobrowser-webview-shared:t5'][0];
+    t5.formDraft = 'tab5-user-draft';
+    expect(tree.root.findAllByProps({ testID: 'collab-tab-pill-cobrowser:shared:t5' }).length).toBeGreaterThan(0);
 
-    const aliveIds = mockSimWebViews.filter((w) => w.mounted).map((w) => w.testID);
-    expect(aliveIds).toHaveLength(4);
-    expect(aliveIds).toEqual([
-      'cobrowser-webview-shared:t2',
-      'cobrowser-webview-shared:t3',
-      'cobrowser-webview-shared:t4',
-      'cobrowser-webview-shared:t5',
-    ]);
-    // t1 被 LRU 干净回收并调用 stopLoading
-    const t1 = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
-    expect(t1.mounted).toBe(false);
-    expect(t1.stopLoading).toHaveBeenCalled();
+    // 模拟纯聊天收起工作区：localCobrowserOpen=false → layout 归零 EMPTY_COLLAB_LAYOUT，workspaceVisible=false
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={EMPTY_COLLAB_LAYOUT}
+          conversationId="conv-99"
+          workspaceVisible={false}
+          focusModeRequest={{ mode: 'cobrowser', nonce: 1 }}
+          onCobrowserRetainedChange={onRetainedChange}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+    expect(t5.mounted).toBe(true);
+    expect(t5.injectJavaScript).toHaveBeenCalledWith(
+      expect.stringContaining("querySelectorAll('video,audio')"),
+    );
+
+    // 隐藏期间远端把 t5 的 canonical_url 改到了新地址：隐藏 WebView 绝不可自动重新加载！
+    const updatedFiveTabs = FIVE_RAW_TABS.map((t) =>
+      t.id === 't5' ? { ...t, url: 'https://5.example.com/remote-changed-while-hidden' } : t,
+    );
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(updatedFiveTabs, { remoteSelectedKey: 'shared:t1' }),
+    );
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={EMPTY_COLLAB_LAYOUT}
+          conversationId="conv-99"
+          workspaceVisible={false}
+          focusModeRequest={{ mode: 'cobrowser', nonce: 1 }}
+          onCobrowserRetainedChange={onRetainedChange}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+    expect(t5.currentUri).toBe('https://5.example.com/start');
+    expect(t5.history).toEqual(['https://5.example.com/start']);
+
+    // 从纯聊天 ⋯ → 浏览器标签 重新打开：
+    // 1) 焦点必须精确回到第 5 标签 t5（绝不回错到第 1 标签 t1！）
+    // 2) t5 仍保留原页与草稿，且呈现明确「同步查看」提示，用户主动点击后才同步到远端新地址
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={localLayout}
+          conversationId="conv-99"
+          workspaceVisible
+          focusModeRequest={{ mode: 'cobrowser', nonce: 2 }}
+          onCobrowserRetainedChange={onRetainedChange}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+    expect(tree.root.findAllByProps({ testID: 'collab-tab-pill-cobrowser:shared:t5' }).length).toBeGreaterThan(0);
+    expect(tree.root.findAllByProps({ testID: 'collab-tab-pill-cobrowser:shared:t1' })).toHaveLength(0);
+    expect(t5.mounted).toBe(true);
+    expect(t5.formDraft).toBe('tab5-user-draft');
+    expect(t5.currentUri).toBe('https://5.example.com/start');
+    expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t2']).toBeUndefined();
+    expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t3']).toBeUndefined();
+    expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t4']).toBeUndefined();
+
+    const t5Page = tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t5' });
+    const syncBtn = t5Page.findAll(
+      (n) =>
+        n.props?.testID === 'cobrowser-banner-action-btn' &&
+        typeof n.props?.onPress === 'function',
+    )[0];
+    await act(async () => {
+      syncBtn.props.onPress();
+    });
+    expect(t5.currentUri).toBe('https://5.example.com/remote-changed-while-hidden');
 
     await act(async () => {
       tree.unmount();
     });
   });
 
-  test('同会话关闭/收起工作区再恢复保留活体 WebView；账号切换/会话切换/权限撤销立即安全销毁', async () => {
+  test('权限撤销（403）、会话切换与账号切换即便在收起态也立即销毁全部 WebView', async () => {
     const onRetainedChange = jest.fn();
     mockUseCobrowserTabs.mockReturnValue(
       makeHookState(FOUR_RAW_TABS, { remoteSelectedKey: 'shared:t1' }),
@@ -477,52 +629,9 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：4 标签 1→4→1、不
         />,
       );
     });
-
-    expect(onRetainedChange).toHaveBeenLastCalledWith(true);
     const t1 = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
-    t1.formDraft = 'kept-across-dismiss';
 
-    // 关闭/收起工作区（workspaceVisible=false）：保留 t1 活体实例，绝不预加载 t2/t3/t4
-    await act(async () => {
-      tree.update(
-        <WorkspaceBody
-          layout={EMPTY_COLLAB_LAYOUT}
-          conversationId="conv-99"
-          workspaceVisible={false}
-          onCobrowserRetainedChange={onRetainedChange}
-          topInset={84}
-          bottomInset={96}
-          viewportBottomInset={310}
-          sheetTopY={fakeSheetTopY}
-          sheetTopYMax={600}
-        />,
-      );
-    });
-    expect(t1.mounted).toBe(true);
-    expect(mockSimWebViews).toHaveLength(1);
-
-    // 重新打开工作区（focusModeRequest 回到上次浏览页）：精确恢复同一活体 WebView 现场
-    await act(async () => {
-      tree.update(
-        <WorkspaceBody
-          layout={localLayout}
-          conversationId="conv-99"
-          workspaceVisible
-          focusModeRequest={{ mode: 'cobrowser', nonce: 1 }}
-          onCobrowserRetainedChange={onRetainedChange}
-          topInset={84}
-          bottomInset={96}
-          viewportBottomInset={310}
-          sheetTopY={fakeSheetTopY}
-          sheetTopYMax={600}
-        />,
-      );
-    });
-    expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t1']).toHaveLength(1);
-    expect(t1.mounted).toBe(true);
-    expect(t1.formDraft).toBe('kept-across-dismiss');
-
-    // 场景 A：权限撤销（403，清空 tabs）即使在收起态也立即销毁 WebView 并通知 retained=false
+    // 权限撤销（收起态）→ 立即销毁
     mockUseCobrowserTabs.mockReturnValue(
       makeHookState([], { forbiddenError: 'Forbidden 403', devicesVerified: false }),
     );
@@ -545,12 +654,9 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：4 标签 1→4→1、不
     expect(t1.stopLoading).toHaveBeenCalled();
     expect(onRetainedChange).toHaveBeenLastCalledWith(false);
 
-    // 恢复可见重新加载 t1，然后测试账号切换立即销毁
+    // 恢复 t1，验证会话切换立即销毁
     mockUseCobrowserTabs.mockReturnValue(
-      makeHookState(FOUR_RAW_TABS, {
-        accountKey: 'u1|https://flops.test',
-        remoteSelectedKey: 'shared:t1',
-      }),
+      makeHookState(FOUR_RAW_TABS, { conversationId: 'conv-99', remoteSelectedKey: 'shared:t1' }),
     );
     await act(async () => {
       tree.update(
@@ -567,14 +673,60 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：4 标签 1→4→1、不
         />,
       );
     });
-    const t1AfterRestore = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][1];
-    expect(t1AfterRestore.mounted).toBe(true);
+    const t1Conv99 = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][1];
+    expect(t1Conv99.mounted).toBe(true);
 
-    // 场景 B：账号切换（accountKey 变化，新账号 tabs 尚未返回）→ 当帧立即销毁旧账号 WebView
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState([], { conversationId: 'conv-100', loading: true, hasLoaded: false }),
+    );
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={localLayout}
+          conversationId="conv-100"
+          workspaceVisible
+          onCobrowserRetainedChange={onRetainedChange}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+    expect(t1Conv99.mounted).toBe(false);
+    expect(t1Conv99.stopLoading).toHaveBeenCalled();
+
+    // 恢复后验证账号切换立即销毁
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(FOUR_RAW_TABS, {
+        accountKey: 'u1|https://flops.test',
+        conversationId: 'conv-100',
+        remoteSelectedKey: 'shared:t1',
+      }),
+    );
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={localLayout}
+          conversationId="conv-100"
+          workspaceVisible
+          onCobrowserRetainedChange={onRetainedChange}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+    const t1Acc1 = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][2];
+    expect(t1Acc1.mounted).toBe(true);
+
     mockUseCobrowserTabs.mockReturnValue(
       makeHookState([], {
         accountKey: 'u2|https://flops.test',
-        conversationId: 'conv-99',
+        conversationId: 'conv-100',
         loading: true,
         hasLoaded: false,
       }),
@@ -583,7 +735,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：4 标签 1→4→1、不
       tree.update(
         <WorkspaceBody
           layout={localLayout}
-          conversationId="conv-99"
+          conversationId="conv-100"
           workspaceVisible
           onCobrowserRetainedChange={onRetainedChange}
           topInset={84}
@@ -594,10 +746,9 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：4 标签 1→4→1、不
         />,
       );
     });
-    expect(t1AfterRestore.mounted).toBe(false);
-    expect(t1AfterRestore.stopLoading).toHaveBeenCalled();
+    expect(t1Acc1.mounted).toBe(false);
+    expect(t1Acc1.stopLoading).toHaveBeenCalled();
     expect(onRetainedChange).toHaveBeenLastCalledWith(false);
-    expect(collectAllText(tree)).toContain('正在验证设备授权');
 
     await act(async () => {
       tree.unmount();

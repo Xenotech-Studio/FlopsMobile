@@ -10,7 +10,7 @@
  *  - CobrowserStatusPage 精确区分登录态、403、目录失败、无设备/离线/空态。
  */
 import React from 'react';
-import { BackHandler, Platform, Text } from 'react-native';
+import { Alert, BackHandler, Platform, Text } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import {
   CobrowserStatusPage,
@@ -25,6 +25,7 @@ const mockWebViewInstances: Array<{
   goForward: jest.Mock;
   reload: jest.Mock;
   stopLoading: jest.Mock;
+  injectJavaScript: jest.Mock;
 }> = [];
 
 jest.mock('react-native-vector-icons/Ionicons', () => {
@@ -51,6 +52,7 @@ jest.mock('react-native-webview', () => {
       goForward: jest.Mock;
       reload: jest.Mock;
       stopLoading: jest.Mock;
+      injectJavaScript: jest.Mock;
     });
     if (!methodsRef.current) {
       methodsRef.current = {
@@ -58,6 +60,7 @@ jest.mock('react-native-webview', () => {
         goForward: jest.fn(),
         reload: jest.fn(),
         stopLoading: jest.fn(),
+        injectJavaScript: jest.fn(),
       };
       mockWebViewInstances.push(methodsRef.current);
     }
@@ -456,6 +459,160 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       });
     } finally {
       Object.defineProperty(Platform, 'OS', { value: origOS, configurable: true });
+    }
+  });
+
+  test('隐藏态（workspaceVisible=false）收到远端 canonical_url 变更绝不自动重载，尽力暂停顶层音视频；恢复后展示明确同步按钮', async () => {
+    const tab1 = makeTab('https://docs.example.com/v1');
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWebViewPage
+          tab={tab1}
+          accountKey="u1|https://flops.test"
+          isFocused
+          workspaceVisible
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+      uri: 'https://docs.example.com/v1',
+    });
+
+    // 收起工作区：尽力暂停顶层 HTML5 音视频
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab1}
+          accountKey="u1|https://flops.test"
+          isFocused={false}
+          workspaceVisible={false}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    expect(mockWebViewInstances[0].injectJavaScript).toHaveBeenCalledWith(
+      expect.stringContaining("querySelectorAll('video,audio')"),
+    );
+
+    // 隐藏期间远端 canonical_url 变化：绝不自动触发 WebView 导航重载
+    const tab2 = makeTab('https://docs.example.com/v2-remote');
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab2}
+          accountKey="u1|https://flops.test"
+          isFocused={false}
+          workspaceVisible={false}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+      uri: 'https://docs.example.com/v1',
+    });
+
+    // 恢复可见：仍保留原页，且展示明确「同步查看」提示；用户点击后才加载新地址
+    await act(async () => {
+      tree.update(
+        <CobrowserWebViewPage
+          tab={tab2}
+          accountKey="u1|https://flops.test"
+          isFocused
+          workspaceVisible
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+    expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+      uri: 'https://docs.example.com/v1',
+    });
+    expect(collectAllText(tree)).toContain('桌面端已将此标签跳转到新地址');
+
+    act(() => {
+      findPressable(tree, 'cobrowser-banner-action-btn').props.onPress();
+    });
+    expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].source).toEqual({
+      uri: 'https://docs.example.com/v2-remote',
+    });
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('系统内存警告与显式释放后台页：必须弹窗说明会丢未保存内容并经用户确认，取消则不释放', async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const onRelease = jest.fn();
+    try {
+      const tab = makeTab('https://docs.example.com/a');
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            isFocused
+            workspaceVisible
+            retainedWebViewCount={5}
+            memoryWarningActive
+            onReleaseBackgroundTabs={onRelease}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={80}
+            viewportBottomInset={260}
+          />,
+        );
+      });
+
+      expect(collectAllText(tree)).toContain('系统内存紧张');
+      expect(onRelease).not.toHaveBeenCalled();
+
+      act(() => {
+        findPressable(tree, 'cobrowser-banner-action-btn').props.onPress();
+      });
+      // 点击按钮先弹确认框并明确说明未提交表单与本地历史会丢失，不直接销毁
+      expect(onRelease).not.toHaveBeenCalled();
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+      const [title, message, buttons] = alertSpy.mock.calls[0];
+      expect(title).toContain('释放');
+      expect(message).toContain('未提交的表单');
+      expect(message).toContain('本地浏览历史');
+
+      // 模拟点击「取消」：不释放
+      const cancelBtn = (buttons as Array<{ text: string; onPress?: () => void }>).find(
+        (b) => b.text === '取消',
+      );
+      cancelBtn?.onPress?.();
+      expect(onRelease).not.toHaveBeenCalled();
+
+      // 模拟点击「确认释放」：才触发释放
+      const confirmBtn = (buttons as Array<{ text: string; onPress?: () => void }>).find(
+        (b) => b.text === '确认释放',
+      );
+      act(() => {
+        confirmBtn?.onPress?.();
+      });
+      expect(onRelease).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      alertSpy.mockRestore();
     }
   });
 });

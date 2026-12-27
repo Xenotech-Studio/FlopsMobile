@@ -27,6 +27,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   BackHandler,
   Platform,
   ScrollView,
@@ -45,6 +46,7 @@ import {
   type CobrowserDeviceSummary,
   type CobrowserTabItem,
 } from '../../utils/cobrowserTabs';
+import { COBROWSER_MEMORY_ADVISORY_THRESHOLD } from '../../utils/cobrowserWebViewPool';
 import {
   classifyCobrowserUrl,
   decideWebViewNavigation,
@@ -60,12 +62,31 @@ import {
  */
 export const COBROWSER_WEBVIEW_ORIGIN_WHITELIST: string[] = ['*'];
 
+/**
+ * 失焦或收起工作区时尽力暂停顶层文档内的 HTML5 `<video>` / `<audio>` 播放。
+ * 诚实边界：`react-native-webview@13.16.1` 在 iOS/Android 均未暴露保活状态下的原生媒体/脚本/网络冻结接口
+ * （iOS 仅在 destroyWebView 卸载时调用 pauseAllMediaPlayback，Android onHostPause 为空实现），
+ * 因此该脚本仅尽力暂停同源顶层媒体标签，不保证停止跨域 iframe 媒体、WebAudio、JS 计时器或后台网络请求。
+ */
+const BEST_EFFORT_PAUSE_TOP_MEDIA_JS =
+  "(function(){try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();}catch(e){}});}catch(e){}})();true;";
+
 export type CobrowserWebViewPageProps = {
   tab: CobrowserTabItem;
   /** 账号隔离键（含 user_id / server_base_url），切换账号时重建 WebView 实例。 */
   accountKey: string;
-  /** 当前走马灯是否正停在这一页（控制 Android 返回键拦截与前景聚焦状态）。 */
+  /** 当前走马灯是否正停在这一页且工作区可见（控制 Android 返回键、失焦媒体尽力暂停与远端跳页同步时机）。 */
   isFocused: boolean;
+  /** 所属工作区当前是否对用户可见（收起态为 false：禁止因远端 canonical_url 变化在后台自动重载）。 */
+  workspaceVisible?: boolean;
+  /** 当前对话已驻留的活跃 WebView 总数（用于内存压力与多标签显式释放提示）。 */
+  retainedWebViewCount?: number;
+  /** 系统是否触发了 AppState memoryWarning 内存警告。 */
+  memoryWarningActive?: boolean;
+  /** 用户显式点击「释放其他后台页」的回调（绝不静默淘汰）。 */
+  onReleaseBackgroundTabs?: () => void;
+  /** 关闭本次内存警告提示条。 */
+  onDismissMemoryWarning?: () => void;
   /** 当前账号下桌面设备状态摘要。 */
   deviceSummary: CobrowserDeviceSummary;
   /** 后台静默刷新失败时的非侵入提示。 */
@@ -175,6 +196,11 @@ export function CobrowserWebViewPage({
   tab,
   accountKey,
   isFocused,
+  workspaceVisible = true,
+  retainedWebViewCount = 1,
+  memoryWarningActive = false,
+  onReleaseBackgroundTabs,
+  onDismissMemoryWarning,
   deviceSummary,
   refreshError,
   refreshing = false,
@@ -186,6 +212,7 @@ export function CobrowserWebViewPage({
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
 
+  const isPageActive = workspaceVisible && isFocused;
   const canLoad = canLoadCobrowserTabInWebView(tab);
   const canonicalLoadUrl = canLoad ? tab.urlInfo.loadUrl : null;
 
@@ -216,15 +243,35 @@ export function CobrowserWebViewPage({
   const [infoOpen, setInfoOpen] = useState(false);
   const [ephemeralNotice, setEphemeralNotice] = useState<InlineNotice | null>(null);
   const [dismissedContextHint, setDismissedContextHint] = useState(false);
+  const [dismissedAdvisoryCount, setDismissedAdvisoryCount] = useState(0);
 
   const canGoBackRef = useRef(canGoBack);
   canGoBackRef.current = canGoBack;
   const addressEditingRef = useRef(addressEditing);
   addressEditingRef.current = addressEditing;
+  const isPageActiveRef = useRef(isPageActive);
+  isPageActiveRef.current = isPageActive;
+  const prevPageActiveRef = useRef(isPageActive);
+
+  // 失焦或工作区收起时尽力暂停顶层 HTML5 音视频（绝不宣称能冻结全部后台脚本/网络/跨域媒体）
+  useEffect(() => {
+    const wasActive = prevPageActiveRef.current;
+    prevPageActiveRef.current = isPageActive;
+    if (wasActive && !isPageActive && canLoad) {
+      try {
+        webViewRef.current?.injectJavaScript(BEST_EFFORT_PAUSE_TOP_MEDIA_JS);
+      } catch {
+        // ignore native race
+      }
+    }
+  }, [isPageActive, canLoad]);
 
   // 远端 canonical_url 变化处理：
-  // - 若用户未在本机手动跳转到其他页，直接跟随新的已验证网址；
-  // - 若用户正在本机浏览其他页面，不粗暴打断，弹出非侵入提示供一键“同步查看”。
+  //  1) 失效/降级为不可加载（canonicalLoadUrl=null）：无论可见与否均立即清空，严守 fail-closed；
+  //  2) 隐藏或后台（!isPageActive）：绝不在后台自动触发导航/网络重载，仅记为 pendingRemoteUrl，
+  //     等用户回到该页或恢复工作区后以明确的「同步查看」提示供用户决定；
+  //  3) 前台活跃（isPageActive）：若用户已本机跳离或存在待确认远端更新，同样以「同步查看」提示不打断，
+  //     仅在用户正实时停在未偏离的原页时跟随更新。
   useEffect(() => {
     if (canonicalLoadUrl === lastCanonicalUrlRef.current) return;
     lastCanonicalUrlRef.current = canonicalLoadUrl;
@@ -241,18 +288,33 @@ export function CobrowserWebViewPage({
       return;
     }
 
-    if (!userNavigatedLocally || !activeLoadUrl) {
+    if (canonicalLoadUrl === activeLoadUrl || canonicalLoadUrl === currentUrl) {
+      setPendingRemoteUrl(null);
+      return;
+    }
+
+    if (!isPageActiveRef.current) {
+      setPendingRemoteUrl(canonicalLoadUrl);
+      return;
+    }
+
+    if (!userNavigatedLocally && !pendingRemoteUrl) {
       setActiveLoadUrl(canonicalLoadUrl);
       setCurrentUrl(canonicalLoadUrl);
       setWebError(null);
       setPendingRemoteUrl(null);
       setDismissedContextHint(false);
-    } else if (canonicalLoadUrl !== activeLoadUrl && canonicalLoadUrl !== currentUrl) {
-      setPendingRemoteUrl(canonicalLoadUrl);
     } else {
-      setPendingRemoteUrl(null);
+      setPendingRemoteUrl(canonicalLoadUrl);
     }
-  }, [canonicalLoadUrl, tab.urlInfo.displayUrl, userNavigatedLocally, activeLoadUrl, currentUrl]);
+  }, [
+    canonicalLoadUrl,
+    tab.urlInfo.displayUrl,
+    userNavigatedLocally,
+    activeLoadUrl,
+    currentUrl,
+    pendingRemoteUrl,
+  ]);
 
   // 卸载时主动停止 WebView 加载，释放资源（借助 lastWebViewInstanceRef 避开 React 18/19 卸载前先置空 ref 的时序）
   useEffect(
@@ -490,8 +552,29 @@ export function CobrowserWebViewPage({
 
   const handleProcessTerminate = useCallback(() => {
     setWebError(null);
+    setEphemeralNotice({
+      tone: 'warn',
+      text: '系统因内存回收重启了该网页渲染进程，未提交的表单内容可能已丢失。',
+    });
     setReloadNonce((n) => n + 1);
   }, []);
+
+  const backgroundRetainedCount = Math.max(0, retainedWebViewCount - 1);
+  const handleRequestReleaseBackgroundTabs = useCallback(() => {
+    if (!onReleaseBackgroundTabs || backgroundRetainedCount <= 0) return;
+    Alert.alert(
+      '释放其他后台网页？',
+      `将释放其余 ${backgroundRetainedCount} 个后台驻留网页以降低内存占用。这些网页中未提交的表单内容、滚动位置和本地浏览历史将会丢失，下次切回时将按电脑端原网址重新加载；当前正在查看的网页不受影响。`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '确认释放',
+          style: 'destructive',
+          onPress: () => onReleaseBackgroundTabs(),
+        },
+      ],
+    );
+  }, [onReleaseBackgroundTabs, backgroundRetainedCount]);
 
   // ── 不可在应用内 WebView 加载的标签（严禁挂载 <WebView>） ──
   if (!canLoad || !activeLoadUrl || !webViewSource) {
@@ -551,34 +634,55 @@ export function CobrowserWebViewPage({
     );
   }
 
-  // 上下文提示优先级：远端新地址 > 拦截/弹窗提示 > 后台刷新报错 > 首次内网/HTTP 诚实提示
-  const activeBanner: InlineNotice | null = pendingRemoteUrl
+  // 上下文提示优先级：系统内存警告 > 远端新地址 > 拦截/弹窗/进程重启提示 > 后台刷新报错 > 多页驻留温和提示 > 内网/HTTP 提示
+  const showMemoryWarningBanner = memoryWarningActive && backgroundRetainedCount > 0;
+  const showCountAdvisoryBanner =
+    !memoryWarningActive &&
+    retainedWebViewCount > COBROWSER_MEMORY_ADVISORY_THRESHOLD &&
+    backgroundRetainedCount > 0 &&
+    dismissedAdvisoryCount < retainedWebViewCount;
+
+  const activeBanner: InlineNotice | null = showMemoryWarningBanner
     ? {
-        tone: 'info',
-        text: '桌面端已将此标签跳转到新地址',
-        actionLabel: '同步查看',
-        onAction: handleResetToCanonical,
+        tone: 'warn',
+        text: `系统内存紧张，当前驻留 ${retainedWebViewCount} 个网页。手动释放其他 ${backgroundRetainedCount} 个后台页可降内存（会丢弃后台页未提交表单与本地历史）。`,
+        actionLabel: onReleaseBackgroundTabs ? '释放后台页' : undefined,
+        onAction: onReleaseBackgroundTabs ? handleRequestReleaseBackgroundTabs : undefined,
       }
-    : ephemeralNotice
-      ? ephemeralNotice
-      : refreshError
-        ? {
-            tone: 'warn',
-            text: `标签同步刷新失败：${refreshError}`,
-            actionLabel: '重试',
-            onAction: onRefreshTabs,
-          }
-        : !dismissedContextHint && currentUrlInfo.kind === 'remote_lan'
+    : pendingRemoteUrl
+      ? {
+          tone: 'info',
+          text: '桌面端已将此标签跳转到新地址',
+          actionLabel: '同步查看',
+          onAction: handleResetToCanonical,
+        }
+      : ephemeralNotice
+        ? ephemeralNotice
+        : refreshError
           ? {
-              tone: 'info',
-              text: '内网地址（相对远端电脑网络），手机本地独立加载，不共享电脑 Cookie。',
+              tone: 'warn',
+              text: `标签同步刷新失败：${refreshError}`,
+              actionLabel: '重试',
+              onAction: onRefreshTabs,
             }
-          : !dismissedContextHint && currentUrlInfo.kind === 'public_http'
+          : showCountAdvisoryBanner
             ? {
                 tone: 'info',
-                text: '明文 HTTP 网页，本机独立会话加载（iOS 策略可能限制公网 HTTP）。',
+                text: `当前对话已驻留 ${retainedWebViewCount} 个网页（均保留现场未自动回收）。可按需手动释放其他 ${backgroundRetainedCount} 个后台页。`,
+                actionLabel: onReleaseBackgroundTabs ? '释放后台页' : undefined,
+                onAction: onReleaseBackgroundTabs ? handleRequestReleaseBackgroundTabs : undefined,
               }
-            : null;
+            : !dismissedContextHint && currentUrlInfo.kind === 'remote_lan'
+              ? {
+                  tone: 'info',
+                  text: '内网地址（相对远端电脑网络），手机本地独立加载，不共享电脑 Cookie。',
+                }
+              : !dismissedContextHint && currentUrlInfo.kind === 'public_http'
+                ? {
+                    tone: 'info',
+                    text: '明文 HTTP 网页，本机独立会话加载（iOS 策略可能限制公网 HTTP）。',
+                  }
+                : null;
 
   const showResetOrigin =
     Boolean(canonicalLoadUrl) && (userNavigatedLocally || currentUrl !== canonicalLoadUrl);
@@ -775,6 +879,9 @@ export function CobrowserWebViewPage({
           <Text style={styles.infoNotice}>
             页面在手机应用内本地加载，使用手机本地独立登录态与 Cookie，不共享电脑端登录态，不附带 Flops 授权；手机端地址栏跳转与浏览仅留在本地，不改动电脑端标签或 Agent 状态。
           </Text>
+          <Text style={styles.infoNotice}>
+            同会话切页或收起工作区时会保留已打开网页现场（并尽力暂停顶层 HTML5 音视频），但受原生 WebView 能力限制，后台页面的脚本、计时器、网络请求或跨域媒体未必完全停止。
+          </Text>
           {currentUrlInfo.hasQueryOrFragment ? (
             <Text style={styles.infoNotice}>
               提示：当前网址包含参数或锚点（query/fragment），可能含有站点状态或临时凭证，请确认后再访问。
@@ -791,6 +898,18 @@ export function CobrowserWebViewPage({
                 {refreshing ? '正在同步标签…' : '同步桌面标签状态'}
               </Text>
             </TouchableOpacity>
+            {backgroundRetainedCount > 0 && onReleaseBackgroundTabs ? (
+              <TouchableOpacity
+                style={styles.infoActionBtn}
+                onPress={handleRequestReleaseBackgroundTabs}
+                activeOpacity={0.7}
+                testID="cobrowser-release-bg-btn"
+              >
+                <Text style={styles.infoActionText}>
+                  释放其他后台页（{backgroundRetainedCount}）
+                </Text>
+              </TouchableOpacity>
+            ) : null}
             <TouchableOpacity
               style={styles.infoActionBtn}
               onPress={() => setInfoOpen(false)}
@@ -827,8 +946,10 @@ export function CobrowserWebViewPage({
             ) : null}
             <TouchableOpacity
               onPress={() => {
-                if (pendingRemoteUrl) setPendingRemoteUrl(null);
+                if (showMemoryWarningBanner) onDismissMemoryWarning?.();
+                else if (pendingRemoteUrl) setPendingRemoteUrl(null);
                 else if (ephemeralNotice) setEphemeralNotice(null);
+                else if (showCountAdvisoryBanner) setDismissedAdvisoryCount(retainedWebViewCount);
                 else setDismissedContextHint(true);
               }}
               activeOpacity={0.7}
@@ -871,6 +992,7 @@ export function CobrowserWebViewPage({
           onError={handleWebError}
           onHttpError={handleHttpError}
           onContentProcessDidTerminate={handleProcessTerminate}
+          onRenderProcessGone={handleProcessTerminate}
           testID={`cobrowser-webview-${tab.key}`}
         />
 

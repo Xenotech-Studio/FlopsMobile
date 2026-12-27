@@ -29,6 +29,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   ScrollView,
   StyleSheet,
   Text,
@@ -62,6 +63,7 @@ import { canLoadCobrowserTabInWebView } from '../../utils/cobrowserTabs';
 import {
   createEmptyCobrowserWebViewPool,
   reconcileCobrowserWebViewPool,
+  releaseBackgroundCobrowserWebViews,
   type CobrowserWebViewPoolState,
 } from '../../utils/cobrowserWebViewPool';
 import { CobrowserStatusPage, CobrowserWebViewPage } from './CobrowserWebViewPage';
@@ -235,83 +237,99 @@ export function WorkspaceBody({
    *  布局每变一次就重建回调，PagerView / 指示器跟着白重渲染一轮。 */
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
-  /** CoBrowser 槽位当前最合适的落地页（优先远端选中标签，其次首个真实标签，空则回落状态槽）。 */
-  const preferredCobrowserKey = useMemo(() => {
-    if (cobrowser.remoteSelectedKey && cobrowser.tabKeys.includes(cobrowser.remoteSelectedKey)) {
-      return collabTabKey('cobrowser', cobrowser.remoteSelectedKey);
+  /**
+   * 每会话记忆用户最近一次主动选中的 CoBrowser 标签 ID（按 titleOwnerKey 隔离）：
+   * 收起工作区（含纯聊天 localCobrowserOpen 关→开）再重开时，直接同步落回用户上次查看的标签，
+   * 绝不因 layout 重置而跳回第 1 个标签或顺手预加载无关页。
+   */
+  const [localCobrowserSelection, setLocalCobrowserSelection] = useState<{
+    ownerKey: string;
+    tabId: string | null;
+  }>({ ownerKey: titleOwnerKey, tabId: null });
+  const prevRemoteSelectedRef = useRef<{ ownerKey: string; key: string | null }>({
+    ownerKey: titleOwnerKey,
+    key: cobrowser.remoteSelectedKey,
+  });
+  if (prevRemoteSelectedRef.current.ownerKey !== titleOwnerKey) {
+    prevRemoteSelectedRef.current = { ownerKey: titleOwnerKey, key: cobrowser.remoteSelectedKey };
+  } else if (prevRemoteSelectedRef.current.key !== cobrowser.remoteSelectedKey) {
+    const prevKey = prevRemoteSelectedRef.current.key;
+    prevRemoteSelectedRef.current = { ownerKey: titleOwnerKey, key: cobrowser.remoteSelectedKey };
+    /* 仅当工作区可见且远端从已知标签主动推进到新标签时跟随远端；收起态绝不覆盖用户本机记忆。 */
+    if (
+      workspaceVisible &&
+      prevKey !== null &&
+      cobrowser.remoteSelectedKey &&
+      localCobrowserSelection.ownerKey === titleOwnerKey &&
+      localCobrowserSelection.tabId !== null
+    ) {
+      setLocalCobrowserSelection({ ownerKey: titleOwnerKey, tabId: null });
     }
-    if (cobrowser.tabKeys.length > 0) {
-      return collabTabKey('cobrowser', cobrowser.tabKeys[0]);
-    }
-    return collabTabKey('cobrowser', '');
-  }, [cobrowser.remoteSelectedKey, cobrowser.tabKeys]);
-  const preferredCobrowserKeyRef = useRef(preferredCobrowserKey);
-  preferredCobrowserKeyRef.current = preferredCobrowserKey;
-  /** 服务端此刻的焦点（mode + id 二元组压成的 key）。 */
+  }
+  const rememberedCobrowserTabId =
+    localCobrowserSelection.ownerKey === titleOwnerKey &&
+    localCobrowserSelection.tabId &&
+    cobrowser.tabKeys.includes(localCobrowserSelection.tabId)
+      ? localCobrowserSelection.tabId
+      : null;
+  /** CoBrowser 槽位当前最合适的落地页（同会话优先用户本机记忆，其次远端激活标签，其次首个真实标签，空则回落状态槽）。 */
+  const preferredCobrowserTabId =
+    rememberedCobrowserTabId ??
+    (cobrowser.remoteSelectedKey && cobrowser.tabKeys.includes(cobrowser.remoteSelectedKey)
+      ? cobrowser.remoteSelectedKey
+      : cobrowser.tabKeys[0] ?? null);
+  const preferredCobrowserKey = preferredCobrowserTabId
+    ? collabTabKey('cobrowser', preferredCobrowserTabId)
+    : collabTabKey('cobrowser', '');
+  /** 服务端此刻的焦点（mode + id 二元组压成的 key；cobrowser 优先保留同会话本机选择）。 */
   const activeKey = useMemo(
     () =>
       activeCollabTabKey(layout, {
         tabIds: cobrowser.tabKeys,
-        remoteActiveTabId: cobrowser.remoteSelectedKey,
+        remoteActiveTabId: preferredCobrowserTabId,
       }),
-    [layout, cobrowser.tabKeys, cobrowser.remoteSelectedKey],
+    [layout, cobrowser.tabKeys, preferredCobrowserTabId],
   );
-  const [selectedKey, setSelectedKeyRaw] = useFollowedSelection(
+  const [followedSelectedKey, setSelectedKeyRaw] = useFollowedSelection(
     activeKey,
     tabKeys,
     preferredCobrowserKey,
   );
-  /** 记住当前会话中用户最后停过的 CoBrowser 页签，便于收起工作区再经 ⋯ 重开时回到原页签。 */
-  const lastSelectedCobrowserKeyRef = useRef<{ ownerKey: string; key: string | null }>({
-    ownerKey: titleOwnerKey,
-    key: null,
-  });
-  if (lastSelectedCobrowserKeyRef.current.ownerKey !== titleOwnerKey) {
-    lastSelectedCobrowserKeyRef.current = { ownerKey: titleOwnerKey, key: null };
-  }
-  if (
-    workspaceVisible &&
-    selectedKey.startsWith('cobrowser:') &&
-    selectedKey !== 'cobrowser:' &&
-    tabKeys.includes(selectedKey)
-  ) {
-    lastSelectedCobrowserKeyRef.current = { ownerKey: titleOwnerKey, key: selectedKey };
-  }
+  let selectedKey = followedSelectedKey;
   const lastFocusNonceRef = useRef(0);
-  useEffect(() => {
-    if (!focusModeRequest || focusModeRequest.nonce <= 0) return;
-    if (focusModeRequest.nonce === lastFocusNonceRef.current) return;
+  if (
+    focusModeRequest &&
+    focusModeRequest.nonce > 0 &&
+    focusModeRequest.nonce !== lastFocusNonceRef.current
+  ) {
     lastFocusNonceRef.current = focusModeRequest.nonce;
-    if (focusModeRequest.mode === 'cobrowser') {
-      const remembered = lastSelectedCobrowserKeyRef.current.key;
-      if (remembered && tabsRef.current.some((t) => t.key === remembered)) {
-        setSelectedKeyRaw(remembered);
-        return;
+    const nextFocusKey =
+      focusModeRequest.mode === 'cobrowser'
+        ? tabs.some((t) => t.key === preferredCobrowserKey)
+          ? preferredCobrowserKey
+          : tabs.find((t) => t.mode === 'cobrowser')?.key ?? null
+        : collabTabKey(focusModeRequest.mode, '');
+    if (nextFocusKey && tabs.some((t) => t.key === nextFocusKey)) {
+      if (followedSelectedKey !== nextFocusKey) {
+        setSelectedKeyRaw(nextFocusKey);
       }
-      const preferred = preferredCobrowserKeyRef.current;
-      if (tabsRef.current.some((t) => t.key === preferred)) {
-        setSelectedKeyRaw(preferred);
-        return;
-      }
-      const firstBrowser = tabsRef.current.find((t) => t.mode === 'cobrowser');
-      if (firstBrowser) {
-        setSelectedKeyRaw(firstBrowser.key);
-      }
-      return;
+      selectedKey = nextFocusKey;
     }
-    const targetKey = collabTabKey(focusModeRequest.mode, '');
-    if (tabsRef.current.some((t) => t.key === targetKey)) {
-      setSelectedKeyRaw(targetKey);
-    }
-  }, [focusModeRequest, setSelectedKeyRaw]);
-  /** 用户主动切：先本地切显示（跟手、不等网络），再把意图回写给服务端（cobrowser 纯本地不回写）。 */
+  }
+  /** 用户主动切：先本地切显示（跟手、不等网络），再把意图回写给服务端（cobrowser 纯本地不回写并记住本机选择）。 */
   const setSelectedKey = useCallback(
     (key: string) => {
       setSelectedKeyRaw(key);
       const tab = tabsRef.current.find((t) => t.key === key);
-      if (tab && tab.mode !== 'cobrowser') onSelectTab?.(tab);
+      if (tab?.mode === 'cobrowser') {
+        if (tab.id) {
+          setLocalCobrowserSelection({ ownerKey: titleOwnerKey, tabId: tab.id });
+        }
+        return;
+      }
+      if (tab) onSelectTab?.(tab);
     },
-    [setSelectedKeyRaw, onSelectTab],
+    [setSelectedKeyRaw, onSelectTab, titleOwnerKey],
   );
   const selectedIndex = Math.max(
     0,
@@ -319,7 +337,7 @@ export function WorkspaceBody({
   );
   const selectedTab = tabs[selectedIndex];
 
-  /* ── CoBrowser WebView 懒挂载 + 有界 LRU 池（不预加载未选标签；切换/收起保留现场；切账号/失权同步销毁）── */
+  /* ── CoBrowser WebView 懒挂载 + 非静默驻留池（不预加载未选标签；绝不静默淘汰用户输入；切账号/失权同步销毁）── */
   const loadableCobrowserTabIds = useMemo(
     () => cobrowser.tabs.filter(canLoadCobrowserTabInWebView).map((t) => t.key),
     [cobrowser.tabs],
@@ -347,7 +365,33 @@ export function WorkspaceBody({
     () => new Set(effectiveWebViewPool.mruTabIds),
     [effectiveWebViewPool.mruTabIds],
   );
-  const hasRetainedCobrowserWebViews = effectiveWebViewPool.mruTabIds.length > 0;
+  const retainedCobrowserWebViewCount = effectiveWebViewPool.mruTabIds.length;
+  const hasRetainedCobrowserWebViews = retainedCobrowserWebViewCount > 0;
+
+  // 系统内存压力警告：仅提示用户并给出手动「释放后台页」入口，绝不静默销毁用户网页现场
+  const [memoryWarningState, setMemoryWarningState] = useState<{
+    ownerKey: string;
+    active: boolean;
+  }>({ ownerKey: titleOwnerKey, active: false });
+  const memoryWarningActive =
+    memoryWarningState.ownerKey === titleOwnerKey &&
+    memoryWarningState.active &&
+    retainedCobrowserWebViewCount > 1;
+  useEffect(() => {
+    const sub = AppState.addEventListener('memoryWarning', () => {
+      setMemoryWarningState({ ownerKey: titleOwnerKey, active: true });
+    });
+    return () => {
+      sub?.remove?.();
+    };
+  }, [titleOwnerKey]);
+  const handleDismissMemoryWarning = useCallback(() => {
+    setMemoryWarningState({ ownerKey: titleOwnerKey, active: false });
+  }, [titleOwnerKey]);
+  const handleReleaseBackgroundCobrowserWebViews = useCallback(() => {
+    setWebViewPool((prev) => releaseBackgroundCobrowserWebViews(prev, activeCobrowserTabId));
+    setMemoryWarningState({ ownerKey: titleOwnerKey, active: false });
+  }, [activeCobrowserTabId, titleOwnerKey]);
   useEffect(() => {
     onCobrowserRetainedChange?.(hasRetainedCobrowserWebViews);
   }, [hasRetainedCobrowserWebViews, onCobrowserRetainedChange]);
@@ -705,6 +749,11 @@ export function WorkspaceBody({
                         tab={cobrowserItem}
                         accountKey={cobrowser.accountKey}
                         isFocused={workspaceVisible && i === selectedIndex}
+                        workspaceVisible={workspaceVisible}
+                        retainedWebViewCount={retainedCobrowserWebViewCount}
+                        memoryWarningActive={memoryWarningActive}
+                        onReleaseBackgroundTabs={handleReleaseBackgroundCobrowserWebViews}
+                        onDismissMemoryWarning={handleDismissMemoryWarning}
                         deviceSummary={cobrowser.deviceSummary}
                         refreshError={cobrowser.error}
                         refreshing={cobrowser.refreshing}
