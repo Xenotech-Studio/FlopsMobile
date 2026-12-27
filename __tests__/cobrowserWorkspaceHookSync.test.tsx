@@ -113,11 +113,23 @@ jest.mock('react-native-gesture-handler', () => {
 });
 
 jest.mock('react-native-reanimated', () => {
+  const ReactLib = require('react');
   const { View } = require('react-native');
   return {
     __esModule: true,
     default: { View },
     runOnJS: (fn: unknown) => fn,
+    useAnimatedReaction: (
+      prepare: () => unknown,
+      react: (next: unknown, prev: unknown) => void,
+    ) => {
+      const prevRef = ReactLib.useRef(null as unknown);
+      const next = prepare();
+      ReactLib.useEffect(() => {
+        react(next, prevRef.current);
+        prevRef.current = next;
+      });
+    },
     useAnimatedStyle: () => ({}),
     useSharedValue: (v: unknown) => ({ value: v }),
     withSpring: (v: unknown) => v,

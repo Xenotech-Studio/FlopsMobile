@@ -109,6 +109,8 @@ export type WorkspaceBodyProps = {
   onCobrowserRetainedChange?: (hasRetained: boolean) => void;
   /** 通知外层当前活跃浏览器标签的相容顶栏配色（仅当与当前 App 深浅主题相容且可读时非空）。 */
   onCobrowserChromeChange?: (chrome: CobrowserTopChromeTheme | null) => void;
+  /** 浏览器地址栏进入编辑且底部聊天 sheet 处于中高档时，请求外层复用既有 sheet 机制回落至 peek 腾出真实编辑空间。 */
+  onRequestCobrowserEditingSpace?: () => void;
   /**
    * 工作区里任何一次触摸开始时调一下（调用方用来收键盘）。
    *
@@ -194,6 +196,7 @@ export function WorkspaceBody({
   workspaceVisible = true,
   onCobrowserRetainedChange,
   onCobrowserChromeChange,
+  onRequestCobrowserEditingSpace,
   onUserTouch,
   onSelectTab,
   onTitleChange,
@@ -883,6 +886,7 @@ export function WorkspaceBody({
                         onLiveTitleChange={handleLiveBrowserTitleChange}
                         onTopChromeThemeChange={handleCobrowserTopChromeChange}
                         onAddressEditingChange={handleCobrowserAddressEditingChange}
+                        onRequestEditingSpace={onRequestCobrowserEditingSpace}
                         toolbarToggleNonce={
                           toolbarToggleState.ownerKey === titleOwnerKey &&
                           toolbarToggleState.tabId === tab.id

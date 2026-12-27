@@ -26,10 +26,12 @@
  *       `dangerous` 初始地址绝不挂载 `<WebView>`。 */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
   ActivityIndicator,
   Alert,
   AppState,
   BackHandler,
+  Keyboard,
   Platform,
   ScrollView,
   StyleSheet,
@@ -41,6 +43,8 @@ import {
 } from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import Reanimated, {
+  runOnJS,
+  useAnimatedReaction,
   useAnimatedStyle,
   useSharedValue,
   type SharedValue,
@@ -70,6 +74,8 @@ import {
 import {
   COBROWSER_DOCK_DEFAULT_BAR_HEIGHT,
   COBROWSER_DOCK_INFO_GAP,
+  COBROWSER_DOCK_SHEET_EDIT_GAP,
+  COBROWSER_DOCK_TOP_MARGIN,
   computeCobrowserDockLayout,
 } from '../../utils/cobrowserDockGeometry';
 import {
@@ -131,6 +137,8 @@ export type CobrowserWebViewPageProps = {
   onTopChromeThemeChange?: (tabKey: string, theme: CobrowserTopChromeTheme | null) => void;
   /** 通知外层当前标签是否正处于底部地址栏编辑聚焦态（编辑态下底部走马灯胶囊临时让位，避免窄视口/键盘遮挡与半截裁切）。 */
   onAddressEditingChange?: (tabKey: string, editing: boolean) => void;
+  /** 进入地址编辑且底部 sheet 处于中高档时，请求外层复用既有 sheet 机制回落至 peek 腾出真实编辑空间。 */
+  onRequestEditingSpace?: () => void;
   /** 再次点击底部当前网站胶囊时递增：用于唤出或收起底部临时地址栏（默认收起）。 */
   toolbarToggleNonce?: number;
   /** 聊天 sheet 视觉顶沿（含键盘位移），供底部临时地址栏 1:1 跟随走马灯并避让键盘。 */
@@ -174,6 +182,7 @@ type InlineNotice = {
   tone: 'info' | 'warn';
   text: string;
   actionLabel?: string;
+  actionKind?: 'reopen_address_editor';
   onAction?: () => void;
 };
 
@@ -271,6 +280,7 @@ export function CobrowserWebViewPage({
   onLiveTitleChange,
   onTopChromeThemeChange,
   onAddressEditingChange,
+  onRequestEditingSpace,
   toolbarToggleNonce = 0,
   sheetTopY,
   sheetTopYMax = 0,
@@ -290,6 +300,13 @@ export function CobrowserWebViewPage({
 
   const webViewRef = useRef<WebView | null>(null);
   const lastWebViewInstanceRef = useRef<WebView | null>(null);
+  const addressInputRef = useRef<TextInput | null>(null);
+  /** 因极端空间压缩被迫收起编辑时保留的用户输入草稿（按 ownerIdentity + 原 URL 隔离，绝不跨账号/跨会话串味）。 */
+  const preservedDraftRef = useRef<{
+    ownerIdentity: string;
+    baseUrl: string;
+    draft: string;
+  } | null>(null);
   const setWebViewRef = useCallback((node: WebView | null) => {
     if (node) {
       lastWebViewInstanceRef.current = node;
@@ -462,6 +479,8 @@ export function CobrowserWebViewPage({
   canGoForwardRef.current = canGoForward;
   const addressEditingRef = useRef(addressEditing);
   addressEditingRef.current = addressEditing;
+  const addressDraftRef = useRef(addressDraft);
+  addressDraftRef.current = addressDraft;
   const infoOpenRef = useRef(infoOpen);
   infoOpenRef.current = infoOpen;
   const workspaceVisibleRef = useRef(workspaceVisible);
@@ -524,6 +543,8 @@ export function CobrowserWebViewPage({
     setAddressEditing(false);
     setAddressError(null);
     setInfoOpen(false);
+    preservedDraftRef.current = null;
+    addressInputRef.current?.blur();
     const nextBinding = createDocumentBinding(canonicalLoadUrl || '', { pending: true });
     docThemeBindingRef.current = nextBinding;
     setSampledSurfaceState({
@@ -544,6 +565,12 @@ export function CobrowserWebViewPage({
     if (!canLoadRef.current || !isPageActiveRef.current) return;
     setToolbarOpen((prev) => {
       if (prev) {
+        if (addressEditingRef.current) {
+          addressInputRef.current?.blur();
+          Keyboard.dismiss();
+        }
+        addressEditingRef.current = false;
+        addressEditingSV.value = false;
         setAddressEditing(false);
         setAddressError(null);
         setInfoOpen(false);
@@ -552,17 +579,106 @@ export function CobrowserWebViewPage({
       setToolbarInteractionTick((n) => n + 1);
       return true;
     });
-  }, [toolbarToggleNonce]);
+  }, [toolbarToggleNonce, addressEditingSV]);
 
-  // 失焦、收起工作区、权限撤销或 App 退后台时立即收起底部临时地址栏与编辑/信息态
+  // 失焦、收起工作区、权限撤销或 App 退后台时立即收起底部临时地址栏与编辑/信息态并释放输入焦点
   useEffect(() => {
     if (!isPageActive || !canLoad) {
+      if (addressEditingRef.current) {
+        addressInputRef.current?.blur();
+      }
+      if (!canLoad) {
+        preservedDraftRef.current = null;
+      }
+      addressEditingRef.current = false;
+      addressEditingSV.value = false;
       setToolbarOpen(false);
       setAddressEditing(false);
       setAddressError(null);
       setInfoOpen(false);
     }
-  }, [isPageActive, canLoad]);
+  }, [isPageActive, canLoad, addressEditingSV]);
+
+  /**
+   * 极窄空间安全退出编辑：当实时可用高度不足以完整呈现地址栏时，绝不把已聚焦输入框与取消按钮
+   * 隐藏在 0 高度容器里锁死用户；而是保留草稿、释放输入焦点并收起键盘、立即退出编辑态恢复底部点点，
+   * 且绝不在空间恢复后自动重开编辑，彻底杜绝循环震荡。
+   */
+  const handleForceExitEditingForCrampedSpace = useCallback(() => {
+    if (!mountedRef.current || !addressEditingRef.current) return;
+    const liveBaseUrl = currentUrlRef.current || activeLoadUrlRef.current || '';
+    const liveDraft = addressDraftRef.current;
+    if (liveDraft && liveDraft !== liveBaseUrl) {
+      preservedDraftRef.current = {
+        ownerIdentity: ownerIdentityRef.current,
+        baseUrl: liveBaseUrl,
+        draft: liveDraft,
+      };
+    }
+    addressInputRef.current?.blur();
+    Keyboard.dismiss();
+    addressEditingRef.current = false;
+    addressEditingSV.value = false;
+    setAddressEditing(false);
+    setAddressError(null);
+    const noticeText = '当前可视空间不足，已收起网址编辑并保留输入草稿。';
+    setEphemeralNotice({
+      tone: 'info',
+      text: noticeText,
+      actionLabel: '继续编辑',
+      actionKind: 'reopen_address_editor',
+    });
+    AccessibilityInfo.announceForAccessibility?.(noticeText);
+  }, [addressEditingSV]);
+
+  // UI 线程逐帧监听（sheet 拖动 / 软键盘压缩 / 报错增高）：只要编辑态下真实可用空间不足即安全退出
+  useAnimatedReaction(
+    () => {
+      if (!addressEditingSV.value || !hasSheetTopY) return false;
+      const dock = computeCobrowserDockLayout({
+        sheetTopY: activeSheetTopY.value,
+        sheetTopYMax,
+        topInset,
+        hasSheetTopY: true,
+        barHeight: barHeightSV.value,
+        infoOpen: false,
+        addressEditing: true,
+      });
+      return !dock.visible;
+    },
+    (crampedWhileEditing, prevCramped) => {
+      if (crampedWhileEditing && !prevCramped) {
+        runOnJS(handleForceExitEditingForCrampedSpace)();
+      }
+    },
+    [hasSheetTopY, sheetTopYMax, topInset, handleForceExitEditingForCrampedSpace],
+  );
+
+  // React 布局/属性变化兜底（旋转、topInset/sheetTopYMax 变更或无动画跳变）
+  useEffect(() => {
+    if (!addressEditing || !hasSheetTopY) return;
+    const dock = computeCobrowserDockLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY: true,
+      barHeight: barHeightSV.value,
+      infoOpen: false,
+      addressEditing: true,
+    });
+    if (!dock.visible) {
+      handleForceExitEditingForCrampedSpace();
+    }
+  }, [
+    addressEditing,
+    addressError,
+    hasSheetTopY,
+    activeSheetTopY,
+    sheetTopYMax,
+    topInset,
+    barHeightSV,
+    handleForceExitEditingForCrampedSpace,
+  ]);
 
   // 底部临时地址栏定时自动收起：编辑网址、存在输入报错或展开信息面板时暂停计时
   useEffect(() => {
@@ -854,19 +970,83 @@ export function CobrowserWebViewPage({
 
   const handleOpenAddressEditor = useCallback(() => {
     if (!isUserActionCurrent()) return;
-    setAddressDraft(currentUrlRef.current || activeLoadUrlRef.current || '');
+    const liveBaseUrl = currentUrlRef.current || activeLoadUrlRef.current || '';
+    const canLowerSheet =
+      hasSheetTopY &&
+      typeof onRequestEditingSpace === 'function' &&
+      activeSheetTopY.value < sheetTopYMax - 12;
+    if (canLowerSheet) {
+      // 优先复用既有底部 sheet 档位机制收至 peek 腾出真实编辑空间（不新增复杂界面）
+      onRequestEditingSpace();
+    }
+    if (hasSheetTopY) {
+      const dockNow = computeCobrowserDockLayout({
+        sheetTopY: activeSheetTopY.value,
+        sheetTopYMax,
+        topInset,
+        hasSheetTopY: true,
+        barHeight: barHeightSV.value,
+        infoOpen: false,
+        addressEditing: true,
+      });
+      if (!dockNow.visible) {
+        // 极窄空间下绝不进入不可见的假编辑态（防止锁死取消入口与底部点点）
+        addressInputRef.current?.blur();
+        Keyboard.dismiss();
+        const safeBarH = Math.max(36, barHeightSV.value || COBROWSER_DOCK_DEFAULT_BAR_HEIGHT);
+        const sheetPeekRoom =
+          sheetTopYMax - COBROWSER_DOCK_SHEET_EDIT_GAP - (topInset + COBROWSER_DOCK_TOP_MARGIN);
+        const noticeText =
+          canLowerSheet && sheetPeekRoom >= safeBarH
+            ? '正在下移底部聊天区腾出空间，请点击「继续编辑」输入网址。'
+            : '当前可视空间不足，请先收起键盘或下移底部聊天区后再编辑网址。';
+        setEphemeralNotice({
+          tone: 'info',
+          text: noticeText,
+          actionLabel: '继续编辑',
+          actionKind: 'reopen_address_editor',
+        });
+        AccessibilityInfo.announceForAccessibility?.(noticeText);
+        return;
+      }
+    }
+    const preserved = preservedDraftRef.current;
+    const nextDraft =
+      preserved && preserved.ownerIdentity === ownerIdentity && preserved.baseUrl === liveBaseUrl
+        ? preserved.draft
+        : liveBaseUrl;
+    addressDraftRef.current = nextDraft;
+    setAddressDraft(nextDraft);
     setAddressError(null);
+    setEphemeralNotice(null);
     setInfoOpen(false);
+    addressEditingRef.current = true;
+    addressEditingSV.value = true;
     setAddressEditing(true);
     setToolbarOpen(true);
-  }, [isUserActionCurrent]);
+  }, [
+    isUserActionCurrent,
+    hasSheetTopY,
+    onRequestEditingSpace,
+    activeSheetTopY,
+    sheetTopYMax,
+    topInset,
+    barHeightSV,
+    ownerIdentity,
+    addressEditingSV,
+  ]);
 
   const handleCancelAddressEditor = useCallback(() => {
     if (!mountedRef.current || ownerIdentity !== ownerIdentityRef.current) return;
+    preservedDraftRef.current = null;
+    addressInputRef.current?.blur();
+    Keyboard.dismiss();
+    addressEditingRef.current = false;
+    addressEditingSV.value = false;
     setAddressEditing(false);
     setAddressError(null);
     setToolbarInteractionTick((n) => n + 1);
-  }, [ownerIdentity]);
+  }, [ownerIdentity, addressEditingSV]);
 
   const handleSubmitAddress = useCallback(() => {
     if (!isUserActionCurrent()) return;
@@ -881,8 +1061,13 @@ export function CobrowserWebViewPage({
       processExitEpochRef.current += 1;
       processTerminatedRef.current = null;
     }
+    preservedDraftRef.current = null;
+    addressInputRef.current?.blur();
+    Keyboard.dismiss();
     pendingDeferredNavRef.current = null;
     webErrorRef.current = null;
+    addressEditingRef.current = false;
+    addressEditingSV.value = false;
     setAddressEditing(false);
     setAddressError(null);
     setToolbarOpen(false);
@@ -906,7 +1091,14 @@ export function CobrowserWebViewPage({
       setActiveLoadUrl(nextUrl);
       setCurrentUrl(nextUrl);
     }
-  }, [isUserActionCurrent, addressDraft, ownerIdentity, instanceIdentity, createDocumentBinding]);
+  }, [
+    isUserActionCurrent,
+    addressDraft,
+    ownerIdentity,
+    instanceIdentity,
+    createDocumentBinding,
+    addressEditingSV,
+  ]);
 
   const handleResetToCanonical = useCallback(() => {
     if (!isUserActionCurrent()) return;
@@ -1725,7 +1917,12 @@ export function CobrowserWebViewPage({
             onAction: handleResetToCanonical,
           }
         : ephemeralNotice
-          ? ephemeralNotice
+          ? ephemeralNotice.actionKind === 'reopen_address_editor'
+            ? {
+                ...ephemeralNotice,
+                onAction: handleOpenAddressEditor,
+              }
+            : ephemeralNotice
           : refreshError
             ? {
                 tone: 'warn',
@@ -1789,6 +1986,7 @@ export function CobrowserWebViewPage({
             styles.banner,
             activeBanner.tone === 'warn' ? styles.bannerWarn : styles.bannerInfo,
           ]}
+          accessibilityLiveRegion="polite"
           testID="cobrowser-notice-banner"
         >
           <Text style={styles.bannerText} numberOfLines={2}>
@@ -2044,15 +2242,18 @@ export function CobrowserWebViewPage({
             {addressEditing ? (
               <View style={styles.addressEditRow}>
                 <TextInput
+                  ref={addressInputRef}
                   style={styles.addressInput}
                   value={addressDraft}
                   onChangeText={(v) => {
+                    addressDraftRef.current = v;
                     setAddressDraft(v);
                     if (addressError) setAddressError(null);
                   }}
                   onSubmitEditing={handleSubmitAddress}
                   placeholder="输入 http(s) 网址（仅本机访问）"
                   placeholderTextColor={colors.placeholder}
+                  accessibilityLabel="网址输入框"
                   autoCapitalize="none"
                   autoCorrect={false}
                   keyboardType="url"

@@ -106,7 +106,7 @@ jest.mock('react-native-webview', () => {
 });
 
 import React from 'react';
-import { Alert, AppState, Platform, Text } from 'react-native';
+import { Alert, AppState, Keyboard, Platform, Text } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import { WorkspaceBody } from '../src/screens/chat/WorkspaceBody';
 import {
@@ -159,11 +159,23 @@ jest.mock('react-native-gesture-handler', () => {
 });
 
 jest.mock('react-native-reanimated', () => {
+  const ReactLib = require('react');
   const { View } = require('react-native');
   return {
     __esModule: true,
     default: { View },
     runOnJS: (fn: unknown) => fn,
+    useAnimatedReaction: (
+      prepare: () => unknown,
+      react: (next: unknown, prev: unknown) => void,
+    ) => {
+      const prevRef = ReactLib.useRef(null as unknown);
+      const next = prepare();
+      ReactLib.useEffect(() => {
+        react(next, prevRef.current);
+        prevRef.current = next;
+      });
+    },
     useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
     useSharedValue: (v: unknown) => ({ value: v }),
     withSpring: (v: unknown) => v,
@@ -988,19 +1000,82 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     // sheetY=660 -> pillTopY = 660 - 10 - 28 = 622，即使静态 viewportBottomInset 仍为 310 也紧贴不分离
     checkSyncedGap(622);
 
-    // 点开地址栏编辑态：底部 TabIndicator 临时让位（pointerEvents='none' + opacity=0），退出编辑后立即恢复
-    await act(async () => {
-      findPressable(tree, 'cobrowser-address-bar').props.onPress();
-    });
-    const indicatorEditing = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
-    expect(indicatorEditing.props.pointerEvents).toBe('none');
-    expect(flattenStyle(indicatorEditing.props.style).opacity).toBe(0);
+    // 点开地址栏编辑态：底部 TabIndicator 临时让位（pointerEvents='none' + opacity=0）
+    const kbDismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(jest.fn());
+    const onRequestEditingSpace = jest.fn();
+    try {
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      const indicatorEditing = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
+      expect(indicatorEditing.props.pointerEvents).toBe('none');
+      expect(flattenStyle(indicatorEditing.props.style).opacity).toBe(0);
 
-    await act(async () => {
-      findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
-    });
-    const indicatorRestored = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
-    expect(indicatorRestored.props.pointerEvents).toBe('box-none');
+      // 输入草稿后，视口被键盘/sheet 极度压缩至 sheetY=128（topInset=84，仅剩 30pt < 44pt）：
+      // 必须自动退出编辑、收键盘、保留草稿并立刻恢复底部点点交互（绝不把用户锁死在无取消键的隐藏编辑态）！
+      act(() => {
+        tree.root
+          .findByProps({ testID: 'cobrowser-address-input' })
+          .props.onChangeText('https://1.example.com/my-draft');
+      });
+      liveSheetY.value = 128;
+      await act(async () => {
+        tree.update(
+          <WorkspaceBody
+            layout={layout}
+            conversationId="conv-99"
+            workspaceVisible
+            onCobrowserChromeChange={onCobrowserChromeChange}
+            onRequestCobrowserEditingSpace={onRequestEditingSpace}
+            topInset={84}
+            bottomInset={96}
+            viewportBottomInset={310}
+            sheetTopY={liveSheetY}
+            sheetTopYMax={700}
+          />,
+        );
+      });
+      expect(kbDismissSpy).toHaveBeenCalled();
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      const indicatorAfterCramp = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
+      expect(indicatorAfterCramp.props.pointerEvents).toBe('box-none');
+      expect(flattenStyle(indicatorAfterCramp.props.style).opacity).not.toBe(0);
+
+      // 空间恢复到 660（不震荡自动重开），点「继续编辑」恢复原草稿后再点取消恢复点点
+      liveSheetY.value = 660;
+      await act(async () => {
+        tree.update(
+          <WorkspaceBody
+            layout={layout}
+            conversationId="conv-99"
+            workspaceVisible
+            onCobrowserChromeChange={onCobrowserChromeChange}
+            onRequestCobrowserEditingSpace={onRequestEditingSpace}
+            topInset={84}
+            bottomInset={96}
+            viewportBottomInset={310}
+            sheetTopY={liveSheetY}
+            sheetTopYMax={700}
+          />,
+        );
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      await act(async () => {
+        findPressable(tree, 'cobrowser-banner-action-btn').props.onPress();
+      });
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.value).toBe(
+        'https://1.example.com/my-draft',
+      );
+      expect(onRequestEditingSpace).toHaveBeenCalled();
+
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+      });
+      const indicatorRestored = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
+      expect(indicatorRestored.props.pointerEvents).toBe('box-none');
+    } finally {
+      kbDismissSpy.mockRestore();
+    }
 
     // 切到 t2 并上报暗色（浅色 App 下不相容）-> 立即回退 null
     await act(async () => {

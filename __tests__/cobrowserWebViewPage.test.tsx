@@ -10,7 +10,16 @@
  *  - CobrowserStatusPage 精确区分登录态、403、目录失败、无设备/离线/空态。
  */
 import React from 'react';
-import { Alert, AppState, BackHandler, Platform, Text, type AppStateStatus } from 'react-native';
+import {
+  AccessibilityInfo,
+  Alert,
+  AppState,
+  BackHandler,
+  Keyboard,
+  Platform,
+  Text,
+  type AppStateStatus,
+} from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import {
   COBROWSER_TOOLBAR_AUTO_HIDE_MS,
@@ -41,6 +50,18 @@ jest.mock('react-native-reanimated', () => {
       View: ReactLib.forwardRef((props: Record<string, unknown>, ref: unknown) =>
         ReactLib.createElement(View, { ...props, ref }),
       ),
+    },
+    runOnJS: (fn: unknown) => fn,
+    useAnimatedReaction: (
+      prepare: () => unknown,
+      react: (next: unknown, prev: unknown) => void,
+    ) => {
+      const prevRef = ReactLib.useRef(null as unknown);
+      const next = prepare();
+      ReactLib.useEffect(() => {
+        react(next, prevRef.current);
+        prevRef.current = next;
+      });
     },
     useSharedValue: (v: unknown) => ({ value: v }),
     useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
@@ -2201,31 +2222,120 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     expect(narrowEditStyle.height).toBe(76);
     expect(narrowEditStyle.opacity).toBe(1);
 
-    // 6) 超窄极端压缩 (sheetY=140，连 sheet 顶沿到顶栏都仅 30pt < 44pt)：绝不虚构空间或半截裁切，整体隐藏
-    liveSheetTopY.value = 140;
-    await act(async () => {
-      tree.update(
-        <CobrowserWebViewPage
-          tab={tab}
-          accountKey="u1|https://flops.test"
-          conversationId="conv-1"
-          isFocused
-          workspaceVisible
-          toolbarToggleNonce={1}
-          deviceSummary={ONLINE_SUMMARY}
-          onRefreshTabs={jest.fn()}
-          onAddressEditingChange={onAddressEditingChange}
-          sheetTopY={liveSheetTopY as never}
-          sheetTopYMax={720}
-          topInset={96}
-          viewportBottomInset={310}
-        />,
-      );
-    });
-    const extremeEditDock = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
-    const extremeEditStyle = flattenStyle(extremeEditDock.props.style);
-    expect(extremeEditStyle.height).toBe(0);
-    expect(extremeEditStyle.opacity).toBe(0);
+    // 6) 超窄极端压缩 (sheetY=140，连 sheet 顶沿到顶栏都仅 30pt < 44pt)：
+    //    绝不保留隐藏的假编辑态锁死取消入口与底部点点！而是明确退出编辑、收键盘、保留草稿并恢复底部点点，且空间恢复后不自动震荡重开！
+    const kbDismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(jest.fn());
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(jest.fn());
+    const onRequestEditingSpace = jest.fn();
+    try {
+      // 用户先在可见编辑态输入草稿
+      act(() => {
+        tree.root
+          .findByProps({ testID: 'cobrowser-address-input' })
+          .props.onChangeText('https://draft.example.com/unsaved-path');
+      });
+
+      // 视口压缩至 sheetY=140 -> 立刻安全退出编辑、收键盘、恢复底部点点、保留草稿、弹出可见提示条
+      liveSheetTopY.value = 140;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={1}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            onAddressEditingChange={onAddressEditingChange}
+            onRequestEditingSpace={onRequestEditingSpace}
+            sheetTopY={liveSheetTopY as never}
+            sheetTopYMax={720}
+            topInset={96}
+            viewportBottomInset={310}
+          />,
+        );
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(onAddressEditingChange).toHaveBeenLastCalledWith('shared:t1', false);
+      expect(kbDismissSpy).toHaveBeenCalled();
+      expect(announceSpy).toHaveBeenCalled();
+      expect(collectAllText(tree)).toContain('保留输入草稿');
+
+      // 在极窄状态 (sheetY=140) 点击「继续编辑」：请求下移底部聊天区，但绝不进入不可见假编辑态！
+      const capturedReopenFromBanner = findPressable(tree, 'cobrowser-banner-action-btn').props
+        .onPress as () => void;
+      await act(async () => {
+        capturedReopenFromBanner();
+      });
+      expect(onRequestEditingSpace).toHaveBeenCalledTimes(1);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(onAddressEditingChange).toHaveBeenLastCalledWith('shared:t1', false);
+
+      // 空间恢复到 sheetY=660：绝不自动重开编辑（杜绝循环震荡），用户主动点击「继续编辑」后无损恢复草稿
+      liveSheetTopY.value = 660;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-1"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={1}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            onAddressEditingChange={onAddressEditingChange}
+            onRequestEditingSpace={onRequestEditingSpace}
+            sheetTopY={liveSheetTopY as never}
+            sheetTopYMax={720}
+            topInset={96}
+            viewportBottomInset={310}
+          />,
+        );
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+
+      await act(async () => {
+        findPressable(tree, 'cobrowser-banner-action-btn').props.onPress();
+      });
+      const restoredInput = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      expect(restoredInput.props.value).toBe('https://draft.example.com/unsaved-path');
+      expect(onAddressEditingChange).toHaveBeenLastCalledWith('shared:t1', true);
+
+      // 切换会话后旧草稿必须清零且旧「继续编辑」闭包拒绝执行，避免跨会话串草稿
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-2"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={1}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            onAddressEditingChange={onAddressEditingChange}
+            onRequestEditingSpace={onRequestEditingSpace}
+            sheetTopY={liveSheetTopY as never}
+            sheetTopYMax={720}
+            topInset={96}
+            viewportBottomInset={310}
+          />,
+        );
+      });
+      expect(onAddressEditingChange).toHaveBeenLastCalledWith('shared:t1', false);
+      await act(async () => {
+        capturedReopenFromBanner();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+    } finally {
+      kbDismissSpy.mockRestore();
+      announceSpy.mockRestore();
+    }
 
     await act(async () => {
       tree.unmount();

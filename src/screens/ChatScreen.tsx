@@ -2392,6 +2392,11 @@ export function ChatScreen({
   }));
   /** 协同模式下装聊天消息区的 sheet，留在这里供程序化展开 / 折叠。 */
   const collabSheetRef = useRef<BottomSheet>(null);
+  /** 竖屏编辑浏览器网址时若底部聊天 sheet 处于中高档，复用既有 sheet 档位机制收至 peek 以腾出真实输入空间。 */
+  const handleRequestCobrowserEditingSpace = useCallback(() => {
+    if (!collabActive || collabSideBySide || collabSheetIndex <= 0) return;
+    collabSheetRef.current?.snapToIndex(0);
+  }, [collabActive, collabSideBySide, collabSheetIndex]);
   useEffect(() => {
     if (!collabActive || !collabAwaitingHandleGesture.value || collabHostHeight <= 0) return;
     // Gorhom normalizes detents on the UI thread. Its index effect can run
@@ -8126,6 +8131,7 @@ export function ChatScreen({
               workspaceVisible={collabActive}
               onCobrowserRetainedChange={handleCobrowserRetainedChange}
               onCobrowserChromeChange={handleCobrowserChromeChange}
+              onRequestCobrowserEditingSpace={handleRequestCobrowserEditingSpace}
               onTitleChange={collabActive && collabSideBySide ? setWorkspaceTitle : undefined}
               /* 乐观展开、数据还没到：先转圈。见 collabWorkspacePending。 */
               pending={collabWorkspacePending}

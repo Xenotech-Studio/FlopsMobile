@@ -73,6 +73,18 @@ jest.mock('react-native-reanimated', () => {
         ReactLib.createElement(View, { ...props, ref }),
       ),
     },
+    runOnJS: (fn: unknown) => fn,
+    useAnimatedReaction: (
+      prepare: () => unknown,
+      react: (next: unknown, prev: unknown) => void,
+    ) => {
+      const prevRef = ReactLib.useRef(null as unknown);
+      const next = prepare();
+      ReactLib.useEffect(() => {
+        react(next, prevRef.current);
+        prevRef.current = next;
+      });
+    },
     useSharedValue: (v: unknown) => ({ value: v }),
     useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
   };
