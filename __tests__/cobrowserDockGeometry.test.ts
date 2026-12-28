@@ -9,13 +9,14 @@ import {
   COBROWSER_DOCK_TOP_MARGIN,
   COBROWSER_SHEET_SNAP_IN_FLIGHT_TIMEOUT_MS,
   COBROWSER_TAB_PILL_HEIGHT,
+  COBROWSER_WEBVIEW_DOCK_GAP,
   COBROWSER_WEBVIEW_FADE_OVERLAP,
-  COBROWSER_WEBVIEW_MIN_HEIGHT,
+  COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT,
   COBROWSER_WEBVIEW_SHEET_CLEARANCE,
   COBROWSER_WORKSPACE_FADE_HEIGHT,
   computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
-  computeCobrowserWebViewBottomLayout,
+  computeCobrowserWebViewViewportLayout,
   computeTabIndicatorLayout,
   createSheetSnapInFlightGuard,
 } from '../src/utils/cobrowserDockGeometry';
@@ -300,56 +301,103 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
     }
   });
 
-  test('computeCobrowserWebViewBottomLayout：分离可交互视口与独立同色延伸层，兼顾 peek/mid/横屏/键盘窄视口与 fixed 可点', () => {
-    // 1) 竖屏 peek（host=852, top=104, sheetBottom=192 -> sheetTopY=660）
-    const peek = computeCobrowserWebViewBottomLayout({
-      sheetBottomInset: 192,
-      topInset: 104,
+  test('computeCobrowserWebViewViewportLayout：同源实时 sheetTopY + 实测地址栏尺寸，拖动/键盘/展开地址栏/极窄全程零覆盖', () => {
+    const baseInput = {
+      sheetTopY: 660,
+      sheetTopYMax: 660,
+      hasSheetTopY: true,
+      topInset: 84,
+      bannerVisible: false,
+      bannerHeight: 44,
+      toolbarOpen: false,
+      addressEditing: false,
+      infoOpen: false,
+      barHeight: 44,
       hostHeight: 852,
-    });
-    expect(peek).toEqual({
-      webViewBottomInset: 192 + COBROWSER_WEBVIEW_SHEET_CLEARANCE, // 264
-      tailExtensionHeight: 192 + COBROWSER_WEBVIEW_SHEET_CLEARANCE, // 264
-      iosFeatherInsetBottom: COBROWSER_WEBVIEW_FADE_OVERLAP, // 24
-      clamped: false,
-    });
-    // 验证真实像素坐标：webViewBottomY=588 探入 bottomFade[564..660] 顶部 24pt，
-    // 严格高于 TabIndicator 顶热区 614 (26pt) 与 BottomSheet 660 (72pt)
-    const peekSheetTopY = 852 - 192;
-    const peekWebBottomY = 852 - peek.webViewBottomInset;
-    expect(peekWebBottomY - (peekSheetTopY - COBROWSER_WORKSPACE_FADE_HEIGHT)).toBe(24);
-    expect(peekSheetTopY - 46 - peekWebBottomY).toBe(26);
-    expect(peekSheetTopY - peekWebBottomY).toBe(72);
+      fallbackSheetBottomInset: 192,
+    };
 
-    // 2) 竖屏 mid（sheetBottom=430 -> sheetTopY=422）：fixed 底部栏整体抬升至 350 以上
-    const mid = computeCobrowserWebViewBottomLayout({
-      sheetBottomInset: 430,
-      topInset: 104,
-      hostHeight: 852,
-    });
-    expect(mid.webViewBottomInset).toBe(502);
-    expect(mid.tailExtensionHeight).toBe(502);
-    expect(mid.clamped).toBe(false);
-    expect(852 - mid.webViewBottomInset).toBe(350);
+    // 1) 连续拖动 sheet / 键盘推升（660 -> 560 -> 450 -> 320 -> 200 -> 180 -> 140 -> 104）：
+    //    任意帧视口底边恒严格不越过 sheetY-72、TabIndicator 顶热区与 sheetY，极窄诚实隐藏绝不虚构 80pt
+    for (const sheetY of [660, 560, 450, 320, 200, 180, 140, 104]) {
+      const ind = computeTabIndicatorLayout(sheetY, 660, 84);
+      const vp = computeCobrowserWebViewViewportLayout({ ...baseInput, sheetTopY: sheetY });
+      expect(vp.usesLiveHeight).toBe(true);
+      if (vp.visible) {
+        expect(vp.viewportHeight).toBeGreaterThanOrEqual(COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT);
+        expect(vp.viewportBottomY).toBe(vp.stageTopY + vp.viewportHeight);
+        expect(vp.viewportBottomY).toBeLessThanOrEqual(sheetY - COBROWSER_WEBVIEW_SHEET_CLEARANCE);
+        expect(vp.viewportBottomY).toBeLessThanOrEqual(ind.stripTop);
+        expect(vp.viewportBottomY).toBeLessThanOrEqual(sheetY);
+      } else {
+        expect(vp.viewportHeight).toBe(0);
+        expect(vp.iosFeatherInsetBottom).toBe(0);
+      }
+    }
 
-    // 3) 横屏分栏安全区（host=393, top=56, safeBottom=21）
-    const landscape = computeCobrowserWebViewBottomLayout({
-      sheetBottomInset: 21,
-      topInset: 56,
-      hostHeight: 393,
-    });
-    expect(landscape.webViewBottomInset).toBe(93);
-    expect(landscape.clamped).toBe(false);
+    // 140 时可用空间为 0：必须诚实隐藏（height=0, visible=false），绝不虚构最小高度侵入 94/140 覆盖区
+    const ultraNarrow = computeCobrowserWebViewViewportLayout({ ...baseInput, sheetTopY: 140 });
+    expect(ultraNarrow.visible).toBe(false);
+    expect(ultraNarrow.viewportHeight).toBe(0);
+    expect(ultraNarrow.iosFeatherInsetBottom).toBe(0);
 
-    // 4) 极窄键盘压缩（host=220, top=56, sheetBottom=120 -> stage=164）：钳制保护 WebView 最小 80pt 高度
-    const cramped = computeCobrowserWebViewBottomLayout({
-      sheetBottomInset: 120,
-      topInset: 56,
-      hostHeight: 220,
+    // 2) 地址栏打开（浏览态 barHeight=44 与报错/大字号 barHeight=68）：
+    //    彻底消除原 22pt 重叠，视口底边严格位于 dock.barTopY - 4 以上
+    for (const barH of [44, 68]) {
+      const dock = computeCobrowserDockLayout({
+        sheetTopY: 660,
+        sheetTopYMax: 660,
+        topInset: 84,
+        hasSheetTopY: true,
+        barHeight: barH,
+        infoOpen: false,
+        addressEditing: false,
+      });
+      const vpOpen = computeCobrowserWebViewViewportLayout({
+        ...baseInput,
+        toolbarOpen: true,
+        barHeight: barH,
+      });
+      expect(dock.visible).toBe(true);
+      expect(vpOpen.visible).toBe(true);
+      expect(vpOpen.viewportBottomY).toBe(dock.barTopY - COBROWSER_WEBVIEW_DOCK_GAP);
+      expect(vpOpen.viewportBottomY).toBeLessThan(dock.barTopY);
+      expect(vpOpen.iosFeatherInsetBottom).toBe(0);
+    }
+
+    // 3) 地址栏编辑态（普通 44pt 与报错增高 76pt）：均严格不与地址栏重叠
+    for (const barH of [44, 76]) {
+      const dockEdit = computeCobrowserDockLayout({
+        sheetTopY: 660,
+        sheetTopYMax: 660,
+        topInset: 84,
+        hasSheetTopY: true,
+        barHeight: barH,
+        infoOpen: false,
+        addressEditing: true,
+      });
+      const vpEdit = computeCobrowserWebViewViewportLayout({
+        ...baseInput,
+        toolbarOpen: true,
+        addressEditing: true,
+        barHeight: barH,
+      });
+      expect(vpEdit.viewportBottomY).toBeLessThanOrEqual(
+        dockEdit.barTopY - COBROWSER_WEBVIEW_DOCK_GAP,
+      );
+      expect(vpEdit.viewportBottomY).toBeLessThanOrEqual(660 - COBROWSER_WEBVIEW_SHEET_CLEARANCE);
+    }
+
+    // 4) 顶部提示条可见（bannerHeight=44）：stageTopY = 84 + 44 = 128，底边仍精确停在 588 不下溢
+    const withBanner = computeCobrowserWebViewViewportLayout({
+      ...baseInput,
+      bannerVisible: true,
+      bannerHeight: 44,
     });
-    expect(cramped.clamped).toBe(true);
-    expect(cramped.webViewBottomInset).toBe(220 - 56 - COBROWSER_WEBVIEW_MIN_HEIGHT);
-    expect(cramped.tailExtensionHeight).toBe(cramped.webViewBottomInset);
-    expect(cramped.iosFeatherInsetBottom).toBe(0);
+    expect(withBanner.stageTopY).toBe(128);
+    expect(withBanner.viewportBottomY).toBe(588);
+    expect(withBanner.viewportHeight).toBe(460);
+    expect(withBanner.iosFeatherInsetBottom).toBe(COBROWSER_WEBVIEW_FADE_OVERLAP);
+    expect(660 - withBanner.viewportBottomY).toBe(COBROWSER_WORKSPACE_FADE_HEIGHT - 24);
   });
 });

@@ -2838,17 +2838,25 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         ).backgroundColor,
       ).toBe('#ffffff');
 
-      // 7) 极窄视口/键盘压缩 onLayout (host=220, top=96, sheetBottom=430)：自动钳制 marginBottom=44 保护 80pt 最小 WebView 高度
+      // 7) 极窄视口/键盘压缩 onLayout (host=220, top=96, sheetBottom=430)：
+      //    绝不虚构 80pt 最小高度侵入覆盖区，而是诚实收为 height=0、opacity=0、pointerEvents='none'（保持 WebView 挂载不重载）
       await act(async () => {
         tree.root
           .findByProps({ testID: 'cobrowser-webview-page-shared:t1' })
           .props.onLayout({ nativeEvent: { layout: { height: 220 } } });
       });
+      const crampedViewportNode = tree.root.findByProps({
+        testID: 'cobrowser-web-viewport-shared:t1',
+      });
+      const crampedViewportStyle = flattenStyle(crampedViewportNode.props.style);
+      expect(crampedViewportStyle.height).toBe(0);
+      expect(crampedViewportStyle.opacity).toBe(0);
+      expect(crampedViewportNode.props.pointerEvents).toBe('none');
       expect(
         flattenStyle(
-          tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style,
-        ).marginBottom,
-      ).toBe(44);
+          tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
+        ).top,
+      ).toBe(0);
       expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
         top: 0,
         left: 0,

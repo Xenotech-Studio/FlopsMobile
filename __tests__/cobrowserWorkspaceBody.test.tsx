@@ -1716,8 +1716,8 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     });
 
     // 1) 加载中：外层 paddingBottom=0，舞台与独立同色延伸层与顶/底 drawerBackground(#ededef) 完全统一；
-    //    可交互 WebView 视口 marginBottom = sheetBottomInset(192) + 72 = 264（底边 588 探入 bottomFade[564..660] 24pt，
-    //    且严格高于 TabIndicator 顶热区 614 共 26pt、高于 sheet 660 共 72pt，fixed/sticky 底部栏均真实可见可点）
+    //    以实时 sheetTopY(660) 为真源计算可交互视口高度 = 660 - 72 - 84 = 504（底边 588 探入 bottomFade[564..660] 24pt，
+    //    严格高于 TabIndicator 顶热区 614 共 26pt、高于 sheet 660 共 72pt，fixed/sticky 底部栏全可见可点）
     const pageNode = tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t1' });
     const stageNode = tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' });
     const viewportNode = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' });
@@ -1726,9 +1726,12 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     expect(flattenStyle(pageNode.props.style).paddingBottom).toBe(0);
     expect(flattenStyle(pageNode.props.style).backgroundColor).toBe('#ededef');
     expect(flattenStyle(stageNode.props.style).backgroundColor).toBe('#ededef');
-    expect(flattenStyle(viewportNode.props.style).marginBottom).toBe(264);
+    expect(viewportNode.props.pointerEvents).toBe('auto');
+    expect(flattenStyle(viewportNode.props.style).height).toBe(504);
+    expect(flattenStyle(viewportNode.props.style).opacity).toBe(1);
     expect(tailExtNode.props.pointerEvents).toBe('none');
-    expect(flattenStyle(tailExtNode.props.style).height).toBe(264);
+    expect(flattenStyle(tailExtNode.props.style).top).toBe(504);
+    expect(flattenStyle(tailExtNode.props.style).bottom).toBe(0);
     expect(flattenStyle(tailExtNode.props.style).backgroundColor).toBe('#ededef');
     expect(flattenStyle(t1Wv.latestProps.style).backgroundColor).toBe('transparent');
     expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 24, right: 0 });
@@ -1776,9 +1779,37 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       ).backgroundColor,
     ).toBe('#f8fafc');
 
-    // 3) sheet 上拖至 mid 档（viewportBottomInset=430）：可交互视口 marginBottom 与独立延伸层同步增至 430+72=502，
-    //    底部临时地址栏仍稳定托管在 zIndex 6（渐变之上）
-    liveSheetY.value = 422;
+    // 3) 连续拖动 sheet / 竖屏键盘推升（静态 viewportBottomInset 仍停在 192，仅实时 liveSheetY 变化 660->560->450->320）：
+    //    视口高度与独立延伸层顶沿实时逐帧跟随 liveSheetY，底边绝不被拖动中的 sheet/tab 覆盖！
+    for (const dragSheetY of [560, 450, 320]) {
+      liveSheetY.value = dragSheetY;
+      await act(async () => {
+        tree.update(
+          <WorkspaceBody
+            layout={layout}
+            conversationId="conv-fade-ext"
+            workspaceVisible
+            topInset={84}
+            bottomInset={192}
+            viewportBottomInset={192}
+            sheetTopY={liveSheetY}
+            sheetTopYMax={660}
+          />,
+        );
+      });
+      const expectedH = dragSheetY - 72 - 84;
+      const vpNow = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' });
+      const tailNow = tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' });
+      expect(flattenStyle(vpNow.props.style).height).toBe(expectedH);
+      expect(84 + expectedH).toBeLessThanOrEqual(dragSheetY - 72);
+      expect(84 + expectedH).toBeLessThan(dragSheetY - 46); // strictly above TabIndicator hit-slop
+      expect(flattenStyle(tailNow.props.style).top).toBe(expectedH);
+      expect(vpNow.props.pointerEvents).toBe('auto');
+    }
+
+    // 4) 极窄键盘/高档压缩（liveSheetY=140, topInset=84）：绝不虚构 80pt 最小高度侵入覆盖区，
+    //    诚实收为 height=0, opacity=0, pointerEvents='none'，且保持同一 WebView 实例不卸载不重载！
+    liveSheetY.value = 140;
     await act(async () => {
       tree.update(
         <WorkspaceBody
@@ -1787,28 +1818,103 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
           workspaceVisible
           topInset={84}
           bottomInset={192}
-          viewportBottomInset={430}
+          viewportBottomInset={192}
           sheetTopY={liveSheetY}
           sheetTopYMax={660}
         />,
       );
     });
-    expect(
-      flattenStyle(
-        tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style,
-      ).marginBottom,
-    ).toBe(502);
-    expect(
-      flattenStyle(
-        tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
-      ).height,
-    ).toBe(502);
+    const vpCramped = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' });
+    const tailCramped = tree.root.findByProps({
+      testID: 'cobrowser-web-tail-extension-shared:t1',
+    });
+    expect(flattenStyle(vpCramped.props.style).height).toBe(0);
+    expect(flattenStyle(vpCramped.props.style).opacity).toBe(0);
+    expect(vpCramped.props.pointerEvents).toBe('none');
+    expect(flattenStyle(tailCramped.props.style).top).toBe(0);
+    expect(tailCramped.props.pointerEvents).toBe('none');
+    expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 0, right: 0 });
+    expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t1']).toHaveLength(1);
+
+    // 5) 恢复至 peek（liveSheetY=660）并展开底部地址栏（zIndex 6）：
+    //    先验证恢复后视口完整回归 504pt 且可点击，再展开地址栏验证视口底边严格高于地址栏顶沿 4pt（零重叠，修复原 22pt 重叠）！
+    liveSheetY.value = 660;
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-fade-ext"
+          workspaceVisible
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={192}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={660}
+        />,
+      );
+    });
+    const vpRestored = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' });
+    expect(flattenStyle(vpRestored.props.style).height).toBe(504);
+    expect(vpRestored.props.pointerEvents).toBe('auto');
     expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 24, right: 0 });
+
     await act(async () => {
       findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
     });
     const dockNode = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
-    expect(Number(flattenStyle(dockNode.props.style).zIndex)).toBe(6);
+    const dockStyle = flattenStyle(dockNode.props.style);
+    const dockBarTopY =
+      (dockStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0;
+    const vpWithDock = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' });
+    const vpWithDockH = Number(flattenStyle(vpWithDock.props.style).height);
+    const vpWithDockBottomY = 84 + vpWithDockH;
+    expect(Number(dockStyle.zIndex)).toBe(6);
+    // 默认 44pt 地址栏顶沿 = 660 - 38 - 12 - 44 = 566 -> 视口底沿必须 <= 562（零重叠，4pt 安全间隙）
+    expect(dockBarTopY).toBe(566);
+    expect(vpWithDockBottomY).toBe(562);
+    expect(vpWithDockBottomY).toBeLessThan(dockBarTopY);
+    expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 0, right: 0 });
+    expect(
+      flattenStyle(
+        tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
+      ).top,
+    ).toBe(vpWithDockH);
+
+    // 模拟实测地址栏卡片增高至 68pt（如大字号/报错）：视口底沿同步退至 542 - 4 = 538，仍零重叠
+    await act(async () => {
+      tree.root
+        .findByProps({ testID: 'cobrowser-bottom-toolbar-card' })
+        .props.onLayout({ nativeEvent: { layout: { height: 68 } } });
+      tree.update(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-fade-ext"
+          workspaceVisible
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={192}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={660}
+        />,
+      );
+    });
+    const dockNodeTall = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
+    const dockTallTopY =
+      (flattenStyle(dockNodeTall.props.style).transform as Array<{ translateY?: number }>)?.[0]
+        ?.translateY ?? 0;
+    const vpTallBottomY =
+      84 +
+      Number(
+        flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style,
+        ).height,
+      );
+    expect(dockTallTopY).toBe(542);
+    expect(vpTallBottomY).toBe(538);
+    expect(vpTallBottomY).toBeLessThan(dockTallTopY);
+
+    // 保持同一个 WebView 实例，无重建
+    expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t1']).toHaveLength(1);
 
     await act(async () => {
       tree.unmount();

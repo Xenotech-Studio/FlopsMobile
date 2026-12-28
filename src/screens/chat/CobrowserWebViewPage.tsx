@@ -83,7 +83,7 @@ import {
   COBROWSER_INDICATOR_RESERVE,
   computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
-  computeCobrowserWebViewBottomLayout,
+  computeCobrowserWebViewViewportLayout,
   createSheetSnapInFlightGuard,
 } from '../../utils/cobrowserDockGeometry';
 import {
@@ -946,11 +946,14 @@ export function CobrowserWebViewPage({
   });
 
   const hostHeightSV = useSharedValue(0);
-  const [hostHeight, setHostHeight] = useState(0);
+  const [, setStandaloneHostHeight] = useState(0);
   const barHeightSV = useSharedValue(COBROWSER_DOCK_DEFAULT_BAR_HEIGHT);
   const bannerHeightSV = useSharedValue(COBROWSER_BANNER_CLEARANCE_HEIGHT);
+  const bannerVisibleSV = useSharedValue(false);
+  const toolbarOpenSV = useSharedValue(toolbarOpen);
   const infoOpenSV = useSharedValue(infoOpen);
   const addressEditingSV = useSharedValue(addressEditing);
+  toolbarOpenSV.value = toolbarOpen;
   infoOpenSV.value = infoOpen;
   addressEditingSV.value = addressEditing;
   const fallbackSheetTopYSV = useSharedValue(0);
@@ -1002,12 +1005,14 @@ export function CobrowserWebViewPage({
   const handleContainerLayout = useCallback(
     (e: { nativeEvent: { layout: { height: number } } }) => {
       const nextH = e.nativeEvent.layout.height;
-      hostHeightSV.value = nextH;
-      if (Number.isFinite(nextH) && nextH > 0) {
-        setHostHeight((prev) => (Math.abs(prev - nextH) < 1 ? prev : nextH));
+      if (Number.isFinite(nextH) && nextH >= 0) {
+        hostHeightSV.value = nextH;
+        if (!hasSheetTopY) {
+          setStandaloneHostHeight((prev) => (Math.abs(prev - nextH) < 1 ? prev : nextH));
+        }
       }
     },
-    [hostHeightSV],
+    [hostHeightSV, hasSheetTopY],
   );
   const handleToolbarCardLayout = useCallback(
     (e: { nativeEvent: { layout: { height: number } } }) => {
@@ -1420,26 +1425,50 @@ export function CobrowserWebViewPage({
       }),
     [currentSampledPageCanvas, loading, colors.drawerBackground, isDark, webError, processTerminated],
   );
-  // 分离「可交互 WebView 视口」与「独立同背景色底端延伸层」：
-  // 真实视口底边止于 sheetTopY - 72（探入 96pt 底部渐变顶部轻羽化区 24pt、严格高于 TabIndicator 热区 26pt 与 sheet 72pt），
-  // 让 iOS/Android 各类网页（含严格 CSP 与 position:fixed/sticky 底部栏）零 DOM 侵入即可完整可见可点；
-  // 下方由独立同色延伸层无缝承接进入渐变与 sheet 背后。
+  // 同源实时坐标系分离「可交互 WebView 视口」与「独立同背景色底端延伸层」：
+  // 直接以 sheetTopY（拖拽/键盘 UI 线程实时坐标）+ 实测地址栏高度（barHeightSV）+ 顶部提示条高度为真源，
+  // 保证任意拖动帧、键盘升降、地址栏展开/报错增高与极窄态下视口底边绝不被 sheet/tab/地址栏覆盖，
+  // 极窄空间诚实收缩为 0 隐藏（保持挂载不丢现场）而非虚构最小高度。
   const effectiveSheetBottomInset =
     sheetBottomInset ?? Math.max(0, viewportBottomInset - COBROWSER_INDICATOR_RESERVE);
-  const webViewBottomLayout = useMemo(
+  const [viewportInteractive, setViewportInteractive] = useState<boolean>(
     () =>
-      computeCobrowserWebViewBottomLayout({
-        sheetBottomInset: effectiveSheetBottomInset,
+      computeCobrowserWebViewViewportLayout({
+        sheetTopY: activeSheetTopY.value,
+        sheetTopYMax,
+        hasSheetTopY,
         topInset,
-        hostHeight,
-      }),
-    [effectiveSheetBottomInset, topInset, hostHeight],
+        bannerVisible: bannerVisibleSV.value,
+        bannerHeight: bannerHeightSV.value,
+        toolbarOpen: toolbarOpenSV.value,
+        addressEditing: addressEditingSV.value,
+        infoOpen: infoOpenSV.value,
+        barHeight: barHeightSV.value,
+        hostHeight: hostHeightSV.value,
+        fallbackSheetBottomInset: effectiveSheetBottomInset,
+      }).visible,
   );
-  // iOS 可选柔和羽化区滚动余量（24pt）：iOS 常规滚动可把最后 24pt 轻羽化区也拉至完全透明处，
-  // 且不依赖 contentInset 来抬升 position:fixed（fixed 已由真实视口底边承托）。
+  const [iosFeatherInsetBottom, setIosFeatherInsetBottom] = useState<number>(
+    () =>
+      computeCobrowserWebViewViewportLayout({
+        sheetTopY: activeSheetTopY.value,
+        sheetTopYMax,
+        hasSheetTopY,
+        topInset,
+        bannerVisible: bannerVisibleSV.value,
+        bannerHeight: bannerHeightSV.value,
+        toolbarOpen: toolbarOpenSV.value,
+        addressEditing: addressEditingSV.value,
+        infoOpen: infoOpenSV.value,
+        barHeight: barHeightSV.value,
+        hostHeight: hostHeightSV.value,
+        fallbackSheetBottomInset: effectiveSheetBottomInset,
+      }).iosFeatherInsetBottom,
+  );
+  // iOS 可选柔和羽化区滚动余量（0..24pt）：仅在地址栏开关或极窄跨阈时更新，不靠 contentInset 抬升 fixed
   const webViewContentInset = useMemo(
-    () => ({ top: 0, left: 0, bottom: webViewBottomLayout.iosFeatherInsetBottom, right: 0 }),
-    [webViewBottomLayout.iosFeatherInsetBottom],
+    () => ({ top: 0, left: 0, bottom: iosFeatherInsetBottom, right: 0 }),
+    [iosFeatherInsetBottom],
   );
 
   useEffect(() => {
@@ -2788,64 +2817,6 @@ export function CobrowserWebViewPage({
     [renderDockInHost, onBottomDockPropsChange, tab.key],
   );
 
-  // ── 不可在应用内 WebView 加载的标签（严禁挂载 <WebView>） ──
-  if (!canLoad || !activeLoadUrl || !webViewSource) {
-    const isUnverifiable = tab.provenance === 'unverifiable_no_instance';
-    const badgeText = isUnverifiable ? '无法验证来源' : tab.urlInfo.badge;
-    const explanationText = isUnverifiable
-      ? '该共享标签目前没有活跃设备实例，现有服务端接口未返回来源设备字段，无法核验归属，已保守停用应用内加载。请在电脑端重新打开该标签后再刷新。'
-      : tab.urlInfo.explanation;
-
-    return (
-      <View
-        style={[
-          styles.blockedWrap,
-          { paddingTop: topInset + 16, paddingBottom: viewportBottomInset + 16 },
-        ]}
-        testID={
-          isUnverifiable ? 'cobrowser-webview-unverifiable' : `cobrowser-webview-blocked-${tab.urlInfo.kind}`
-        }
-      >
-        <View style={styles.blockedCard}>
-          <Ionicons
-            name={nonLoadableIcon(tab)}
-            size={36}
-            color={colors.textSecondary}
-            style={styles.blockedIcon}
-          />
-          <Text style={styles.blockedTitle} numberOfLines={2}>
-            {tab.title}
-          </Text>
-          {badgeText ? (
-            <View style={styles.badgePill}>
-              <Text style={styles.badgePillText}>{badgeText}</Text>
-            </View>
-          ) : null}
-          {tab.urlInfo.displayUrl ? (
-            <Text style={styles.blockedUrl} selectable testID="cobrowser-blocked-url">
-              {tab.urlInfo.displayUrl}
-            </Text>
-          ) : null}
-          <Text style={styles.blockedExplanation}>{explanationText}</Text>
-          <Text style={styles.blockedMeta}>{formatDeviceLine(tab)}</Text>
-          <TouchableOpacity
-            style={styles.actionBtn}
-            onPress={handleRefreshTabs}
-            disabled={refreshing}
-            activeOpacity={0.7}
-            testID="cobrowser-blocked-refresh-btn"
-          >
-            {refreshing ? (
-              <ActivityIndicator size="small" color={colors.textPrimary} />
-            ) : (
-              <Text style={styles.actionBtnText}>刷新状态</Text>
-            )}
-          </TouchableOpacity>
-        </View>
-      </View>
-    );
-  }
-
   const activeDeferredNav =
     pendingDeferredNav &&
     pendingDeferredNav.ownerIdentity === ownerIdentity &&
@@ -2921,6 +2892,203 @@ export function CobrowserWebViewPage({
                       text: '明文 HTTP 网页，本机独立会话加载（iOS 策略可能限制公网 HTTP）。',
                     }
                   : null;
+
+  const isBannerVisibleNow = Boolean(
+    canLoad && activeLoadUrl && webViewSource && activeBanner && bannerUnoccluded,
+  );
+  bannerVisibleSV.value = isBannerVisibleNow;
+
+  // UI 线程同步视口可见性与 iOS 轻羽化余量（仅跨阈时回调 JS，常规连续拖动零 JS 状态重渲染）
+  useAnimatedReaction(
+    () => {
+      const vp = computeCobrowserWebViewViewportLayout({
+        sheetTopY: activeSheetTopY.value,
+        sheetTopYMax,
+        hasSheetTopY,
+        topInset,
+        bannerVisible: bannerVisibleSV.value,
+        bannerHeight: bannerHeightSV.value,
+        toolbarOpen: toolbarOpenSV.value,
+        addressEditing: addressEditingSV.value,
+        infoOpen: infoOpenSV.value,
+        barHeight: barHeightSV.value,
+        hostHeight: hostHeightSV.value,
+        fallbackSheetBottomInset: effectiveSheetBottomInset,
+      });
+      return `${vp.visible ? 1 : 0}:${vp.iosFeatherInsetBottom}`;
+    },
+    (nextSig, prevSig) => {
+      if (nextSig !== prevSig) {
+        const parts = nextSig.split(':');
+        const nextVis = parts[0] === '1';
+        const nextFeather = Number(parts[1] || '0');
+        runOnJS(setViewportInteractive)(nextVis);
+        runOnJS(setIosFeatherInsetBottom)(nextFeather);
+      }
+    },
+    [hasSheetTopY, sheetTopYMax, topInset, effectiveSheetBottomInset],
+  );
+
+  // React 依赖变更兜底（地址栏展开/收起、banner 显隐、sheetBottomInset 变化时同步可见性与羽化余量）
+  useEffect(() => {
+    const vp = computeCobrowserWebViewViewportLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      hasSheetTopY,
+      topInset,
+      bannerVisible: isBannerVisibleNow,
+      bannerHeight: bannerHeightSV.value,
+      toolbarOpen,
+      addressEditing,
+      infoOpen,
+      barHeight: barHeightSV.value,
+      hostHeight: hostHeightSV.value,
+      fallbackSheetBottomInset: effectiveSheetBottomInset,
+    });
+    setViewportInteractive((prev) => (prev === vp.visible ? prev : vp.visible));
+    setIosFeatherInsetBottom((prev) =>
+      prev === vp.iosFeatherInsetBottom ? prev : vp.iosFeatherInsetBottom,
+    );
+  }, [
+    hasSheetTopY,
+    activeSheetTopY,
+    sheetTopYMax,
+    topInset,
+    isBannerVisibleNow,
+    bannerHeightSV,
+    toolbarOpen,
+    addressEditing,
+    infoOpen,
+    barHeightSV,
+    hostHeightSV,
+    effectiveSheetBottomInset,
+  ]);
+
+  // 实时视口与独立同色延伸层样式（同源 worklet 驱动，严格对齐 sheetTopY 与实测 barHeightSV；
+  // 诚实平台取舍：连续拖动/键盘期间会实时更新原生 WebView 容器高度以保证 position:fixed 不被覆盖，
+  // 在重型 JS 网页或低端 Android 设备上可能带来一定的布局重排开销，但绝不会让底部按钮落入遮挡区）。
+  const webViewportAnimStyle = useAnimatedStyle(() => {
+    const vp = computeCobrowserWebViewViewportLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      hasSheetTopY,
+      topInset,
+      bannerVisible: bannerVisibleSV.value,
+      bannerHeight: bannerHeightSV.value,
+      toolbarOpen: toolbarOpenSV.value,
+      addressEditing: addressEditingSV.value,
+      infoOpen: infoOpenSV.value,
+      barHeight: barHeightSV.value,
+      hostHeight: hostHeightSV.value,
+      fallbackSheetBottomInset: effectiveSheetBottomInset,
+    });
+    if (!vp.usesLiveHeight) {
+      return {
+        flex: 1,
+        marginBottom: vp.fallbackBottomInset,
+        opacity: 1,
+      };
+    }
+    return {
+      position: 'absolute',
+      top: 0,
+      left: 0,
+      right: 0,
+      height: vp.viewportHeight,
+      opacity: vp.visible ? 1 : 0,
+    };
+  });
+
+  const webTailExtensionAnimStyle = useAnimatedStyle(() => {
+    const vp = computeCobrowserWebViewViewportLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      hasSheetTopY,
+      topInset,
+      bannerVisible: bannerVisibleSV.value,
+      bannerHeight: bannerHeightSV.value,
+      toolbarOpen: toolbarOpenSV.value,
+      addressEditing: addressEditingSV.value,
+      infoOpen: infoOpenSV.value,
+      barHeight: barHeightSV.value,
+      hostHeight: hostHeightSV.value,
+      fallbackSheetBottomInset: effectiveSheetBottomInset,
+    });
+    if (!vp.usesLiveHeight) {
+      return {
+        position: 'absolute',
+        left: 0,
+        right: 0,
+        bottom: 0,
+        height: vp.fallbackBottomInset,
+      };
+    }
+    return {
+      position: 'absolute',
+      left: 0,
+      right: 0,
+      top: vp.viewportHeight,
+      bottom: 0,
+    };
+  });
+
+  // ── 不可在应用内 WebView 加载的标签（严禁挂载 <WebView>） ──
+  if (!canLoad || !activeLoadUrl || !webViewSource) {
+    const isUnverifiable = tab.provenance === 'unverifiable_no_instance';
+    const badgeText = isUnverifiable ? '无法验证来源' : tab.urlInfo.badge;
+    const explanationText = isUnverifiable
+      ? '该共享标签目前没有活跃设备实例，现有服务端接口未返回来源设备字段，无法核验归属，已保守停用应用内加载。请在电脑端重新打开该标签后再刷新。'
+      : tab.urlInfo.explanation;
+
+    return (
+      <View
+        style={[
+          styles.blockedWrap,
+          { paddingTop: topInset + 16, paddingBottom: viewportBottomInset + 16 },
+        ]}
+        testID={
+          isUnverifiable ? 'cobrowser-webview-unverifiable' : `cobrowser-webview-blocked-${tab.urlInfo.kind}`
+        }
+      >
+        <View style={styles.blockedCard}>
+          <Ionicons
+            name={nonLoadableIcon(tab)}
+            size={36}
+            color={colors.textSecondary}
+            style={styles.blockedIcon}
+          />
+          <Text style={styles.blockedTitle} numberOfLines={2}>
+            {tab.title}
+          </Text>
+          {badgeText ? (
+            <View style={styles.badgePill}>
+              <Text style={styles.badgePillText}>{badgeText}</Text>
+            </View>
+          ) : null}
+          {tab.urlInfo.displayUrl ? (
+            <Text style={styles.blockedUrl} selectable testID="cobrowser-blocked-url">
+              {tab.urlInfo.displayUrl}
+            </Text>
+          ) : null}
+          <Text style={styles.blockedExplanation}>{explanationText}</Text>
+          <Text style={styles.blockedMeta}>{formatDeviceLine(tab)}</Text>
+          <TouchableOpacity
+            style={styles.actionBtn}
+            onPress={handleRefreshTabs}
+            disabled={refreshing}
+            activeOpacity={0.7}
+            testID="cobrowser-blocked-refresh-btn"
+          >
+            {refreshing ? (
+              <ActivityIndicator size="small" color={colors.textPrimary} />
+            ) : (
+              <Text style={styles.actionBtnText}>刷新状态</Text>
+            )}
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
 
   const topSurfaceBg = compatibleTopChrome?.hex ?? colors.drawerBackground;
 
@@ -3051,11 +3219,9 @@ export function CobrowserWebViewPage({
           </View>
         ) : (
           <>
-            <View
-              style={[
-                styles.webViewport,
-                { marginBottom: webViewBottomLayout.webViewBottomInset },
-              ]}
+            <Reanimated.View
+              style={[styles.webViewport, webViewportAnimStyle]}
+              pointerEvents={viewportInteractive ? 'auto' : 'none'}
               testID={`cobrowser-web-viewport-${tab.key}`}
             >
               <WebView
@@ -3095,20 +3261,16 @@ export function CobrowserWebViewPage({
                 onRenderProcessGone={handleRenderProcessGone}
                 testID={`cobrowser-webview-${tab.key}`}
               />
-            </View>
-            {webViewBottomLayout.tailExtensionHeight > 0 ? (
-              <View
-                style={[
-                  styles.webTailExtension,
-                  {
-                    height: webViewBottomLayout.tailExtensionHeight,
-                    backgroundColor: pageCanvasBg,
-                  },
-                ]}
-                pointerEvents="none"
-                testID={`cobrowser-web-tail-extension-${tab.key}`}
-              />
-            ) : null}
+            </Reanimated.View>
+            <Reanimated.View
+              style={[
+                styles.webTailExtension,
+                { backgroundColor: pageCanvasBg },
+                webTailExtensionAnimStyle,
+              ]}
+              pointerEvents="none"
+              testID={`cobrowser-web-tail-extension-${tab.key}`}
+            />
           </>
         )}
 
@@ -3658,16 +3820,16 @@ function createStyles(c: AppColors) {
       flex: 1,
       position: 'relative',
       backgroundColor: c.drawerBackground,
+      overflow: 'hidden',
     },
     webViewport: {
-      flex: 1,
       backgroundColor: 'transparent',
+      overflow: 'hidden',
     },
     webTailExtension: {
       position: 'absolute',
       left: 0,
       right: 0,
-      bottom: 0,
     },
     webViewContainer: {
       flex: 1,
