@@ -347,11 +347,13 @@ export function WorkspaceBody({
             a.viewportBottomInset === b.viewportBottomInset &&
             a.infoOpen === b.infoOpen &&
             a.addressEditing === b.addressEditing &&
+            a.navExpanded === b.navExpanded &&
             a.addressDraft === b.addressDraft &&
             a.addressError === b.addressError &&
             a.canGoBack === b.canGoBack &&
             a.canGoForward === b.canGoForward &&
             a.loading === b.loading &&
+            a.progress === b.progress &&
             a.refreshing === b.refreshing &&
             a.showResetOrigin === b.showResetOrigin &&
             a.allDevicesOffline === b.allDevicesOffline &&
@@ -901,6 +903,25 @@ export function WorkspaceBody({
     );
   }
 
+  const activeCobrowserDockSlot =
+    workspaceVisible &&
+    !pending &&
+    cobrowser.conversationId === (conversationId ?? '') &&
+    selectedTab?.mode === 'cobrowser' &&
+    selectedTab.id &&
+    cobrowserDockSlot &&
+    cobrowserDockSlot.ownerKey === titleOwnerKey &&
+    cobrowserDockSlot.tabKey === selectedTab.id
+      ? cobrowserDockSlot
+      : null;
+  const isCobrowserAddressEditing =
+    workspaceVisible &&
+    !pending &&
+    cobrowserAddressEditingState.ownerKey === titleOwnerKey &&
+    Boolean(selectedTab?.mode === 'cobrowser' && selectedTab.id) &&
+    cobrowserAddressEditingState.tabId === selectedTab?.id;
+  const isTabIndicatorHidden = Boolean(activeCobrowserDockSlot) || isCobrowserAddressEditing;
+
   return (
     <View style={styles.body} onStartShouldSetResponderCapture={handleUserTouch}>
       <GestureDetector gesture={contentPan}>
@@ -1066,33 +1087,20 @@ export function WorkspaceBody({
         onSelect={setSelectedKey}
         onPressActiveTab={handlePressActiveTab}
         compactTouchTarget={isCobrowserMode}
-        hidden={
-          workspaceVisible &&
-          !pending &&
-          cobrowserAddressEditingState.ownerKey === titleOwnerKey &&
-          Boolean(selectedTab?.mode === 'cobrowser' && selectedTab.id) &&
-          cobrowserAddressEditingState.tabId === selectedTab?.id
-        }
+        hidden={isTabIndicatorHidden}
         pan={indicatorPan}
         dragStyle={indicatorDragStyle}
         animStyle={indicatorAnimStyle}
         styles={styles}
         colors={colors}
       />
-      {/* 浏览器底部临时地址栏与信息面板：作为 WorkspaceBody 最顶层兄弟节点（zIndex 6）渲染在
-          bottomFade（zIndex 4）与 TabIndicator（zIndex 5）之上，绝不被渐变色遮挡，同时仍在
-          collabWorkspaceLayer 内部（位于聊天 BottomSheet 与 topBar 之下）。 */}
-      {workspaceVisible &&
-      !pending &&
-      cobrowser.conversationId === (conversationId ?? '') &&
-      selectedTab?.mode === 'cobrowser' &&
-      selectedTab.id &&
-      cobrowserDockSlot &&
-      cobrowserDockSlot.ownerKey === titleOwnerKey &&
-      cobrowserDockSlot.tabKey === selectedTab.id ? (
+      {/* Safari 风格三浮岛浏览器工具栏与菜单/信息浮层：原地接管底部小点+小胶囊位置，
+          作为 WorkspaceBody 最顶层兄弟节点（zIndex 6）渲染在 bottomFade（zIndex 4）与 TabIndicator（zIndex 5）之上，
+          绝不被渐变色遮挡，同时绝不改变 WebView 视口高度与原生留白。 */}
+      {activeCobrowserDockSlot ? (
         <CobrowserBottomDock
-          key={cobrowserDockSlot.props.ownerIdentity}
-          {...cobrowserDockSlot.props}
+          key={activeCobrowserDockSlot.props.ownerIdentity}
+          {...activeCobrowserDockSlot.props}
         />
       ) : null}
     </View>
@@ -1172,6 +1180,20 @@ function TabIndicator({
    * 常态（四个模式 + 几篇文档）都挂着。
    */
   const scrollable = tabs.length > MAX_STATIC_TABS;
+  /** 三浮岛收起回归小点+小胶囊时的自然微弹过渡（约 250–280ms），与三浮岛弹簧手感呼应。 */
+  const revealProgress = useSharedValue(hidden ? 0 : 1);
+  useEffect(() => {
+    revealProgress.value = hidden
+      ? 0
+      : withSpring(1, { damping: 22, stiffness: 260, mass: 0.85 });
+  }, [hidden, revealProgress]);
+  const revealAnimStyle = useAnimatedStyle(() => {
+    const p = revealProgress.value;
+    return {
+      opacity: p,
+      transform: [{ scale: 0.94 + 0.06 * p }],
+    };
+  });
   const tabItems = tabs.map((tab) =>
     tab.key === selectedKey ? (
       tab.mode === 'cobrowser' && tab.id ? (
@@ -1183,7 +1205,7 @@ function TabIndicator({
           hitSlop={HIT_SLOP}
           accessibilityRole="button"
           accessibilityLabel={labelOf(tab)}
-          accessibilityHint="再次点击展开或收起底部地址栏与网页操作"
+          accessibilityHint="点击展开底部浏览器工具栏"
           testID={`collab-tab-pill-${tab.key}`}
         >
           <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
@@ -1232,16 +1254,20 @@ function TabIndicator({
             contentContainerStyle={styles.tabStripCompactScrollContent}
             testID="collab-tab-indicator-cluster"
           >
-            <Reanimated.View style={[styles.tabStripRow, dragStyle]}>{tabItems}</Reanimated.View>
+            <Reanimated.View style={revealAnimStyle}>
+              <Reanimated.View style={[styles.tabStripRow, dragStyle]}>{tabItems}</Reanimated.View>
+            </Reanimated.View>
           </ScrollView>
         ) : (
           <GestureDetector gesture={pan}>
-            <Reanimated.View
-              style={[styles.tabStripRow, styles.tabStripCompactCluster, dragStyle]}
-              pointerEvents={hidden ? 'none' : 'auto'}
-              testID="collab-tab-indicator-cluster"
-            >
-              {tabItems}
+            <Reanimated.View style={revealAnimStyle} pointerEvents={hidden ? 'none' : 'box-none'}>
+              <Reanimated.View
+                style={[styles.tabStripRow, styles.tabStripCompactCluster, dragStyle]}
+                pointerEvents={hidden ? 'none' : 'auto'}
+                testID="collab-tab-indicator-cluster"
+              >
+                {tabItems}
+              </Reanimated.View>
             </Reanimated.View>
           </GestureDetector>
         )}

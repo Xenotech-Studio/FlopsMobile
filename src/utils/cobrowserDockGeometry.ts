@@ -218,15 +218,15 @@ export function computeCobrowserWebViewViewportLayout(
   };
 }
 
-/** 浏览态底部临时地址栏底沿与底部网站标签胶囊上沿的间距（4pt 净空于 TabIndicator 8pt 上留白/hitSlop 之外，零重叠零抢触）。 */
+/** 浏览态与编辑态底部展开三岛工具栏底沿与 sheet 顶沿的安全间距（原地替代走马灯胶囊，不再双行堆叠）。 */
 export const COBROWSER_DOCK_PILL_GAP = 12;
-/** 编辑聚焦态（底部标签行让位）地址栏底沿与 sheet 顶沿的安全间距。 */
+/** 底部三岛工具栏（浏览态/编辑态原地替代底部标签行）底沿与 sheet 顶沿的安全间距。 */
 export const COBROWSER_DOCK_SHEET_EDIT_GAP = 8;
 /** 顶部标题/按钮栏下沿与临时地址栏/信息面板顶沿的最小安全间距。 */
 export const COBROWSER_DOCK_TOP_MARGIN = 6;
 /** 信息面板与地址栏卡片之间的间距。 */
 export const COBROWSER_DOCK_INFO_GAP = 6;
-/** 尚未测量 onLayout 时地址栏卡片的默认高度。 */
+/** 尚未测量 onLayout 时三岛工具栏的默认高度（44pt 浮岛）。 */
 export const COBROWSER_DOCK_DEFAULT_BAR_HEIGHT = 44;
 /** 信息面板在空间充裕时的最大高度。 */
 export const COBROWSER_DOCK_INFO_MAX_HEIGHT = 220;
@@ -336,6 +336,33 @@ export function computeTabIndicatorLayout(
   };
 }
 
+export type CobrowserNavControlMode =
+  | 'disabled'
+  | 'direct_back'
+  | 'direct_forward'
+  | 'expand_trigger'
+  | 'dual_arrows';
+
+/**
+ * 左侧导航浮岛四态纯函数判定：
+ * - 空历史（!back && !forward）：禁用单圆钮；
+ * - 仅有后退历史（back && !forward）：单圆钮 `<`，点击直接后退；
+ * - 仅有前进历史（!back && forward）：单圆钮 `>`，点击直接前进（无需盲点禁用 `<` 找前进）；
+ * - 同时存在后退与前进历史（back && forward）：
+ *   - 默认收起为单圆钮 `<`（expand_trigger），首次点击展开为左右双箭头胶囊 `[ < | > ]`（不导航）；
+ *   - 展开后（dual_arrows）再次点击具体 `<` / `>` 执行实际导航。
+ */
+export function resolveCobrowserNavControlMode(
+  canGoBack: boolean,
+  canGoForward: boolean,
+  navExpanded: boolean,
+): CobrowserNavControlMode {
+  if (!canGoBack && !canGoForward) return 'disabled';
+  if (canGoBack && !canGoForward) return 'direct_back';
+  if (!canGoBack && canGoForward) return 'direct_forward';
+  return navExpanded ? 'dual_arrows' : 'expand_trigger';
+}
+
 export function computeCobrowserDockLayout(
   input: CobrowserDockLayoutInput,
 ): CobrowserDockLayout {
@@ -347,19 +374,14 @@ export function computeCobrowserDockLayout(
   const ceilingY = input.topInset + COBROWSER_DOCK_TOP_MARGIN;
 
   let anchorBottomY: number;
-  let indicatorOpacity = 1;
   let usesSheetSafeAnchor = false;
 
   if (input.hasSheetTopY) {
     const ind = computeTabIndicatorLayout(input.sheetTopY, input.sheetTopYMax, input.topInset);
-    indicatorOpacity = ind.opacity;
-    if (input.addressEditing) {
-      // 编辑聚焦态：底部标签行临时让位，地址栏直接锚定在 sheet 顶沿上方真实安全区（绝不侵入顶栏）
-      anchorBottomY = ind.effectiveSheetY - COBROWSER_DOCK_SHEET_EDIT_GAP;
-      usesSheetSafeAnchor = true;
-    } else {
-      anchorBottomY = ind.pillTopY - COBROWSER_DOCK_PILL_GAP;
-    }
+    // 单层原地过渡：展开后的三岛浏览器工具栏与编辑栏均原地替代底部走马灯胶囊，
+    // 直接锚定在实时抽屉顶沿上方安全间距处（不双行堆叠、不改变 WebView 视口与留白）。
+    anchorBottomY = ind.effectiveSheetY - COBROWSER_DOCK_SHEET_EDIT_GAP;
+    usesSheetSafeAnchor = true;
   } else {
     anchorBottomY =
       typeof input.fallbackAnchorBottomY === 'number'
@@ -369,9 +391,9 @@ export function computeCobrowserDockLayout(
 
   const rawAvailableHeight = Math.max(0, anchorBottomY - ceilingY);
   const cramped = rawAvailableHeight < safeBarHeight;
-  // 防半截硬约束：只有真实可用空间 >= 完整地址栏高度（且浏览态下底部胶囊未被压没）时才呈现；
-  // 极窄空间直接整体隐藏（boxHeight = 0, opacity = 0），绝不把地址栏裁成半截，也不虚构空间。
-  const visible = !cramped && (input.addressEditing ? true : indicatorOpacity > 0);
+  // 防半截硬约束：只有真实可用空间 >= 完整工具栏高度时才呈现；
+  // 极窄空间直接整体隐藏（boxHeight = 0, opacity = 0），绝不把工具栏裁成半截，也不虚构空间。
+  const visible = !cramped;
   const boxHeight = visible ? rawAvailableHeight : 0;
 
   const rawInfoSpace =

@@ -163,7 +163,7 @@ jest.mock('react-native-reanimated', () => {
   const { View } = require('react-native');
   return {
     __esModule: true,
-    default: { View },
+    default: { View, createAnimatedComponent: (Comp: unknown) => Comp },
     runOnJS: (fn: unknown) => fn,
     useAnimatedReaction: (
       prepare: () => unknown,
@@ -966,14 +966,15 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       expect.objectContaining({ hex: '#fef3c7', statusBarStyle: 'dark' }),
     );
 
-    // 唤出底部临时地址栏，验证：
-    // 1) 真实组件绘制层级：cobrowser-bottom-toolbar 是 WorkspaceBody 最顶层兄弟节点（zIndex 6），
+    // 唤出底部三浮岛工具栏，验证：
+    // 1) 原地接管：展开三浮岛时底部 TabIndicator 同步隐藏让位（pointerEvents='none', opacity=0），不双层叠罗汉；
+    // 2) 真实组件绘制层级：cobrowser-bottom-toolbar 是 WorkspaceBody 最顶层兄弟节点（zIndex 6），
     //    严格在 bottomFade（zIndex 4）与 TabIndicator（zIndex 5）之后/之上渲染，绝不被渐变色遮挡！
-    // 2) 同源定位：向下拖 sheet (480 -> 660) 恒保持 12pt 间距（4pt 净空于 TabIndicator 之上）零分离！
+    // 3) 同源定位：向下拖 sheet (480 -> 660) 底沿恒贴抽屉上沿上方 8pt 零分离！
     await act(async () => {
       findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
     });
-    const checkRenderOrderAndSyncedGap = (expectedPillTopY: number) => {
+    const checkRenderOrderAndSyncedGap = (expectedSheetY: number) => {
       const dockNode = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
       const dockStyle = flattenStyle(dockNode.props.style);
       const fadeNode = tree.root.findAllByProps({ testID: 'collab-workspace-bottom-fade' })[0];
@@ -985,6 +986,9 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       expect(Number(fadeStyle.zIndex)).toBe(4);
       expect(Number(indicatorStyle.zIndex)).toBe(5);
       expect(Number(dockStyle.zIndex)).toBe(6);
+      // 原地接管证明：展开态下 TabIndicator 隐藏且禁触摸
+      expect(indicatorNode.props.pointerEvents).toBe('none');
+      expect(indicatorStyle.opacity).toBe(0);
 
       // 真实兄弟顺序证明：cobrowser-bottom-toolbar 不再陷在 pager 内，而是与 bottomFade / TabIndicator 同级且排在最后
       const jsonStr = JSON.stringify(tree.toJSON());
@@ -995,13 +999,12 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       expect(indicatorPos).toBeGreaterThan(fadePos);
       expect(dockPos).toBeGreaterThan(indicatorPos);
 
-      // 同源几何证明：barTopY = expectedPillTopY - 12 - 44，底沿距离 pillTopY 恒 12pt（高于 TabIndicator 上沿 4pt）
+      // 同源几何证明：单层原地接管，barBottomY === expectedSheetY - 8
       const barTopY = (dockStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0;
       const barBottomY = barTopY + 44;
-      expect(expectedPillTopY - barBottomY).toBe(12);
+      expect(expectedSheetY - barBottomY).toBe(8);
     };
-    // sheetY=480 -> pillTopY = 480 - 10 - 28 = 442
-    checkRenderOrderAndSyncedGap(442);
+    checkRenderOrderAndSyncedGap(480);
 
     liveSheetY.value = 660;
     await act(async () => {
@@ -1019,8 +1022,8 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         />,
       );
     });
-    // sheetY=660 -> pillTopY = 660 - 10 - 28 = 622，即使静态 viewportBottomInset 仍为 310 也紧贴不分离
-    checkRenderOrderAndSyncedGap(622);
+    // sheetY=660 -> anchorBottomY = 660 - 8 = 652，即使静态 viewportBottomInset 仍为 310 也紧贴不分离
+    checkRenderOrderAndSyncedGap(660);
 
     // 点开地址栏编辑态：底部 TabIndicator 临时让位（pointerEvents='none' + opacity=0）
     const kbDismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(jest.fn());
@@ -1135,8 +1138,12 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
           />,
         );
       });
+      // 取消编辑回到三浮岛浏览态，点击右侧向下箭头立即收起三浮岛并恢复底部小点+小胶囊
       await act(async () => {
         findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+      });
+      await act(async () => {
+        findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
       });
       const indicatorRestored = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
       expect(indicatorRestored.props.pointerEvents).toBe('box-none');
@@ -1157,6 +1164,10 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
             sheetTopYMax={700}
           />,
         );
+      });
+      // 重新展开三浮岛后进入编辑态，验证降 sheet 保护已解除
+      await act(async () => {
+        findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
       });
       await act(async () => {
         findPressable(tree, 'cobrowser-address-bar').props.onPress();
@@ -1929,13 +1940,13 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     expect(panelPos).toBeGreaterThan(backdropPos);
     expect(toolbarPos).toBeGreaterThan(panelPos);
 
-    // 遮罩精确覆于 [topInset=84, barTopY=566] 网页区，不压顶栏/底栏/标签/sheet；同时底层 webViewport 锁死 pointerEvents='none'
+    // 遮罩精确覆于 [topInset=84, barTopY=608] 网页区（单层原地接管：660 - 8 - 44 = 608），不压顶栏/底栏/sheet；同时底层 webViewport 锁死 pointerEvents='none'
     const backdropNode = tree.root.findAllByProps({ testID: 'cobrowser-info-backdrop' })[0];
     const backdropStyle = flattenStyle(backdropNode.props.style);
     const panelSlotNode = tree.root.findAllByProps({ testID: 'cobrowser-info-panel-slot' })[0];
     expect(Number(backdropStyle.zIndex)).toBe(6);
     expect((backdropStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY).toBe(84);
-    expect(backdropStyle.height).toBe(566 - 84);
+    expect(backdropStyle.height).toBe(608 - 84);
     expect(backdropNode.props.pointerEvents).toBe('auto');
     expect(panelSlotNode.props.pointerEvents).toBe('box-none');
     expect(
@@ -1943,8 +1954,8 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     ).toBe('none');
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t1']).toHaveLength(1);
 
-    // 2) 窄空间（liveSheetY=230 -> rawInfoSpace=40 < 56）：信息面板自动折叠让位，遮罩停用且网页交互自动解锁不锁死
-    liveSheetY.value = 230;
+    // 2) 窄空间（liveSheetY=188 -> anchorBottomY=180, boxHeight=90, rawInfoSpace=40 < 72）：菜单浮层自动折叠让位，遮罩停用且网页交互自动解锁不锁死
+    liveSheetY.value = 188;
     await act(async () => {
       tree.update(
         <WorkspaceBody
@@ -2107,6 +2118,140 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     expect(tree.root.findAllByProps({ testID: 'collab-tab-indicator-cluster' })).toHaveLength(0);
     const docIndicatorWrap = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
     expect(docIndicatorWrap.findAllByType(ScrollView).length).toBeGreaterThan(0);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('WorkspaceBody 托管三浮岛全流程：点击小胶囊原地展开隐藏点点、双箭头/进度透传、网页交互/向下箭头收起恢复点点、零视口扰动与切标签/切文档隔离', async () => {
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(FOUR_RAW_TABS.slice(0, 2), {
+        conversationId: 'conv-3island',
+        remoteSelectedKey: 'shared:t1',
+      }),
+    );
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 1,
+      layout: {
+        active_mode: 'cobrowser',
+        cobrowser: { open: true },
+        cowriter: { doc_ids: ['doc-1'], active_doc_id: 'doc-1' },
+      },
+    })!;
+    const liveSheetY = { value: 660 } as SharedValue<number>;
+    let tree!: TestRenderer.ReactTestRenderer;
+
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-3island"
+          workspaceVisible
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={192}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={660}
+        />,
+      );
+    });
+
+    // 初始态：显示小点 + 小胶囊，无三浮岛，视口高度 = 660 - 84 = 576
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
+    ).toBe('box-none');
+    expect(
+      flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style),
+    ).toMatchObject({ height: 576, opacity: 1 });
+
+    // 1) 点击当前网站小胶囊：原地展开三浮岛、隐藏小点+小胶囊，且 WebView 视口高度零变化
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
+    ).toBe('none');
+    expect(
+      flattenStyle(tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.style).opacity,
+    ).toBe(0);
+    expect(
+      flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style),
+    ).toMatchObject({ height: 576, opacity: 1 });
+
+    // 2) 托管模式下 navExpanded 与 loading progress 完整透传给 WorkspaceBody 顶层 CobrowserBottomDock
+    const wv1 = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
+    act(() => {
+      (wv1.latestProps.onNavigationStateChange as (s: Record<string, unknown>) => void)?.({
+        url: 'https://1.example.com/a',
+        canGoBack: true,
+        canGoForward: true,
+        loading: true,
+      });
+      (wv1.latestProps.onLoadProgress as (e: unknown) => void)?.({
+        nativeEvent: { progress: 0.6 },
+      });
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' }).length).toBeGreaterThan(0);
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-nav-expand-btn' }).length).toBeGreaterThan(0);
+    await act(async () => {
+      findPressable(tree, 'cobrowser-nav-expand-btn').props.onPress();
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-nav-capsule' }).length).toBeGreaterThan(0);
+
+    // 3) 模拟内部滚动网页（如 Flops Web）触摸交互：捕获返回 false 不抢网页触摸，并收起三浮岛恢复小点+小胶囊
+    let captureRet: unknown;
+    await act(async () => {
+      captureRet = tree.root
+        .findByProps({ testID: 'cobrowser-web-viewport-shared:t1' })
+        .props.onStartShouldSetResponderCapture();
+    });
+    expect(captureRet).toBe(false);
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
+    ).toBe('box-none');
+
+    // 4) 再次展开后点击右侧向下箭头：立即收起并恢复小点+小胶囊
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+    await act(async () => {
+      findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
+    ).toBe('box-none');
+
+    // 5) 切到第二个浏览器标签 t2，再切到 cowriter 文档页：均不影响既有非浏览器模式
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cobrowser:shared:t2').props.onPress();
+    });
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t2').props.onPress();
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+    await act(async () => {
+      findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
+    });
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cowriter:doc-1').props.onPress();
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
+    ).toBe('box-none');
 
     await act(async () => {
       tree.unmount();

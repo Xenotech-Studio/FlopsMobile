@@ -4,7 +4,6 @@ import {
   COBROWSER_DOCK_INFO_GAP,
   COBROWSER_DOCK_INFO_MAX_HEIGHT,
   COBROWSER_DOCK_INFO_MIN_HEIGHT,
-  COBROWSER_DOCK_PILL_GAP,
   COBROWSER_DOCK_SHEET_EDIT_GAP,
   COBROWSER_DOCK_TOP_MARGIN,
   COBROWSER_OBSCURED_PILL_INSET,
@@ -19,13 +18,14 @@ import {
   computeCobrowserWebViewViewportLayout,
   computeTabIndicatorLayout,
   createSheetSnapInFlightGuard,
+  resolveCobrowserNavControlMode,
 } from '../src/utils/cobrowserDockGeometry';
 
-describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与顶栏/胶囊约束)', () => {
+describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮岛、防半截裁切与四态导航)', () => {
   const topInset = 96;
   const sheetTopYMax = 720;
 
-  test('从 mid 向下拖到 peek：网址栏底沿与底部标签胶囊上沿全程零分离（恒差 12pt，避开 TabIndicator 8pt hitSlop）', () => {
+  test('从 mid 向下拖到 peek：三浮岛原地接管底部小点+小胶囊位置，底沿紧贴抽屉上沿上方 8pt 零分离', () => {
     for (const sheetY of [480, 540, 600, 660, 720, 780]) {
       const ind = computeTabIndicatorLayout(sheetY, sheetTopYMax, topInset);
       const dock = computeCobrowserDockLayout({
@@ -39,12 +39,12 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       });
 
       expect(dock.visible).toBe(true);
+      expect(dock.usesSheetSafeAnchor).toBe(true);
       expect(dock.ceilingY).toBe(topInset + COBROWSER_DOCK_TOP_MARGIN);
-      expect(dock.anchorBottomY).toBe(ind.pillTopY - COBROWSER_DOCK_PILL_GAP);
+      expect(dock.anchorBottomY).toBe(ind.effectiveSheetY - COBROWSER_DOCK_SHEET_EDIT_GAP);
       expect(dock.barTopY).toBe(dock.anchorBottomY - COBROWSER_DOCK_DEFAULT_BAR_HEIGHT);
-      expect(dock.anchorBottomY).toBeLessThanOrEqual(ind.stripTop - 4);
       expect(dock.ceilingY + dock.boxHeight).toBe(dock.anchorBottomY);
-      expect(ind.pillTopY - dock.anchorBottomY).toBe(COBROWSER_DOCK_PILL_GAP);
+      expect(ind.effectiveSheetY - dock.anchorBottomY).toBe(COBROWSER_DOCK_SHEET_EDIT_GAP);
       expect(dock.opacity).toBe(1);
       expect(dock.cramped).toBe(false);
     }
@@ -91,7 +91,7 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
     }
   });
 
-  test('高档位展开信息面板：严格不侵入顶部栏，信息面板自动按剩余空间限高并保持可滚动', () => {
+  test('高档位展开菜单浮层：严格不侵入顶部栏，浮层自动按剩余空间限高并保持可滚动', () => {
     const dock = computeCobrowserDockLayout({
       sheetTopY: 290,
       sheetTopYMax,
@@ -101,14 +101,16 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       infoOpen: true,
       addressEditing: false,
     });
+    // sheetY=290 -> anchorBottomY = 290 - 8 = 282, ceilingY = 102 -> boxHeight = 180
+    // 剩余菜单槽高度 = 180 - 44 - 6 = 130pt
     expect(dock.visible).toBe(true);
     expect(dock.ceilingY).toBe(102);
-    expect(dock.anchorBottomY).toBe(240);
-    expect(dock.barTopY).toBe(196);
-    expect(dock.boxHeight).toBe(138);
+    expect(dock.anchorBottomY).toBe(282);
+    expect(dock.barTopY).toBe(238);
+    expect(dock.boxHeight).toBe(180);
     expect(dock.infoVisible).toBe(true);
-    expect(dock.infoMaxHeight).toBe(88);
-    expect(dock.infoSlotHeight).toBe(88);
+    expect(dock.infoMaxHeight).toBe(130);
+    expect(dock.infoSlotHeight).toBe(130);
     expect(dock.infoMaxHeight + COBROWSER_DOCK_INFO_GAP + 44).toBeLessThanOrEqual(dock.boxHeight);
   });
 
@@ -136,9 +138,10 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
     expect(dockWithError.anchorBottomY).toBe(dockNormal.anchorBottomY);
   });
 
-  test('高档位 + 软键盘压缩视口（sheetY=210）：信息面板折叠避让，地址栏完整无裁切', () => {
+  test('高档位 + 软键盘压缩视口（sheetY=200）：菜单浮层空间不足时自动折叠避让，三浮岛完整无裁切', () => {
+    // sheetY=200 -> anchorBottomY=192 -> boxHeight=90 -> 剩余 90-44-6 = 40 < 72 -> 菜单自动收起避让
     const dock = computeCobrowserDockLayout({
-      sheetTopY: 210,
+      sheetTopY: 200,
       sheetTopYMax,
       topInset,
       hasSheetTopY: true,
@@ -147,45 +150,34 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       addressEditing: false,
     });
     expect(dock.visible).toBe(true);
-    expect(dock.boxHeight).toBe(58);
-    expect(dock.barTopY).toBe(116);
+    expect(dock.boxHeight).toBe(90);
+    expect(dock.barTopY).toBe(148);
     expect(dock.infoVisible).toBe(false);
     expect(dock.infoMaxHeight).toBe(0);
     expect(dock.opacity).toBe(1);
   });
 
-  test('窄视口/键盘压缩（sheetY=186）：浏览态防半截整体隐藏；编辑聚焦态让开底部胶囊并安全完整呈现，不侵入顶栏', () => {
-    // sheetY=186 -> pillTopY=148 -> 胶囊上方仅 148-8-102 = 38pt (< 44pt)
-    const dockBrowsing = computeCobrowserDockLayout({
-      sheetTopY: 186,
-      sheetTopYMax,
-      topInset,
-      hasSheetTopY: true,
-      barHeight: 44,
-      infoOpen: false,
-      addressEditing: false,
-    });
-    expect(dockBrowsing.visible).toBe(false);
-    expect(dockBrowsing.boxHeight).toBe(0);
-    expect(dockBrowsing.opacity).toBe(0);
-    expect(dockBrowsing.cramped).toBe(true);
-
-    // 编辑聚焦态：底部标签行让位，anchorBottomY = 186 - 8 = 178 -> 真实空间 178 - 102 = 76pt >= 44pt
-    const dockEditing = computeCobrowserDockLayout({
-      sheetTopY: 186,
-      sheetTopYMax,
-      topInset,
-      hasSheetTopY: true,
-      barHeight: 44,
-      infoOpen: false,
-      addressEditing: true,
-    });
-    expect(dockEditing.visible).toBe(true);
-    expect(dockEditing.usesSheetSafeAnchor).toBe(true);
-    expect(dockEditing.anchorBottomY).toBe(186 - COBROWSER_DOCK_SHEET_EDIT_GAP);
-    expect(dockEditing.boxHeight).toBe(76);
-    expect(dockEditing.opacity).toBe(1);
-    expect(dockEditing.ceilingY).toBe(102);
+  test('窄视口/键盘压缩（sheetY=186）：单层原地展开模式下浏览态与编辑态均可在 76pt 安全盒内完整呈现，不侵入顶栏', () => {
+    // 原地替换底部胶囊，不再双层叠罗汉：anchorBottomY = 186 - 8 = 178 -> 真实空间 178 - 102 = 76pt >= 44pt
+    for (const addressEditing of [false, true]) {
+      const dock = computeCobrowserDockLayout({
+        sheetTopY: 186,
+        sheetTopYMax,
+        topInset,
+        hasSheetTopY: true,
+        barHeight: 44,
+        infoOpen: false,
+        addressEditing,
+      });
+      expect(dock.visible).toBe(true);
+      expect(dock.usesSheetSafeAnchor).toBe(true);
+      expect(dock.anchorBottomY).toBe(186 - COBROWSER_DOCK_SHEET_EDIT_GAP);
+      expect(dock.boxHeight).toBe(76);
+      expect(dock.barTopY).toBe(134);
+      expect(dock.opacity).toBe(1);
+      expect(dock.ceilingY).toBe(102);
+      expect(dock.cramped).toBe(false);
+    }
   });
 
   test('超窄极端压缩（sheetY=140，连 sheet 顶沿到顶栏都不足 44pt）：绝不虚构空间、绝不半截裁切，浏览与编辑态均诚实整体隐藏', () => {
@@ -510,5 +502,23 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       obscuredBottomInset: COBROWSER_OBSCURED_PILL_INSET,
       scrollBottomInset: COBROWSER_OBSCURED_PILL_INSET,
     });
+  });
+
+  test('resolveCobrowserNavControlMode：四态历史导航严格符合规则（无历史禁用/仅后退直达/仅前进直达/双历史先展胶囊再导航）', () => {
+    // 1) 空历史：禁用态（即使 navExpanded 误传 true 也保持禁用）
+    expect(resolveCobrowserNavControlMode(false, false, false)).toBe('disabled');
+    expect(resolveCobrowserNavControlMode(false, false, true)).toBe('disabled');
+
+    // 2) 仅后退无前进：直接触发后退，绝不展开空双箭头胶囊
+    expect(resolveCobrowserNavControlMode(true, false, false)).toBe('direct_back');
+    expect(resolveCobrowserNavControlMode(true, false, true)).toBe('direct_back');
+
+    // 3) 仅前进无后退：直接显示并触发前进，让用户不迷路
+    expect(resolveCobrowserNavControlMode(false, true, false)).toBe('direct_forward');
+    expect(resolveCobrowserNavControlMode(false, true, true)).toBe('direct_forward');
+
+    // 4) 同时具备后退与前进：首次点击先展开双箭头胶囊，再按具体箭头实际导航
+    expect(resolveCobrowserNavControlMode(true, true, false)).toBe('expand_trigger');
+    expect(resolveCobrowserNavControlMode(true, true, true)).toBe('dual_arrows');
   });
 });
