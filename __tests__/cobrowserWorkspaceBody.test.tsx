@@ -1715,23 +1715,30 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       );
     });
 
-    // 1) 加载中：网页外层 paddingBottom=0 延伸进 bottomFade 背后，webStage 与 top/bottom drawerBackground(#ededef) 完全统一；
-    //    iOS 原生 contentInset.bottom = viewportBottomInset(192) + WORKSPACE_FADE_HEIGHT(96) = 288
+    // 1) 加载中：外层 paddingBottom=0，舞台与独立同色延伸层与顶/底 drawerBackground(#ededef) 完全统一；
+    //    可交互 WebView 视口 marginBottom = sheetBottomInset(192) + 72 = 264（底边 588 探入 bottomFade[564..660] 24pt，
+    //    且严格高于 TabIndicator 顶热区 614 共 26pt、高于 sheet 660 共 72pt，fixed/sticky 底部栏均真实可见可点）
     const pageNode = tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t1' });
     const stageNode = tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' });
+    const viewportNode = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' });
+    const tailExtNode = tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' });
     const t1Wv = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
     expect(flattenStyle(pageNode.props.style).paddingBottom).toBe(0);
     expect(flattenStyle(pageNode.props.style).backgroundColor).toBe('#ededef');
     expect(flattenStyle(stageNode.props.style).backgroundColor).toBe('#ededef');
+    expect(flattenStyle(viewportNode.props.style).marginBottom).toBe(264);
+    expect(tailExtNode.props.pointerEvents).toBe('none');
+    expect(flattenStyle(tailExtNode.props.style).height).toBe(264);
+    expect(flattenStyle(tailExtNode.props.style).backgroundColor).toBe('#ededef');
     expect(flattenStyle(t1Wv.latestProps.style).backgroundColor).toBe('transparent');
-    expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 288, right: 0 });
+    expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 24, right: 0 });
 
     // bottomFade 恒为 pointerEvents='none' 且位于 zIndex 4（网页之上、TabIndicator zIndex 5 与地址栏 zIndex 6 之下）
     const fadeNode = tree.root.findAllByProps({ testID: 'collab-workspace-bottom-fade' })[0];
     expect(fadeNode.props.pointerEvents).toBe('none');
     expect(Number(flattenStyle(fadeNode.props.style).zIndex)).toBe(4);
 
-    // 2) 网页加载完毕并上报真实背景 #f8fafc：webStage（含 contentInset.bottom 尾端延伸段）切换为 #f8fafc
+    // 2) 网页加载完毕并上报真实背景 #f8fafc：webStage 与独立底端延伸层同步切换为 #f8fafc 无缝进入底部渐变
     await act(async () => {
       (t1Wv.latestProps.onLoadEnd as (e?: { nativeEvent?: { url?: string } }) => void)({
         nativeEvent: { url: 'https://1.example.com/start' },
@@ -1763,8 +1770,13 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style)
         .backgroundColor,
     ).toBe('#f8fafc');
+    expect(
+      flattenStyle(
+        tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
+      ).backgroundColor,
+    ).toBe('#f8fafc');
 
-    // 3) sheet 上拖至 mid 档（viewportBottomInset=430）：scrollBottomInset 同步增至 430+96=526，
+    // 3) sheet 上拖至 mid 档（viewportBottomInset=430）：可交互视口 marginBottom 与独立延伸层同步增至 430+72=502，
     //    底部临时地址栏仍稳定托管在 zIndex 6（渐变之上）
     liveSheetY.value = 422;
     await act(async () => {
@@ -1781,7 +1793,17 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         />,
       );
     });
-    expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 526, right: 0 });
+    expect(
+      flattenStyle(
+        tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style,
+      ).marginBottom,
+    ).toBe(502);
+    expect(
+      flattenStyle(
+        tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
+      ).height,
+    ).toBe(502);
+    expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 24, right: 0 });
     await act(async () => {
       findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
     });

@@ -61,7 +61,6 @@ import {
 } from '../../utils/cobrowserTabs';
 import { COBROWSER_MEMORY_ADVISORY_THRESHOLD } from '../../utils/cobrowserWebViewPool';
 import {
-  buildCobrowserAndroidBottomSpacerJs,
   buildCobrowserThemeProbeJs,
   doesThemeMessageMatchDocument,
   extractCobrowserPageCanvasSurface,
@@ -81,8 +80,10 @@ import {
   COBROWSER_DOCK_INFO_MAX_HEIGHT,
   COBROWSER_DOCK_SHEET_EDIT_GAP,
   COBROWSER_DOCK_TOP_MARGIN,
+  COBROWSER_INDICATOR_RESERVE,
   computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
+  computeCobrowserWebViewBottomLayout,
   createSheetSnapInFlightGuard,
 } from '../../utils/cobrowserDockGeometry';
 import {
@@ -161,11 +162,12 @@ export type CobrowserWebViewPageProps = {
   /** 当前可见区底部占用高度（含 sheet 当前档 + 走马灯指示器，用于阻塞/报错居中及底栏兜底定位）。 */
   viewportBottomInset: number;
   /**
-   * 网页向下延伸进底部渐变遮罩并穿过 sheet 背后时，所需的底部可滚动余量（= sheet 当前档高 + 底部渐变高 96pt）：
-   * 确保网页本体直接向下延伸进底部渐变，同时滚到页尾时末尾内容完整露在渐变与走马灯上方、不被遮挡或抢占触摸，
-   * 下方由同网页背景色的延伸段平滑进入底部渐变遮罩。
+   * 底部聊天 sheet 当前档（或横屏底部安全区）占用的高度（不含走马灯高度）：
+   * 用于将「可交互 WebView 视口（底边止于 sheetTopY - 72，探入渐变 24pt 且确保 iOS/Android 与严格 CSP 站点的
+   * fixed/sticky 底部栏及常规页尾全可见可点）」与「独立同色底端延伸层（紧贴视口底边穿过渐变与 sheet 背后）」分离，
+   * 无需修改第三方 DOM。
    */
-  scrollBottomInset?: number;
+  sheetBottomInset?: number;
 };
 
 /**
@@ -826,7 +828,7 @@ export function CobrowserWebViewPage({
   sheetTopYMax = 0,
   topInset,
   viewportBottomInset,
-  scrollBottomInset,
+  sheetBottomInset,
 }: CobrowserWebViewPageProps) {
   const { colors, isDark } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -944,6 +946,7 @@ export function CobrowserWebViewPage({
   });
 
   const hostHeightSV = useSharedValue(0);
+  const [hostHeight, setHostHeight] = useState(0);
   const barHeightSV = useSharedValue(COBROWSER_DOCK_DEFAULT_BAR_HEIGHT);
   const bannerHeightSV = useSharedValue(COBROWSER_BANNER_CLEARANCE_HEIGHT);
   const infoOpenSV = useSharedValue(infoOpen);
@@ -998,7 +1001,11 @@ export function CobrowserWebViewPage({
   );
   const handleContainerLayout = useCallback(
     (e: { nativeEvent: { layout: { height: number } } }) => {
-      hostHeightSV.value = e.nativeEvent.layout.height;
+      const nextH = e.nativeEvent.layout.height;
+      hostHeightSV.value = nextH;
+      if (Number.isFinite(nextH) && nextH > 0) {
+        setHostHeight((prev) => (Math.abs(prev - nextH) < 1 ? prev : nextH));
+      }
     },
     [hostHeightSV],
   );
@@ -1413,14 +1420,26 @@ export function CobrowserWebViewPage({
       }),
     [currentSampledPageCanvas, loading, colors.drawerBackground, isDark, webError, processTerminated],
   );
-  // 底部滚动延伸余量：优先使用 WorkspaceBody 传入的「sheet 档高 + 底部渐变高」，独立使用时补足 48pt 渐变余量
-  const effectiveScrollBottomInset = Math.max(
-    0,
-    Math.round(scrollBottomInset ?? viewportBottomInset + 48),
+  // 分离「可交互 WebView 视口」与「独立同背景色底端延伸层」：
+  // 真实视口底边止于 sheetTopY - 72（探入 96pt 底部渐变顶部轻羽化区 24pt、严格高于 TabIndicator 热区 26pt 与 sheet 72pt），
+  // 让 iOS/Android 各类网页（含严格 CSP 与 position:fixed/sticky 底部栏）零 DOM 侵入即可完整可见可点；
+  // 下方由独立同色延伸层无缝承接进入渐变与 sheet 背后。
+  const effectiveSheetBottomInset =
+    sheetBottomInset ?? Math.max(0, viewportBottomInset - COBROWSER_INDICATOR_RESERVE);
+  const webViewBottomLayout = useMemo(
+    () =>
+      computeCobrowserWebViewBottomLayout({
+        sheetBottomInset: effectiveSheetBottomInset,
+        topInset,
+        hostHeight,
+      }),
+    [effectiveSheetBottomInset, topInset, hostHeight],
   );
+  // iOS 可选柔和羽化区滚动余量（24pt）：iOS 常规滚动可把最后 24pt 轻羽化区也拉至完全透明处，
+  // 且不依赖 contentInset 来抬升 position:fixed（fixed 已由真实视口底边承托）。
   const webViewContentInset = useMemo(
-    () => ({ top: 0, left: 0, bottom: effectiveScrollBottomInset, right: 0 }),
-    [effectiveScrollBottomInset],
+    () => ({ top: 0, left: 0, bottom: webViewBottomLayout.iosFeatherInsetBottom, right: 0 }),
+    [webViewBottomLayout.iosFeatherInsetBottom],
   );
 
   useEffect(() => {
@@ -2381,30 +2400,12 @@ export function CobrowserWebViewPage({
       }
       try {
         webViewRef.current?.injectJavaScript(buildCobrowserThemeProbeJs(activeBinding.token));
-        if (Platform.OS === 'android') {
-          webViewRef.current?.injectJavaScript(
-            buildCobrowserAndroidBottomSpacerJs(effectiveScrollBottomInset),
-          );
-        }
       } catch {
         // ignore native race
       }
     },
-    [ownerIdentity, instanceIdentity, createDocumentBinding, effectiveScrollBottomInset],
+    [ownerIdentity, instanceIdentity, createDocumentBinding],
   );
-
-  // Android 端 sheet 档位变化时同步更新透明尾块高度，保证不同档位下网页尾端均可完整滚出渐变与走马灯上方
-  useEffect(() => {
-    if (Platform.OS !== 'android') return;
-    if (!canLoad || !activeLoadUrl || loading || processTerminated !== null) return;
-    try {
-      webViewRef.current?.injectJavaScript(
-        buildCobrowserAndroidBottomSpacerJs(effectiveScrollBottomInset),
-      );
-    } catch {
-      // ignore native race
-    }
-  }, [canLoad, activeLoadUrl, loading, processTerminated, effectiveScrollBottomInset]);
 
   const handleWebMessage = useCallback(
     (e: { nativeEvent?: { data?: string; url?: string } }) => {
@@ -3049,43 +3050,66 @@ export function CobrowserWebViewPage({
             </View>
           </View>
         ) : (
-          <WebView
-            key={instanceIdentity}
-            ref={setWebViewRef}
-            source={webViewSource}
-            containerStyle={styles.webViewContainer}
-            style={styles.webView}
-            automaticallyAdjustContentInsets={false}
-            contentInsetAdjustmentBehavior="never"
-            contentInset={Platform.OS === 'ios' ? webViewContentInset : undefined}
-            originWhitelist={COBROWSER_WEBVIEW_ORIGIN_WHITELIST}
-            sharedCookiesEnabled={false}
-            thirdPartyCookiesEnabled={true}
-            allowFileAccess={false}
-            allowFileAccessFromFileURLs={false}
-            allowUniversalAccessFromFileURLs={false}
-            geolocationEnabled={false}
-            javaScriptEnabled={true}
-            domStorageEnabled={true}
-            setSupportMultipleWindows={true}
-            allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
-            allowsInlineMediaPlayback={true}
-            mediaPlaybackRequiresUserAction={true}
-            dataDetectorTypes="none"
-            injectedJavaScriptForMainFrameOnly={true}
-            onMessage={handleWebMessage}
-            onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
-            onOpenWindow={handleOpenWindow}
-            onNavigationStateChange={handleNavigationStateChange}
-            onLoadStart={handleLoadStart}
-            onLoadProgress={handleLoadProgress}
-            onLoadEnd={handleLoadEnd}
-            onError={handleWebError}
-            onHttpError={handleHttpError}
-            onContentProcessDidTerminate={handleContentProcessDidTerminate}
-            onRenderProcessGone={handleRenderProcessGone}
-            testID={`cobrowser-webview-${tab.key}`}
-          />
+          <>
+            <View
+              style={[
+                styles.webViewport,
+                { marginBottom: webViewBottomLayout.webViewBottomInset },
+              ]}
+              testID={`cobrowser-web-viewport-${tab.key}`}
+            >
+              <WebView
+                key={instanceIdentity}
+                ref={setWebViewRef}
+                source={webViewSource}
+                containerStyle={styles.webViewContainer}
+                style={styles.webView}
+                automaticallyAdjustContentInsets={false}
+                contentInsetAdjustmentBehavior="never"
+                contentInset={Platform.OS === 'ios' ? webViewContentInset : undefined}
+                originWhitelist={COBROWSER_WEBVIEW_ORIGIN_WHITELIST}
+                sharedCookiesEnabled={false}
+                thirdPartyCookiesEnabled={true}
+                allowFileAccess={false}
+                allowFileAccessFromFileURLs={false}
+                allowUniversalAccessFromFileURLs={false}
+                geolocationEnabled={false}
+                javaScriptEnabled={true}
+                domStorageEnabled={true}
+                setSupportMultipleWindows={true}
+                allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
+                allowsInlineMediaPlayback={true}
+                mediaPlaybackRequiresUserAction={true}
+                dataDetectorTypes="none"
+                injectedJavaScriptForMainFrameOnly={true}
+                onMessage={handleWebMessage}
+                onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
+                onOpenWindow={handleOpenWindow}
+                onNavigationStateChange={handleNavigationStateChange}
+                onLoadStart={handleLoadStart}
+                onLoadProgress={handleLoadProgress}
+                onLoadEnd={handleLoadEnd}
+                onError={handleWebError}
+                onHttpError={handleHttpError}
+                onContentProcessDidTerminate={handleContentProcessDidTerminate}
+                onRenderProcessGone={handleRenderProcessGone}
+                testID={`cobrowser-webview-${tab.key}`}
+              />
+            </View>
+            {webViewBottomLayout.tailExtensionHeight > 0 ? (
+              <View
+                style={[
+                  styles.webTailExtension,
+                  {
+                    height: webViewBottomLayout.tailExtensionHeight,
+                    backgroundColor: pageCanvasBg,
+                  },
+                ]}
+                pointerEvents="none"
+                testID={`cobrowser-web-tail-extension-${tab.key}`}
+              />
+            ) : null}
+          </>
         )}
 
         {webError && !activeProcessTerminated ? (
@@ -3634,6 +3658,16 @@ function createStyles(c: AppColors) {
       flex: 1,
       position: 'relative',
       backgroundColor: c.drawerBackground,
+    },
+    webViewport: {
+      flex: 1,
+      backgroundColor: 'transparent',
+    },
+    webTailExtension: {
+      position: 'absolute',
+      left: 0,
+      right: 0,
+      bottom: 0,
     },
     webViewContainer: {
       flex: 1,

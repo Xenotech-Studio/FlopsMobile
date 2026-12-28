@@ -4,7 +4,6 @@ import {
   COBROWSER_LIGHT_MODE_MIN_LUMINANCE,
   COBROWSER_MIN_HEADER_CONTRAST,
   COBROWSER_THEME_MESSAGE_TYPE,
-  buildCobrowserAndroidBottomSpacerJs,
   buildCobrowserThemeProbeJs,
   compositeOverHex,
   contrastRatio,
@@ -687,49 +686,77 @@ describe('cobrowserPageTheme', () => {
     });
   });
 
-  describe('buildCobrowserAndroidBottomSpacerJs', () => {
-    it('idempotently creates, updates, and removes top-frame tail spacer style without running in iframes', () => {
-      const styleNodes = new Map<string, { id: string; textContent: string; parentNode: unknown }>();
-      const headNode = {
-        appendChild: (node: { id: string; textContent: string; parentNode: unknown }) => {
-          node.parentNode = headNode;
-          styleNodes.set(node.id, node);
-        },
-        removeChild: (node: { id: string }) => {
-          styleNodes.delete(node.id);
-        },
+  describe('strict-CSP & position:fixed/sticky bottom bar HTML sampling', () => {
+    it('never mutates DOM or inserts <style> (CSP style-src none safe) and skips position:fixed/sticky bars when sampling bottomColor', () => {
+      const posted: string[] = [];
+      const createElementSpy = jest.fn(() => {
+        throw new Error('CSP violation: must not create <style> or mutate third-party DOM');
+      });
+      const mainContainer = {
+        tagName: 'MAIN',
+        __bg: 'rgb(248, 250, 252)',
+        __pos: 'static',
+        parentElement: null as unknown,
       };
-      const win: Record<string, unknown> = {};
+      const fixedCtaBar = {
+        tagName: 'DIV',
+        __bg: 'rgb(15, 23, 42)', // dark fixed bottom CTA button bar
+        __pos: 'fixed',
+        parentElement: mainContainer,
+      };
+      const docEl = { tagName: 'HTML', __bg: 'rgba(0, 0, 0, 0)', __pos: 'static' };
+      const bodyEl = {
+        tagName: 'BODY',
+        __bg: 'rgba(0, 0, 0, 0)',
+        __color: 'rgb(17, 24, 39)',
+        __pos: 'static',
+      };
+      mainContainer.parentElement = docEl;
+
+      const win: Record<string, unknown> = {
+        innerWidth: 390,
+        innerHeight: 600,
+        location: {
+          origin: 'https://bank.example.com',
+          pathname: '/checkout',
+          href: 'https://bank.example.com/checkout',
+        },
+        ReactNativeWebView: { postMessage: (d: string) => posted.push(d) },
+        getComputedStyle: (el: { __bg?: string; __pos?: string; __color?: string }) => ({
+          backgroundColor: el?.__bg ?? 'rgba(0, 0, 0, 0)',
+          position: el?.__pos ?? 'static',
+          color: el?.__color ?? 'rgb(17, 24, 39)',
+        }),
+        matchMedia: () => ({ matches: false }),
+        addEventListener: jest.fn(),
+      };
       win.self = win;
       win.top = win;
       const sandbox = {
         window: win,
         document: {
-          head: headNode,
-          documentElement: headNode,
-          getElementById: (id: string) => styleNodes.get(id) ?? null,
-          createElement: () => ({ id: '', textContent: '', parentNode: null }),
+          head: null,
+          body: bodyEl,
+          documentElement: docEl,
+          querySelectorAll: () => [],
+          elementFromPoint: (_x: number, y: number) => (y > 500 ? fixedCtaBar : mainContainer),
+          createElement: createElementSpy,
         },
+        setTimeout: () => 1,
+        clearTimeout: () => undefined,
       };
 
-      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(288), sandbox);
-      expect(styleNodes.size).toBe(1);
-      expect(styleNodes.get('__flops_cb_tail_spacer')?.textContent).toContain('height:288px');
-      expect(styleNodes.get('__flops_cb_tail_spacer')?.textContent).toContain('pointer-events:none');
-
-      // Update height on detent change (idempotent single style node)
-      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(526), sandbox);
-      expect(styleNodes.size).toBe(1);
-      expect(styleNodes.get('__flops_cb_tail_spacer')?.textContent).toContain('height:526px');
-
-      // Remove when height <= 0
-      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(0), sandbox);
-      expect(styleNodes.size).toBe(0);
-
-      // Never runs inside iframe
-      win.top = {};
-      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(300), sandbox);
-      expect(styleNodes.size).toBe(0);
+      vm.runInNewContext(buildCobrowserThemeProbeJs('d1_csp_fixed'), sandbox);
+      expect(createElementSpy).not.toHaveBeenCalled();
+      expect(posted).toHaveLength(1);
+      const parsed = parseStrictCobrowserThemeMessage(posted[0]);
+      expect(parsed?.bottomColor).toBe('rgb(248, 250, 252)');
+      // Must skip dark position:fixed CTA bar and pick actual page <main> background
+      expect(extractCobrowserPageCanvasSurface(parsed)).toEqual({
+        hex: '#f8fafc',
+        isTransparent: false,
+        hasDarkBodyText: true,
+      });
     });
   });
 });

@@ -29,6 +29,35 @@ export const COBROWSER_INDICATOR_SHEET_GAP = 10;
 /** 整条走马灯从 sheet 顶沿往上占用的总高度。 */
 export const COBROWSER_INDICATOR_RESERVE =
   COBROWSER_INDICATOR_SHEET_GAP + COBROWSER_TAB_PILL_HEIGHT + COBROWSER_INDICATOR_PAD;
+/** 工作区底部渐变遮罩高度（与 WorkspaceBody bottomFade 保持单一真源）。 */
+export const COBROWSER_WORKSPACE_FADE_HEIGHT = 96;
+/** 网页可交互视口底边探入底部渐变顶部柔和羽化区的高度（alpha 0 → ~0.38，兼顾内容进渐变与 fixed/页尾清晰可读）。 */
+export const COBROWSER_WEBVIEW_FADE_OVERLAP = 24;
+/** 网页可交互视口底边相对 sheet 顶沿的留空高度（96 - 24 = 72pt：严格高于 TabIndicator 顶热区 46pt 共 26pt、高于 sheet 72pt）。 */
+export const COBROWSER_WEBVIEW_SHEET_CLEARANCE =
+  COBROWSER_WORKSPACE_FADE_HEIGHT - COBROWSER_WEBVIEW_FADE_OVERLAP;
+/** 极窄视口/键盘压缩下为可交互 WebView 保留的最小安全高度，防止原生 WebView 坍塌为 0 或负高度。 */
+export const COBROWSER_WEBVIEW_MIN_HEIGHT = 80;
+
+export type CobrowserWebViewBottomLayoutInput = {
+  /** sheet 当前档（或横屏底部安全区）从工作区底沿向上占用的高度。 */
+  sheetBottomInset: number;
+  /** 顶部浮动 header 高度。 */
+  topInset: number;
+  /** 容器实测总高度（onLayout 未回调前为 0）。 */
+  hostHeight: number;
+};
+
+export type CobrowserWebViewBottomLayout = {
+  /** 可交互 WebView 视口相对工作区底沿的留空（使真实视口底边止于 sheetTopY - 72，iOS/Android 的 fixed/sticky 与常规页尾全可见可点，零 DOM/CSP 依赖）。 */
+  webViewBottomInset: number;
+  /** 独立同背景色底端延伸层高度（紧接 WebView 底边向下延伸穿过底部渐变与 sheet 背后，与网页本体无缝融入渐变）。 */
+  tailExtensionHeight: number;
+  /** iOS 可选柔和羽化区滚出余量（24pt）：常规滚动在 iOS 可把最后 24pt 轻羽化区也拉至 alpha=0；fixed 仍由真实视口底边承托。 */
+  iosFeatherInsetBottom: number;
+  /** 是否因极窄空间/键盘压缩触发了最小 WebView 高度保护钳制。 */
+  clamped: boolean;
+};
 
 /** 浏览态底部临时地址栏底沿与底部网站标签胶囊上沿的间距（4pt 净空于 TabIndicator 8pt 上留白/hitSlop 之外，零重叠零抢触）。 */
 export const COBROWSER_DOCK_PILL_GAP = 12;
@@ -248,6 +277,35 @@ export function computeCobrowserBannerVisibility(
     tabStripTopY,
     fadeSolidTopY,
     unoccluded,
+  };
+}
+
+export function computeCobrowserWebViewBottomLayout(
+  input: CobrowserWebViewBottomLayoutInput,
+): CobrowserWebViewBottomLayout {
+  const safeSheetBottom = Math.max(
+    0,
+    Number.isFinite(input.sheetBottomInset) ? input.sheetBottomInset : 0,
+  );
+  const desiredInset = Math.round(safeSheetBottom + COBROWSER_WEBVIEW_SHEET_CLEARANCE);
+  if (input.hostHeight > 0) {
+    const stageHeight = Math.max(0, Math.round(input.hostHeight - Math.max(0, input.topInset)));
+    const minWebHeight = Math.min(stageHeight, COBROWSER_WEBVIEW_MIN_HEIGHT);
+    const maxInset = Math.max(0, stageHeight - minWebHeight);
+    if (desiredInset > maxInset) {
+      return {
+        webViewBottomInset: maxInset,
+        tailExtensionHeight: maxInset,
+        iosFeatherInsetBottom: 0,
+        clamped: true,
+      };
+    }
+  }
+  return {
+    webViewBottomInset: desiredInset,
+    tailExtensionHeight: desiredInset,
+    iosFeatherInsetBottom: COBROWSER_WEBVIEW_FADE_OVERLAP,
+    clamped: false,
   };
 }
 

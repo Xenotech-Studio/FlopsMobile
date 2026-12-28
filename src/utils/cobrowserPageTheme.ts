@@ -915,32 +915,3 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
   } catch (e) {}
 })();true;`;
 }
-
-/**
- * Android 专用底部滚动留白样式注入脚本（仅在 Android 使用；iOS 走原生 `contentInset`，零 DOM 修改）：
- *  - `react-native-webview` 在 Android 上不提供原生 `contentInset`，因此通过顶层文档单一幂等 `<style>`
- *    在 `html::after` 追加等高透明尾块（`pointer-events: none; background: transparent`），
- *    让网页末尾可以完整滚出底部渐变/标签栏/聊天 sheet 之上，同时让网页同背景色自然延伸进底部渐变遮罩内。
- *  - 绝不修改网站表单/Cookie/body 子节点/全局状态。
- */
-export function buildCobrowserAndroidBottomSpacerJs(heightPx: number): string {
-  const safePx = Number.isFinite(heightPx) ? Math.max(0, Math.min(2000, Math.round(heightPx))) : 0;
-  return `(function(){
-  try {
-    if (window.top !== window.self) return;
-    var id = '__flops_cb_tail_spacer';
-    var el = document.getElementById(id);
-    if (${safePx} <= 0) {
-      if (el && el.parentNode) el.parentNode.removeChild(el);
-      return;
-    }
-    var css = 'html::after{content:"";display:block;height:${safePx}px;background:transparent;pointer-events:none;}';
-    if (!el) {
-      el = document.createElement('style');
-      el.id = id;
-      (document.head || document.documentElement).appendChild(el);
-    }
-    if (el.textContent !== css) el.textContent = css;
-  } catch (e) {}
-})();true;`;
-}

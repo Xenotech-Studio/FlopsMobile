@@ -73,6 +73,7 @@ import {
   COBROWSER_INDICATOR_SHEET_GAP,
   COBROWSER_INDICATOR_STRIP_HEIGHT,
   COBROWSER_TAB_PILL_HEIGHT,
+  COBROWSER_WORKSPACE_FADE_HEIGHT,
   computeTabIndicatorLayout,
 } from '../../utils/cobrowserDockGeometry';
 import {
@@ -965,7 +966,7 @@ export function WorkspaceBody({
                         sheetTopYMax={sheetTopYMax}
                         topInset={contentTopInset}
                         viewportBottomInset={viewportBottomInset + INDICATOR_RESERVE}
-                        scrollBottomInset={viewportBottomInset + WORKSPACE_FADE_HEIGHT}
+                        sheetBottomInset={viewportBottomInset}
                       />
                     ) : (
                       <CobrowserStatusPage
@@ -1377,7 +1378,7 @@ const INDICATOR_DRAG_SHIFT = 14;
  * 说明这条带子是压在 sheet **之上**画的。表现就是圆角弧往上拐到一半被一条横线切掉。
  * 工作区层里任何不透明的东西都不准越过 sheet 顶沿。
  */
-const WORKSPACE_FADE_HEIGHT = 96;
+const WORKSPACE_FADE_HEIGHT = COBROWSER_WORKSPACE_FADE_HEIGHT;
 /**
  * 渐变带下沿再往 sheet 背后探这么多，**专门堵 sheet 顶沿两侧的圆角缺口**。
  *
