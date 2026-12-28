@@ -4,15 +4,18 @@ import {
   COBROWSER_LIGHT_MODE_MIN_LUMINANCE,
   COBROWSER_MIN_HEADER_CONTRAST,
   COBROWSER_THEME_MESSAGE_TYPE,
+  buildCobrowserAndroidBottomSpacerJs,
   buildCobrowserThemeProbeJs,
   compositeOverHex,
   contrastRatio,
   doesThemeMessageMatchDocument,
+  extractCobrowserPageCanvasSurface,
   extractCobrowserSampledSurface,
   extractHttpOriginAndPath,
   parseCssColor,
   parseStrictCobrowserThemeMessage,
   relativeLuminance,
+  resolveCobrowserPageCanvasBg,
   resolveCobrowserPageTheme,
   resolveCompatibleTopChromeTheme,
 } from '../src/utils/cobrowserPageTheme';
@@ -503,8 +506,10 @@ describe('cobrowserPageTheme', () => {
         framePath: '/guide',
         metaColor: '#f8fafc',
         headerColor: 'rgb(241, 245, 249)',
+        bottomColor: 'rgb(241, 245, 249)',
         bodyColor: 'rgb(255, 255, 255)',
         htmlColor: 'rgba(0, 0, 0, 0)',
+        bodyTextColor: '',
         colorScheme: 'light',
       });
       // Zero sensitive data leakage
@@ -555,6 +560,176 @@ describe('cobrowserPageTheme', () => {
       vm.runInNewContext(buildCobrowserThemeProbeJs('d1_iframe'), env.sandbox);
       expect(env.posted).toHaveLength(0);
       expect(env.getObserverCount()).toBe(0);
+    });
+  });
+
+  describe('extractCobrowserPageCanvasSurface & resolveCobrowserPageCanvasBg', () => {
+    it('prioritizes body/html over meta theme-color, supports SPA bottomColor fallback, and handles transparent pages honestly', () => {
+      // Colored navbar theme-color (#fef3c7) + white body (#ffffff): page canvas / bottom tail must stay #ffffff
+      const withColoredTop = extractCobrowserPageCanvasSurface({
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        metaColor: '#fef3c7',
+        headerColor: '#fef3c7',
+        bottomColor: '#ffffff',
+        bodyColor: 'rgb(255, 255, 255)',
+        htmlColor: 'rgba(0, 0, 0, 0)',
+        bodyTextColor: 'rgb(17, 24, 39)',
+        colorScheme: 'light',
+      });
+      expect(withColoredTop).toEqual({
+        hex: '#ffffff',
+        isTransparent: false,
+        hasDarkBodyText: true,
+      });
+
+      // SPA where html & body are transparent, root wrapper at bottom sets dark surface #0d1117
+      const spaDark = extractCobrowserPageCanvasSurface({
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        metaColor: '#1d4ed8',
+        headerColor: 'rgba(0, 0, 0, 0)',
+        bottomColor: '#0d1117',
+        bodyColor: 'rgba(0, 0, 0, 0)',
+        htmlColor: 'rgba(0, 0, 0, 0)',
+        bodyTextColor: 'rgb(243, 244, 246)',
+        colorScheme: 'dark',
+      });
+      expect(spaDark).toEqual({
+        hex: '#0d1117',
+        isTransparent: false,
+        hasDarkBodyText: false,
+      });
+
+      // Fully transparent bare HTML with default black text
+      const bareTransparent = extractCobrowserPageCanvasSurface({
+        type: COBROWSER_THEME_MESSAGE_TYPE,
+        metaColor: '',
+        headerColor: 'rgba(0, 0, 0, 0)',
+        bottomColor: 'rgba(0, 0, 0, 0)',
+        bodyColor: 'rgba(0, 0, 0, 0)',
+        htmlColor: 'rgba(0, 0, 0, 0)',
+        bodyTextColor: 'rgb(0, 0, 0)',
+        colorScheme: 'light',
+      });
+      expect(bareTransparent).toEqual({
+        hex: null,
+        isTransparent: true,
+        hasDarkBodyText: true,
+      });
+
+      // Loading / error / unknown ALWAYS follow drawerBackground (no color guessing or old-site flash)
+      expect(
+        resolveCobrowserPageCanvasBg(withColoredTop, {
+          loading: true,
+          drawerBackgroundHex: '#ededef',
+          appIsDark: false,
+        }),
+      ).toBe('#ededef');
+      expect(
+        resolveCobrowserPageCanvasBg(spaDark, {
+          loading: true,
+          drawerBackgroundHex: '#070708',
+          appIsDark: true,
+        }),
+      ).toBe('#070708');
+      expect(
+        resolveCobrowserPageCanvasBg(null, {
+          loading: false,
+          drawerBackgroundHex: '#ededef',
+          appIsDark: false,
+        }),
+      ).toBe('#ededef');
+      expect(
+        resolveCobrowserPageCanvasBg(withColoredTop, {
+          loading: false,
+          hasError: true,
+          drawerBackgroundHex: '#ededef',
+          appIsDark: false,
+        }),
+      ).toBe('#ededef');
+
+      // Loaded real page colors are respected in both Light and Dark app modes
+      expect(
+        resolveCobrowserPageCanvasBg(spaDark, {
+          loading: false,
+          drawerBackgroundHex: '#ededef',
+          appIsDark: false,
+        }),
+      ).toBe('#0d1117');
+      expect(
+        resolveCobrowserPageCanvasBg(withColoredTop, {
+          loading: false,
+          drawerBackgroundHex: '#070708',
+          appIsDark: true,
+        }),
+      ).toBe('#ffffff');
+
+      // Transparent bare HTML: light app uses seamless drawerBackground; dark app protects dark text with #ffffff
+      expect(
+        resolveCobrowserPageCanvasBg(bareTransparent, {
+          loading: false,
+          drawerBackgroundHex: '#ededef',
+          appIsDark: false,
+        }),
+      ).toBe('#ededef');
+      expect(
+        resolveCobrowserPageCanvasBg(bareTransparent, {
+          loading: false,
+          drawerBackgroundHex: '#070708',
+          appIsDark: true,
+        }),
+      ).toBe('#ffffff');
+      expect(
+        resolveCobrowserPageCanvasBg(
+          { hex: null, isTransparent: true, hasDarkBodyText: false },
+          { loading: false, drawerBackgroundHex: '#070708', appIsDark: true },
+        ),
+      ).toBe('#070708');
+    });
+  });
+
+  describe('buildCobrowserAndroidBottomSpacerJs', () => {
+    it('idempotently creates, updates, and removes top-frame tail spacer style without running in iframes', () => {
+      const styleNodes = new Map<string, { id: string; textContent: string; parentNode: unknown }>();
+      const headNode = {
+        appendChild: (node: { id: string; textContent: string; parentNode: unknown }) => {
+          node.parentNode = headNode;
+          styleNodes.set(node.id, node);
+        },
+        removeChild: (node: { id: string }) => {
+          styleNodes.delete(node.id);
+        },
+      };
+      const win: Record<string, unknown> = {};
+      win.self = win;
+      win.top = win;
+      const sandbox = {
+        window: win,
+        document: {
+          head: headNode,
+          documentElement: headNode,
+          getElementById: (id: string) => styleNodes.get(id) ?? null,
+          createElement: () => ({ id: '', textContent: '', parentNode: null }),
+        },
+      };
+
+      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(288), sandbox);
+      expect(styleNodes.size).toBe(1);
+      expect(styleNodes.get('__flops_cb_tail_spacer')?.textContent).toContain('height:288px');
+      expect(styleNodes.get('__flops_cb_tail_spacer')?.textContent).toContain('pointer-events:none');
+
+      // Update height on detent change (idempotent single style node)
+      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(526), sandbox);
+      expect(styleNodes.size).toBe(1);
+      expect(styleNodes.get('__flops_cb_tail_spacer')?.textContent).toContain('height:526px');
+
+      // Remove when height <= 0
+      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(0), sandbox);
+      expect(styleNodes.size).toBe(0);
+
+      // Never runs inside iframe
+      win.top = {};
+      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(300), sandbox);
+      expect(styleNodes.size).toBe(0);
     });
   });
 });

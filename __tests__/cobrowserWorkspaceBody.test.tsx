@@ -1665,4 +1665,131 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       kbDismissSpy.mockRestore();
     }
   });
+
+  test('真实 WorkspaceBody：加载态与底部渐变统一底色、网页向下延伸进渐变且随 sheet 档位同步更新底部滚动余量', async () => {
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+    const extractToken = (wv: { injectJavaScript: jest.Mock }): string => {
+      const calls = wv.injectJavaScript.mock.calls;
+      for (let i = calls.length - 1; i >= 0; i -= 1) {
+        const m = /var NEXT_TOKEN = '([^']+)';/.exec(String(calls[i][0] || ''));
+        if (m) return m[1];
+      }
+      throw new Error('Probe token not injected');
+    };
+
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(FOUR_RAW_TABS, {
+        conversationId: 'conv-fade-ext',
+        remoteSelectedKey: 'shared:t1',
+      }),
+    );
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 2,
+      layout: {
+        active_mode: 'cobrowser',
+        cobrowser: { open: true },
+        cowriter: { doc_ids: ['doc-1'], active_doc_id: 'doc-1' },
+      },
+    })!;
+    const liveSheetY = { value: 660 } as SharedValue<number>;
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-fade-ext"
+          workspaceVisible
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={192}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={660}
+        />,
+      );
+    });
+
+    // 1) 加载中：网页外层 paddingBottom=0 延伸进 bottomFade 背后，webStage 与 top/bottom drawerBackground(#ededef) 完全统一；
+    //    iOS 原生 contentInset.bottom = viewportBottomInset(192) + WORKSPACE_FADE_HEIGHT(96) = 288
+    const pageNode = tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t1' });
+    const stageNode = tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' });
+    const t1Wv = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
+    expect(flattenStyle(pageNode.props.style).paddingBottom).toBe(0);
+    expect(flattenStyle(pageNode.props.style).backgroundColor).toBe('#ededef');
+    expect(flattenStyle(stageNode.props.style).backgroundColor).toBe('#ededef');
+    expect(flattenStyle(t1Wv.latestProps.style).backgroundColor).toBe('transparent');
+    expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 288, right: 0 });
+
+    // bottomFade 恒为 pointerEvents='none' 且位于 zIndex 4（网页之上、TabIndicator zIndex 5 与地址栏 zIndex 6 之下）
+    const fadeNode = tree.root.findAllByProps({ testID: 'collab-workspace-bottom-fade' })[0];
+    expect(fadeNode.props.pointerEvents).toBe('none');
+    expect(Number(flattenStyle(fadeNode.props.style).zIndex)).toBe(4);
+
+    // 2) 网页加载完毕并上报真实背景 #f8fafc：webStage（含 contentInset.bottom 尾端延伸段）切换为 #f8fafc
+    await act(async () => {
+      (t1Wv.latestProps.onLoadEnd as (e?: { nativeEvent?: { url?: string } }) => void)({
+        nativeEvent: { url: 'https://1.example.com/start' },
+      });
+    });
+    const t1Token = extractToken(t1Wv);
+    await act(async () => {
+      (t1Wv.latestProps.onMessage as (e: { nativeEvent: { data: string; url: string } }) => void)({
+        nativeEvent: {
+          data: JSON.stringify({
+            type: 'flops_cobrowser_theme',
+            token: t1Token,
+            isTopFrame: true,
+            frameOrigin: 'https://1.example.com',
+            framePath: '/start',
+            metaColor: '#fef3c7',
+            headerColor: '#fef3c7',
+            bottomColor: '#f8fafc',
+            bodyColor: '#f8fafc',
+            htmlColor: 'rgba(0, 0, 0, 0)',
+            bodyTextColor: '#111827',
+            colorScheme: 'light',
+          }),
+          url: 'https://1.example.com/start',
+        },
+      });
+    });
+    expect(
+      flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style)
+        .backgroundColor,
+    ).toBe('#f8fafc');
+
+    // 3) sheet 上拖至 mid 档（viewportBottomInset=430）：scrollBottomInset 同步增至 430+96=526，
+    //    底部临时地址栏仍稳定托管在 zIndex 6（渐变之上）
+    liveSheetY.value = 422;
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-fade-ext"
+          workspaceVisible
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={430}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={660}
+        />,
+      );
+    });
+    expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 526, right: 0 });
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+    const dockNode = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
+    expect(Number(flattenStyle(dockNode.props.style).zIndex)).toBe(6);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
 });

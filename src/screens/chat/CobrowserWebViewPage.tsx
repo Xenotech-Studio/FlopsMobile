@@ -61,13 +61,17 @@ import {
 } from '../../utils/cobrowserTabs';
 import { COBROWSER_MEMORY_ADVISORY_THRESHOLD } from '../../utils/cobrowserWebViewPool';
 import {
+  buildCobrowserAndroidBottomSpacerJs,
   buildCobrowserThemeProbeJs,
   doesThemeMessageMatchDocument,
+  extractCobrowserPageCanvasSurface,
   extractCobrowserSampledSurface,
   extractHttpOriginAndPath,
   parseStrictCobrowserThemeMessage,
+  resolveCobrowserPageCanvasBg,
   resolveCompatibleTopChromeTheme,
   type CobrowserDocumentThemeBinding,
+  type CobrowserSampledPageCanvas,
   type CobrowserSampledSurface,
   type CobrowserTopChromeTheme,
 } from '../../utils/cobrowserPageTheme';
@@ -154,8 +158,14 @@ export type CobrowserWebViewPageProps = {
   sheetTopYMax?: number;
   /** 顶部浮动 header 高度（保留左右按钮与标题，其正下方即网页本体）。 */
   topInset: number;
-  /** 当前可见区底部占用高度（含 sheet 当前档 + 走马灯指示器）。 */
+  /** 当前可见区底部占用高度（含 sheet 当前档 + 走马灯指示器，用于阻塞/报错居中及底栏兜底定位）。 */
   viewportBottomInset: number;
+  /**
+   * 网页向下延伸进底部渐变遮罩并穿过 sheet 背后时，所需的底部可滚动余量（= sheet 当前档高 + 底部渐变高 96pt）：
+   * 确保网页本体直接向下延伸进底部渐变，同时滚到页尾时末尾内容完整露在渐变与走马灯上方、不被遮挡或抢占触摸，
+   * 下方由同网页背景色的延伸段平滑进入底部渐变遮罩。
+   */
+  scrollBottomInset?: number;
 };
 
 /**
@@ -816,6 +826,7 @@ export function CobrowserWebViewPage({
   sheetTopYMax = 0,
   topInset,
   viewportBottomInset,
+  scrollBottomInset,
 }: CobrowserWebViewPageProps) {
   const { colors, isDark } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -923,11 +934,13 @@ export function CobrowserWebViewPage({
     instanceIdentity: string;
     docEpoch: number;
     surface: CobrowserSampledSurface | null;
+    pageCanvas?: CobrowserSampledPageCanvas | null;
   }>({
     ownerIdentity,
     instanceIdentity: `${ownerIdentity}::0`,
     docEpoch: 1,
     surface: null,
+    pageCanvas: null,
   });
 
   const hostHeightSV = useSharedValue(0);
@@ -1373,12 +1386,14 @@ export function CobrowserWebViewPage({
   }, [toolbarOpen, isPageActive, addressEditing, infoOpen, addressError, toolbarInteractionTick]);
 
   // 当前标签与 App 深浅主题相容的顶部配色（加载出错 / 进程退出 / 不可加载 / 旧文档世代时回退为 null）
-  const currentSampledSurface =
+  const isCurrentSampledDoc =
     sampledSurfaceState.ownerIdentity === ownerIdentity &&
     sampledSurfaceState.instanceIdentity === instanceIdentity &&
-    sampledSurfaceState.docEpoch === docThemeBindingRef.current.docEpoch
-      ? sampledSurfaceState.surface
-      : null;
+    sampledSurfaceState.docEpoch === docThemeBindingRef.current.docEpoch;
+  const currentSampledSurface = isCurrentSampledDoc ? sampledSurfaceState.surface : null;
+  const currentSampledPageCanvas = isCurrentSampledDoc
+    ? sampledSurfaceState.pageCanvas ?? null
+    : null;
   const compatibleTopChrome = useMemo<CobrowserTopChromeTheme | null>(() => {
     if (!canLoad || !activeLoadUrl || webError !== null || processTerminated !== null) {
       return null;
@@ -1388,6 +1403,25 @@ export function CobrowserWebViewPage({
       headerForegroundHex: colors.textPrimary,
     });
   }, [canLoad, activeLoadUrl, webError, processTerminated, currentSampledSurface, isDark, colors.textPrimary]);
+  const pageCanvasBg = useMemo(
+    () =>
+      resolveCobrowserPageCanvasBg(currentSampledPageCanvas, {
+        loading,
+        drawerBackgroundHex: colors.drawerBackground,
+        appIsDark: isDark,
+        hasError: webError !== null || processTerminated !== null,
+      }),
+    [currentSampledPageCanvas, loading, colors.drawerBackground, isDark, webError, processTerminated],
+  );
+  // 底部滚动延伸余量：优先使用 WorkspaceBody 传入的「sheet 档高 + 底部渐变高」，独立使用时补足 48pt 渐变余量
+  const effectiveScrollBottomInset = Math.max(
+    0,
+    Math.round(scrollBottomInset ?? viewportBottomInset + 48),
+  );
+  const webViewContentInset = useMemo(
+    () => ({ top: 0, left: 0, bottom: effectiveScrollBottomInset, right: 0 }),
+    [effectiveScrollBottomInset],
+  );
 
   useEffect(() => {
     onTopChromeThemeChange?.(tab.key, compatibleTopChrome);
@@ -2347,12 +2381,30 @@ export function CobrowserWebViewPage({
       }
       try {
         webViewRef.current?.injectJavaScript(buildCobrowserThemeProbeJs(activeBinding.token));
+        if (Platform.OS === 'android') {
+          webViewRef.current?.injectJavaScript(
+            buildCobrowserAndroidBottomSpacerJs(effectiveScrollBottomInset),
+          );
+        }
       } catch {
         // ignore native race
       }
     },
-    [ownerIdentity, instanceIdentity, createDocumentBinding],
+    [ownerIdentity, instanceIdentity, createDocumentBinding, effectiveScrollBottomInset],
   );
+
+  // Android 端 sheet 档位变化时同步更新透明尾块高度，保证不同档位下网页尾端均可完整滚出渐变与走马灯上方
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    if (!canLoad || !activeLoadUrl || loading || processTerminated !== null) return;
+    try {
+      webViewRef.current?.injectJavaScript(
+        buildCobrowserAndroidBottomSpacerJs(effectiveScrollBottomInset),
+      );
+    } catch {
+      // ignore native race
+    }
+  }, [canLoad, activeLoadUrl, loading, processTerminated, effectiveScrollBottomInset]);
 
   const handleWebMessage = useCallback(
     (e: { nativeEvent?: { data?: string; url?: string } }) => {
@@ -2375,20 +2427,32 @@ export function CobrowserWebViewPage({
         return;
       }
       const surface = extractCobrowserSampledSurface(validated);
+      const pageCanvas = extractCobrowserPageCanvasSurface(validated, {
+        fallbackBaseHex: colors.drawerBackground,
+      });
       setSampledSurfaceState((prev) => {
         if (
           prev.ownerIdentity === ownerIdentity &&
           prev.instanceIdentity === instanceIdentity &&
           prev.docEpoch === binding.docEpoch &&
           prev.surface?.hex === surface?.hex &&
-          prev.surface?.source === surface?.source
+          prev.surface?.source === surface?.source &&
+          prev.pageCanvas?.hex === pageCanvas?.hex &&
+          prev.pageCanvas?.isTransparent === pageCanvas?.isTransparent &&
+          prev.pageCanvas?.hasDarkBodyText === pageCanvas?.hasDarkBodyText
         ) {
           return prev;
         }
-        return { ownerIdentity, instanceIdentity, docEpoch: binding.docEpoch, surface };
+        return {
+          ownerIdentity,
+          instanceIdentity,
+          docEpoch: binding.docEpoch,
+          surface,
+          pageCanvas,
+        };
       });
     },
-    [ownerIdentity, instanceIdentity],
+    [ownerIdentity, instanceIdentity, colors.drawerBackground],
   );
 
   const handleWebError = useCallback(
@@ -2866,7 +2930,6 @@ export function CobrowserWebViewPage({
         {
           backgroundColor: topSurfaceBg,
           paddingTop: topInset,
-          paddingBottom: viewportBottomInset,
         },
       ]}
       onLayout={handleContainerLayout}
@@ -2928,10 +2991,16 @@ export function CobrowserWebViewPage({
         </View>
       ) : null}
 
-      {/* ── 主网页视口：直接承接在现有顶部按钮/标题栏正下方，不插任何固定顶栏 ── */}
-      <View style={styles.webStage}>
+      {/* ── 主网页视口：直接承接在现有顶部按钮/标题栏正下方，并向下整体延伸进底部渐变遮罩 ── */}
+      <View
+        style={[styles.webStage, { backgroundColor: pageCanvasBg }]}
+        testID={`cobrowser-web-stage-${tab.key}`}
+      >
         {activeProcessTerminated ? (
-          <View style={styles.errorOverlay} testID="cobrowser-process-terminated">
+          <View
+            style={[styles.errorOverlay, { paddingBottom: viewportBottomInset }]}
+            testID="cobrowser-process-terminated"
+          >
             <Ionicons
               name="warning-outline"
               size={34}
@@ -2984,7 +3053,11 @@ export function CobrowserWebViewPage({
             key={instanceIdentity}
             ref={setWebViewRef}
             source={webViewSource}
+            containerStyle={styles.webViewContainer}
             style={styles.webView}
+            automaticallyAdjustContentInsets={false}
+            contentInsetAdjustmentBehavior="never"
+            contentInset={Platform.OS === 'ios' ? webViewContentInset : undefined}
             originWhitelist={COBROWSER_WEBVIEW_ORIGIN_WHITELIST}
             sharedCookiesEnabled={false}
             thirdPartyCookiesEnabled={true}
@@ -3016,7 +3089,10 @@ export function CobrowserWebViewPage({
         )}
 
         {webError && !activeProcessTerminated ? (
-          <View style={styles.errorOverlay} testID="cobrowser-webview-error-overlay">
+          <View
+            style={[styles.errorOverlay, { paddingBottom: viewportBottomInset }]}
+            testID="cobrowser-webview-error-overlay"
+          >
             <Ionicons
               name="cloud-offline-outline"
               size={34}
@@ -3317,6 +3393,7 @@ function createStyles(c: AppColors) {
   return StyleSheet.create({
     container: {
       flex: 1,
+      paddingBottom: 0,
       backgroundColor: c.drawerBackground,
     },
     floatingProgressTrack: {
@@ -3556,11 +3633,15 @@ function createStyles(c: AppColors) {
     webStage: {
       flex: 1,
       position: 'relative',
-      backgroundColor: c.surface,
+      backgroundColor: c.drawerBackground,
+    },
+    webViewContainer: {
+      flex: 1,
+      backgroundColor: 'transparent',
     },
     webView: {
       flex: 1,
-      backgroundColor: c.surface,
+      backgroundColor: 'transparent',
     },
     errorOverlay: {
       ...StyleSheet.absoluteFillObject,

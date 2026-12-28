@@ -965,6 +965,7 @@ export function WorkspaceBody({
                         sheetTopYMax={sheetTopYMax}
                         topInset={contentTopInset}
                         viewportBottomInset={viewportBottomInset + INDICATOR_RESERVE}
+                        scrollBottomInset={viewportBottomInset + WORKSPACE_FADE_HEIGHT}
                       />
                     ) : (
                       <CobrowserStatusPage

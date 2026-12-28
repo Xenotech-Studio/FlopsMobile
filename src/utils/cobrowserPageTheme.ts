@@ -27,8 +27,10 @@ const COBROWSER_ALLOWED_MESSAGE_KEYS = new Set([
   'framePath',
   'metaColor',
   'headerColor',
+  'bottomColor',
   'bodyColor',
   'htmlColor',
+  'bodyTextColor',
   'colorScheme',
 ]);
 
@@ -40,8 +42,10 @@ export type ValidatedCobrowserThemeMessage = {
   framePath: string;
   metaColor: string;
   headerColor: string;
+  bottomColor: string;
   bodyColor: string;
   htmlColor: string;
+  bodyTextColor: string;
   colorScheme: 'light' | 'dark' | '';
 };
 
@@ -125,9 +129,18 @@ export function parseStrictCobrowserThemeMessage(
   };
   const metaColor = readColorField(rec.metaColor);
   const headerColor = readColorField(rec.headerColor);
+  const bottomColor = readColorField(rec.bottomColor);
   const bodyColor = readColorField(rec.bodyColor);
   const htmlColor = readColorField(rec.htmlColor);
-  if (metaColor === null || headerColor === null || bodyColor === null || htmlColor === null) {
+  const bodyTextColor = readColorField(rec.bodyTextColor);
+  if (
+    metaColor === null ||
+    headerColor === null ||
+    bottomColor === null ||
+    bodyColor === null ||
+    htmlColor === null ||
+    bodyTextColor === null
+  ) {
     return null;
   }
 
@@ -142,8 +155,10 @@ export function parseStrictCobrowserThemeMessage(
     framePath,
     metaColor,
     headerColor,
+    bottomColor,
     bodyColor,
     htmlColor,
+    bodyTextColor,
     colorScheme: rawScheme,
   };
 }
@@ -196,6 +211,15 @@ export type CobrowserSampledSurface = {
   source: 'theme-color' | 'page-surface';
 };
 
+export type CobrowserSampledPageCanvas = {
+  /** 网页主体/底端背景 6 位 #RRGGBB；全透明页面为 null */
+  hex: string | null;
+  /** 网页是否未声明任何非透明主体背景色 */
+  isTransparent: boolean;
+  /** 透明页面下正文计算文字颜色是否偏暗（用于深色 App 兜底可读性） */
+  hasDarkBodyText: boolean;
+};
+
 export type CobrowserTopChromeTheme = {
   /** 最终用于顶部安全区与顶栏渐变延伸的 6 位 #RRGGBB */
   hex: string;
@@ -218,8 +242,10 @@ export type RawCobrowserThemeMessage = {
   url?: unknown;
   metaColor?: unknown;
   headerColor?: unknown;
+  bottomColor?: unknown;
   bodyColor?: unknown;
   htmlColor?: unknown;
+  bodyTextColor?: unknown;
   colorScheme?: unknown;
 };
 
@@ -555,6 +581,98 @@ export function extractCobrowserSampledSurface(
 }
 
 /**
+ * 提取网页主体/底端背景色（用于网页加载完毕后舞台画布与底端向渐变区延伸的同色过渡段）。
+ * 优先级（尊重真实网页背景、不拿品牌 theme-color 覆盖正文底色、不固定猜色）：
+ *  1. `html` + `body` 逐层合成的文档画布背景色（绝大多数网页的真实底色）；
+ *  2. 若 `html` 与 `body` 均为透明（常见于将背景挂在 `#root`/`#app`/`<main>` 上的 SPA），
+ *     读取视口底端非 fixed/sticky 元素的 `bottomColor`；仍为空则退回 `headerColor`；
+ *  3. 若以上全部透明，诚实标记 `isTransparent: true, hex: null`，并记录正文文字是否偏暗，
+ *     以便深色 App 下避免把未设背景的默认黑字页面渲染成黑底黑字。
+ */
+export function extractCobrowserPageCanvasSurface(
+  payload: unknown,
+  opts?: { fallbackBaseHex?: string },
+): CobrowserSampledPageCanvas | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const msg = payload as RawCobrowserThemeMessage;
+  if (msg.type !== COBROWSER_THEME_MESSAGE_TYPE) return null;
+
+  const fallbackCanvas =
+    (opts?.fallbackBaseHex && hexToRgb(opts.fallbackBaseHex) ? opts.fallbackBaseHex : null) ??
+    (msg.colorScheme === 'dark' ? '#121212' : '#ffffff');
+
+  const htmlParsed = parseCssColor(msg.htmlColor);
+  const bodyParsed = parseCssColor(msg.bodyColor);
+  const bottomParsed = parseCssColor(msg.bottomColor);
+  const headerParsed = parseCssColor(msg.headerColor);
+  const textParsed = parseCssColor(msg.bodyTextColor);
+
+  let hasDarkBodyText = false;
+  if (textParsed && textParsed.kind === 'color') {
+    const textHex = compositeOverHex(textParsed, '#ffffff');
+    hasDarkBodyText = relativeLuminance(textHex) < 0.35;
+  }
+
+  let docHex: string | null = null;
+  if (htmlParsed && htmlParsed.kind === 'color') {
+    docHex = compositeOverHex(htmlParsed, fallbackCanvas);
+  }
+  if (bodyParsed && bodyParsed.kind === 'color') {
+    docHex = compositeOverHex(bodyParsed, docHex ?? fallbackCanvas);
+  }
+  if (docHex) {
+    return { hex: docHex.toLowerCase(), isTransparent: false, hasDarkBodyText };
+  }
+
+  if (bottomParsed && bottomParsed.kind === 'color') {
+    return {
+      hex: compositeOverHex(bottomParsed, fallbackCanvas).toLowerCase(),
+      isTransparent: false,
+      hasDarkBodyText,
+    };
+  }
+  if (headerParsed && headerParsed.kind === 'color') {
+    return {
+      hex: compositeOverHex(headerParsed, fallbackCanvas).toLowerCase(),
+      isTransparent: false,
+      hasDarkBodyText,
+    };
+  }
+
+  return { hex: null, isTransparent: true, hasDarkBodyText };
+}
+
+/**
+ * 裁决网页区域舞台画布与底端延伸段的最终背景色：
+ *  - 加载中 / 出错 / 进程退出 / 跨页切换尚未采样到新文档颜色时：统一采用 `drawerBackgroundHex`，
+ *    与顶部安全区/顶栏及底部渐变遮罩完全一致，消除加载割裂与旧站闪色；
+ *  - 已采样到真实网页主体背景色时：直接使用该真实色（深浅模式均尊重网页本体颜色，
+ *    使网页与尾端延伸块整体进入底部渐变，同时顶栏仍独立遵守 App 深浅相容规则）；
+ *  - 网页本身为全透明画布时：浅色模式或深色浅字直接沿用 `drawerBackgroundHex` 无缝衔接；
+ *    仅在深色模式下检测到未设背景的默认暗字网页时回退 `#ffffff`，保证文字可读。
+ */
+export function resolveCobrowserPageCanvasBg(
+  sampledCanvas: CobrowserSampledPageCanvas | null | undefined,
+  opts: {
+    loading: boolean;
+    drawerBackgroundHex: string;
+    appIsDark: boolean;
+    hasError?: boolean;
+  },
+): string {
+  if (opts.loading || opts.hasError || !sampledCanvas) {
+    return opts.drawerBackgroundHex;
+  }
+  if (sampledCanvas.hex && hexToRgb(sampledCanvas.hex)) {
+    return sampledCanvas.hex.toLowerCase();
+  }
+  if (sampledCanvas.isTransparent && opts.appIsDark && sampledCanvas.hasDarkBodyText) {
+    return '#ffffff';
+  }
+  return opts.drawerBackgroundHex;
+}
+
+/**
  * 第二步：按当前 App 深浅主题与实际顶栏前景文字对比度裁决是否跟随网页顶部颜色。
  *  - App 浅色模式：仅当网页色同样明显偏浅（`L >= 0.50`）且与深色前景对比度 `>= 4.5` 时跟随；
  *  - App 深色模式：仅当网页色同样明显偏暗（`L <= 0.08`）且与浅色前景对比度 `>= 4.5` 时跟随；
@@ -685,6 +803,30 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
       return '';
     }
 
+    function readBottomSurfaceColor() {
+      try {
+        if (!document.elementFromPoint) return '';
+        var w = Math.max(2, window.innerWidth || 0);
+        var h = Math.max(8, window.innerHeight || 0);
+        var el = document.elementFromPoint(Math.floor(w / 2), h - 8);
+        var depth = 0;
+        while (el && el !== document.documentElement && depth < 12) {
+          depth++;
+          if (!SKIP_TAGS[el.tagName]) {
+            var cs = window.getComputedStyle(el);
+            if (cs.position !== 'fixed' && cs.position !== 'sticky') {
+              var bg = cs.backgroundColor;
+              if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+                return String(bg).slice(0, 64);
+              }
+            }
+          }
+          el = el.parentElement;
+        }
+      } catch (e) {}
+      return '';
+    }
+
     function sample() {
       try {
         if (window.top !== window.self) return;
@@ -695,7 +837,9 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
         var origin = String(window.location && window.location.origin || '');
         if (!/^https?:\\/\\//i.test(origin)) return;
         var pathname = String(window.location && window.location.pathname || '/').slice(0, 512);
-        var bodyBg = document.body ? String(window.getComputedStyle(document.body).backgroundColor || '').slice(0, 64) : '';
+        var bodyCs = document.body ? window.getComputedStyle(document.body) : null;
+        var bodyBg = bodyCs ? String(bodyCs.backgroundColor || '').slice(0, 64) : '';
+        var bodyTextColor = bodyCs ? String(bodyCs.color || '').slice(0, 64) : '';
         var htmlBg = document.documentElement ? String(window.getComputedStyle(document.documentElement).backgroundColor || '').slice(0, 64) : '';
         var scheme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
         var payload = JSON.stringify({
@@ -706,8 +850,10 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
           framePath: pathname,
           metaColor: readMetaThemeColor(),
           headerColor: readTopSurfaceColor(),
+          bottomColor: readBottomSurfaceColor(),
           bodyColor: bodyBg,
           htmlColor: htmlBg,
+          bodyTextColor: bodyTextColor,
           colorScheme: scheme
         });
         if (payload !== lastSent) {
@@ -766,6 +912,35 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
         window.addEventListener('hashchange', schedule);
       } catch (e) {}
     }
+  } catch (e) {}
+})();true;`;
+}
+
+/**
+ * Android 专用底部滚动留白样式注入脚本（仅在 Android 使用；iOS 走原生 `contentInset`，零 DOM 修改）：
+ *  - `react-native-webview` 在 Android 上不提供原生 `contentInset`，因此通过顶层文档单一幂等 `<style>`
+ *    在 `html::after` 追加等高透明尾块（`pointer-events: none; background: transparent`），
+ *    让网页末尾可以完整滚出底部渐变/标签栏/聊天 sheet 之上，同时让网页同背景色自然延伸进底部渐变遮罩内。
+ *  - 绝不修改网站表单/Cookie/body 子节点/全局状态。
+ */
+export function buildCobrowserAndroidBottomSpacerJs(heightPx: number): string {
+  const safePx = Number.isFinite(heightPx) ? Math.max(0, Math.min(2000, Math.round(heightPx))) : 0;
+  return `(function(){
+  try {
+    if (window.top !== window.self) return;
+    var id = '__flops_cb_tail_spacer';
+    var el = document.getElementById(id);
+    if (${safePx} <= 0) {
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+      return;
+    }
+    var css = 'html::after{content:"";display:block;height:${safePx}px;background:transparent;pointer-events:none;}';
+    if (!el) {
+      el = document.createElement('style');
+      el.id = id;
+      (document.head || document.documentElement).appendChild(el);
+    }
+    if (el.textContent !== css) el.textContent = css;
   } catch (e) {}
 })();true;`;
 }

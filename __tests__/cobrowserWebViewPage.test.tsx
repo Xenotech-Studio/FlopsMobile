@@ -2525,6 +2525,345 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       kbDismissSpy.mockRestore();
     }
   });
+
+  test('加载阶段与上下背景一致、跨页不闪旧站色、网页与同色底端延伸进渐变区且兼容深浅主题与 iOS/Android', async () => {
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+    const extractLatestProbeToken = (): string => {
+      const inst = mockWebViewInstances[mockWebViewInstances.length - 1];
+      for (let i = inst.injectJavaScript.mock.calls.length - 1; i >= 0; i -= 1) {
+        const m = /var NEXT_TOKEN = '([^']+)';/.exec(
+          String(inst.injectJavaScript.mock.calls[i][0] || ''),
+        );
+        if (m) return m[1];
+      }
+      throw new Error('Probe token not found');
+    };
+
+    const origOs = Platform.OS;
+    const tab = makeTab('https://site-a.example.com/article');
+    const onTopChromeThemeChange = jest.fn();
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    try {
+      Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+      mockAppIsDark = false;
+
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-visual"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            onTopChromeThemeChange={onTopChromeThemeChange}
+            topInset={96}
+            viewportBottomInset={240}
+            scrollBottomInset={288}
+          />,
+        );
+      });
+
+      // 1) 加载阶段（浅色模式）：container、webStage 与顶/底 drawerBackground(#ededef) 完全统一；
+      //    container paddingBottom=0 向下延伸进渐变区；WebView 透明避免 iOS 白底割裂，并通过原生 contentInset.bottom 预留滚动尾区
+      const pageStyleLoading = flattenStyle(
+        tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t1' }).props.style,
+      );
+      const stageStyleLoading = flattenStyle(
+        tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
+      );
+      const wvPropsLoading = mockWebViewPropsLog[mockWebViewPropsLog.length - 1];
+      expect(pageStyleLoading.backgroundColor).toBe('#ededef');
+      expect(pageStyleLoading.paddingBottom).toBe(0);
+      expect(stageStyleLoading.backgroundColor).toBe('#ededef');
+      expect(flattenStyle(wvPropsLoading.style).backgroundColor).toBe('transparent');
+      expect(flattenStyle(wvPropsLoading.containerStyle).backgroundColor).toBe('transparent');
+      expect(wvPropsLoading.automaticallyAdjustContentInsets).toBe(false);
+      expect(wvPropsLoading.contentInsetAdjustmentBehavior).toBe('never');
+      expect(wvPropsLoading.contentInset).toEqual({ top: 0, left: 0, bottom: 288, right: 0 });
+      expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+      // 2) 加载完毕采样到「彩色顶栏 #fef3c7 + 白色正文 #ffffff」：
+      //    顶栏遵循相容规则延伸 #fef3c7；网页舞台与底端延伸段采用真实正文底色 #ffffff（不用顶栏色污染页尾）
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
+            nativeEvent?: { url?: string };
+          }) => void
+        )({ nativeEvent: { url: 'https://site-a.example.com/article' } });
+      });
+      const tokenA = extractLatestProbeToken();
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onMessage as (e: {
+            nativeEvent: { data: string; url: string };
+          }) => void
+        )({
+          nativeEvent: {
+            data: JSON.stringify({
+              type: COBROWSER_THEME_MESSAGE_TYPE,
+              token: tokenA,
+              isTopFrame: true,
+              frameOrigin: 'https://site-a.example.com',
+              framePath: '/article',
+              metaColor: '#fef3c7',
+              headerColor: '#fef3c7',
+              bottomColor: '#ffffff',
+              bodyColor: '#ffffff',
+              htmlColor: 'rgba(0, 0, 0, 0)',
+              bodyTextColor: 'rgb(17, 24, 39)',
+              colorScheme: 'light',
+            }),
+            url: 'https://site-a.example.com/article',
+          },
+        });
+      });
+      expect(
+        flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t1' }).props.style,
+        ).backgroundColor,
+      ).toBe('#fef3c7');
+      expect(
+        flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
+        ).backgroundColor,
+      ).toBe('#ffffff');
+      expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
+        'shared:t1',
+        expect.objectContaining({ hex: '#fef3c7' }),
+      );
+
+      // 3) 跨页导航 A -> B 开始：顶部与网页区域立刻回落 drawerBackground(#ededef)，绝不闪旧站 #fef3c7 / #ffffff
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadStart as (e?: {
+            nativeEvent?: { url?: string };
+          }) => void
+        )({ nativeEvent: { url: 'https://site-b.example.com/dark' } });
+      });
+      expect(
+        flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t1' }).props.style,
+        ).backgroundColor,
+      ).toBe('#ededef');
+      expect(
+        flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
+        ).backgroundColor,
+      ).toBe('#ededef');
+      expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+      // 4) 浅色 App 下加载深色网页 (#0d1117)：顶栏严守浅色规则保持 #ededef，网页本体与尾端延伸段尊重真实网页色 #0d1117
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
+            nativeEvent?: { url?: string };
+          }) => void
+        )({ nativeEvent: { url: 'https://site-b.example.com/dark' } });
+      });
+      const tokenB = extractLatestProbeToken();
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onMessage as (e: {
+            nativeEvent: { data: string; url: string };
+          }) => void
+        )({
+          nativeEvent: {
+            data: JSON.stringify({
+              type: COBROWSER_THEME_MESSAGE_TYPE,
+              token: tokenB,
+              isTopFrame: true,
+              frameOrigin: 'https://site-b.example.com',
+              framePath: '/dark',
+              metaColor: '#0d1117',
+              headerColor: '#0d1117',
+              bottomColor: '#0d1117',
+              bodyColor: '#0d1117',
+              htmlColor: '#0d1117',
+              bodyTextColor: '#f3f4f6',
+              colorScheme: 'dark',
+            }),
+            url: 'https://site-b.example.com/dark',
+          },
+        });
+      });
+      expect(
+        flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t1' }).props.style,
+        ).backgroundColor,
+      ).toBe('#ededef');
+      expect(
+        flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
+        ).backgroundColor,
+      ).toBe('#0d1117');
+      expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
+
+      // 5) 切换深色 App 模式 + sheet 档位升至 mid (scrollBottomInset=526)：
+      //    暗色网页现在与深色 App 相容，顶栏与网页尾端均同步为 #0d1117，contentInset.bottom 同步更新为 526
+      mockAppIsDark = true;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-visual"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            onTopChromeThemeChange={onTopChromeThemeChange}
+            topInset={96}
+            viewportBottomInset={478}
+            scrollBottomInset={526}
+          />,
+        );
+      });
+      expect(
+        flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t1' }).props.style,
+        ).backgroundColor,
+      ).toBe('#0d1117');
+      expect(
+        flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
+        ).backgroundColor,
+      ).toBe('#0d1117');
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 526,
+        right: 0,
+      });
+
+      // 6) 深色 App 加载未设背景的全透明默认黑字网页 -> webStage 安全回退 #ffffff 防止黑底黑字不可读；
+      //    报错遮罩保持 paddingBottom: viewportBottomInset 居中在可见区
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadStart as (e?: {
+            nativeEvent?: { url?: string };
+          }) => void
+        )({ nativeEvent: { url: 'https://bare.example.com/' } });
+      });
+      expect(
+        flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
+        ).backgroundColor,
+      ).toBe('#070708');
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
+            nativeEvent?: { url?: string };
+          }) => void
+        )({ nativeEvent: { url: 'https://bare.example.com/' } });
+      });
+      const tokenBare = extractLatestProbeToken();
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onMessage as (e: {
+            nativeEvent: { data: string; url: string };
+          }) => void
+        )({
+          nativeEvent: {
+            data: JSON.stringify({
+              type: COBROWSER_THEME_MESSAGE_TYPE,
+              token: tokenBare,
+              isTopFrame: true,
+              frameOrigin: 'https://bare.example.com',
+              framePath: '/',
+              metaColor: '',
+              headerColor: 'rgba(0, 0, 0, 0)',
+              bottomColor: 'rgba(0, 0, 0, 0)',
+              bodyColor: 'rgba(0, 0, 0, 0)',
+              htmlColor: 'rgba(0, 0, 0, 0)',
+              bodyTextColor: 'rgb(0, 0, 0)',
+              colorScheme: 'light',
+            }),
+            url: 'https://bare.example.com/',
+          },
+        });
+      });
+      expect(
+        flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
+        ).backgroundColor,
+      ).toBe('#ffffff');
+
+      // 7) Android 端：不传 iOS contentInset，而是在 onLoadEnd 与档位变更时注入/更新幂等透明尾块样式
+      await act(async () => {
+        tree.unmount();
+      });
+      Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+      mockAppIsDark = false;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-android"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={96}
+            viewportBottomInset={240}
+            scrollBottomInset={288}
+          />,
+        );
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toBeUndefined();
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
+            nativeEvent?: { url?: string };
+          }) => void
+        )({ nativeEvent: { url: 'https://site-a.example.com/article' } });
+      });
+      const androidWvInst = mockWebViewInstances[mockWebViewInstances.length - 1];
+      expect(
+        androidWvInst.injectJavaScript.mock.calls.some((c) =>
+          String(c[0]).includes('height:288px'),
+        ),
+      ).toBe(true);
+
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-android"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={96}
+            viewportBottomInset={478}
+            scrollBottomInset={526}
+          />,
+        );
+      });
+      expect(
+        androidWvInst.injectJavaScript.mock.calls.some((c) =>
+          String(c[0]).includes('height:526px'),
+        ),
+      ).toBe(true);
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
+      mockAppIsDark = false;
+    }
+  });
 });
 
 describe('CobrowserStatusPage: 各类状态槽位诚实展示', () => {
