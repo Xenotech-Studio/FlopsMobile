@@ -1646,6 +1646,29 @@ export function CobrowserWebViewPage({
         cancelCobrowserObscuredBottomInset(capturedTargetId, activeNativeRequestRef.current.token);
       }
 
+      // 若该存活实例跨 effect 仍持有未知/疑似已写入值，先同步反映到防叠加下限，避免后续请求在途或 not_found 时误切 96pt
+      const persistedSuspected =
+        nativeAppliedBottomRef.current.targetId === capturedTargetId
+          ? nativeAppliedBottomRef.current.bottom
+          : 0;
+      if (persistedSuspected > 0) {
+        setConfirmedNativeInset((prev) =>
+          prev.ownerIdentity === capturedOwner &&
+          prev.instanceIdentity === capturedInstance &&
+          prev.targetId === capturedTargetId &&
+          prev.nativeAppliedBottom >= persistedSuspected
+            ? prev
+            : {
+                ownerIdentity: capturedOwner,
+                instanceIdentity: capturedInstance,
+                targetId: capturedTargetId,
+                confirmed: false,
+                nativeAppliedBottom: persistedSuspected,
+                lastReason: prev.lastReason,
+              },
+        );
+      }
+
       const reqSeq = ++nativeInsetReqSeqRef.current;
       const reqToken = createOpaqueCobrowserNativeRequestToken();
       activeNativeRequestRef.current = {
@@ -1669,7 +1692,7 @@ export function CobrowserWebViewPage({
       applyCobrowserObscuredBottomInset(capturedTargetId, targetBottom, {
         requestToken: reqToken,
       }).then((receipt) => {
-        if (!isStillCurrent(reqSeq)) return;
+        if (!isStillCurrent(reqSeq) || receipt.requestToken !== reqToken) return;
         if (activeNativeRequestRef.current?.token === reqToken) {
           activeNativeRequestRef.current = null;
         }
@@ -1750,7 +1773,7 @@ export function CobrowserWebViewPage({
           clearCobrowserObscuredBottomInset(capturedTargetId, {
             requestToken: rollbackToken,
           }).then((clearReceipt) => {
-            if (!isStillCurrent(rollbackSeq)) return;
+            if (!isStillCurrent(rollbackSeq) || clearReceipt.requestToken !== rollbackToken) return;
             if (activeNativeRequestRef.current?.token === rollbackToken) {
               activeNativeRequestRef.current = null;
             }
@@ -2894,6 +2917,18 @@ export function CobrowserWebViewPage({
       }
       const active = activeNativeRequestRef.current;
       if (active && active.targetId === nativeViewportTargetId) {
+        // 跨 effect 变动中止的在途非零写入，其原生状态视为未知（可能已写）：
+        // 保留到同一原生实例整个生命周期，绝不在 effect cleanup 中丢失，只有清零确认或确定实例销毁才复位。
+        if (active.requestedBottom > 0) {
+          const curSuspected =
+            nativeAppliedBottomRef.current.targetId === nativeViewportTargetId
+              ? nativeAppliedBottomRef.current.bottom
+              : 0;
+          nativeAppliedBottomRef.current = {
+            targetId: nativeViewportTargetId,
+            bottom: Math.max(curSuspected, active.requestedBottom),
+          };
+        }
         if (active.token !== effectToken) {
           cancelCobrowserObscuredBottomInset(nativeViewportTargetId, active.token);
         }

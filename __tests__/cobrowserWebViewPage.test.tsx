@@ -3561,6 +3561,200 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       NativeModules.FlopsWebViewInsetModule = origModule;
     }
   });
+
+  test('独立探针回归：首次写 48pt 回执挂起 -> 收窄再拉回抽屉触发 effect cleanup -> 后续同实例查找 not_found 仍保留未知写入并先清零，防 48+96 叠加且旧写入晚到不覆盖新清零', async () => {
+    const origOs = Platform.OS;
+    const origModule = NativeModules.FlopsWebViewInsetModule;
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+    let nativeObscuredBottom = 0;
+    let mode: 'hang_first_48' | 'not_found' | 'clear_succeeds' = 'hang_first_48';
+    let resolveLateFirst48: (() => void) | null = null;
+    const callHistory: Array<{ nativeId: string; bottom: number; token: string }> = [];
+    const cancelHistory: Array<{ nativeId: string; token: string }> = [];
+
+    const setObscuredBottomInset = jest.fn((nativeId: string, bottom: number, token: string) => {
+      callHistory.push({ nativeId, bottom, token });
+      if (mode === 'hang_first_48' && bottom === 48) {
+        // 原生确实写入了 48pt，但回执挂起
+        nativeObscuredBottom = 48;
+        mode = 'not_found';
+        return new Promise((resolve) => {
+          resolveLateFirst48 = () =>
+            resolve({ applied: true, appliedBottom: 48, reason: 'ok', requestToken: token });
+        });
+      }
+      if (mode === 'not_found') {
+        return Promise.resolve({
+          applied: false,
+          appliedBottom: 0,
+          reason: 'not_found',
+          requestToken: token,
+        });
+      }
+      if (bottom === 0) {
+        nativeObscuredBottom = 0;
+        return Promise.resolve({
+          applied: true,
+          appliedBottom: 0,
+          reason: 'ok',
+          requestToken: token,
+        });
+      }
+      return Promise.resolve({
+        applied: false,
+        appliedBottom: 0,
+        reason: 'not_found',
+        requestToken: token,
+      });
+    });
+    const cancelObscuredBottomInset = jest.fn((nativeId: string, token: string) => {
+      cancelHistory.push({ nativeId, token });
+    });
+
+    try {
+      Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+      NativeModules.FlopsWebViewInsetModule = {
+        isObscuredContentInsetsSupported: true,
+        setObscuredBottomInset,
+        cancelObscuredBottomInset,
+      };
+
+      const tab = makeTab('https://docs.example.com/effect-cleanup-probe');
+      const sheetTopY = { value: 644 } as any;
+      let tree!: TestRenderer.ReactTestRenderer;
+
+      // 1) 首次挂载在 peek（desired=48）：原生写入 48pt，回执挂起
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="acct-probe|https://flops.test"
+            conversationId="conv-probe-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={276}
+            sheetBottomInset={230}
+          />,
+        );
+      });
+      const targetId = String(
+        tree.root.findByProps({ testID: 'cobrowser-web-instance-shared:t1' }).props.nativeID || '',
+      );
+      expect(nativeObscuredBottom).toBe(48);
+      expect(callHistory).toHaveLength(1);
+      const firstToken = callHistory[0].token;
+
+      // 2) 收窄抽屉（sheetTopY=172 -> viewportHeight=60 -> desired=36）：
+      //    触发 effect cleanup 中止挂起的 firstToken，但未知写入记录 48pt 必须持久化保留，
+      //    后续 36pt 查找返回 not_found 后必须触发清零 0（即使清零也返回 not_found）
+      sheetTopY.value = 172;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="acct-probe|https://flops.test"
+            conversationId="conv-probe-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={748}
+            sheetBottomInset={702}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cancelHistory).toContainEqual({ nativeId: targetId, token: firstToken });
+      // 验证：36pt 返回 not_found 后确实发起了对同 targetId 的清零 0
+      expect(callHistory.some((c) => c.nativeId === targetId && c.bottom === 0)).toBe(true);
+
+      // 3) 拉回抽屉到 peek（sheetTopY=644, fallback=96），此时后续查找和清零仍返回 not_found：
+      //    原生仍为 48pt，JS 绝不可恢复 96pt 叠加，必须保守保持 contentInset.bottom=48！
+      const callsBeforePullBack = callHistory.length;
+      sheetTopY.value = 644;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="acct-probe|https://flops.test"
+            conversationId="conv-probe-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={276}
+            sheetBottomInset={230}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const pullBackCalls = callHistory.slice(callsBeforePullBack);
+      expect(pullBackCalls.some((c) => c.bottom === 48)).toBe(true);
+      expect(pullBackCalls.some((c) => c.bottom === 0)).toBe(true);
+      expect(nativeObscuredBottom).toBe(48);
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 48,
+        right: 0,
+      });
+
+      // 4) 当后续再次触发同步（例如 onLoadEnd）且本次清零 0 真正成功确认：
+      //    原生归 0 后 JS 才安全切回 96pt；随后旧的 firstToken(48) 晚到回执必须被拒绝，绝不覆盖新清零！
+      mode = 'clear_succeeds';
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
+            nativeEvent?: { url?: string };
+          }) => void
+        )({ nativeEvent: { url: 'https://docs.example.com/effect-cleanup-probe' } });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(nativeObscuredBottom).toBe(0);
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 96,
+        right: 0,
+      });
+
+      // 旧 firstToken(48) 此时晚到 -> 严禁覆盖已确认的清零结果
+      await act(async () => {
+        resolveLateFirst48?.();
+        await Promise.resolve();
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 96,
+        right: 0,
+      });
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      warnSpy.mockRestore();
+      Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
+      NativeModules.FlopsWebViewInsetModule = origModule;
+    }
+  });
 });
 
 describe('CobrowserStatusPage: 各类状态槽位诚实展示', () => {
