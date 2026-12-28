@@ -40,7 +40,7 @@ type FlopsWebViewInsetNativeModule = {
   cancelObscuredBottomInset?: (nativeId: string, requestToken: string) => void;
 };
 
-const DEFAULT_APPLY_TIMEOUT_MS = 1500;
+export const COBROWSER_NATIVE_INSET_TIMEOUT_MS = 1500;
 const VALID_REASONS = new Set<CobrowserNativeInsetReason>([
   'ok',
   'unsupported',
@@ -57,6 +57,26 @@ const VALID_REASONS = new Set<CobrowserNativeInsetReason>([
   'clear_unconfirmed',
   'error',
 ]);
+
+/**
+ * 明确证明原生在触碰 `WKWebView.obscuredContentInsets` 之前即返回失败的 reason 集合。
+ * 除该集合外（如 `timeout`、`error`、`verify_mismatch`），均视为“原生可能已完成写入但回执丢失/异常”，
+ * 调用方必须按未知/可能已写入处理：先安全取消/显式清零并等待确认，切不可直接切回 96pt 造成叠加。
+ */
+const PROVABLY_NO_WRITE_REASONS = new Set<CobrowserNativeInsetReason>([
+  'unsupported',
+  'module_missing',
+  'empty_id',
+  'not_found',
+  'webview_not_found',
+  'ambiguous_target',
+  'ambiguous_webview',
+  'cancelled',
+]);
+
+export function mayHaveMutatedNativeObscuredInset(reason: CobrowserNativeInsetReason): boolean {
+  return !PROVABLY_NO_WRITE_REASONS.has(reason);
+}
 
 let nextOpaqueTargetSeq = 0;
 let nextOpaqueRequestSeq = 0;
@@ -169,7 +189,7 @@ export async function applyCobrowserObscuredBottomInset(
   const timeoutMs =
     typeof opts?.timeoutMs === 'number' && opts.timeoutMs > 0
       ? opts.timeoutMs
-      : DEFAULT_APPLY_TIMEOUT_MS;
+      : COBROWSER_NATIVE_INSET_TIMEOUT_MS;
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
@@ -211,6 +231,7 @@ export async function applyCobrowserObscuredBottomInset(
       requestToken,
     };
   } catch {
+    cancelCobrowserObscuredBottomInset(safeId, requestToken);
     return { applied: false, appliedBottom: 0, reason: 'error', requestToken };
   } finally {
     if (timer !== null) {

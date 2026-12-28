@@ -1,11 +1,13 @@
 import { NativeModules, Platform } from 'react-native';
 import {
+  COBROWSER_NATIVE_INSET_TIMEOUT_MS,
   applyCobrowserObscuredBottomInset,
   cancelCobrowserObscuredBottomInset,
   clearCobrowserObscuredBottomInset,
   createOpaqueCobrowserNativeRequestToken,
   createOpaqueCobrowserNativeTargetId,
   isCobrowserObscuredInsetsSupported,
+  mayHaveMutatedNativeObscuredInset,
 } from '../src/utils/cobrowserNativeInset';
 
 describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、回读校验与防叠加清零)', () => {
@@ -27,6 +29,13 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
     expect(r1).not.toBe(r2);
     expect(t1).toMatch(/^cbwv_\d+_[a-z0-9]+$/);
     expect(r1).toMatch(/^cbreq_\d+_[a-z0-9]+$/);
+    expect(COBROWSER_NATIVE_INSET_TIMEOUT_MS).toBeGreaterThan(0);
+    expect(mayHaveMutatedNativeObscuredInset('timeout')).toBe(true);
+    expect(mayHaveMutatedNativeObscuredInset('error')).toBe(true);
+    expect(mayHaveMutatedNativeObscuredInset('verify_mismatch')).toBe(true);
+    expect(mayHaveMutatedNativeObscuredInset('not_found')).toBe(false);
+    expect(mayHaveMutatedNativeObscuredInset('ambiguous_target')).toBe(false);
+    expect(mayHaveMutatedNativeObscuredInset('unsupported')).toBe(false);
   });
 
   test('iOS 26+ 确认回执：校验 requestToken 与回读值，显式 clear 写入 0 并校验回执', async () => {

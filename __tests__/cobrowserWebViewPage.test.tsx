@@ -30,6 +30,7 @@ import {
   type CobrowserStatusPageProps,
 } from '../src/screens/chat/CobrowserWebViewPage';
 import { COBROWSER_THEME_MESSAGE_TYPE } from '../src/utils/cobrowserPageTheme';
+import { COBROWSER_NATIVE_INSET_TIMEOUT_MS } from '../src/utils/cobrowserNativeInset';
 import { mergeCobrowserTabs, normalizeCobrowserDevices } from '../src/utils/cobrowserTabs';
 
 const mockWebViewPropsLog: Array<Record<string, unknown>> = [];
@@ -3374,6 +3375,187 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       });
       expect(cancelObscuredBottomInset).toHaveBeenCalledWith(targetId, '');
     } finally {
+      warnSpy.mockRestore();
+      Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
+      NativeModules.FlopsWebViewInsetModule = origModule;
+    }
+  });
+
+  test('真实组件复现：首次写入原生已实际写入 48pt 但回执永久挂起/超时 -> 立即按未知已写处理先清零确认，清零不确认严禁恢复 96pt 叠加，清零确认后才切回 96pt，且安全抵御晚到回执/新请求/会话变更竞态', async () => {
+    jest.useFakeTimers();
+    const origOs = Platform.OS;
+    const origModule = NativeModules.FlopsWebViewInsetModule;
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // 模拟真实原生 WKWebView 状态（按 nativeId 隔离）：首次写入实际写入 48pt，但桥回执永久挂起
+    const nativeWebViewObscured = new Map<string, number>();
+    const cancelLog: Array<[string, string]> = [];
+    let clearBehavior: 'hang' | 'succeed' = 'hang';
+    const lateResolvers: Array<() => void> = [];
+
+    const setObscuredBottomInset = jest.fn((nativeId: string, bottom: number, token: string) => {
+      if (bottom > 0) {
+        // 首次写入：原生确实写入了 48pt，但桥回执永久挂起（同时记录晚到回执触发器测试竞态）
+        nativeWebViewObscured.set(nativeId, bottom);
+        return new Promise((resolve) => {
+          lateResolvers.push(() =>
+            resolve({ applied: true, appliedBottom: bottom, reason: 'ok', requestToken: token }),
+          );
+        });
+      }
+      // 清零请求（bottom === 0）
+      if (clearBehavior === 'hang') {
+        // 模拟清零也挂起/无法确认（原生仍残留 48pt）
+        return new Promise(() => {});
+      }
+      // 清零成功：原生真正归 0 并回传确认回执
+      nativeWebViewObscured.set(nativeId, 0);
+      return Promise.resolve({
+        applied: true,
+        appliedBottom: 0,
+        reason: 'ok',
+        requestToken: token,
+      });
+    });
+    const cancelObscuredBottomInset = jest.fn((nativeId: string, token: string) => {
+      cancelLog.push([nativeId, token]);
+    });
+
+    try {
+      Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+      NativeModules.FlopsWebViewInsetModule = {
+        isObscuredContentInsetsSupported: true,
+        setObscuredBottomInset,
+        cancelObscuredBottomInset,
+      };
+
+      const tab = makeTab('https://docs.example.com/first-write-hang');
+      const sheetTopY = { value: 644 } as any;
+      let tree!: TestRenderer.ReactTestRenderer;
+
+      // ── 分支 A：首次写入原生已写 48pt 但回执永久挂起 + 清零回执也永久挂起 -> 绝不叠加 96pt ──
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="acct-hang-1|https://flops.test"
+            conversationId="conv-hang-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={276}
+            sheetBottomInset={230}
+          />,
+        );
+      });
+
+      const targetIdA = String(
+        tree.root.findByProps({ testID: 'cobrowser-web-instance-shared:t1' }).props.nativeID || '',
+      );
+      // 原生已被真实写入 48pt，但桥 Promise 永久挂起
+      expect(nativeWebViewObscured.get(targetIdA)).toBe(48);
+      expect(setObscuredBottomInset).toHaveBeenCalledTimes(1);
+      const firstToken = setObscuredBottomInset.mock.calls[0][2];
+
+      // 推进至首次写入超时：应按精确 firstToken 取消、立即钳制 contentInset=48（防 48+96 叠加），并发起清零 0
+      await act(async () => {
+        jest.advanceTimersByTime(COBROWSER_NATIVE_INSET_TIMEOUT_MS + 20);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cancelLog).toContainEqual([targetIdA, firstToken]);
+      expect(setObscuredBottomInset).toHaveBeenCalledTimes(2);
+      expect(setObscuredBottomInset.mock.calls[1][0]).toBe(targetIdA);
+      expect(setObscuredBottomInset.mock.calls[1][1]).toBe(0);
+      const rollbackTokenA = setObscuredBottomInset.mock.calls[1][2];
+      expect(rollbackTokenA).not.toBe(firstToken);
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 48,
+        right: 0,
+      });
+
+      // 推进至清零请求也超时（clear_unconfirmed）：原生仍为 48pt，JS 必须保守维持 48pt 绝不切回 96pt 叠加！
+      await act(async () => {
+        jest.advanceTimersByTime(COBROWSER_NATIVE_INSET_TIMEOUT_MS + 20);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cancelLog).toContainEqual([targetIdA, rollbackTokenA]);
+      expect(nativeWebViewObscured.get(targetIdA)).toBe(48);
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 48,
+        right: 0,
+      });
+
+      // 晚到的首次回执现在才抵达 -> 必须被丢弃，不引起异常或误状态
+      await act(async () => {
+        lateResolvers.forEach((fn) => fn());
+        await Promise.resolve();
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 48,
+        right: 0,
+      });
+
+      // ── 分支 B：切换会话（同 tab.key）-> 整实例取消旧实例，新实例首次写入同样挂起，但清零成功确认 0 后才安全切回 96pt ──
+      clearBehavior = 'succeed';
+      cancelLog.length = 0;
+      setObscuredBottomInset.mockClear();
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="acct-hang-1|https://flops.test"
+            conversationId="conv-hang-2"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={276}
+            sheetBottomInset={230}
+          />,
+        );
+      });
+      const targetIdB = String(
+        tree.root.findByProps({ testID: 'cobrowser-web-instance-shared:t1' }).props.nativeID || '',
+      );
+      expect(targetIdB).not.toBe(targetIdA);
+      expect(cancelLog).toContainEqual([targetIdA, '']);
+      expect(nativeWebViewObscured.get(targetIdB)).toBe(48);
+
+      // 首次写入超时 -> 取消旧 token 并发起清零 -> 清零确认原生归 0 后安全恢复 contentInset=96（实际原生=0, JS=96，无叠加）
+      await act(async () => {
+        jest.advanceTimersByTime(COBROWSER_NATIVE_INSET_TIMEOUT_MS + 20);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(nativeWebViewObscured.get(targetIdB)).toBe(0);
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 96,
+        right: 0,
+      });
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      jest.useRealTimers();
       warnSpy.mockRestore();
       Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
       NativeModules.FlopsWebViewInsetModule = origModule;

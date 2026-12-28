@@ -102,6 +102,7 @@ import {
   createOpaqueCobrowserNativeRequestToken,
   createOpaqueCobrowserNativeTargetId,
   isCobrowserObscuredInsetsSupported,
+  mayHaveMutatedNativeObscuredInset,
   type CobrowserNativeInsetReason,
 } from '../../utils/cobrowserNativeInset';
 
@@ -1503,7 +1504,11 @@ export function CobrowserWebViewPage({
     targetId: createOpaqueCobrowserNativeTargetId(),
   });
   const nativeInsetReqSeqRef = useRef(0);
-  const activeNativeRequestRef = useRef<{ targetId: string; token: string } | null>(null);
+  const activeNativeRequestRef = useRef<{
+    targetId: string;
+    token: string;
+    requestedBottom: number;
+  } | null>(null);
   const nativeAppliedBottomRef = useRef<{ targetId: string; bottom: number }>({
     targetId: nativeTargetStateRef.current.targetId,
     bottom: 0,
@@ -1622,17 +1627,32 @@ export function CobrowserWebViewPage({
       const capturedAuthEpoch = authEpochRef.current;
       const capturedProcessEpoch = processExitEpochRef.current;
 
-      // 仅精确取消同一实例上先前未完成的请求 token（绝不按裸 nativeId 误杀其他操作）
+      // 仅精确取消同一实例上先前未完成的请求 token（绝不按裸 nativeId 误杀其他操作）；
+      // 若被中止的在途请求曾发出非零写入，则原生当前状态视为未知（可能已写），计入 suspected 下限防后续误切 96pt 叠加。
       if (
         activeNativeRequestRef.current &&
         activeNativeRequestRef.current.targetId === capturedTargetId
       ) {
+        if (activeNativeRequestRef.current.requestedBottom > 0) {
+          const curSuspected =
+            nativeAppliedBottomRef.current.targetId === capturedTargetId
+              ? nativeAppliedBottomRef.current.bottom
+              : 0;
+          nativeAppliedBottomRef.current = {
+            targetId: capturedTargetId,
+            bottom: Math.max(curSuspected, activeNativeRequestRef.current.requestedBottom),
+          };
+        }
         cancelCobrowserObscuredBottomInset(capturedTargetId, activeNativeRequestRef.current.token);
       }
 
       const reqSeq = ++nativeInsetReqSeqRef.current;
       const reqToken = createOpaqueCobrowserNativeRequestToken();
-      activeNativeRequestRef.current = { targetId: capturedTargetId, token: reqToken };
+      activeNativeRequestRef.current = {
+        targetId: capturedTargetId,
+        token: reqToken,
+        requestedBottom: targetBottom,
+      };
 
       const isStillCurrent = (expectedSeq: number) =>
         mountedRef.current &&
@@ -1680,22 +1700,53 @@ export function CobrowserWebViewPage({
 
         if (receipt.reason === 'cancelled') return;
 
-        const prevConfirmedBottom =
+        const prevSuspectedBottom =
           nativeAppliedBottomRef.current.targetId === capturedTargetId
             ? nativeAppliedBottomRef.current.bottom
             : 0;
+        const uncertainWrite = targetBottom > 0 && mayHaveMutatedNativeObscuredInset(receipt.reason);
         const suspectedLiveBottom =
           receipt.reason === 'verify_mismatch' && receipt.appliedBottom > 0
             ? receipt.appliedBottom
-            : prevConfirmedBottom;
+            : uncertainWrite
+              ? Math.max(prevSuspectedBottom, targetBottom)
+              : prevSuspectedBottom;
 
-        // 存活原生实例已写入过非零 obscuredContentInsets 且本次更新失败：
-        // 必须先对同一存活实例显式清零至 0 并等待回读确认，确认清零后才切回 96pt 留白；
-        // 若清零本身失败/超时，保持 suspectedLiveBottom 以避免与残留原生 inset 叠加。
+        // 只要该存活实例已确认写入过非零 inset，或本次非零写入因超时/拒绝/回执异常进入“可能已写入”的未知态：
+        // 1) 立即记录 suspectedLiveBottom 并在清零期间把 JS scrollBottomInset 钳制在 <= suspectedLiveBottom，
+        //    绝不可在首次写入回执丢失/超时后误以为原生为 0 而恢复 96pt 造成叠加；
+        // 2) 对同一精确存活实例发起独立 rollbackToken 的显式清零（0）并等待回读确认；
+        // 3) 仅当清零明确返回 applied=true && appliedBottom=0 后才切回 96pt；若清零无法确认则保守维持钳制不叠加。
         if (suspectedLiveBottom > 0 && targetBottom > 0) {
+          nativeAppliedBottomRef.current = {
+            targetId: capturedTargetId,
+            bottom: suspectedLiveBottom,
+          };
+          // 立刻同步进入保守不叠加状态（清零回执到达前绝不切回 96pt）
+          setConfirmedNativeInset((prev) =>
+            !prev.confirmed &&
+            prev.ownerIdentity === capturedOwner &&
+            prev.instanceIdentity === capturedInstance &&
+            prev.targetId === capturedTargetId &&
+            prev.nativeAppliedBottom === suspectedLiveBottom &&
+            prev.lastReason === receipt.reason
+              ? prev
+              : {
+                  ownerIdentity: capturedOwner,
+                  instanceIdentity: capturedInstance,
+                  targetId: capturedTargetId,
+                  confirmed: false,
+                  nativeAppliedBottom: suspectedLiveBottom,
+                  lastReason: receipt.reason,
+                },
+          );
           const rollbackSeq = ++nativeInsetReqSeqRef.current;
           const rollbackToken = createOpaqueCobrowserNativeRequestToken();
-          activeNativeRequestRef.current = { targetId: capturedTargetId, token: rollbackToken };
+          activeNativeRequestRef.current = {
+            targetId: capturedTargetId,
+            token: rollbackToken,
+            requestedBottom: 0,
+          };
           clearCobrowserObscuredBottomInset(capturedTargetId, {
             requestToken: rollbackToken,
           }).then((clearReceipt) => {
