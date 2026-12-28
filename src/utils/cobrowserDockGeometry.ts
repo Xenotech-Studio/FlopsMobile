@@ -31,20 +31,156 @@ export const COBROWSER_INDICATOR_RESERVE =
   COBROWSER_INDICATOR_SHEET_GAP + COBROWSER_TAB_PILL_HEIGHT + COBROWSER_INDICATOR_PAD;
 /** 工作区底部渐变遮罩高度（与 WorkspaceBody bottomFade 保持单一真源）。 */
 export const COBROWSER_WORKSPACE_FADE_HEIGHT = 96;
+/** 网页视口真实可用高度低于该阈值时整体收起隐藏（保活不卸载、不虚构最小高度、绝不侵入抽屉或顶栏）。 */
+export const COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT = 24;
+/**
+ * 根文档锁死视口的应用壳网页（如 html/body/#root overflow:hidden + 内部滚动/贴底输入栏）
+ * 在抽屉上沿之上为底部走马灯胶囊条（46pt 触摸条 + 2pt 净空）让出的底部安全高度，
+ * 避免应用内贴底输入框/工具栏/内部滚动条尾端被实色渐变与胶囊条遮挡抢触。
+ */
+export const COBROWSER_VIEWPORT_LOCKED_BOTTOM_CLEARANCE = COBROWSER_INDICATOR_RESERVE + 2;
+
+export type CobrowserWebViewViewportLayoutInput = {
+  sheetTopY: number;
+  sheetTopYMax: number;
+  hasSheetTopY: boolean;
+  topInset: number;
+  bannerVisible: boolean;
+  bannerHeight: number;
+  hostHeight: number;
+  fallbackSheetBottomInset: number;
+  /** true：根文档锁死视口的应用壳网页（视口底沿让开底部胶囊条）；false：常规文档滚动网页（视口底沿紧贴抽屉上沿并贯穿 96pt 渐变）。 */
+  viewportLocked: boolean;
+};
+
+export type CobrowserWebViewViewportLayout = {
+  /** 网页舞台顶沿 y（= topInset + bannerVisible 时的提示条高） */
+  stageTopY: number;
+  /** 实时钳制后的聊天抽屉顶沿 y */
+  effectiveSheetY: number;
+  /** WebView 实际视口底沿 y（常规文档页 === effectiveSheetY；锁视口应用壳 === effectiveSheetY - 48pt） */
+  viewportBottomY: number;
+  /** WebView 实际视口高度（>= 24pt 为真实高度；< 24pt 为 0 整体隐藏，不虚构最小高度） */
+  viewportHeight: number;
+  /** 是否使用实时计算出的精确高度（有 sheetTopY 或已测量 hostHeight 时为 true） */
+  usesLiveHeight: boolean;
+  /** 仅在无 sheetTopY 且未测量 hostHeight 的独立兜底场景下使用的底部留空 */
+  fallbackBottomMargin: number;
+  /** 视口当前是否具备真实可见可交互高度 */
+  visible: boolean;
+  /** 常规文档滚动网页在页尾预留的底部滚动余量（常规页正常高度为 96pt，极窄平滑缩减，锁视口应用壳/隐藏态为 0） */
+  scrollBottomInset: number;
+};
 
 /**
- * 计算网页延伸至整个底部渐变遮罩与 sheet 背后时，页尾完整滚出渐变/走马灯/sheet 上方所需的底部滚动余量：
- * `sheetBottomInset`（当前 sheet 档位或横屏安全区高度）+ `COBROWSER_WORKSPACE_FADE_HEIGHT`（96pt 底部渐变高）。
- * - 常规阅读时，网页本体直接贯穿整个 96pt 底部渐变遮罩并在渐变下自然淡出；
- * - 滚到页尾时，网页最后内容停在 `sheetTopY - 96`（完全高于渐变、走马灯与 sheet），
- *   下方 96pt 由同网页背景色自然延伸进底部渐变遮罩内。
+ * 计算常规文档滚动网页在视口底沿紧贴抽屉上沿时，页尾完整滚出 96pt 底部渐变与胶囊所需的滚动余量。
+ * 常规高度下返回 96pt；极窄空间下按 `viewportHeight - 24pt` 平滑缩减，避免 inset 大于视口本身。
  */
-export function computeCobrowserWebViewScrollBottomInset(sheetBottomInset: number): number {
-  const safeSheetBottom =
-    typeof sheetBottomInset === 'number' && Number.isFinite(sheetBottomInset)
-      ? Math.max(0, sheetBottomInset)
+export function computeCobrowserWebViewScrollBottomInset(
+  viewportHeight: number,
+  viewportLocked = false,
+): number {
+  'worklet';
+  if (viewportLocked) return 0;
+  if (typeof viewportHeight !== 'number' || !Number.isFinite(viewportHeight)) {
+    return COBROWSER_WORKSPACE_FADE_HEIGHT;
+  }
+  if (viewportHeight < COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT) return 0;
+  return Math.min(
+    COBROWSER_WORKSPACE_FADE_HEIGHT,
+    Math.max(0, Math.round(viewportHeight - COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT)),
+  );
+}
+
+/**
+ * 与 WorkspaceBody 底部渐变遮罩 / TabIndicator 共享同一实时坐标源（`sheetTopY` / `sheetTopYMax`）
+ * 的 WebView 实际视口布局纯函数（UI 线程 worklet）：
+ *  - 常规文档滚动网页：视口底沿实时紧贴当前聊天抽屉上沿（`effectiveSheetY`），内容完整贯穿 96pt 底部渐变
+ *    与胶囊背后直至抽屉上沿，绝不整屏延伸到抽屉背后，也绝不在渐变上方过早截断；同时由 `scrollBottomInset`
+ *    预留 96pt 页尾留白让滚到最底时内容露在渐变与胶囊上方；
+ *  - 根文档锁死视口的应用壳网页（`viewportLocked = true`）：视口底沿实时停在底部胶囊条上方
+ *    （`effectiveSheetY - 48pt`），使 `height: 100%` / `100dvh` 内部滚动容器与贴底输入栏完整可见可点；
+ *  - 极端压缩（可用高度 < 24pt）：整体缩至 `height: 0, visible: false`（不卸载 WebView 保护草稿，不虚构最小高度）。
+ */
+export function computeCobrowserWebViewViewportLayout(
+  input: CobrowserWebViewViewportLayoutInput,
+): CobrowserWebViewViewportLayout {
+  'worklet';
+  const safeTopInset =
+    typeof input.topInset === 'number' && Number.isFinite(input.topInset)
+      ? Math.max(0, input.topInset)
       : 0;
-  return Math.round(safeSheetBottom + COBROWSER_WORKSPACE_FADE_HEIGHT);
+  const safeBannerH = input.bannerVisible
+    ? Math.max(
+        0,
+        input.bannerHeight > 0 ? input.bannerHeight : COBROWSER_BANNER_CLEARANCE_HEIGHT,
+      )
+    : 0;
+  const stageTopY = safeTopInset + safeBannerH;
+  const bottomClearance = input.viewportLocked ? COBROWSER_VIEWPORT_LOCKED_BOTTOM_CLEARANCE : 0;
+
+  if (input.hasSheetTopY) {
+    const effectiveSheetY = Math.min(input.sheetTopY, input.sheetTopYMax);
+    const targetBottomY = effectiveSheetY - bottomClearance;
+    const rawHeight = Math.max(0, targetBottomY - stageTopY);
+    const visible = rawHeight >= COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT;
+    const viewportHeight = visible ? rawHeight : 0;
+    const viewportBottomY = visible ? stageTopY + viewportHeight : stageTopY;
+    return {
+      stageTopY,
+      effectiveSheetY,
+      viewportBottomY,
+      viewportHeight,
+      usesLiveHeight: true,
+      fallbackBottomMargin: 0,
+      visible,
+      scrollBottomInset: visible
+        ? computeCobrowserWebViewScrollBottomInset(viewportHeight, input.viewportLocked)
+        : 0,
+    };
+  }
+
+  const safeFallbackSheet =
+    typeof input.fallbackSheetBottomInset === 'number' &&
+    Number.isFinite(input.fallbackSheetBottomInset)
+      ? Math.max(0, input.fallbackSheetBottomInset)
+      : 0;
+  const safeHostH =
+    typeof input.hostHeight === 'number' && Number.isFinite(input.hostHeight)
+      ? Math.max(0, input.hostHeight)
+      : 0;
+
+  if (safeHostH > 0) {
+    const effectiveSheetY = Math.max(0, safeHostH - safeFallbackSheet);
+    const targetBottomY = effectiveSheetY - bottomClearance;
+    const rawHeight = Math.max(0, targetBottomY - stageTopY);
+    const visible = rawHeight >= COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT;
+    const viewportHeight = visible ? rawHeight : 0;
+    const viewportBottomY = visible ? stageTopY + viewportHeight : stageTopY;
+    return {
+      stageTopY,
+      effectiveSheetY,
+      viewportBottomY,
+      viewportHeight,
+      usesLiveHeight: true,
+      fallbackBottomMargin: 0,
+      visible,
+      scrollBottomInset: visible
+        ? computeCobrowserWebViewScrollBottomInset(viewportHeight, input.viewportLocked)
+        : 0,
+    };
+  }
+
+  return {
+    stageTopY,
+    effectiveSheetY: 0,
+    viewportBottomY: 0,
+    viewportHeight: 0,
+    usesLiveHeight: false,
+    fallbackBottomMargin: Math.round(safeFallbackSheet + bottomClearance),
+    visible: true,
+    scrollBottomInset: input.viewportLocked ? 0 : COBROWSER_WORKSPACE_FADE_HEIGHT,
+  };
 }
 
 /** 浏览态底部临时地址栏底沿与底部网站标签胶囊上沿的间距（4pt 净空于 TabIndicator 8pt 上留白/hitSlop 之外，零重叠零抢触）。 */
