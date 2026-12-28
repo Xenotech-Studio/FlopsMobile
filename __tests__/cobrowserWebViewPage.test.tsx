@@ -2808,8 +2808,8 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         ).backgroundColor,
       ).toBe('#ffffff');
 
-      // 7) Android 端：同样将视口底沿止于抽屉上沿（marginBottom=192），不传 iOS contentInset；
-      //    常规文档页在 onLoadEnd 注入 96px 透明尾块，而根文档锁死视口的应用壳（viewportLocked=true）让开胶囊并清零尾块
+      // 7) Android 端：同样将视口底沿止于抽屉上沿（marginBottom=192，无 DOM 页面类型猜测），
+      //    不传 iOS contentInset，并在 onLoadEnd 注入 96px 透明尾块；档位切到 mid(430) 时视口底沿同步收至 430
       await act(async () => {
         tree.unmount();
       });
@@ -2852,38 +2852,27 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         ),
       ).toBe(true);
 
-      // 切换到锁视口应用壳（viewportLocked: true）-> 视口多让开 48pt 胶囊区（192+48=240），Android 尾块自动归零移除
-      const tokenAndroid = extractLatestProbeToken();
       await act(async () => {
-        (
-          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onMessage as (e: {
-            nativeEvent: { data: string; url: string };
-          }) => void
-        )({
-          nativeEvent: {
-            data: JSON.stringify({
-              type: COBROWSER_THEME_MESSAGE_TYPE,
-              token: tokenAndroid,
-              isTopFrame: true,
-              frameOrigin: 'https://site-a.example.com',
-              framePath: '/article',
-              bodyColor: '#ffffff',
-              htmlColor: '#ffffff',
-              colorScheme: 'light',
-              viewportLocked: true,
-            }),
-            url: 'https://site-a.example.com/article',
-          },
-        });
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-android"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            topInset={96}
+            viewportBottomInset={478}
+            sheetBottomInset={430}
+          />,
+        );
       });
       expect(
         flattenStyle(
           tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style,
         ).marginBottom,
-      ).toBe(240);
-      expect(
-        androidWvInst.injectJavaScript.mock.calls.some((c) => String(c[0]).includes('if (0 <= 0)')),
-      ).toBe(true);
+      ).toBe(430);
 
       await act(async () => {
         tree.unmount();

@@ -1740,7 +1740,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     expect(fadeNode.props.pointerEvents).toBe('none');
     expect(Number(flattenStyle(fadeNode.props.style).zIndex)).toBe(4);
 
-    // 2) 常规文档页加载完毕并上报真实背景 #f8fafc（viewportLocked: false）：webStage 切换 #f8fafc，底沿仍紧贴 660
+    // 2) 网页加载完毕并上报真实背景 #f8fafc：webStage 切换 #f8fafc，视口底沿恒对齐抽屉上沿 660（不靠 DOM 启发式跳变）
     await act(async () => {
       (t1Wv.latestProps.onLoadEnd as (e?: { nativeEvent?: { url?: string } }) => void)({
         nativeEvent: { url: 'https://1.example.com/start' },
@@ -1763,7 +1763,6 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
             htmlColor: 'rgba(0, 0, 0, 0)',
             bodyTextColor: '#111827',
             colorScheme: 'light',
-            viewportLocked: false,
           }),
           url: 'https://1.example.com/start',
         },
@@ -1773,6 +1772,9 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style)
         .backgroundColor,
     ).toBe('#f8fafc');
+    expect(
+      flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style),
+    ).toMatchObject({ height: 576, opacity: 1 });
 
     // 3) 连续拖动 sheet（660 -> 560 -> 450 -> 422）期间 WebView 实时跟随抽屉上沿（stageTopY + height === effectiveSheetY），
     //    contentInset.bottom 在正常高度下恒为 96（拖拽期零多余重渲染）
@@ -1824,8 +1826,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 0, right: 0 });
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t1']).toHaveLength(1);
 
-    // 5) 恢复 peek 档后若网页上报 viewportLocked: true（如 Flops Web html/body/#root overflow:hidden 应用壳）：
-    //    视口底沿自动让开底部胶囊条（660 - 48 = 612 -> height=528），contentInset.bottom 归 0，且 mid 档同步收至 290
+    // 5) 恢复 peek 档：视口与 contentInset 立即恢复至 576 / 96；任何网页消息均不会反复改动宿主视口高度
     liveSheetY.value = 660;
     await act(async () => {
       tree.update(
@@ -1841,28 +1842,10 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         />,
       );
     });
-    await act(async () => {
-      (t1Wv.latestProps.onMessage as (e: { nativeEvent: { data: string; url: string } }) => void)({
-        nativeEvent: {
-          data: JSON.stringify({
-            type: 'flops_cobrowser_theme',
-            token: t1Token,
-            isTopFrame: true,
-            frameOrigin: 'https://1.example.com',
-            framePath: '/start',
-            bodyColor: '#ffffff',
-            htmlColor: '#ffffff',
-            colorScheme: 'light',
-            viewportLocked: true,
-          }),
-          url: 'https://1.example.com/start',
-        },
-      });
-    });
     expect(
       flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style),
-    ).toMatchObject({ height: 660 - 48 - 84, opacity: 1 });
-    expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 0, right: 0 });
+    ).toMatchObject({ height: 576, opacity: 1 });
+    expect(t1Wv.latestProps.contentInset).toEqual({ top: 0, left: 0, bottom: 96, right: 0 });
 
     // 6) 展开底部地址栏（zIndex 6，位于 bottomFade zIndex 4 与 TabIndicator zIndex 5 之上）
     await act(async () => {

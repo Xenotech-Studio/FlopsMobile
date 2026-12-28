@@ -32,7 +32,6 @@ const COBROWSER_ALLOWED_MESSAGE_KEYS = new Set([
   'htmlColor',
   'bodyTextColor',
   'colorScheme',
-  'viewportLocked',
 ]);
 
 export type ValidatedCobrowserThemeMessage = {
@@ -48,8 +47,6 @@ export type ValidatedCobrowserThemeMessage = {
   htmlColor: string;
   bodyTextColor: string;
   colorScheme: 'light' | 'dark' | '';
-  /** 网页是否采用根文档锁死视口的应用壳布局（如 html/body/#root overflow:hidden + 内部滚动/贴底工具栏） */
-  viewportLocked: boolean;
 };
 
 export type CobrowserDocumentThemeBinding = {
@@ -150,9 +147,6 @@ export function parseStrictCobrowserThemeMessage(
   const rawScheme = rec.colorScheme ?? '';
   if (rawScheme !== '' && rawScheme !== 'light' && rawScheme !== 'dark') return null;
 
-  if (rec.viewportLocked !== undefined && typeof rec.viewportLocked !== 'boolean') return null;
-  const viewportLocked = rec.viewportLocked === true;
-
   return {
     type: COBROWSER_THEME_MESSAGE_TYPE,
     token: rec.token,
@@ -166,7 +160,6 @@ export function parseStrictCobrowserThemeMessage(
     htmlColor,
     bodyTextColor,
     colorScheme: rawScheme,
-    viewportLocked,
   };
 }
 
@@ -834,47 +827,6 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
       return '';
     }
 
-    function detectViewportLocked() {
-      try {
-        var ih = window.innerHeight || 0;
-        if (ih <= 0) return false;
-        var sy = window.scrollY || window.pageYOffset || 0;
-        if (sy > 2) return false;
-        var docEl = document.documentElement;
-        var body = document.body;
-        var docH = Math.max(docEl ? docEl.scrollHeight : 0, body ? body.scrollHeight : 0);
-        if (docH > ih + 4) return false;
-        var htmlOv = docEl ? String(window.getComputedStyle(docEl).overflowY || '') : '';
-        var bodyOv = body ? String(window.getComputedStyle(body).overflowY || '') : '';
-        if (htmlOv === 'hidden' || htmlOv === 'clip' || bodyOv === 'hidden' || bodyOv === 'clip') {
-          return true;
-        }
-        var roots = body ? body.children : null;
-        if (roots && roots.length > 0 && roots.length <= 8) {
-          for (var i = 0; i < roots.length; i++) {
-            var c = roots[i];
-            if (!c || !c.getBoundingClientRect) continue;
-            var r = c.getBoundingClientRect();
-            if (r.height >= ih * 0.75) {
-              var cOv = String(window.getComputedStyle(c).overflowY || '');
-              if (cOv === 'hidden' || cOv === 'clip' || cOv === 'auto' || cOv === 'scroll') {
-                if (c.scrollHeight > c.clientHeight + 16) return true;
-                var sub = c.querySelectorAll ? c.querySelectorAll('div,main,section,aside') : [];
-                for (var j = 0; j < sub.length && j < 40; j++) {
-                  var s = sub[j];
-                  var sOv = String(window.getComputedStyle(s).overflowY || '');
-                  if ((sOv === 'auto' || sOv === 'scroll') && s.scrollHeight > s.clientHeight + 16) {
-                    return true;
-                  }
-                }
-              }
-            }
-          }
-        }
-      } catch (e) {}
-      return false;
-    }
-
     function sample() {
       try {
         if (window.top !== window.self) return;
@@ -890,7 +842,6 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
         var bodyTextColor = bodyCs ? String(bodyCs.color || '').slice(0, 64) : '';
         var htmlBg = document.documentElement ? String(window.getComputedStyle(document.documentElement).backgroundColor || '').slice(0, 64) : '';
         var scheme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
-        var viewportLocked = detectViewportLocked();
         var payload = JSON.stringify({
           type: '${COBROWSER_THEME_MESSAGE_TYPE}',
           token: activeToken,
@@ -903,8 +854,7 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
           bodyColor: bodyBg,
           htmlColor: htmlBg,
           bodyTextColor: bodyTextColor,
-          colorScheme: scheme,
-          viewportLocked: viewportLocked
+          colorScheme: scheme
         });
         if (payload !== lastSent) {
           lastSent = payload;
@@ -968,12 +918,13 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
 
 /**
  * Android 专用底部滚动留白样式注入脚本（仅在 Android 使用；iOS 走原生 `contentInset`，零 DOM 修改）：
- *  - 常规文档滚动网页的 `<WebView>` 视口底沿紧贴当前聊天抽屉上沿（完整贯穿整个 96pt 底部渐变与胶囊背后），
- *    由于 `react-native-webview` 在 Android 不支持原生 `contentInset`，此处通过顶层文档单一幂等 `<style>`
- *    在 `html::after` 追加等高透明尾块（96px），尽力保证常规网页页尾可滚出渐变与胶囊上方；
- *  - 根文档锁死视口的应用壳网页（`viewportLocked=true`）已将视口底沿让开底部胶囊条，此处传 0 自动移除尾块；
- *  - 诚实边界：若目标站点启用严格 CSP（禁用内联 `<style>`），该脚本不抛错、不破坏页面，但常规文档页尾在 Android
- *    下可能无法获得该 96px 尾块留白；常规文档页的 `position: fixed; bottom: 0` 在两端仍停在抽屉上沿（受胶囊/渐变部分遮挡）。
+ *  - 所有网页的 `<WebView>` 视口底沿统一紧贴当前聊天抽屉上沿（不按页面类型猜测分类），
+ *    内容完整贯穿整个 96pt 底部渐变与胶囊背后直至抽屉上沿；
+ *  - 由于 `react-native-webview` 在 Android 不支持原生 `contentInset`，此处通过顶层文档单一幂等 `<style>`
+ *    在 `html::after` 追加 96px 透明尾块，尽力保证文档滚动网页的页尾可滚出渐变与胶囊上方；
+ *  - 诚实边界：若目标站点启用严格 CSP（禁用内联 `<style>`），该脚本不抛错、不破坏页面，但 Android 下页尾无法获得该
+ *    96px 尾块留白；两端在 `html/body { overflow: hidden }` 内部滚动应用壳或 `position: fixed; bottom: 0` 底栏上，
+ *    网页底部 38–46pt 仍会与实色渐变及胶囊触摸条重叠（视口已止于抽屉上沿、不再埋入抽屉背后）。
  */
 export function buildCobrowserAndroidBottomSpacerJs(heightPx: number): string {
   const safePx = Number.isFinite(heightPx) ? Math.max(0, Math.min(2000, Math.round(heightPx))) : 0;

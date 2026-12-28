@@ -7,10 +7,8 @@ import {
   COBROWSER_DOCK_PILL_GAP,
   COBROWSER_DOCK_SHEET_EDIT_GAP,
   COBROWSER_DOCK_TOP_MARGIN,
-  COBROWSER_INDICATOR_RESERVE,
   COBROWSER_SHEET_SNAP_IN_FLIGHT_TIMEOUT_MS,
   COBROWSER_TAB_PILL_HEIGHT,
-  COBROWSER_VIEWPORT_LOCKED_BOTTOM_CLEARANCE,
   COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT,
   COBROWSER_WORKSPACE_FADE_HEIGHT,
   computeCobrowserBannerVisibility,
@@ -301,28 +299,21 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
     }
   });
 
-  test('computeCobrowserWebViewScrollBottomInset：常规文档页预留 96pt 渐变余量，极窄平滑缩减，锁视口应用壳归零', () => {
-    expect(computeCobrowserWebViewScrollBottomInset(598, false)).toBe(
-      COBROWSER_WORKSPACE_FADE_HEIGHT,
-    );
-    expect(computeCobrowserWebViewScrollBottomInset(360, false)).toBe(
-      COBROWSER_WORKSPACE_FADE_HEIGHT,
-    );
-    expect(computeCobrowserWebViewScrollBottomInset(120, false)).toBe(
-      COBROWSER_WORKSPACE_FADE_HEIGHT,
-    );
-    expect(computeCobrowserWebViewScrollBottomInset(60, false)).toBe(
+  test('computeCobrowserWebViewScrollBottomInset：统一预留 96pt 底部渐变余量，极窄平滑缩减，隐藏态归零', () => {
+    expect(computeCobrowserWebViewScrollBottomInset(598)).toBe(COBROWSER_WORKSPACE_FADE_HEIGHT);
+    expect(computeCobrowserWebViewScrollBottomInset(360)).toBe(COBROWSER_WORKSPACE_FADE_HEIGHT);
+    expect(computeCobrowserWebViewScrollBottomInset(120)).toBe(COBROWSER_WORKSPACE_FADE_HEIGHT);
+    expect(computeCobrowserWebViewScrollBottomInset(60)).toBe(
       60 - COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT,
     );
-    expect(computeCobrowserWebViewScrollBottomInset(20, false)).toBe(0);
-    expect(computeCobrowserWebViewScrollBottomInset(598, true)).toBe(0);
-    expect(computeCobrowserWebViewScrollBottomInset(Number.NaN, false)).toBe(
+    expect(computeCobrowserWebViewScrollBottomInset(20)).toBe(0);
+    expect(computeCobrowserWebViewScrollBottomInset(Number.NaN)).toBe(
       COBROWSER_WORKSPACE_FADE_HEIGHT,
     );
   });
 
-  test('computeCobrowserWebViewViewportLayout：常规文档页底沿实时紧贴抽屉上沿，锁视口应用壳让开底部胶囊，极窄安全隐藏不虚构高度', () => {
-    const docPeek = computeCobrowserWebViewViewportLayout({
+  test('computeCobrowserWebViewViewportLayout：所有网页视口底沿统一实时对齐当前抽屉上沿，无页面类型猜测，极窄安全隐藏不虚构高度', () => {
+    const peek = computeCobrowserWebViewViewportLayout({
       sheetTopY: 682,
       sheetTopYMax: 682,
       hasSheetTopY: true,
@@ -331,9 +322,8 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       bannerHeight: 44,
       hostHeight: 874,
       fallbackSheetBottomInset: 192,
-      viewportLocked: false,
     });
-    expect(docPeek).toMatchObject({
+    expect(peek).toMatchObject({
       stageTopY: 84,
       effectiveSheetY: 682,
       viewportBottomY: 682,
@@ -343,7 +333,7 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       scrollBottomInset: 96,
     });
 
-    const docMid = computeCobrowserWebViewViewportLayout({
+    const mid = computeCobrowserWebViewViewportLayout({
       sheetTopY: 444,
       sheetTopYMax: 682,
       hasSheetTopY: true,
@@ -352,9 +342,8 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       bannerHeight: 44,
       hostHeight: 874,
       fallbackSheetBottomInset: 430,
-      viewportLocked: false,
     });
-    expect(docMid).toMatchObject({
+    expect(mid).toMatchObject({
       effectiveSheetY: 444,
       viewportBottomY: 444,
       viewportHeight: 360,
@@ -362,7 +351,7 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       scrollBottomInset: 96,
     });
 
-    const docWithBanner = computeCobrowserWebViewViewportLayout({
+    const withBanner = computeCobrowserWebViewViewportLayout({
       sheetTopY: 682,
       sheetTopYMax: 682,
       hasSheetTopY: true,
@@ -371,50 +360,12 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       bannerHeight: 44,
       hostHeight: 874,
       fallbackSheetBottomInset: 192,
-      viewportLocked: false,
     });
-    expect(docWithBanner.stageTopY).toBe(128);
-    expect(docWithBanner.viewportHeight).toBe(554);
-    expect(docWithBanner.viewportBottomY).toBe(682);
+    expect(withBanner.stageTopY).toBe(128);
+    expect(withBanner.viewportHeight).toBe(554);
+    expect(withBanner.viewportBottomY).toBe(682);
 
-    expect(COBROWSER_VIEWPORT_LOCKED_BOTTOM_CLEARANCE).toBe(COBROWSER_INDICATOR_RESERVE + 2);
-    const appPeek = computeCobrowserWebViewViewportLayout({
-      sheetTopY: 682,
-      sheetTopYMax: 682,
-      hasSheetTopY: true,
-      topInset: 84,
-      bannerVisible: false,
-      bannerHeight: 44,
-      hostHeight: 874,
-      fallbackSheetBottomInset: 192,
-      viewportLocked: true,
-    });
-    expect(appPeek).toMatchObject({
-      effectiveSheetY: 682,
-      viewportBottomY: 634,
-      viewportHeight: 550,
-      visible: true,
-      scrollBottomInset: 0,
-    });
-
-    const appMid = computeCobrowserWebViewViewportLayout({
-      sheetTopY: 444,
-      sheetTopYMax: 682,
-      hasSheetTopY: true,
-      topInset: 84,
-      bannerVisible: false,
-      bannerHeight: 44,
-      hostHeight: 874,
-      fallbackSheetBottomInset: 430,
-      viewportLocked: true,
-    });
-    expect(appMid).toMatchObject({
-      viewportBottomY: 396,
-      viewportHeight: 312,
-      visible: true,
-      scrollBottomInset: 0,
-    });
-
+    // 极窄空间（rawHeight < 24）：整体隐藏且 height=0、scrollBottomInset=0，绝不虚构最小高度
     const ultraNarrow = computeCobrowserWebViewViewportLayout({
       sheetTopY: 104,
       sheetTopYMax: 682,
@@ -424,7 +375,6 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       bannerHeight: 44,
       hostHeight: 874,
       fallbackSheetBottomInset: 770,
-      viewportLocked: false,
     });
     expect(ultraNarrow).toMatchObject({
       viewportHeight: 0,
@@ -432,6 +382,7 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       scrollBottomInset: 0,
     });
 
+    // 无 sheetTopY 独立渲染兜底（onLayout 前后）
     const standaloneBeforeLayout = computeCobrowserWebViewViewportLayout({
       sheetTopY: 0,
       sheetTopYMax: 0,
@@ -441,7 +392,6 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       bannerHeight: 44,
       hostHeight: 0,
       fallbackSheetBottomInset: 192,
-      viewportLocked: false,
     });
     expect(standaloneBeforeLayout).toMatchObject({
       usesLiveHeight: false,
@@ -450,22 +400,23 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       scrollBottomInset: 96,
     });
 
-    const standaloneLockedBeforeLayout = computeCobrowserWebViewViewportLayout({
+    const standaloneAfterLayout = computeCobrowserWebViewViewportLayout({
       sheetTopY: 0,
       sheetTopYMax: 0,
       hasSheetTopY: false,
       topInset: 84,
       bannerVisible: false,
       bannerHeight: 44,
-      hostHeight: 0,
+      hostHeight: 874,
       fallbackSheetBottomInset: 192,
-      viewportLocked: true,
     });
-    expect(standaloneLockedBeforeLayout).toMatchObject({
-      usesLiveHeight: false,
-      fallbackBottomMargin: 240,
+    expect(standaloneAfterLayout).toMatchObject({
+      usesLiveHeight: true,
+      effectiveSheetY: 682,
+      viewportBottomY: 682,
+      viewportHeight: 598,
       visible: true,
-      scrollBottomInset: 0,
+      scrollBottomInset: 96,
     });
   });
 });

@@ -993,21 +993,18 @@ export function CobrowserWebViewPage({
     docEpoch: number;
     surface: CobrowserSampledSurface | null;
     pageCanvas?: CobrowserSampledPageCanvas | null;
-    viewportLocked?: boolean;
   }>({
     ownerIdentity,
     instanceIdentity: `${ownerIdentity}::0`,
     docEpoch: 1,
     surface: null,
     pageCanvas: null,
-    viewportLocked: false,
   });
 
   const hostHeightSV = useSharedValue(0);
   const barHeightSV = useSharedValue(COBROWSER_DOCK_DEFAULT_BAR_HEIGHT);
   const bannerHeightSV = useSharedValue(COBROWSER_BANNER_CLEARANCE_HEIGHT);
   const bannerVisibleSV = useSharedValue(false);
-  const viewportLockedSV = useSharedValue(false);
   const toolbarOpenSV = useSharedValue(toolbarOpen);
   const infoOpenSV = useSharedValue(infoOpen);
   const addressEditingSV = useSharedValue(addressEditing);
@@ -1185,7 +1182,6 @@ export function CobrowserWebViewPage({
       docEpoch: nextBinding.docEpoch,
       surface: null,
       pageCanvas: null,
-      viewportLocked: false,
     });
   }
   const renderAuthEpoch = authEpochRef.current;
@@ -1463,15 +1459,6 @@ export function CobrowserWebViewPage({
   const currentSampledPageCanvas = isCurrentSampledDoc
     ? sampledSurfaceState.pageCanvas ?? null
     : null;
-  const isViewportLocked = Boolean(
-    canLoad &&
-      activeLoadUrl &&
-      webError === null &&
-      processTerminated === null &&
-      isCurrentSampledDoc &&
-      sampledSurfaceState.viewportLocked === true,
-  );
-  viewportLockedSV.value = isViewportLocked;
   const compatibleTopChrome = useMemo<CobrowserTopChromeTheme | null>(() => {
     if (!canLoad || !activeLoadUrl || webError !== null || processTerminated !== null) {
       return null;
@@ -1491,10 +1478,10 @@ export function CobrowserWebViewPage({
       }),
     [currentSampledPageCanvas, loading, colors.drawerBackground, isDark, webError, processTerminated],
   );
-  // 网页视口底沿跟随当前聊天抽屉实时上沿（effectiveSheetY），与底部渐变遮罩 / TabIndicator 同源驱动：
-  //  - 常规文档滚动网页：视口底沿紧贴抽屉上沿，内容完整贯穿 96pt 底部渐变与胶囊背后，并预留 96pt 页尾留白；
-  //  - 根文档锁死视口的应用壳网页（如 html/body/#root overflow:hidden + 内部滚动/贴底输入栏）：
-  //    视口底沿让开底部胶囊条（effectiveSheetY - 48pt），保证应用底部输入栏与内部滚动条尾端完整可见可点；
+  // 统一视口模型（不按页面 DOM 启发式分类、不做域名特判）：
+  //  - 所有网页的 WebView 视口底沿均实时对齐当前聊天抽屉上沿（effectiveSheetY），与底部渐变遮罩 / TabIndicator 同源驱动；
+  //  - 网页内容完整贯穿 96pt 底部渐变与胶囊背后直至抽屉上沿，同时通过 scrollBottomInset=96pt（iOS 原生 contentInset / Android 幂等尾块）
+  //    为文档页尾预留滚出渐变与胶囊上方的空间；
   //  - 极端压缩（< 24pt）：整体隐藏但不卸载 WebView，保护用户表单草稿与浏览历史。
   const effectiveSheetBottomInset =
     sheetBottomInset ?? Math.max(0, viewportBottomInset - COBROWSER_INDICATOR_RESERVE);
@@ -1512,7 +1499,6 @@ export function CobrowserWebViewPage({
       bannerHeight: bannerHeightSV.value,
       hostHeight: hostHeightSV.value,
       fallbackSheetBottomInset: effectiveSheetBottomInset,
-      viewportLocked: isViewportLocked,
     });
     return { visible: vp.visible, scrollBottomInset: vp.scrollBottomInset };
   });
@@ -1674,7 +1660,6 @@ export function CobrowserWebViewPage({
       docEpoch: nextBinding.docEpoch,
       surface: null,
       pageCanvas: null,
-      viewportLocked: false,
     });
     setActiveLoadUrl(canonicalLoadUrl);
     setCurrentUrl(canonicalLoadUrl);
@@ -1993,7 +1978,6 @@ export function CobrowserWebViewPage({
       docEpoch: nextBinding.docEpoch,
       surface: null,
       pageCanvas: null,
-      viewportLocked: false,
     });
     setCurrentUrl(canonicalLoadUrl);
     if (canonicalLoadUrl === activeLoadUrlRef.current) {
@@ -2103,7 +2087,6 @@ export function CobrowserWebViewPage({
       docEpoch: nextBinding.docEpoch,
       surface: null,
       pageCanvas: null,
-      viewportLocked: false,
     });
     setReloadNonce((n) => n + 1);
   }, [isUserActionCurrent, processTerminated, ownerIdentity, instanceIdentity, createDocumentBinding]);
@@ -2139,7 +2122,6 @@ export function CobrowserWebViewPage({
       docEpoch: nextBinding.docEpoch,
       surface: null,
       pageCanvas: null,
-      viewportLocked: false,
     });
     setActiveLoadUrl(check.normalizedUrl);
     setCurrentUrl(check.normalizedUrl);
@@ -2161,7 +2143,6 @@ export function CobrowserWebViewPage({
       docEpoch: nextBinding.docEpoch,
       surface: null,
       pageCanvas: null,
-      viewportLocked: false,
     });
     setReloadNonce((n) => n + 1);
   }, [isUserActionCurrent, ownerIdentity, instanceIdentity, canonicalLoadUrl, createDocumentBinding]);
@@ -2352,12 +2333,6 @@ export function CobrowserWebViewPage({
                 nextInfo.origin === cur.expectedOrigin
                   ? prev.pageCanvas
                   : null,
-              viewportLocked:
-                prev.ownerIdentity === ownerIdentity &&
-                prev.instanceIdentity === instanceIdentity &&
-                nextInfo.origin === cur.expectedOrigin
-                  ? prev.viewportLocked
-                  : false,
             }));
             try {
               webViewRef.current?.injectJavaScript(buildCobrowserThemeProbeJs(spaBinding.token));
@@ -2424,10 +2399,6 @@ export function CobrowserWebViewPage({
             prev.ownerIdentity === ownerIdentity && prev.instanceIdentity === instanceIdentity
               ? prev.pageCanvas
               : null,
-          viewportLocked:
-            prev.ownerIdentity === ownerIdentity && prev.instanceIdentity === instanceIdentity
-              ? prev.viewportLocked
-              : false,
         }));
         try {
           webViewRef.current?.injectJavaScript(buildCobrowserThemeProbeJs(spaBinding.token));
@@ -2510,12 +2481,6 @@ export function CobrowserWebViewPage({
             prev.instanceIdentity === instanceIdentity
               ? prev.pageCanvas
               : null,
-          viewportLocked:
-            isSameOriginSpa &&
-            prev.ownerIdentity === ownerIdentity &&
-            prev.instanceIdentity === instanceIdentity
-              ? prev.viewportLocked
-              : false,
         }));
       } else {
         activeBinding = { ...activeBinding, navigationPending: false };
@@ -2570,7 +2535,6 @@ export function CobrowserWebViewPage({
       const pageCanvas = extractCobrowserPageCanvasSurface(validated, {
         fallbackBaseHex: colors.drawerBackground,
       });
-      const viewportLocked = validated.viewportLocked;
       setSampledSurfaceState((prev) => {
         if (
           prev.ownerIdentity === ownerIdentity &&
@@ -2580,8 +2544,7 @@ export function CobrowserWebViewPage({
           prev.surface?.source === surface?.source &&
           prev.pageCanvas?.hex === pageCanvas?.hex &&
           prev.pageCanvas?.isTransparent === pageCanvas?.isTransparent &&
-          prev.pageCanvas?.hasDarkBodyText === pageCanvas?.hasDarkBodyText &&
-          Boolean(prev.viewportLocked) === viewportLocked
+          prev.pageCanvas?.hasDarkBodyText === pageCanvas?.hasDarkBodyText
         ) {
           return prev;
         }
@@ -2591,7 +2554,6 @@ export function CobrowserWebViewPage({
           docEpoch: binding.docEpoch,
           surface,
           pageCanvas,
-          viewportLocked,
         };
       });
     },
@@ -3025,7 +2987,7 @@ export function CobrowserWebViewPage({
     );
   }, []);
 
-  // UI 线程同步视口可见性与页尾滚动留白（正常 peek↔mid 拖拽期间 scrollBottomInset 恒为 96 或 0，零多余 React 重渲染）
+  // UI 线程同步视口可见性与页尾滚动留白（正常 peek↔mid 拖拽期间 scrollBottomInset 恒为 96，零多余 React 重渲染）
   useAnimatedReaction(
     () => {
       const vp = computeCobrowserWebViewViewportLayout({
@@ -3037,7 +2999,6 @@ export function CobrowserWebViewPage({
         bannerHeight: bannerHeightSV.value,
         hostHeight: hostHeightSV.value,
         fallbackSheetBottomInset: effectiveSheetBottomInset,
-        viewportLocked: viewportLockedSV.value,
       });
       return `${vp.visible ? 1 : 0}:${vp.scrollBottomInset}`;
     },
@@ -3060,7 +3021,6 @@ export function CobrowserWebViewPage({
       bannerHeight: bannerHeightSV.value,
       hostHeight: hostHeightSV.value,
       fallbackSheetBottomInset: effectiveSheetBottomInset,
-      viewportLocked: isViewportLocked,
     });
     updateViewportMetrics(vp.visible, vp.scrollBottomInset);
   }, [
@@ -3072,7 +3032,6 @@ export function CobrowserWebViewPage({
     bannerHeightSV,
     hostHeightSV,
     effectiveSheetBottomInset,
-    isViewportLocked,
     updateViewportMetrics,
   ]);
 
@@ -3086,7 +3045,6 @@ export function CobrowserWebViewPage({
       bannerHeight: bannerHeightSV.value,
       hostHeight: hostHeightSV.value,
       fallbackSheetBottomInset: effectiveSheetBottomInset,
-      viewportLocked: viewportLockedSV.value,
     });
     if (vp.usesLiveHeight) {
       return {
