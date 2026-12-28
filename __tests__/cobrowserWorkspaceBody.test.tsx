@@ -1920,4 +1920,161 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       tree.unmount();
     });
   });
+
+  test('网址信息面板临时浮层语义：展开锁网页防误触+遮罩分层，窄空间自动让位解锁，点外部/收起即恢复原网页现场', async () => {
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(FOUR_RAW_TABS, {
+        conversationId: 'conv-info-overlay',
+        remoteSelectedKey: 'shared:t1',
+      }),
+    );
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 2,
+      layout: {
+        active_mode: 'cobrowser',
+        cobrowser: { open: true },
+        cowriter: { doc_ids: ['doc-1'], active_doc_id: 'doc-1' },
+      },
+    })!;
+    const liveSheetY = { value: 660 } as SharedValue<number>;
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-info-overlay"
+          workspaceVisible
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={192}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={660}
+        />,
+      );
+    });
+
+    // 1) 唤出底部地址栏并展开网址信息面板（临时浮层）
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+    expect(
+      tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.pointerEvents,
+    ).toBe('auto');
+
+    await act(async () => {
+      findPressable(tree, 'cobrowser-info-btn').props.onPress();
+    });
+
+    // 真实图层顺序与 zIndex：bottomFade(4) < TabIndicator(5) < infoBackdrop(6) < infoPanelSlot(6) < bottomToolbar(6)
+    const jsonStr = JSON.stringify(tree.toJSON());
+    const fadePos = jsonStr.indexOf('collab-workspace-bottom-fade');
+    const indicatorPos = jsonStr.indexOf('collab-tab-indicator');
+    const backdropPos = jsonStr.indexOf('cobrowser-info-backdrop');
+    const panelPos = jsonStr.indexOf('cobrowser-info-panel-slot');
+    const toolbarPos = jsonStr.indexOf('cobrowser-bottom-toolbar');
+    expect(fadePos).toBeGreaterThan(-1);
+    expect(indicatorPos).toBeGreaterThan(fadePos);
+    expect(backdropPos).toBeGreaterThan(indicatorPos);
+    expect(panelPos).toBeGreaterThan(backdropPos);
+    expect(toolbarPos).toBeGreaterThan(panelPos);
+
+    // 遮罩精确覆于 [topInset=84, barTopY=566] 网页区，不压顶栏/底栏/标签/sheet；同时底层 webViewport 锁死 pointerEvents='none'
+    const backdropNode = tree.root.findAllByProps({ testID: 'cobrowser-info-backdrop' })[0];
+    const backdropStyle = flattenStyle(backdropNode.props.style);
+    const panelSlotNode = tree.root.findAllByProps({ testID: 'cobrowser-info-panel-slot' })[0];
+    expect(Number(backdropStyle.zIndex)).toBe(6);
+    expect((backdropStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY).toBe(84);
+    expect(backdropStyle.height).toBe(566 - 84);
+    expect(backdropNode.props.pointerEvents).toBe('auto');
+    expect(panelSlotNode.props.pointerEvents).toBe('box-none');
+    expect(
+      tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.pointerEvents,
+    ).toBe('none');
+    expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t1']).toHaveLength(1);
+
+    // 2) 窄空间（liveSheetY=230 -> rawInfoSpace=40 < 56）：信息面板自动折叠让位，遮罩停用且网页交互自动解锁不锁死
+    liveSheetY.value = 230;
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-info-overlay"
+          workspaceVisible
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={192}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={660}
+        />,
+      );
+    });
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-info-backdrop' })[0].props.pointerEvents,
+    ).toBe('none');
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-info-panel-slot' })[0].props.pointerEvents,
+    ).toBe('none');
+    expect(
+      tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.pointerEvents,
+    ).toBe('auto');
+
+    // 3) 恢复充裕空间后点击遮罩空白区：收起浮层、移除遮罩并立即恢复网页操作，同一 WebView 现场完整保留
+    liveSheetY.value = 660;
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-info-overlay"
+          workspaceVisible
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={192}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={660}
+        />,
+      );
+    });
+    expect(
+      tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.pointerEvents,
+    ).toBe('none');
+    const capturedBackdropPress = findPressable(tree, 'cobrowser-info-backdrop-btn').props
+      .onPress as () => void;
+    await act(async () => {
+      capturedBackdropPress();
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-info-backdrop' })).toHaveLength(0);
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-info-panel-slot' })).toHaveLength(0);
+    expect(
+      tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.pointerEvents,
+    ).toBe('auto');
+    expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t1']).toHaveLength(1);
+
+    // 4) 再次展开后点击面板内「收起」按钮同样 cleanly 关闭并恢复网页交互
+    await act(async () => {
+      findPressable(tree, 'cobrowser-info-btn').props.onPress();
+    });
+    expect(
+      tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.pointerEvents,
+    ).toBe('none');
+    await act(async () => {
+      findPressable(tree, 'cobrowser-info-close-btn').props.onPress();
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-info-backdrop' })).toHaveLength(0);
+    expect(
+      tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.pointerEvents,
+    ).toBe('auto');
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
 });

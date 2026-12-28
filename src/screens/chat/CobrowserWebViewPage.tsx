@@ -249,8 +249,8 @@ export type CobrowserBottomDockProps = {
  * - 信息面板严格限定在 `[topInset + 6, barTopY - 6]` 之间动态缩高滚动，不侵入顶栏。
  */
 export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
-  const { colors } = useAppTheme();
-  const styles = useMemo(() => createStyles(colors), [colors]);
+  const { colors, isDark } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors, isDark), [colors, isDark]);
   const {
     activeSheetTopY,
     hasSheetTopY,
@@ -265,26 +265,11 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     addressEditing,
   } = props;
 
-  const [dockVisible, setDockVisible] = useState<boolean>(() => {
-    const fallbackBottom =
-      hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
-    return computeCobrowserDockLayout({
-      sheetTopY: activeSheetTopY.value,
-      sheetTopYMax,
-      topInset,
-      hasSheetTopY,
-      fallbackAnchorBottomY: fallbackBottom,
-      barHeight: barHeightSV.value,
-      infoOpen: infoOpenSV.value,
-      addressEditing: addressEditingSV.value,
-    }).visible;
-  });
-
-  useAnimatedReaction(
+  const [dockVisibility, setDockVisibility] = useState<{ visible: boolean; infoVisible: boolean }>(
     () => {
       const fallbackBottom =
         hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
-      return computeCobrowserDockLayout({
+      const d = computeCobrowserDockLayout({
         sheetTopY: activeSheetTopY.value,
         sheetTopYMax,
         topInset,
@@ -293,20 +278,50 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
         barHeight: barHeightSV.value,
         infoOpen: infoOpenSV.value,
         addressEditing: addressEditingSV.value,
-      }).visible;
+      });
+      return { visible: d.visible, infoVisible: d.infoVisible };
     },
-    (nextVisible, prevVisible) => {
-      if (nextVisible !== prevVisible) {
-        runOnJS(setDockVisible)(nextVisible);
+  );
+  const dockVisible = dockVisibility.visible;
+  const infoVisible = dockVisibility.infoVisible;
+
+  const updateDockVisibility = useCallback((visible: boolean, nextInfoVisible: boolean) => {
+    setDockVisibility((prev) =>
+      prev.visible === visible && prev.infoVisible === nextInfoVisible
+        ? prev
+        : { visible, infoVisible: nextInfoVisible },
+    );
+  }, []);
+
+  useAnimatedReaction(
+    () => {
+      const fallbackBottom =
+        hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
+      const d = computeCobrowserDockLayout({
+        sheetTopY: activeSheetTopY.value,
+        sheetTopYMax,
+        topInset,
+        hasSheetTopY,
+        fallbackAnchorBottomY: fallbackBottom,
+        barHeight: barHeightSV.value,
+        infoOpen: infoOpenSV.value,
+        addressEditing: addressEditingSV.value,
+      });
+      return `${d.visible ? 1 : 0}:${d.infoVisible ? 1 : 0}`;
+    },
+    (nextSig, prevSig) => {
+      if (nextSig !== prevSig) {
+        const parts = nextSig.split(':');
+        runOnJS(updateDockVisibility)(parts[0] === '1', parts[1] === '1');
       }
     },
-    [hasSheetTopY, sheetTopYMax, topInset, viewportBottomInset],
+    [hasSheetTopY, sheetTopYMax, topInset, viewportBottomInset, updateDockVisibility],
   );
 
   useEffect(() => {
     const fallbackBottom =
       hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
-    const nextVisible = computeCobrowserDockLayout({
+    const d = computeCobrowserDockLayout({
       sheetTopY: activeSheetTopY.value,
       sheetTopYMax,
       topInset,
@@ -315,8 +330,8 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       barHeight: barHeightSV.value,
       infoOpen,
       addressEditing,
-    }).visible;
-    setDockVisible((prev) => (prev === nextVisible ? prev : nextVisible));
+    });
+    updateDockVisibility(d.visible, d.infoVisible);
   }, [
     hasSheetTopY,
     activeSheetTopY,
@@ -327,6 +342,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     barHeightSV,
     infoOpen,
     addressEditing,
+    updateDockVisibility,
   ]);
 
   const addressBarAnimStyle = useAnimatedStyle(() => {
@@ -345,6 +361,26 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     return {
       transform: [{ translateY: dock.barTopY }],
       opacity: dock.opacity,
+    };
+  });
+
+  const infoBackdropAnimStyle = useAnimatedStyle(() => {
+    const fallbackBottom =
+      hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
+    const dock = computeCobrowserDockLayout({
+      sheetTopY: activeSheetTopY.value,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY,
+      fallbackAnchorBottomY: fallbackBottom,
+      barHeight: barHeightSV.value,
+      infoOpen: infoOpenSV.value,
+      addressEditing: addressEditingSV.value,
+    });
+    return {
+      transform: [{ translateY: topInset }],
+      height: dock.infoVisible ? Math.max(0, dock.barTopY - topInset) : 0,
+      opacity: dock.infoVisible ? 1 : 0,
     };
   });
 
@@ -408,11 +444,30 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
   return (
     <>
       {infoOpen ? (
-        <Reanimated.View
-          style={[styles.floatingInfoSlot, infoSlotAnimStyle]}
-          pointerEvents={dockVisible ? 'box-none' : 'none'}
-          testID="cobrowser-info-panel-slot"
-        >
+        <>
+          {/* 临时浮层遮罩（仅覆于 [topInset, barTopY] 网页区之上、信息卡片与底栏之下）：
+              明确浮层边界，阻断误点被遮网页；点击卡片外区域直接收起浮层并立即恢复网页操作，不影响顶栏/底栏/标签与聊天区。 */}
+          <Reanimated.View
+            style={[styles.floatingInfoBackdrop, infoBackdropAnimStyle]}
+            pointerEvents={infoVisible ? 'auto' : 'none'}
+            testID="cobrowser-info-backdrop"
+          >
+            <TouchableOpacity
+              style={styles.floatingInfoBackdropHit}
+              activeOpacity={1}
+              accessibilityRole="button"
+              accessibilityLabel="收起网址信息面板"
+              onPress={() => {
+                if (isDockActionCurrent()) props.handlersRef.current.onCloseInfo();
+              }}
+              testID="cobrowser-info-backdrop-btn"
+            />
+          </Reanimated.View>
+          <Reanimated.View
+            style={[styles.floatingInfoSlot, infoSlotAnimStyle]}
+            pointerEvents={infoVisible ? 'box-none' : 'none'}
+            testID="cobrowser-info-panel-slot"
+          >
           <Reanimated.View
             style={[styles.infoPanelCard, infoCardAnimStyle]}
             pointerEvents="auto"
@@ -492,6 +547,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                     if (isDockActionCurrent()) props.handlersRef.current.onCloseInfo();
                   }}
                   activeOpacity={0.7}
+                  testID="cobrowser-info-close-btn"
                 >
                   <Text style={styles.infoActionText}>收起</Text>
                 </TouchableOpacity>
@@ -499,6 +555,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
             </ScrollView>
           </Reanimated.View>
         </Reanimated.View>
+        </>
       ) : null}
 
       <Reanimated.View
@@ -831,7 +888,7 @@ export function CobrowserWebViewPage({
   sheetBottomInset,
 }: CobrowserWebViewPageProps) {
   const { colors, isDark } = useAppTheme();
-  const styles = useMemo(() => createStyles(colors), [colors]);
+  const styles = useMemo(() => createStyles(colors, isDark), [colors, isDark]);
 
   const [appState, setAppState] = useState<AppStateStatus>(AppState.currentState || 'active');
   const isAppActive = isAppStateForeground(appState);
@@ -1465,6 +1522,7 @@ export function CobrowserWebViewPage({
         fallbackSheetBottomInset: effectiveSheetBottomInset,
       }).iosFeatherInsetBottom,
   );
+  const [infoOverlayActive, setInfoOverlayActive] = useState<boolean>(false);
   // iOS 可选柔和羽化区滚动余量（0..24pt）：仅在地址栏开关或极窄跨阈时更新，不靠 contentInset 抬升 fixed
   const webViewContentInset = useMemo(
     () => ({ top: 0, left: 0, bottom: iosFeatherInsetBottom, right: 0 }),
@@ -2671,13 +2729,21 @@ export function CobrowserWebViewPage({
     [isUserActionCurrent],
   );
   const handleToggleInfo = useCallback(() => {
+    if (!isUserActionCurrent()) return;
     setInfoOpen((v) => !v);
     setToolbarInteractionTick((n) => n + 1);
-  }, []);
+  }, [isUserActionCurrent]);
   const handleCloseInfo = useCallback(() => {
+    if (
+      !mountedRef.current ||
+      ownerIdentity !== ownerIdentityRef.current ||
+      renderAuthEpoch !== authEpochRef.current
+    ) {
+      return;
+    }
     setInfoOpen(false);
     setToolbarInteractionTick((n) => n + 1);
-  }, []);
+  }, [ownerIdentity, renderAuthEpoch]);
   const handleToolbarInteract = useCallback(() => {
     setToolbarInteractionTick((n) => n + 1);
   }, []);
@@ -2898,7 +2964,7 @@ export function CobrowserWebViewPage({
   );
   bannerVisibleSV.value = isBannerVisibleNow;
 
-  // UI 线程同步视口可见性与 iOS 轻羽化余量（仅跨阈时回调 JS，常规连续拖动零 JS 状态重渲染）
+  // UI 线程同步视口可见性、信息浮层交互锁与 iOS 轻羽化余量（仅跨阈时回调 JS，常规连续拖动零 JS 状态重渲染）
   useAnimatedReaction(
     () => {
       const vp = computeCobrowserWebViewViewportLayout({
@@ -2915,21 +2981,38 @@ export function CobrowserWebViewPage({
         hostHeight: hostHeightSV.value,
         fallbackSheetBottomInset: effectiveSheetBottomInset,
       });
-      return `${vp.visible ? 1 : 0}:${vp.iosFeatherInsetBottom}`;
+      const fallbackBottom =
+        hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
+      const dockInfoVis =
+        toolbarOpenSV.value &&
+        infoOpenSV.value &&
+        computeCobrowserDockLayout({
+          sheetTopY: activeSheetTopY.value,
+          sheetTopYMax,
+          topInset,
+          hasSheetTopY,
+          fallbackAnchorBottomY: fallbackBottom,
+          barHeight: barHeightSV.value,
+          infoOpen: true,
+          addressEditing: addressEditingSV.value,
+        }).infoVisible;
+      return `${vp.visible ? 1 : 0}:${vp.iosFeatherInsetBottom}:${dockInfoVis ? 1 : 0}`;
     },
     (nextSig, prevSig) => {
       if (nextSig !== prevSig) {
         const parts = nextSig.split(':');
         const nextVis = parts[0] === '1';
         const nextFeather = Number(parts[1] || '0');
+        const nextInfoOverlay = parts[2] === '1';
         runOnJS(setViewportInteractive)(nextVis);
         runOnJS(setIosFeatherInsetBottom)(nextFeather);
+        runOnJS(setInfoOverlayActive)(nextInfoOverlay);
       }
     },
-    [hasSheetTopY, sheetTopYMax, topInset, effectiveSheetBottomInset],
+    [hasSheetTopY, sheetTopYMax, topInset, viewportBottomInset, effectiveSheetBottomInset],
   );
 
-  // React 依赖变更兜底（地址栏展开/收起、banner 显隐、sheetBottomInset 变化时同步可见性与羽化余量）
+  // React 依赖变更兜底（地址栏/信息浮层展开收起、banner 显隐、sheetBottomInset 变化时同步交互态与羽化余量）
   useEffect(() => {
     const vp = computeCobrowserWebViewViewportLayout({
       sheetTopY: activeSheetTopY.value,
@@ -2945,15 +3028,32 @@ export function CobrowserWebViewPage({
       hostHeight: hostHeightSV.value,
       fallbackSheetBottomInset: effectiveSheetBottomInset,
     });
+    const fallbackBottom =
+      hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
+    const dockInfoVis =
+      toolbarOpen &&
+      infoOpen &&
+      computeCobrowserDockLayout({
+        sheetTopY: activeSheetTopY.value,
+        sheetTopYMax,
+        topInset,
+        hasSheetTopY,
+        fallbackAnchorBottomY: fallbackBottom,
+        barHeight: barHeightSV.value,
+        infoOpen: true,
+        addressEditing,
+      }).infoVisible;
     setViewportInteractive((prev) => (prev === vp.visible ? prev : vp.visible));
     setIosFeatherInsetBottom((prev) =>
       prev === vp.iosFeatherInsetBottom ? prev : vp.iosFeatherInsetBottom,
     );
+    setInfoOverlayActive((prev) => (prev === dockInfoVis ? prev : dockInfoVis));
   }, [
     hasSheetTopY,
     activeSheetTopY,
     sheetTopYMax,
     topInset,
+    viewportBottomInset,
     isBannerVisibleNow,
     bannerHeightSV,
     toolbarOpen,
@@ -3221,7 +3321,7 @@ export function CobrowserWebViewPage({
           <>
             <Reanimated.View
               style={[styles.webViewport, webViewportAnimStyle]}
-              pointerEvents={viewportInteractive ? 'auto' : 'none'}
+              pointerEvents={viewportInteractive && !infoOverlayActive ? 'auto' : 'none'}
               testID={`cobrowser-web-viewport-${tab.key}`}
             >
               <WebView
@@ -3337,8 +3437,8 @@ export function CobrowserStatusPage({
   topInset,
   viewportBottomInset,
 }: CobrowserStatusPageProps) {
-  const { colors } = useAppTheme();
-  const styles = useMemo(() => createStyles(colors), [colors]);
+  const { colors, isDark } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors, isDark), [colors, isDark]);
 
   const [appState, setAppState] = useState<AppStateStatus>(AppState.currentState || 'active');
   const isStatusActive = workspaceVisible && isFocused && isAppStateForeground(appState);
@@ -3575,7 +3675,7 @@ export function CobrowserStatusPage({
   );
 }
 
-function createStyles(c: AppColors) {
+function createStyles(c: AppColors, isDark: boolean) {
   return StyleSheet.create({
     container: {
       flex: 1,
@@ -3597,6 +3697,17 @@ function createStyles(c: AppColors) {
       left: 10,
       right: 10,
       zIndex: 6,
+    },
+    floatingInfoBackdrop: {
+      position: 'absolute',
+      top: 0,
+      left: 0,
+      right: 0,
+      zIndex: 6,
+      backgroundColor: isDark ? 'rgba(0, 0, 0, 0.36)' : 'rgba(15, 23, 42, 0.14)',
+    },
+    floatingInfoBackdropHit: {
+      flex: 1,
     },
     floatingInfoSlot: {
       position: 'absolute',
