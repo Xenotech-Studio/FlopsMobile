@@ -9,14 +9,10 @@ import {
   COBROWSER_DOCK_TOP_MARGIN,
   COBROWSER_SHEET_SNAP_IN_FLIGHT_TIMEOUT_MS,
   COBROWSER_TAB_PILL_HEIGHT,
-  COBROWSER_WEBVIEW_DOCK_GAP,
-  COBROWSER_WEBVIEW_FADE_OVERLAP,
-  COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT,
-  COBROWSER_WEBVIEW_SHEET_CLEARANCE,
   COBROWSER_WORKSPACE_FADE_HEIGHT,
   computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
-  computeCobrowserWebViewViewportLayout,
+  computeCobrowserWebViewScrollBottomInset,
   computeTabIndicatorLayout,
   createSheetSnapInFlightGuard,
 } from '../src/utils/cobrowserDockGeometry';
@@ -301,103 +297,19 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
     }
   });
 
-  test('computeCobrowserWebViewViewportLayout：同源实时 sheetTopY + 实测地址栏尺寸，拖动/键盘/展开地址栏/极窄全程零覆盖', () => {
-    const baseInput = {
-      sheetTopY: 660,
-      sheetTopYMax: 660,
-      hasSheetTopY: true,
-      topInset: 84,
-      bannerVisible: false,
-      bannerHeight: 44,
-      toolbarOpen: false,
-      addressEditing: false,
-      infoOpen: false,
-      barHeight: 44,
-      hostHeight: 852,
-      fallbackSheetBottomInset: 192,
-    };
-
-    // 1) 连续拖动 sheet / 键盘推升（660 -> 560 -> 450 -> 320 -> 200 -> 180 -> 140 -> 104）：
-    //    任意帧视口底边恒严格不越过 sheetY-72、TabIndicator 顶热区与 sheetY，极窄诚实隐藏绝不虚构 80pt
-    for (const sheetY of [660, 560, 450, 320, 200, 180, 140, 104]) {
-      const ind = computeTabIndicatorLayout(sheetY, 660, 84);
-      const vp = computeCobrowserWebViewViewportLayout({ ...baseInput, sheetTopY: sheetY });
-      expect(vp.usesLiveHeight).toBe(true);
-      if (vp.visible) {
-        expect(vp.viewportHeight).toBeGreaterThanOrEqual(COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT);
-        expect(vp.viewportBottomY).toBe(vp.stageTopY + vp.viewportHeight);
-        expect(vp.viewportBottomY).toBeLessThanOrEqual(sheetY - COBROWSER_WEBVIEW_SHEET_CLEARANCE);
-        expect(vp.viewportBottomY).toBeLessThanOrEqual(ind.stripTop);
-        expect(vp.viewportBottomY).toBeLessThanOrEqual(sheetY);
-      } else {
-        expect(vp.viewportHeight).toBe(0);
-        expect(vp.iosFeatherInsetBottom).toBe(0);
-      }
-    }
-
-    // 140 时可用空间为 0：必须诚实隐藏（height=0, visible=false），绝不虚构最小高度侵入 94/140 覆盖区
-    const ultraNarrow = computeCobrowserWebViewViewportLayout({ ...baseInput, sheetTopY: 140 });
-    expect(ultraNarrow.visible).toBe(false);
-    expect(ultraNarrow.viewportHeight).toBe(0);
-    expect(ultraNarrow.iosFeatherInsetBottom).toBe(0);
-
-    // 2) 地址栏打开（浏览态 barHeight=44 与报错/大字号 barHeight=68）：
-    //    彻底消除原 22pt 重叠，视口底边严格位于 dock.barTopY - 4 以上
-    for (const barH of [44, 68]) {
-      const dock = computeCobrowserDockLayout({
-        sheetTopY: 660,
-        sheetTopYMax: 660,
-        topInset: 84,
-        hasSheetTopY: true,
-        barHeight: barH,
-        infoOpen: false,
-        addressEditing: false,
-      });
-      const vpOpen = computeCobrowserWebViewViewportLayout({
-        ...baseInput,
-        toolbarOpen: true,
-        barHeight: barH,
-      });
-      expect(dock.visible).toBe(true);
-      expect(vpOpen.visible).toBe(true);
-      expect(vpOpen.viewportBottomY).toBe(dock.barTopY - COBROWSER_WEBVIEW_DOCK_GAP);
-      expect(vpOpen.viewportBottomY).toBeLessThan(dock.barTopY);
-      expect(vpOpen.iosFeatherInsetBottom).toBe(0);
-    }
-
-    // 3) 地址栏编辑态（普通 44pt 与报错增高 76pt）：均严格不与地址栏重叠
-    for (const barH of [44, 76]) {
-      const dockEdit = computeCobrowserDockLayout({
-        sheetTopY: 660,
-        sheetTopYMax: 660,
-        topInset: 84,
-        hasSheetTopY: true,
-        barHeight: barH,
-        infoOpen: false,
-        addressEditing: true,
-      });
-      const vpEdit = computeCobrowserWebViewViewportLayout({
-        ...baseInput,
-        toolbarOpen: true,
-        addressEditing: true,
-        barHeight: barH,
-      });
-      expect(vpEdit.viewportBottomY).toBeLessThanOrEqual(
-        dockEdit.barTopY - COBROWSER_WEBVIEW_DOCK_GAP,
-      );
-      expect(vpEdit.viewportBottomY).toBeLessThanOrEqual(660 - COBROWSER_WEBVIEW_SHEET_CLEARANCE);
-    }
-
-    // 4) 顶部提示条可见（bannerHeight=44）：stageTopY = 84 + 44 = 128，底边仍精确停在 588 不下溢
-    const withBanner = computeCobrowserWebViewViewportLayout({
-      ...baseInput,
-      bannerVisible: true,
-      bannerHeight: 44,
-    });
-    expect(withBanner.stageTopY).toBe(128);
-    expect(withBanner.viewportBottomY).toBe(588);
-    expect(withBanner.viewportHeight).toBe(460);
-    expect(withBanner.iosFeatherInsetBottom).toBe(COBROWSER_WEBVIEW_FADE_OVERLAP);
-    expect(660 - withBanner.viewportBottomY).toBe(COBROWSER_WORKSPACE_FADE_HEIGHT - 24);
+  test('computeCobrowserWebViewScrollBottomInset：全高 WebView 贯穿整个 96pt 底部渐变并在页尾预留 sheet+96pt 滚动余量', () => {
+    // peek (192) -> 192 + 96 = 288
+    expect(computeCobrowserWebViewScrollBottomInset(192)).toBe(
+      192 + COBROWSER_WORKSPACE_FADE_HEIGHT,
+    );
+    // mid (430) -> 430 + 96 = 526
+    expect(computeCobrowserWebViewScrollBottomInset(430)).toBe(526);
+    // 横屏底部安全区 (21) -> 21 + 96 = 117
+    expect(computeCobrowserWebViewScrollBottomInset(21)).toBe(117);
+    // 异常/负值兜底 -> 仅保留 96pt 渐变高度
+    expect(computeCobrowserWebViewScrollBottomInset(-10)).toBe(COBROWSER_WORKSPACE_FADE_HEIGHT);
+    expect(computeCobrowserWebViewScrollBottomInset(Number.NaN)).toBe(
+      COBROWSER_WORKSPACE_FADE_HEIGHT,
+    );
   });
 });

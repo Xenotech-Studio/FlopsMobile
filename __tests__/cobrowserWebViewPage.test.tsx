@@ -2572,9 +2572,9 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         );
       });
 
-      // 1) 加载阶段（浅色模式）：container、webStage、独立同色延伸层与顶/底 drawerBackground(#ededef) 完全统一；
-      //    分离「可交互 WebView 视口（marginBottom = 192+72 = 264）」与「独立同色底端延伸层（height=264, pointerEvents=none）」；
-      //    WebView 透明避免 iOS 白底割裂；iOS 仅额外附带 24pt 柔和羽化区滚出余量（不依赖 contentInset 抬升 fixed）
+      // 1) 加载阶段（浅色模式）：container、webStage 与顶/底 drawerBackground(#ededef) 完全统一；
+      //    网页本体全高延伸穿过整个底部渐变与 sheet 背后（paddingBottom=0, webViewport flex:1 无截断）；
+      //    WebView 透明避免 iOS 白底割裂；iOS 原生 contentInset.bottom = sheetBottomInset(192) + 96 = 288 供页尾滚出渐变上方
       const pageStyleLoading = flattenStyle(
         tree.root.findByProps({ testID: 'cobrowser-webview-page-shared:t1' }).props.style,
       );
@@ -2584,27 +2584,22 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       const viewportStyleLoading = flattenStyle(
         tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style,
       );
-      const tailExtNodeLoading = tree.root.findByProps({
-        testID: 'cobrowser-web-tail-extension-shared:t1',
-      });
-      const tailExtStyleLoading = flattenStyle(tailExtNodeLoading.props.style);
       const wvPropsLoading = mockWebViewPropsLog[mockWebViewPropsLog.length - 1];
       expect(pageStyleLoading.backgroundColor).toBe('#ededef');
       expect(pageStyleLoading.paddingBottom).toBe(0);
       expect(stageStyleLoading.backgroundColor).toBe('#ededef');
-      expect(viewportStyleLoading.marginBottom).toBe(264);
-      expect(tailExtNodeLoading.props.pointerEvents).toBe('none');
-      expect(tailExtStyleLoading.height).toBe(264);
-      expect(tailExtStyleLoading.backgroundColor).toBe('#ededef');
+      expect(viewportStyleLoading.flex).toBe(1);
+      expect(viewportStyleLoading.marginBottom).toBeUndefined();
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' })).toHaveLength(0);
       expect(flattenStyle(wvPropsLoading.style).backgroundColor).toBe('transparent');
       expect(flattenStyle(wvPropsLoading.containerStyle).backgroundColor).toBe('transparent');
       expect(wvPropsLoading.automaticallyAdjustContentInsets).toBe(false);
       expect(wvPropsLoading.contentInsetAdjustmentBehavior).toBe('never');
-      expect(wvPropsLoading.contentInset).toEqual({ top: 0, left: 0, bottom: 24, right: 0 });
+      expect(wvPropsLoading.contentInset).toEqual({ top: 0, left: 0, bottom: 288, right: 0 });
       expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
 
       // 2) 加载完毕采样到「彩色顶栏 #fef3c7 + 白色正文 #ffffff」：
-      //    顶栏遵循相容规则延伸 #fef3c7；网页舞台与独立底端延伸层同步采用真实正文底色 #ffffff（不用顶栏色污染页尾）
+      //    顶栏遵循相容规则延伸 #fef3c7；网页舞台（含页尾 contentInset 延伸段）采用真实正文底色 #ffffff
       await act(async () => {
         (
           mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
@@ -2648,17 +2643,12 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
         ).backgroundColor,
       ).toBe('#ffffff');
-      expect(
-        flattenStyle(
-          tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
-        ).backgroundColor,
-      ).toBe('#ffffff');
       expect(onTopChromeThemeChange).toHaveBeenLastCalledWith(
         'shared:t1',
         expect.objectContaining({ hex: '#fef3c7' }),
       );
 
-      // 3) 跨页导航 A -> B 开始：顶部、网页舞台与独立底端延伸层立刻回落 drawerBackground(#ededef)，绝不闪旧站 #fef3c7 / #ffffff
+      // 3) 跨页导航 A -> B 开始：顶部与网页舞台立刻回落 drawerBackground(#ededef)，绝不闪旧站 #fef3c7 / #ffffff
       await act(async () => {
         (
           mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadStart as (e?: {
@@ -2676,14 +2666,9 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
         ).backgroundColor,
       ).toBe('#ededef');
-      expect(
-        flattenStyle(
-          tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
-        ).backgroundColor,
-      ).toBe('#ededef');
       expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
 
-      // 4) 浅色 App 下加载深色网页 (#0d1117)：顶栏严守浅色规则保持 #ededef，网页本体与尾端延伸层尊重真实网页色 #0d1117
+      // 4) 浅色 App 下加载深色网页 (#0d1117)：顶栏严守浅色规则保持 #ededef，网页本体与尾端延伸段尊重真实网页色 #0d1117
       await act(async () => {
         (
           mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
@@ -2727,15 +2712,10 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
         ).backgroundColor,
       ).toBe('#0d1117');
-      expect(
-        flattenStyle(
-          tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
-        ).backgroundColor,
-      ).toBe('#0d1117');
       expect(onTopChromeThemeChange).toHaveBeenLastCalledWith('shared:t1', null);
 
       // 5) 切换深色 App 模式 + sheet 档位升至 mid (sheetBottomInset=430)：
-      //    暗色网页与深色 App 相容，顶栏与尾端均同步为 #0d1117，可交互视口 marginBottom 与尾端高度同步更新为 502
+      //    暗色网页与深色 App 相容，顶栏与舞台均同步为 #0d1117，iOS contentInset.bottom 同步更新为 430+96=526
       mockAppIsDark = true;
       await act(async () => {
         tree.update(
@@ -2764,24 +2744,14 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
         ).backgroundColor,
       ).toBe('#0d1117');
-      expect(
-        flattenStyle(
-          tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style,
-        ).marginBottom,
-      ).toBe(502);
-      expect(
-        flattenStyle(
-          tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
-        ).height,
-      ).toBe(502);
       expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
         top: 0,
         left: 0,
-        bottom: 24,
+        bottom: 526,
         right: 0,
       });
 
-      // 6) 深色 App 加载未设背景的全透明默认黑字网页 -> webStage 与延伸层安全回退 #ffffff 防止黑底黑字不可读
+      // 6) 深色 App 加载未设背景的全透明默认黑字网页 -> webStage 安全回退 #ffffff 防止黑底黑字不可读
       await act(async () => {
         (
           mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadStart as (e?: {
@@ -2832,40 +2802,8 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' }).props.style,
         ).backgroundColor,
       ).toBe('#ffffff');
-      expect(
-        flattenStyle(
-          tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
-        ).backgroundColor,
-      ).toBe('#ffffff');
 
-      // 7) 极窄视口/键盘压缩 onLayout (host=220, top=96, sheetBottom=430)：
-      //    绝不虚构 80pt 最小高度侵入覆盖区，而是诚实收为 height=0、opacity=0、pointerEvents='none'（保持 WebView 挂载不重载）
-      await act(async () => {
-        tree.root
-          .findByProps({ testID: 'cobrowser-webview-page-shared:t1' })
-          .props.onLayout({ nativeEvent: { layout: { height: 220 } } });
-      });
-      const crampedViewportNode = tree.root.findByProps({
-        testID: 'cobrowser-web-viewport-shared:t1',
-      });
-      const crampedViewportStyle = flattenStyle(crampedViewportNode.props.style);
-      expect(crampedViewportStyle.height).toBe(0);
-      expect(crampedViewportStyle.opacity).toBe(0);
-      expect(crampedViewportNode.props.pointerEvents).toBe('none');
-      expect(
-        flattenStyle(
-          tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
-        ).top,
-      ).toBe(0);
-      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
-        top: 0,
-        left: 0,
-        bottom: 0,
-        right: 0,
-      });
-
-      // 8) Android 端（含严格 CSP 站点）：使用完全相同的原生分离视口 + 独立同色延伸层，
-      //    零第三方 DOM / <style> 注入，fixed 底部按钮与常规页尾自然落于 sheetTopY - 72 以上真实可见可点
+      // 7) Android 端：同样保持全高 flex:1 网页贯穿底部渐变，不传 iOS contentInset，并在 onLoadEnd 与档位变更时尽力注入幂等透明尾块
       await act(async () => {
         tree.unmount();
       });
@@ -2891,13 +2829,8 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       expect(
         flattenStyle(
           tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style,
-        ).marginBottom,
-      ).toBe(264);
-      expect(
-        flattenStyle(
-          tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
-        ).height,
-      ).toBe(264);
+        ).flex,
+      ).toBe(1);
 
       await act(async () => {
         (
@@ -2907,12 +2840,11 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         )({ nativeEvent: { url: 'https://site-a.example.com/article' } });
       });
       const androidWvInst = mockWebViewInstances[mockWebViewInstances.length - 1];
-      // 严禁向第三方 DOM 注入任何 <style> / html::after（彻底规避严格 CSP 失效问题）
       expect(
         androidWvInst.injectJavaScript.mock.calls.some((c) =>
-          String(c[0]).includes('__flops_cb_tail_spacer') || String(c[0]).includes('createElement'),
+          String(c[0]).includes('height:288px'),
         ),
-      ).toBe(false);
+      ).toBe(true);
 
       await act(async () => {
         tree.update(
@@ -2931,20 +2863,10 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         );
       });
       expect(
-        flattenStyle(
-          tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style,
-        ).marginBottom,
-      ).toBe(502);
-      expect(
-        flattenStyle(
-          tree.root.findByProps({ testID: 'cobrowser-web-tail-extension-shared:t1' }).props.style,
-        ).height,
-      ).toBe(502);
-      expect(
         androidWvInst.injectJavaScript.mock.calls.some((c) =>
-          String(c[0]).includes('__flops_cb_tail_spacer') || String(c[0]).includes('createElement'),
+          String(c[0]).includes('height:526px'),
         ),
-      ).toBe(false);
+      ).toBe(true);
 
       await act(async () => {
         tree.unmount();

@@ -4,6 +4,7 @@ import {
   COBROWSER_LIGHT_MODE_MIN_LUMINANCE,
   COBROWSER_MIN_HEADER_CONTRAST,
   COBROWSER_THEME_MESSAGE_TYPE,
+  buildCobrowserAndroidBottomSpacerJs,
   buildCobrowserThemeProbeJs,
   compositeOverHex,
   contrastRatio,
@@ -757,6 +758,64 @@ describe('cobrowserPageTheme', () => {
         isTransparent: false,
         hasDarkBodyText: true,
       });
+    });
+  });
+
+  describe('buildCobrowserAndroidBottomSpacerJs', () => {
+    it('idempotently creates, updates, and removes top-frame tail spacer style without throwing on CSP or running in iframes', () => {
+      const styleNodes = new Map<string, { id: string; textContent: string; parentNode: unknown }>();
+      const headNode = {
+        appendChild: (node: { id: string; textContent: string; parentNode: unknown }) => {
+          node.parentNode = headNode;
+          styleNodes.set(node.id, node);
+        },
+        removeChild: (node: { id: string }) => {
+          styleNodes.delete(node.id);
+        },
+      };
+      const win: Record<string, unknown> = {};
+      win.self = win;
+      win.top = win;
+      const sandbox = {
+        window: win,
+        document: {
+          head: headNode,
+          documentElement: headNode,
+          getElementById: (id: string) => styleNodes.get(id) ?? null,
+          createElement: () => ({ id: '', textContent: '', parentNode: null }),
+        },
+      };
+
+      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(288), sandbox);
+      expect(styleNodes.size).toBe(1);
+      expect(styleNodes.get('__flops_cb_tail_spacer')?.textContent).toContain('height:288px');
+      expect(styleNodes.get('__flops_cb_tail_spacer')?.textContent).toContain('pointer-events:none');
+
+      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(526), sandbox);
+      expect(styleNodes.size).toBe(1);
+      expect(styleNodes.get('__flops_cb_tail_spacer')?.textContent).toContain('height:526px');
+
+      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(0), sandbox);
+      expect(styleNodes.size).toBe(0);
+
+      // Never throws even if strict CSP / hostile DOM rejects createElement
+      const strictSandbox = {
+        window: win,
+        document: {
+          head: headNode,
+          documentElement: headNode,
+          getElementById: () => null,
+          createElement: () => {
+            throw new Error('CSP blocked');
+          },
+        },
+      };
+      expect(() => vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(288), strictSandbox)).not.toThrow();
+
+      // Never runs inside iframe
+      win.top = {};
+      vm.runInNewContext(buildCobrowserAndroidBottomSpacerJs(300), sandbox);
+      expect(styleNodes.size).toBe(0);
     });
   });
 });

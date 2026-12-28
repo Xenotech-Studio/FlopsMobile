@@ -61,6 +61,7 @@ import {
 } from '../../utils/cobrowserTabs';
 import { COBROWSER_MEMORY_ADVISORY_THRESHOLD } from '../../utils/cobrowserWebViewPool';
 import {
+  buildCobrowserAndroidBottomSpacerJs,
   buildCobrowserThemeProbeJs,
   doesThemeMessageMatchDocument,
   extractCobrowserPageCanvasSurface,
@@ -83,7 +84,7 @@ import {
   COBROWSER_INDICATOR_RESERVE,
   computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
-  computeCobrowserWebViewViewportLayout,
+  computeCobrowserWebViewScrollBottomInset,
   createSheetSnapInFlightGuard,
 } from '../../utils/cobrowserDockGeometry';
 import {
@@ -163,9 +164,9 @@ export type CobrowserWebViewPageProps = {
   viewportBottomInset: number;
   /**
    * 底部聊天 sheet 当前档（或横屏底部安全区）占用的高度（不含走马灯高度）：
-   * 用于将「可交互 WebView 视口（底边止于 sheetTopY - 72，探入渐变 24pt 且确保 iOS/Android 与严格 CSP 站点的
-   * fixed/sticky 底部栏及常规页尾全可见可点）」与「独立同色底端延伸层（紧贴视口底边穿过渐变与 sheet 背后）」分离，
-   * 无需修改第三方 DOM。
+   * 网页本体直接向下延伸贯穿整个底部渐变遮罩直至 sheet 背后（不在渐变上方截断），
+   * 同时按 `sheetBottomInset + WORKSPACE_FADE_HEIGHT(96pt)` 为滚动内容预留底部余量，
+   * 使滚到页尾时末尾内容完整露在渐变与走马灯上方、下方由同网页背景色自然延伸进渐变遮罩。
    */
   sheetBottomInset?: number;
 };
@@ -1003,10 +1004,8 @@ export function CobrowserWebViewPage({
   });
 
   const hostHeightSV = useSharedValue(0);
-  const [, setStandaloneHostHeight] = useState(0);
   const barHeightSV = useSharedValue(COBROWSER_DOCK_DEFAULT_BAR_HEIGHT);
   const bannerHeightSV = useSharedValue(COBROWSER_BANNER_CLEARANCE_HEIGHT);
-  const bannerVisibleSV = useSharedValue(false);
   const toolbarOpenSV = useSharedValue(toolbarOpen);
   const infoOpenSV = useSharedValue(infoOpen);
   const addressEditingSV = useSharedValue(addressEditing);
@@ -1064,12 +1063,9 @@ export function CobrowserWebViewPage({
       const nextH = e.nativeEvent.layout.height;
       if (Number.isFinite(nextH) && nextH >= 0) {
         hostHeightSV.value = nextH;
-        if (!hasSheetTopY) {
-          setStandaloneHostHeight((prev) => (Math.abs(prev - nextH) < 1 ? prev : nextH));
-        }
       }
     },
-    [hostHeightSV, hasSheetTopY],
+    [hostHeightSV],
   );
   const handleToolbarCardLayout = useCallback(
     (e: { nativeEvent: { layout: { height: number } } }) => {
@@ -1482,51 +1478,17 @@ export function CobrowserWebViewPage({
       }),
     [currentSampledPageCanvas, loading, colors.drawerBackground, isDark, webError, processTerminated],
   );
-  // 同源实时坐标系分离「可交互 WebView 视口」与「独立同背景色底端延伸层」：
-  // 直接以 sheetTopY（拖拽/键盘 UI 线程实时坐标）+ 实测地址栏高度（barHeightSV）+ 顶部提示条高度为真源，
-  // 保证任意拖动帧、键盘升降、地址栏展开/报错增高与极窄态下视口底边绝不被 sheet/tab/地址栏覆盖，
-  // 极窄空间诚实收缩为 0 隐藏（保持挂载不丢现场）而非虚构最小高度。
+  // 网页本体直接延伸穿过整个底部渐变遮罩直至 sheet 背后（不在渐变上方截断，与 DocBodyView 一致），
+  // 同时预留 `sheetBottomInset + WORKSPACE_FADE_HEIGHT(96pt)` 底部滚动余量：
+  // - 常规阅读时，网页文字/图片/卡片贯穿 96pt 渐变遮罩自然淡出；
+  // - 滚到页尾时，末尾内容完整露在渐变与走马灯上方，下方 96pt 由透明 WebView 透出同网页背景色 `webStage` 融进渐变。
   const effectiveSheetBottomInset =
     sheetBottomInset ?? Math.max(0, viewportBottomInset - COBROWSER_INDICATOR_RESERVE);
-  const [viewportInteractive, setViewportInteractive] = useState<boolean>(
-    () =>
-      computeCobrowserWebViewViewportLayout({
-        sheetTopY: activeSheetTopY.value,
-        sheetTopYMax,
-        hasSheetTopY,
-        topInset,
-        bannerVisible: bannerVisibleSV.value,
-        bannerHeight: bannerHeightSV.value,
-        toolbarOpen: toolbarOpenSV.value,
-        addressEditing: addressEditingSV.value,
-        infoOpen: infoOpenSV.value,
-        barHeight: barHeightSV.value,
-        hostHeight: hostHeightSV.value,
-        fallbackSheetBottomInset: effectiveSheetBottomInset,
-      }).visible,
-  );
-  const [iosFeatherInsetBottom, setIosFeatherInsetBottom] = useState<number>(
-    () =>
-      computeCobrowserWebViewViewportLayout({
-        sheetTopY: activeSheetTopY.value,
-        sheetTopYMax,
-        hasSheetTopY,
-        topInset,
-        bannerVisible: bannerVisibleSV.value,
-        bannerHeight: bannerHeightSV.value,
-        toolbarOpen: toolbarOpenSV.value,
-        addressEditing: addressEditingSV.value,
-        infoOpen: infoOpenSV.value,
-        barHeight: barHeightSV.value,
-        hostHeight: hostHeightSV.value,
-        fallbackSheetBottomInset: effectiveSheetBottomInset,
-      }).iosFeatherInsetBottom,
-  );
+  const scrollBottomInset = computeCobrowserWebViewScrollBottomInset(effectiveSheetBottomInset);
   const [infoOverlayActive, setInfoOverlayActive] = useState<boolean>(false);
-  // iOS 可选柔和羽化区滚动余量（0..24pt）：仅在地址栏开关或极窄跨阈时更新，不靠 contentInset 抬升 fixed
   const webViewContentInset = useMemo(
-    () => ({ top: 0, left: 0, bottom: iosFeatherInsetBottom, right: 0 }),
-    [iosFeatherInsetBottom],
+    () => ({ top: 0, left: 0, bottom: scrollBottomInset, right: 0 }),
+    [scrollBottomInset],
   );
 
   useEffect(() => {
@@ -2487,12 +2449,28 @@ export function CobrowserWebViewPage({
       }
       try {
         webViewRef.current?.injectJavaScript(buildCobrowserThemeProbeJs(activeBinding.token));
+        if (Platform.OS === 'android') {
+          webViewRef.current?.injectJavaScript(
+            buildCobrowserAndroidBottomSpacerJs(scrollBottomInset),
+          );
+        }
       } catch {
         // ignore native race
       }
     },
-    [ownerIdentity, instanceIdentity, createDocumentBinding],
+    [ownerIdentity, instanceIdentity, createDocumentBinding, scrollBottomInset],
   );
+
+  // Android 端 sheet 档位变更时同步更新透明尾块高度（尽力保证常规网页尾端可滚出渐变与 sheet 上方）
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    if (!canLoad || !activeLoadUrl || loading || processTerminated !== null) return;
+    try {
+      webViewRef.current?.injectJavaScript(buildCobrowserAndroidBottomSpacerJs(scrollBottomInset));
+    } catch {
+      // ignore native race
+    }
+  }, [canLoad, activeLoadUrl, loading, processTerminated, scrollBottomInset]);
 
   const handleWebMessage = useCallback(
     (e: { nativeEvent?: { data?: string; url?: string } }) => {
@@ -2959,33 +2937,40 @@ export function CobrowserWebViewPage({
                     }
                   : null;
 
-  const isBannerVisibleNow = Boolean(
-    canLoad && activeLoadUrl && webViewSource && activeBanner && bannerUnoccluded,
-  );
-  bannerVisibleSV.value = isBannerVisibleNow;
-
-  // UI 线程同步视口可见性、信息浮层交互锁与 iOS 轻羽化余量（仅跨阈时回调 JS，常规连续拖动零 JS 状态重渲染）
+  // UI 线程同步网址信息临时浮层交互锁（展开且空间允许显示时锁底层网页防误触，窄空间自动让位解锁）
   useAnimatedReaction(
     () => {
-      const vp = computeCobrowserWebViewViewportLayout({
-        sheetTopY: activeSheetTopY.value,
-        sheetTopYMax,
-        hasSheetTopY,
-        topInset,
-        bannerVisible: bannerVisibleSV.value,
-        bannerHeight: bannerHeightSV.value,
-        toolbarOpen: toolbarOpenSV.value,
-        addressEditing: addressEditingSV.value,
-        infoOpen: infoOpenSV.value,
-        barHeight: barHeightSV.value,
-        hostHeight: hostHeightSV.value,
-        fallbackSheetBottomInset: effectiveSheetBottomInset,
-      });
       const fallbackBottom =
         hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
-      const dockInfoVis =
+      return Boolean(
         toolbarOpenSV.value &&
-        infoOpenSV.value &&
+          infoOpenSV.value &&
+          computeCobrowserDockLayout({
+            sheetTopY: activeSheetTopY.value,
+            sheetTopYMax,
+            topInset,
+            hasSheetTopY,
+            fallbackAnchorBottomY: fallbackBottom,
+            barHeight: barHeightSV.value,
+            infoOpen: true,
+            addressEditing: addressEditingSV.value,
+          }).infoVisible,
+      );
+    },
+    (nextInfoOverlay, prevInfoOverlay) => {
+      if (nextInfoOverlay !== prevInfoOverlay) {
+        runOnJS(setInfoOverlayActive)(nextInfoOverlay);
+      }
+    },
+    [hasSheetTopY, sheetTopYMax, topInset, viewportBottomInset],
+  );
+
+  useEffect(() => {
+    const fallbackBottom =
+      hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
+    const dockInfoVis = Boolean(
+      toolbarOpen &&
+        infoOpen &&
         computeCobrowserDockLayout({
           sheetTopY: activeSheetTopY.value,
           sheetTopYMax,
@@ -2994,58 +2979,8 @@ export function CobrowserWebViewPage({
           fallbackAnchorBottomY: fallbackBottom,
           barHeight: barHeightSV.value,
           infoOpen: true,
-          addressEditing: addressEditingSV.value,
-        }).infoVisible;
-      return `${vp.visible ? 1 : 0}:${vp.iosFeatherInsetBottom}:${dockInfoVis ? 1 : 0}`;
-    },
-    (nextSig, prevSig) => {
-      if (nextSig !== prevSig) {
-        const parts = nextSig.split(':');
-        const nextVis = parts[0] === '1';
-        const nextFeather = Number(parts[1] || '0');
-        const nextInfoOverlay = parts[2] === '1';
-        runOnJS(setViewportInteractive)(nextVis);
-        runOnJS(setIosFeatherInsetBottom)(nextFeather);
-        runOnJS(setInfoOverlayActive)(nextInfoOverlay);
-      }
-    },
-    [hasSheetTopY, sheetTopYMax, topInset, viewportBottomInset, effectiveSheetBottomInset],
-  );
-
-  // React 依赖变更兜底（地址栏/信息浮层展开收起、banner 显隐、sheetBottomInset 变化时同步交互态与羽化余量）
-  useEffect(() => {
-    const vp = computeCobrowserWebViewViewportLayout({
-      sheetTopY: activeSheetTopY.value,
-      sheetTopYMax,
-      hasSheetTopY,
-      topInset,
-      bannerVisible: isBannerVisibleNow,
-      bannerHeight: bannerHeightSV.value,
-      toolbarOpen,
-      addressEditing,
-      infoOpen,
-      barHeight: barHeightSV.value,
-      hostHeight: hostHeightSV.value,
-      fallbackSheetBottomInset: effectiveSheetBottomInset,
-    });
-    const fallbackBottom =
-      hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
-    const dockInfoVis =
-      toolbarOpen &&
-      infoOpen &&
-      computeCobrowserDockLayout({
-        sheetTopY: activeSheetTopY.value,
-        sheetTopYMax,
-        topInset,
-        hasSheetTopY,
-        fallbackAnchorBottomY: fallbackBottom,
-        barHeight: barHeightSV.value,
-        infoOpen: true,
-        addressEditing,
-      }).infoVisible;
-    setViewportInteractive((prev) => (prev === vp.visible ? prev : vp.visible));
-    setIosFeatherInsetBottom((prev) =>
-      prev === vp.iosFeatherInsetBottom ? prev : vp.iosFeatherInsetBottom,
+          addressEditing,
+        }).infoVisible,
     );
     setInfoOverlayActive((prev) => (prev === dockInfoVis ? prev : dockInfoVis));
   }, [
@@ -3054,83 +2989,12 @@ export function CobrowserWebViewPage({
     sheetTopYMax,
     topInset,
     viewportBottomInset,
-    isBannerVisibleNow,
-    bannerHeightSV,
     toolbarOpen,
     addressEditing,
     infoOpen,
     barHeightSV,
     hostHeightSV,
-    effectiveSheetBottomInset,
   ]);
-
-  // 实时视口与独立同色延伸层样式（同源 worklet 驱动，严格对齐 sheetTopY 与实测 barHeightSV；
-  // 诚实平台取舍：连续拖动/键盘期间会实时更新原生 WebView 容器高度以保证 position:fixed 不被覆盖，
-  // 在重型 JS 网页或低端 Android 设备上可能带来一定的布局重排开销，但绝不会让底部按钮落入遮挡区）。
-  const webViewportAnimStyle = useAnimatedStyle(() => {
-    const vp = computeCobrowserWebViewViewportLayout({
-      sheetTopY: activeSheetTopY.value,
-      sheetTopYMax,
-      hasSheetTopY,
-      topInset,
-      bannerVisible: bannerVisibleSV.value,
-      bannerHeight: bannerHeightSV.value,
-      toolbarOpen: toolbarOpenSV.value,
-      addressEditing: addressEditingSV.value,
-      infoOpen: infoOpenSV.value,
-      barHeight: barHeightSV.value,
-      hostHeight: hostHeightSV.value,
-      fallbackSheetBottomInset: effectiveSheetBottomInset,
-    });
-    if (!vp.usesLiveHeight) {
-      return {
-        flex: 1,
-        marginBottom: vp.fallbackBottomInset,
-        opacity: 1,
-      };
-    }
-    return {
-      position: 'absolute',
-      top: 0,
-      left: 0,
-      right: 0,
-      height: vp.viewportHeight,
-      opacity: vp.visible ? 1 : 0,
-    };
-  });
-
-  const webTailExtensionAnimStyle = useAnimatedStyle(() => {
-    const vp = computeCobrowserWebViewViewportLayout({
-      sheetTopY: activeSheetTopY.value,
-      sheetTopYMax,
-      hasSheetTopY,
-      topInset,
-      bannerVisible: bannerVisibleSV.value,
-      bannerHeight: bannerHeightSV.value,
-      toolbarOpen: toolbarOpenSV.value,
-      addressEditing: addressEditingSV.value,
-      infoOpen: infoOpenSV.value,
-      barHeight: barHeightSV.value,
-      hostHeight: hostHeightSV.value,
-      fallbackSheetBottomInset: effectiveSheetBottomInset,
-    });
-    if (!vp.usesLiveHeight) {
-      return {
-        position: 'absolute',
-        left: 0,
-        right: 0,
-        bottom: 0,
-        height: vp.fallbackBottomInset,
-      };
-    }
-    return {
-      position: 'absolute',
-      left: 0,
-      right: 0,
-      top: vp.viewportHeight,
-      bottom: 0,
-    };
-  });
 
   // ── 不可在应用内 WebView 加载的标签（严禁挂载 <WebView>） ──
   if (!canLoad || !activeLoadUrl || !webViewSource) {
@@ -3318,60 +3182,49 @@ export function CobrowserWebViewPage({
             </View>
           </View>
         ) : (
-          <>
-            <Reanimated.View
-              style={[styles.webViewport, webViewportAnimStyle]}
-              pointerEvents={viewportInteractive && !infoOverlayActive ? 'auto' : 'none'}
-              testID={`cobrowser-web-viewport-${tab.key}`}
-            >
-              <WebView
-                key={instanceIdentity}
-                ref={setWebViewRef}
-                source={webViewSource}
-                containerStyle={styles.webViewContainer}
-                style={styles.webView}
-                automaticallyAdjustContentInsets={false}
-                contentInsetAdjustmentBehavior="never"
-                contentInset={Platform.OS === 'ios' ? webViewContentInset : undefined}
-                originWhitelist={COBROWSER_WEBVIEW_ORIGIN_WHITELIST}
-                sharedCookiesEnabled={false}
-                thirdPartyCookiesEnabled={true}
-                allowFileAccess={false}
-                allowFileAccessFromFileURLs={false}
-                allowUniversalAccessFromFileURLs={false}
-                geolocationEnabled={false}
-                javaScriptEnabled={true}
-                domStorageEnabled={true}
-                setSupportMultipleWindows={true}
-                allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
-                allowsInlineMediaPlayback={true}
-                mediaPlaybackRequiresUserAction={true}
-                dataDetectorTypes="none"
-                injectedJavaScriptForMainFrameOnly={true}
-                onMessage={handleWebMessage}
-                onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
-                onOpenWindow={handleOpenWindow}
-                onNavigationStateChange={handleNavigationStateChange}
-                onLoadStart={handleLoadStart}
-                onLoadProgress={handleLoadProgress}
-                onLoadEnd={handleLoadEnd}
-                onError={handleWebError}
-                onHttpError={handleHttpError}
-                onContentProcessDidTerminate={handleContentProcessDidTerminate}
-                onRenderProcessGone={handleRenderProcessGone}
-                testID={`cobrowser-webview-${tab.key}`}
-              />
-            </Reanimated.View>
-            <Reanimated.View
-              style={[
-                styles.webTailExtension,
-                { backgroundColor: pageCanvasBg },
-                webTailExtensionAnimStyle,
-              ]}
-              pointerEvents="none"
-              testID={`cobrowser-web-tail-extension-${tab.key}`}
+          <View
+            style={styles.webViewport}
+            pointerEvents={infoOverlayActive ? 'none' : 'auto'}
+            testID={`cobrowser-web-viewport-${tab.key}`}
+          >
+            <WebView
+              key={instanceIdentity}
+              ref={setWebViewRef}
+              source={webViewSource}
+              containerStyle={styles.webViewContainer}
+              style={styles.webView}
+              automaticallyAdjustContentInsets={false}
+              contentInsetAdjustmentBehavior="never"
+              contentInset={Platform.OS === 'ios' ? webViewContentInset : undefined}
+              originWhitelist={COBROWSER_WEBVIEW_ORIGIN_WHITELIST}
+              sharedCookiesEnabled={false}
+              thirdPartyCookiesEnabled={true}
+              allowFileAccess={false}
+              allowFileAccessFromFileURLs={false}
+              allowUniversalAccessFromFileURLs={false}
+              geolocationEnabled={false}
+              javaScriptEnabled={true}
+              domStorageEnabled={true}
+              setSupportMultipleWindows={true}
+              allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
+              allowsInlineMediaPlayback={true}
+              mediaPlaybackRequiresUserAction={true}
+              dataDetectorTypes="none"
+              injectedJavaScriptForMainFrameOnly={true}
+              onMessage={handleWebMessage}
+              onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
+              onOpenWindow={handleOpenWindow}
+              onNavigationStateChange={handleNavigationStateChange}
+              onLoadStart={handleLoadStart}
+              onLoadProgress={handleLoadProgress}
+              onLoadEnd={handleLoadEnd}
+              onError={handleWebError}
+              onHttpError={handleHttpError}
+              onContentProcessDidTerminate={handleContentProcessDidTerminate}
+              onRenderProcessGone={handleRenderProcessGone}
+              testID={`cobrowser-webview-${tab.key}`}
             />
-          </>
+          </View>
         )}
 
         {webError && !activeProcessTerminated ? (
@@ -3931,16 +3784,10 @@ function createStyles(c: AppColors, isDark: boolean) {
       flex: 1,
       position: 'relative',
       backgroundColor: c.drawerBackground,
-      overflow: 'hidden',
     },
     webViewport: {
+      flex: 1,
       backgroundColor: 'transparent',
-      overflow: 'hidden',
-    },
-    webTailExtension: {
-      position: 'absolute',
-      left: 0,
-      right: 0,
     },
     webViewContainer: {
       flex: 1,

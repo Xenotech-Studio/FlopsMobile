@@ -915,3 +915,33 @@ export function buildCobrowserThemeProbeJs(probeToken: string): string {
   } catch (e) {}
 })();true;`;
 }
+
+/**
+ * Android 专用底部滚动留白样式注入脚本（仅在 Android 使用；iOS 走原生 `contentInset`，零 DOM 修改）：
+ *  - 为了让网页本体完整延伸到整个底部渐变遮罩背后（不在渐变上方截断），Android 端 `<WebView>` 同样铺满工作区；
+ *  - 由于 `react-native-webview` 在 Android 不支持原生 `contentInset`，此处通过顶层文档单一幂等 `<style>`
+ *    在 `html::after` 追加等高透明尾块，尽力保证常规网页页尾可滚出渐变与 sheet 上方；
+ *  - 诚实边界：若目标站点启用严格 CSP（禁用内联 `<style>`）或使用 `position: fixed; bottom: 0`，
+ *    该脚本不抛错、不破坏页面，但该类站点的页尾/固定底栏可能受平台限制无法完全脱离遮罩/sheet 区域。
+ */
+export function buildCobrowserAndroidBottomSpacerJs(heightPx: number): string {
+  const safePx = Number.isFinite(heightPx) ? Math.max(0, Math.min(2000, Math.round(heightPx))) : 0;
+  return `(function(){
+  try {
+    if (window.top !== window.self) return;
+    var id = '__flops_cb_tail_spacer';
+    var el = document.getElementById(id);
+    if (${safePx} <= 0) {
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+      return;
+    }
+    var css = 'html::after{content:"";display:block;height:${safePx}px;background:transparent;pointer-events:none;}';
+    if (!el) {
+      el = document.createElement('style');
+      el.id = id;
+      (document.head || document.documentElement).appendChild(el);
+    }
+    if (el.textContent !== css) el.textContent = css;
+  } catch (e) {}
+})();true;`;
+}

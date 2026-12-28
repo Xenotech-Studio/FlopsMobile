@@ -31,59 +31,21 @@ export const COBROWSER_INDICATOR_RESERVE =
   COBROWSER_INDICATOR_SHEET_GAP + COBROWSER_TAB_PILL_HEIGHT + COBROWSER_INDICATOR_PAD;
 /** 工作区底部渐变遮罩高度（与 WorkspaceBody bottomFade 保持单一真源）。 */
 export const COBROWSER_WORKSPACE_FADE_HEIGHT = 96;
-/** 网页可交互视口底边探入底部渐变顶部柔和羽化区的高度（alpha 0 → ~0.38，兼顾内容进渐变与 fixed/页尾清晰可读）。 */
-export const COBROWSER_WEBVIEW_FADE_OVERLAP = 24;
-/** 网页可交互视口底边相对 sheet 顶沿的留空高度（96 - 24 = 72pt：严格高于 TabIndicator 顶热区 46pt 共 26pt、高于 sheet 72pt）。 */
-export const COBROWSER_WEBVIEW_SHEET_CLEARANCE =
-  COBROWSER_WORKSPACE_FADE_HEIGHT - COBROWSER_WEBVIEW_FADE_OVERLAP;
-/** 网页可交互视口底边与打开的底部地址栏卡片顶沿之间的安全间隙（消除重叠与边缘误触）。 */
-export const COBROWSER_WEBVIEW_DOCK_GAP = 4;
-/** 极窄空间下网页视口低于该高度时整体隐藏（绝不虚构最小高度侵入 sheet/tab/地址栏覆盖区，保持挂载不丢现场）。 */
-export const COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT = 24;
 
-export type CobrowserWebViewViewportLayoutInput = {
-  /** 同源实时 sheet 顶沿 y（来自 Reanimated SharedValue，拖拽/键盘逐帧同步）。 */
-  sheetTopY: number;
-  /** sheet 最低档顶沿 y。 */
-  sheetTopYMax: number;
-  /** 是否提供了实时 sheetTopY。 */
-  hasSheetTopY: boolean;
-  /** 顶部浮动 header 高度。 */
-  topInset: number;
-  /** 顶部非侵入提示条当前是否渲染在 webStage 上方。 */
-  bannerVisible: boolean;
-  /** 顶部非侵入提示条实测高度。 */
-  bannerHeight: number;
-  /** 底部临时地址栏当前是否展开。 */
-  toolbarOpen: boolean;
-  /** 地址栏是否处于编辑聚焦态。 */
-  addressEditing: boolean;
-  /** 信息面板是否展开。 */
-  infoOpen: boolean;
-  /** 底部地址栏卡片实测高度（onLayout）。 */
-  barHeight: number;
-  /** 容器实测总高度（仅 hasSheetTopY=false 时用于后备推导）。 */
-  hostHeight: number;
-  /** 仅 hasSheetTopY=false 时使用的 sheet 底部占用高度。 */
-  fallbackSheetBottomInset: number;
-};
-
-export type CobrowserWebViewViewportLayout = {
-  /** webStage 顶沿在工作区坐标系中的 y（= topInset + bannerOccupied）。 */
-  stageTopY: number;
-  /** 无遮挡网页可交互底边在工作区坐标系中的 y（恒 <= sheetY - 72、<= tabStripTopY、<= dock.barTopY - 4、<= sheetY）。 */
-  viewportBottomY: number;
-  /** 可交互 WebView 真实高度（空间充裕时 = viewportBottomY - stageTopY；极窄 < 24pt 或 <= 0 时诚实收为 0 隐藏）。 */
-  viewportHeight: number;
-  /** 是否使用实时像素高度模式（hasSheetTopY=true 或已测得 hostHeight）；否则退回 flex + fallbackBottomInset。 */
-  usesLiveHeight: boolean;
-  /** hasSheetTopY=false 且未测得 hostHeight 时的后备底部留空。 */
-  fallbackBottomInset: number;
-  /** 可交互视口当前是否可见且应接收触摸（false 时 opacity=0, pointerEvents='none'，但保持挂载不卸载）。 */
-  visible: boolean;
-  /** 实际探入底部渐变顶部柔和羽化区的高度（0..24pt），供 iOS 可选轻羽化滚动余量。 */
-  iosFeatherInsetBottom: number;
-};
+/**
+ * 计算网页延伸至整个底部渐变遮罩与 sheet 背后时，页尾完整滚出渐变/走马灯/sheet 上方所需的底部滚动余量：
+ * `sheetBottomInset`（当前 sheet 档位或横屏安全区高度）+ `COBROWSER_WORKSPACE_FADE_HEIGHT`（96pt 底部渐变高）。
+ * - 常规阅读时，网页本体直接贯穿整个 96pt 底部渐变遮罩并在渐变下自然淡出；
+ * - 滚到页尾时，网页最后内容停在 `sheetTopY - 96`（完全高于渐变、走马灯与 sheet），
+ *   下方 96pt 由同网页背景色自然延伸进底部渐变遮罩内。
+ */
+export function computeCobrowserWebViewScrollBottomInset(sheetBottomInset: number): number {
+  const safeSheetBottom =
+    typeof sheetBottomInset === 'number' && Number.isFinite(sheetBottomInset)
+      ? Math.max(0, sheetBottomInset)
+      : 0;
+  return Math.round(safeSheetBottom + COBROWSER_WORKSPACE_FADE_HEIGHT);
+}
 
 /** 浏览态底部临时地址栏底沿与底部网站标签胶囊上沿的间距（4pt 净空于 TabIndicator 8pt 上留白/hitSlop 之外，零重叠零抢触）。 */
 export const COBROWSER_DOCK_PILL_GAP = 12;
@@ -303,119 +265,6 @@ export function computeCobrowserBannerVisibility(
     tabStripTopY,
     fadeSolidTopY,
     unoccluded,
-  };
-}
-
-/**
- * 以与 TabIndicator / bottomFade / CobrowserBottomDock 完全同一份实时坐标系（`sheetTopY` + 实测 `barHeight`）
- * 计算可交互 `<WebView>` 视口高度与底边位置（UI 线程 worklet 共享）：
- *  - 无论 sheet 连续拖动、键盘弹起/收起还是底部地址栏展开/报错增高，视口底边恒严格不越过
- *    `effectiveSheetY - 72`、`tabStripTopY`、`dock.barTopY - 4` 与 `effectiveSheetY`；
- *  - 极窄空间（可用高度 < 24pt 或 <= 0）绝不虚构最小高度侵入遮挡区，而是诚实收缩为 0 并停用触摸
- *    （同时保持 WebView 挂载，恢复空间后现场零丢失）；
- *  - 视口下方 `[viewportHeight, bottom]` 由独立同背景色延伸层无缝承接进入底部渐变遮罩。
- */
-export function computeCobrowserWebViewViewportLayout(
-  input: CobrowserWebViewViewportLayoutInput,
-): CobrowserWebViewViewportLayout {
-  'worklet';
-  const safeBannerH =
-    input.bannerVisible && input.bannerHeight > 0
-      ? input.bannerHeight
-      : input.bannerVisible
-        ? COBROWSER_BANNER_CLEARANCE_HEIGHT
-        : 0;
-  const stageTopY = input.topInset + safeBannerH;
-  const safeBarH = Math.max(
-    36,
-    input.barHeight > 0 ? input.barHeight : COBROWSER_DOCK_DEFAULT_BAR_HEIGHT,
-  );
-
-  const hasLiveCoords = input.hasSheetTopY || input.hostHeight > 0;
-  if (!hasLiveCoords) {
-    const safeSheetBottom = Math.max(
-      0,
-      Number.isFinite(input.fallbackSheetBottomInset) ? input.fallbackSheetBottomInset : 0,
-    );
-    const dockExtra = input.toolbarOpen
-      ? input.addressEditing
-        ? COBROWSER_DOCK_SHEET_EDIT_GAP + safeBarH + COBROWSER_WEBVIEW_DOCK_GAP
-        : COBROWSER_INDICATOR_SHEET_GAP +
-          COBROWSER_TAB_PILL_HEIGHT +
-          COBROWSER_DOCK_PILL_GAP +
-          safeBarH +
-          COBROWSER_WEBVIEW_DOCK_GAP
-      : 0;
-    const clearance = Math.max(COBROWSER_WEBVIEW_SHEET_CLEARANCE, dockExtra);
-    const fallbackBottomInset = Math.round(safeSheetBottom + clearance);
-    const iosFeatherInsetBottom = Math.max(
-      0,
-      Math.min(COBROWSER_WEBVIEW_FADE_OVERLAP, COBROWSER_WORKSPACE_FADE_HEIGHT - clearance),
-    );
-    return {
-      stageTopY,
-      viewportBottomY: stageTopY,
-      viewportHeight: 0,
-      usesLiveHeight: false,
-      fallbackBottomInset,
-      visible: true,
-      iosFeatherInsetBottom,
-    };
-  }
-
-  const effectiveSheetY = input.hasSheetTopY
-    ? Math.min(input.sheetTopY, input.sheetTopYMax)
-    : Math.max(
-        0,
-        input.hostHeight -
-          Math.max(
-            0,
-            Number.isFinite(input.fallbackSheetBottomInset) ? input.fallbackSheetBottomInset : 0,
-          ),
-      );
-  const effectiveSheetYMax = input.hasSheetTopY ? input.sheetTopYMax : effectiveSheetY;
-  const ind = computeTabIndicatorLayout(effectiveSheetY, effectiveSheetYMax, input.topInset);
-
-  // 1) 基础底边：距 sheet 顶沿 72pt（探入 96pt 底部渐变柔和羽化区 24pt，且严格高于 TabIndicator 顶热区 26pt）
-  let allowedBottomY = effectiveSheetY - COBROWSER_WEBVIEW_SHEET_CLEARANCE;
-  if (!input.addressEditing && ind.opacity > 0) {
-    allowedBottomY = Math.min(allowedBottomY, ind.stripTop);
-  }
-  allowedBottomY = Math.min(allowedBottomY, effectiveSheetY);
-
-  // 2) 地址栏打开时：按实测地址栏顶沿（dock.barTopY - 4）收紧，杜绝地址栏与网页底边重叠
-  if (input.toolbarOpen) {
-    const dock = computeCobrowserDockLayout({
-      sheetTopY: effectiveSheetY,
-      sheetTopYMax: effectiveSheetYMax,
-      topInset: input.topInset,
-      hasSheetTopY: true,
-      barHeight: safeBarH,
-      infoOpen: input.infoOpen,
-      addressEditing: input.addressEditing,
-    });
-    if (dock.visible) {
-      allowedBottomY = Math.min(allowedBottomY, dock.barTopY - COBROWSER_WEBVIEW_DOCK_GAP);
-    }
-  }
-
-  const rawHeight = Math.max(0, allowedBottomY - stageTopY);
-  const visible = rawHeight >= COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT;
-  const viewportHeight = visible ? rawHeight : 0;
-  const viewportBottomY = stageTopY + viewportHeight;
-  const fadeTopY = effectiveSheetY - COBROWSER_WORKSPACE_FADE_HEIGHT;
-  const iosFeatherInsetBottom = visible
-    ? Math.max(0, Math.min(COBROWSER_WEBVIEW_FADE_OVERLAP, Math.round(viewportBottomY - fadeTopY)))
-    : 0;
-
-  return {
-    stageTopY,
-    viewportBottomY,
-    viewportHeight,
-    usesLiveHeight: true,
-    fallbackBottomInset: 0,
-    visible,
-    iosFeatherInsetBottom,
   };
 }
 
