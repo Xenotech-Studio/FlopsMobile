@@ -98,6 +98,8 @@ import {
 import {
   applyCobrowserObscuredBottomInset,
   cancelCobrowserObscuredBottomInset,
+  clearCobrowserObscuredBottomInset,
+  createOpaqueCobrowserNativeRequestToken,
   createOpaqueCobrowserNativeTargetId,
   isCobrowserObscuredInsetsSupported,
   type CobrowserNativeInsetReason,
@@ -1501,13 +1503,22 @@ export function CobrowserWebViewPage({
     targetId: createOpaqueCobrowserNativeTargetId(),
   });
   const nativeInsetReqSeqRef = useRef(0);
+  const activeNativeRequestRef = useRef<{ targetId: string; token: string } | null>(null);
+  const nativeAppliedBottomRef = useRef<{ targetId: string; bottom: number }>({
+    targetId: nativeTargetStateRef.current.targetId,
+    bottom: 0,
+  });
   if (nativeTargetStateRef.current.instanceIdentity !== instanceIdentity) {
     nativeInsetReqSeqRef.current += 1;
-    cancelCobrowserObscuredBottomInset(nativeTargetStateRef.current.targetId);
+    // 实例切换/重建：整实例取消旧 targetId 上全部在途请求，并铸造全新不透明 ID（初始已写值为 0）
+    cancelCobrowserObscuredBottomInset(nativeTargetStateRef.current.targetId, '');
+    activeNativeRequestRef.current = null;
+    const nextTargetId = createOpaqueCobrowserNativeTargetId();
     nativeTargetStateRef.current = {
       instanceIdentity,
-      targetId: createOpaqueCobrowserNativeTargetId(),
+      targetId: nextTargetId,
     };
+    nativeAppliedBottomRef.current = { targetId: nextTargetId, bottom: 0 };
   }
   const nativeViewportTargetId = nativeTargetStateRef.current.targetId;
   const effectiveSheetBottomInset =
@@ -1545,44 +1556,57 @@ export function CobrowserWebViewPage({
     instanceIdentity: string;
     targetId: string;
     confirmed: boolean;
-    appliedBottom: number;
+    nativeAppliedBottom: number;
     lastReason: CobrowserNativeInsetReason;
   }>({
     ownerIdentity,
     instanceIdentity,
     targetId: nativeViewportTargetId,
     confirmed: false,
-    appliedBottom: 0,
+    nativeAppliedBottom: 0,
     lastReason: usesNativeObscuredInsets ? 'not_found' : 'unsupported',
   });
   const viewportInteractive = viewportMetrics.visible;
   const desiredObscuredBottomInset = viewportMetrics.desiredObscuredBottomInset;
   const desiredObscuredBottomInsetRef = useRef(desiredObscuredBottomInset);
   desiredObscuredBottomInsetRef.current = desiredObscuredBottomInset;
+  const isSameInstanceNativeState =
+    confirmedNativeInset.ownerIdentity === ownerIdentity &&
+    confirmedNativeInset.instanceIdentity === instanceIdentity &&
+    confirmedNativeInset.targetId === nativeViewportTargetId;
+  const liveNativeAppliedBottom = isSameInstanceNativeState
+    ? confirmedNativeInset.nativeAppliedBottom
+    : 0;
   const isNativeObscuredConfirmed =
     usesNativeObscuredInsets &&
     canLoad &&
     Boolean(activeLoadUrl) &&
     processTerminated === null &&
+    isSameInstanceNativeState &&
     confirmedNativeInset.confirmed &&
-    confirmedNativeInset.ownerIdentity === ownerIdentity &&
-    confirmedNativeInset.instanceIdentity === instanceIdentity &&
-    confirmedNativeInset.targetId === nativeViewportTargetId &&
-    Math.abs(confirmedNativeInset.appliedBottom - desiredObscuredBottomInset) <= 1;
+    Math.abs(confirmedNativeInset.nativeAppliedBottom - desiredObscuredBottomInset) <= 1;
   const isNativeObscuredConfirmedRef = useRef(isNativeObscuredConfirmed);
   isNativeObscuredConfirmedRef.current = isNativeObscuredConfirmed;
+  // 反叠加留白策略：
+  // 1) 视口隐藏态：0；
+  // 2) 原生已回读确认当前目标值：使用对偶值（正常 48pt）；
+  // 3) 原生已对该存活实例写入非零值但后续更新失败且未能确认清零（liveNativeAppliedBottom > 0）：
+  //    严禁跳回 96pt 与残留原生 inset 叠加，上限钳制为 min(fallbackScrollBottomInset, liveNativeAppliedBottom)；
+  // 4) 初始未写入或已收到显式清零至 0 的回执（liveNativeAppliedBottom === 0）：安全回退至 96pt。
   const scrollBottomInset = !viewportInteractive
     ? 0
     : isNativeObscuredConfirmed
-      ? confirmedNativeInset.appliedBottom
-      : viewportMetrics.fallbackScrollBottomInset;
+      ? liveNativeAppliedBottom
+      : liveNativeAppliedBottom > 0
+        ? Math.min(viewportMetrics.fallbackScrollBottomInset, liveNativeAppliedBottom)
+        : viewportMetrics.fallbackScrollBottomInset;
   const webViewContentInset = useMemo(
     () => ({ top: 0, left: 0, bottom: scrollBottomInset, right: 0 }),
     [scrollBottomInset],
   );
 
   const syncNativeObscuredInset = useCallback(
-    (targetBottom: number) => {
+    (targetBottom: number): string | null => {
       if (
         !usesNativeObscuredInsets ||
         !mountedRef.current ||
@@ -1590,37 +1614,56 @@ export function CobrowserWebViewPage({
         !activeLoadUrlRef.current ||
         processTerminatedRef.current !== null
       ) {
-        return;
+        return null;
       }
-      const reqSeq = ++nativeInsetReqSeqRef.current;
       const capturedOwner = ownerIdentity;
       const capturedInstance = instanceIdentity;
       const capturedTargetId = nativeViewportTargetId;
       const capturedAuthEpoch = authEpochRef.current;
       const capturedProcessEpoch = processExitEpochRef.current;
 
-      applyCobrowserObscuredBottomInset(capturedTargetId, targetBottom).then((receipt) => {
-        if (
-          !mountedRef.current ||
-          !canLoadRef.current ||
-          !activeLoadUrlRef.current ||
-          processTerminatedRef.current !== null ||
-          reqSeq !== nativeInsetReqSeqRef.current ||
-          capturedOwner !== ownerIdentityRef.current ||
-          capturedInstance !== instanceIdentityRef.current ||
-          capturedTargetId !== nativeTargetStateRef.current.targetId ||
-          capturedAuthEpoch !== authEpochRef.current ||
-          capturedProcessEpoch !== processExitEpochRef.current
-        ) {
-          return;
+      // 仅精确取消同一实例上先前未完成的请求 token（绝不按裸 nativeId 误杀其他操作）
+      if (
+        activeNativeRequestRef.current &&
+        activeNativeRequestRef.current.targetId === capturedTargetId
+      ) {
+        cancelCobrowserObscuredBottomInset(capturedTargetId, activeNativeRequestRef.current.token);
+      }
+
+      const reqSeq = ++nativeInsetReqSeqRef.current;
+      const reqToken = createOpaqueCobrowserNativeRequestToken();
+      activeNativeRequestRef.current = { targetId: capturedTargetId, token: reqToken };
+
+      const isStillCurrent = (expectedSeq: number) =>
+        mountedRef.current &&
+        canLoadRef.current &&
+        Boolean(activeLoadUrlRef.current) &&
+        processTerminatedRef.current === null &&
+        expectedSeq === nativeInsetReqSeqRef.current &&
+        capturedOwner === ownerIdentityRef.current &&
+        capturedInstance === instanceIdentityRef.current &&
+        capturedTargetId === nativeTargetStateRef.current.targetId &&
+        capturedAuthEpoch === authEpochRef.current &&
+        capturedProcessEpoch === processExitEpochRef.current;
+
+      applyCobrowserObscuredBottomInset(capturedTargetId, targetBottom, {
+        requestToken: reqToken,
+      }).then((receipt) => {
+        if (!isStillCurrent(reqSeq)) return;
+        if (activeNativeRequestRef.current?.token === reqToken) {
+          activeNativeRequestRef.current = null;
         }
         if (receipt.applied) {
+          nativeAppliedBottomRef.current = {
+            targetId: capturedTargetId,
+            bottom: receipt.appliedBottom,
+          };
           setConfirmedNativeInset((prev) =>
             prev.confirmed &&
             prev.ownerIdentity === capturedOwner &&
             prev.instanceIdentity === capturedInstance &&
             prev.targetId === capturedTargetId &&
-            prev.appliedBottom === receipt.appliedBottom &&
+            prev.nativeAppliedBottom === receipt.appliedBottom &&
             prev.lastReason === 'ok'
               ? prev
               : {
@@ -1628,15 +1671,100 @@ export function CobrowserWebViewPage({
                   instanceIdentity: capturedInstance,
                   targetId: capturedTargetId,
                   confirmed: true,
-                  appliedBottom: receipt.appliedBottom,
+                  nativeAppliedBottom: receipt.appliedBottom,
                   lastReason: 'ok',
                 },
           );
           return;
         }
+
+        if (receipt.reason === 'cancelled') return;
+
+        const prevConfirmedBottom =
+          nativeAppliedBottomRef.current.targetId === capturedTargetId
+            ? nativeAppliedBottomRef.current.bottom
+            : 0;
+        const suspectedLiveBottom =
+          receipt.reason === 'verify_mismatch' && receipt.appliedBottom > 0
+            ? receipt.appliedBottom
+            : prevConfirmedBottom;
+
+        // 存活原生实例已写入过非零 obscuredContentInsets 且本次更新失败：
+        // 必须先对同一存活实例显式清零至 0 并等待回读确认，确认清零后才切回 96pt 留白；
+        // 若清零本身失败/超时，保持 suspectedLiveBottom 以避免与残留原生 inset 叠加。
+        if (suspectedLiveBottom > 0 && targetBottom > 0) {
+          const rollbackSeq = ++nativeInsetReqSeqRef.current;
+          const rollbackToken = createOpaqueCobrowserNativeRequestToken();
+          activeNativeRequestRef.current = { targetId: capturedTargetId, token: rollbackToken };
+          clearCobrowserObscuredBottomInset(capturedTargetId, {
+            requestToken: rollbackToken,
+          }).then((clearReceipt) => {
+            if (!isStillCurrent(rollbackSeq)) return;
+            if (activeNativeRequestRef.current?.token === rollbackToken) {
+              activeNativeRequestRef.current = null;
+            }
+            if (clearReceipt.applied && clearReceipt.appliedBottom === 0) {
+              nativeAppliedBottomRef.current = { targetId: capturedTargetId, bottom: 0 };
+              if (__DEV__) {
+                console.warn(
+                  `[Cobrowser] native obscuredContentInsets cleared to 0 after failure (reason=${receipt.reason}); reverted to fallback inset`,
+                );
+              }
+              setConfirmedNativeInset({
+                ownerIdentity: capturedOwner,
+                instanceIdentity: capturedInstance,
+                targetId: capturedTargetId,
+                confirmed: false,
+                nativeAppliedBottom: 0,
+                lastReason: 'cleared_fallback',
+              });
+              return;
+            }
+            nativeAppliedBottomRef.current = {
+              targetId: capturedTargetId,
+              bottom: suspectedLiveBottom,
+            };
+            if (__DEV__) {
+              console.warn(
+                `[Cobrowser] native obscuredContentInsets clear unconfirmed (trigger=${receipt.reason}, clearReason=${clearReceipt.reason}); capping fallback inset`,
+              );
+            }
+            setConfirmedNativeInset({
+              ownerIdentity: capturedOwner,
+              instanceIdentity: capturedInstance,
+              targetId: capturedTargetId,
+              confirmed: false,
+              nativeAppliedBottom: suspectedLiveBottom,
+              lastReason: 'clear_unconfirmed',
+            });
+          });
+          return;
+        }
+
+        if (suspectedLiveBottom > 0 && targetBottom === 0) {
+          nativeAppliedBottomRef.current = {
+            targetId: capturedTargetId,
+            bottom: suspectedLiveBottom,
+          };
+          if (__DEV__) {
+            console.warn(
+              `[Cobrowser] native obscuredContentInsets clear-to-0 failed (reason=${receipt.reason}); capping fallback inset`,
+            );
+          }
+          setConfirmedNativeInset({
+            ownerIdentity: capturedOwner,
+            instanceIdentity: capturedInstance,
+            targetId: capturedTargetId,
+            confirmed: false,
+            nativeAppliedBottom: suspectedLiveBottom,
+            lastReason: 'clear_unconfirmed',
+          });
+          return;
+        }
+
+        nativeAppliedBottomRef.current = { targetId: capturedTargetId, bottom: 0 };
         if (
           __DEV__ &&
-          receipt.reason !== 'cancelled' &&
           receipt.reason !== 'unsupported' &&
           receipt.reason !== 'module_missing'
         ) {
@@ -1649,6 +1777,7 @@ export function CobrowserWebViewPage({
           prev.ownerIdentity === capturedOwner &&
           prev.instanceIdentity === capturedInstance &&
           prev.targetId === capturedTargetId &&
+          prev.nativeAppliedBottom === 0 &&
           prev.lastReason === receipt.reason
             ? prev
             : {
@@ -1656,11 +1785,13 @@ export function CobrowserWebViewPage({
                 instanceIdentity: capturedInstance,
                 targetId: capturedTargetId,
                 confirmed: false,
-                appliedBottom: 0,
+                nativeAppliedBottom: 0,
                 lastReason: receipt.reason,
               },
         );
       });
+
+      return reqToken;
     },
     [usesNativeObscuredInsets, ownerIdentity, instanceIdentity, nativeViewportTargetId],
   );
@@ -1841,7 +1972,8 @@ export function CobrowserWebViewPage({
       processExitEpochRef.current += 1;
       editSessionEpochRef.current += 1;
       nativeInsetReqSeqRef.current += 1;
-      cancelCobrowserObscuredBottomInset(nativeTargetStateRef.current.targetId);
+      activeNativeRequestRef.current = null;
+      cancelCobrowserObscuredBottomInset(nativeTargetStateRef.current.targetId, '');
       addressEditingRef.current = false;
       addressDraftRef.current = '';
       preservedDraftRef.current = null;
@@ -2678,32 +2810,44 @@ export function CobrowserWebViewPage({
     ],
   );
 
-  // iOS 26+ 原生 WKWebView.obscuredContentInsets 同步（严格绑定当前不透明实例 ID；失权/崩溃/切换/卸载时立即取消在途请求）
+  // iOS 26+ 原生 WKWebView.obscuredContentInsets 同步（每请求独立 token；失权/崩溃/切换/卸载时立即取消在途请求）
   useEffect(() => {
     if (!usesNativeObscuredInsets || !canLoad || !activeLoadUrl || processTerminated !== null) {
       nativeInsetReqSeqRef.current += 1;
-      cancelCobrowserObscuredBottomInset(nativeViewportTargetId);
+      activeNativeRequestRef.current = null;
+      cancelCobrowserObscuredBottomInset(nativeViewportTargetId, '');
+      nativeAppliedBottomRef.current = { targetId: nativeViewportTargetId, bottom: 0 };
       setConfirmedNativeInset((prev) =>
         !prev.confirmed &&
         prev.ownerIdentity === ownerIdentity &&
         prev.instanceIdentity === instanceIdentity &&
-        prev.targetId === nativeViewportTargetId
+        prev.targetId === nativeViewportTargetId &&
+        prev.nativeAppliedBottom === 0
           ? prev
           : {
               ownerIdentity,
               instanceIdentity,
               targetId: nativeViewportTargetId,
               confirmed: false,
-              appliedBottom: 0,
+              nativeAppliedBottom: 0,
               lastReason: usesNativeObscuredInsets ? 'cancelled' : 'unsupported',
             },
       );
       return;
     }
-    syncNativeObscuredInset(desiredObscuredBottomInset);
+    const effectToken = syncNativeObscuredInset(desiredObscuredBottomInset);
     return () => {
       nativeInsetReqSeqRef.current += 1;
-      cancelCobrowserObscuredBottomInset(nativeViewportTargetId);
+      if (effectToken) {
+        cancelCobrowserObscuredBottomInset(nativeViewportTargetId, effectToken);
+      }
+      const active = activeNativeRequestRef.current;
+      if (active && active.targetId === nativeViewportTargetId) {
+        if (active.token !== effectToken) {
+          cancelCobrowserObscuredBottomInset(nativeViewportTargetId, active.token);
+        }
+        activeNativeRequestRef.current = null;
+      }
     };
   }, [
     usesNativeObscuredInsets,

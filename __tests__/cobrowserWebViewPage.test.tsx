@@ -2895,7 +2895,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       }
       return typeof style === 'object' ? (style as Record<string, unknown>) : {};
     };
-    type Receipt = { applied: boolean; appliedBottom: number; reason: string };
+    type Receipt = { applied: boolean; appliedBottom: number; reason: string; requestToken?: string };
     const createDeferred = () => {
       let resolve!: (v: Receipt) => void;
       const promise = new Promise<Receipt>((r) => {
@@ -2907,10 +2907,15 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     const origOs = Platform.OS;
     const origModule = NativeModules.FlopsWebViewInsetModule;
     const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    const pendingCalls: Array<{ nativeId: string; bottom: number; deferred: ReturnType<typeof createDeferred> }> = [];
-    const setObscuredBottomInset = jest.fn((nativeId: string, bottom: number) => {
+    const pendingCalls: Array<{
+      nativeId: string;
+      bottom: number;
+      token: string;
+      deferred: ReturnType<typeof createDeferred>;
+    }> = [];
+    const setObscuredBottomInset = jest.fn((nativeId: string, bottom: number, token: string) => {
       const deferred = createDeferred();
-      pendingCalls.push({ nativeId, bottom, deferred });
+      pendingCalls.push({ nativeId, bottom, token, deferred });
       return deferred.promise;
     });
     const cancelObscuredBottomInset = jest.fn();
@@ -3029,7 +3034,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       );
       expect(secondNativeId).toMatch(/^cbwv_\d+_[a-z0-9]+$/);
       expect(secondNativeId).not.toBe(firstNativeId);
-      expect(cancelObscuredBottomInset).toHaveBeenCalledWith(firstNativeId);
+      expect(cancelObscuredBottomInset).toHaveBeenCalledWith(firstNativeId, '');
       expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
         top: 0,
         left: 0,
@@ -3105,7 +3110,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           />,
         );
       });
-      expect(cancelObscuredBottomInset).toHaveBeenCalledWith(secondNativeId);
+      expect(cancelObscuredBottomInset).toHaveBeenCalledWith(secondNativeId, '');
 
       // 即使先前挂起的 secondNativeId 请求在失权后迟到返回 applied=true，也不会触发崩溃或误写入
       await act(async () => {
@@ -3158,6 +3163,216 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       await act(async () => {
         tree.unmount();
       });
+    } finally {
+      warnSpy.mockRestore();
+      Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
+      NativeModules.FlopsWebViewInsetModule = origModule;
+    }
+  });
+
+  test('iOS 26+ 防叠加回滚与每请求 token 竞态：已写入 48pt 后同实例更新失败须先清零确认再切回回退留白，清零失败时严禁叠加 96pt，旧超时绝不取消新请求', async () => {
+    type Receipt = { applied: boolean; appliedBottom: number; reason: string; requestToken: string };
+    const createDeferred = () => {
+      let resolve!: (v: Receipt) => void;
+      const promise = new Promise<Receipt>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+
+    const origOs = Platform.OS;
+    const origModule = NativeModules.FlopsWebViewInsetModule;
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const calls: Array<{
+      nativeId: string;
+      bottom: number;
+      token: string;
+      deferred: ReturnType<typeof createDeferred>;
+    }> = [];
+    const setObscuredBottomInset = jest.fn((nativeId: string, bottom: number, token: string) => {
+      const deferred = createDeferred();
+      calls.push({ nativeId, bottom, token, deferred });
+      return deferred.promise;
+    });
+    const cancelObscuredBottomInset = jest.fn();
+
+    try {
+      Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+      NativeModules.FlopsWebViewInsetModule = {
+        isObscuredContentInsetsSupported: true,
+        setObscuredBottomInset,
+        cancelObscuredBottomInset,
+      };
+      const tab = makeTab('https://docs.example.com/rollback');
+      const sheetTopY = { value: 644 } as any;
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u-rb|https://flops.test"
+            conversationId="conv-rb-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={276}
+            sheetBottomInset={230}
+          />,
+        );
+      });
+
+      const targetId = String(
+        tree.root.findByProps({ testID: 'cobrowser-web-instance-shared:t1' }).props.nativeID || '',
+      );
+      expect(calls).toHaveLength(1);
+      expect(calls[0].bottom).toBe(48);
+
+      // 1) 首次成功写入 48pt -> 切至 48pt 对偶策略
+      await act(async () => {
+        calls[0].deferred.resolve({
+          applied: true,
+          appliedBottom: 48,
+          reason: 'ok',
+          requestToken: calls[0].token,
+        });
+        await Promise.resolve();
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 48,
+        right: 0,
+      });
+
+      // 2) 同实例抽屉收窄（sheetTopY=172 -> viewportHeight=60 -> desired=36, fallback=36）
+      //    发起更新至 36pt -> 模拟更新失败（error）
+      sheetTopY.value = 172;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u-rb|https://flops.test"
+            conversationId="conv-rb-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={748}
+            sheetBottomInset={702}
+          />,
+        );
+      });
+      expect(calls).toHaveLength(2);
+      expect(calls[1].bottom).toBe(36);
+      expect(calls[1].token).not.toBe(calls[0].token);
+
+      // 更新 36 失败 -> 自动发起对同一存活 targetId 的清零请求（bottom=0）
+      await act(async () => {
+        calls[1].deferred.resolve({
+          applied: false,
+          appliedBottom: 0,
+          reason: 'error',
+          requestToken: calls[1].token,
+        });
+        await Promise.resolve();
+      });
+      expect(calls).toHaveLength(3);
+      expect(calls[2].nativeId).toBe(targetId);
+      expect(calls[2].bottom).toBe(0);
+      expect(calls[2].token).not.toBe(calls[1].token);
+
+      // 3) 模拟清零本身也失败（not_found），随后抽屉拉回 peek（fallback=96）：
+      //    因为未能确认清零，原生仍可能残留 48pt，contentInset 必须钳制在 48pt（绝不可跳回 96pt 叠加！）
+      await act(async () => {
+        calls[2].deferred.resolve({
+          applied: false,
+          appliedBottom: 0,
+          reason: 'not_found',
+          requestToken: calls[2].token,
+        });
+        await Promise.resolve();
+      });
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('clear unconfirmed'));
+
+      sheetTopY.value = 644;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u-rb|https://flops.test"
+            conversationId="conv-rb-1"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={276}
+            sheetBottomInset={230}
+          />,
+        );
+      });
+      // 在重新请求 48pt 尚未返回前，因为 nativeAppliedBottom 仍是 48（未清零），contentInset 保持 48 而非 96
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 48,
+        right: 0,
+      });
+
+      // 4) 若此次 48pt 再次失败，自动触发清零 0；此次清零成功确认 appliedBottom=0 -> 安全切回 96pt！
+      const retry48Call = calls[calls.length - 1];
+      expect(retry48Call.bottom).toBe(48);
+      await act(async () => {
+        retry48Call.deferred.resolve({
+          applied: false,
+          appliedBottom: 0,
+          reason: 'timeout',
+          requestToken: retry48Call.token,
+        });
+        await Promise.resolve();
+      });
+      const clearOkCall = calls[calls.length - 1];
+      expect(clearOkCall.nativeId).toBe(targetId);
+      expect(clearOkCall.bottom).toBe(0);
+      // 清零确认前仍保持 48pt 防叠加
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 48,
+        right: 0,
+      });
+      // 清零确认后正式切回 96pt 回退策略
+      await act(async () => {
+        clearOkCall.deferred.resolve({
+          applied: true,
+          appliedBottom: 0,
+          reason: 'ok',
+          requestToken: clearOkCall.token,
+        });
+        await Promise.resolve();
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 96,
+        right: 0,
+      });
+
+      // 5) 卸载时按整实例取消并忽略后续迟到回执
+      cancelObscuredBottomInset.mockClear();
+      await act(async () => {
+        tree.unmount();
+      });
+      expect(cancelObscuredBottomInset).toHaveBeenCalledWith(targetId, '');
     } finally {
       warnSpy.mockRestore();
       Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });

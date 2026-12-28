@@ -12,18 +12,22 @@ export type CobrowserNativeInsetReason =
   | 'verify_mismatch'
   | 'cancelled'
   | 'timeout'
+  | 'cleared_fallback'
+  | 'clear_unconfirmed'
   | 'error';
 
 export type CobrowserNativeInsetReceipt = {
   applied: boolean;
   appliedBottom: number;
   reason: CobrowserNativeInsetReason;
+  requestToken: string;
 };
 
 type RawNativeReceipt = {
   applied?: unknown;
   appliedBottom?: unknown;
   reason?: unknown;
+  requestToken?: unknown;
 };
 
 type FlopsWebViewInsetNativeModule = {
@@ -31,8 +35,9 @@ type FlopsWebViewInsetNativeModule = {
   setObscuredBottomInset?: (
     nativeId: string,
     bottomInset: number,
+    requestToken: string,
   ) => Promise<RawNativeReceipt> | RawNativeReceipt | void;
-  cancelObscuredBottomInset?: (nativeId: string) => void;
+  cancelObscuredBottomInset?: (nativeId: string, requestToken: string) => void;
 };
 
 const DEFAULT_APPLY_TIMEOUT_MS = 1500;
@@ -48,10 +53,13 @@ const VALID_REASONS = new Set<CobrowserNativeInsetReason>([
   'verify_mismatch',
   'cancelled',
   'timeout',
+  'cleared_fallback',
+  'clear_unconfirmed',
   'error',
 ]);
 
 let nextOpaqueTargetSeq = 0;
+let nextOpaqueRequestSeq = 0;
 
 /**
  * 为单个 WebView 挂载实例生成全局唯一、不含任何敏感信息（不含账号/会话/URL/tabKey）的
@@ -64,13 +72,26 @@ export function createOpaqueCobrowserNativeTargetId(): string {
   return `cbwv_${nextOpaqueTargetSeq}_${rand}`;
 }
 
+/**
+ * 为每一次原生 inset 写入/回滚请求生成独立不透明 requestToken，确保超时或取消仅作用于该次操作，
+ * 绝不会误取消同一 `nativeTargetId` 上后续发起的新请求。
+ */
+export function createOpaqueCobrowserNativeRequestToken(): string {
+  nextOpaqueRequestSeq += 1;
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `cbreq_${nextOpaqueRequestSeq}_${rand}`;
+}
+
 function getNativeModule(): FlopsWebViewInsetNativeModule | null {
   if (Platform.OS !== 'ios') return null;
   const mod = NativeModules?.FlopsWebViewInsetModule as FlopsWebViewInsetNativeModule | undefined;
   return mod && typeof mod.setObscuredBottomInset === 'function' ? mod : null;
 }
 
-function normalizeReason(raw: unknown, fallback: CobrowserNativeInsetReason): CobrowserNativeInsetReason {
+function normalizeReason(
+  raw: unknown,
+  fallback: CobrowserNativeInsetReason,
+): CobrowserNativeInsetReason {
   if (typeof raw === 'string' && VALID_REASONS.has(raw as CobrowserNativeInsetReason)) {
     return raw as CobrowserNativeInsetReason;
   }
@@ -88,45 +109,58 @@ export function isCobrowserObscuredInsetsSupported(): boolean {
 }
 
 /**
- * 取消指定 `nativeTargetId` 上任何在途的原生异步查找与设置，避免卸载/失权/切账号/重挂载后旧操作落到错误视图。
+ * 取消指定 `nativeTargetId` 上的原生异步查找与设置：
+ * - 传入非空 `requestToken`：仅取消匹配该精确 token 的单次在途操作（防止旧请求超时误杀新请求）；
+ * - 不传或传空串：取消该实例上全部在途操作（仅用于卸载/失权/切账号/实例销毁）。
  */
-export function cancelCobrowserObscuredBottomInset(nativeTargetId: string): void {
+export function cancelCobrowserObscuredBottomInset(
+  nativeTargetId: string,
+  requestToken = '',
+): void {
   const mod = getNativeModule();
   if (!mod || typeof mod.cancelObscuredBottomInset !== 'function') return;
   const safeId = nativeTargetId.trim();
   if (!safeId) return;
+  const safeToken = requestToken.trim();
   try {
-    mod.cancelObscuredBottomInset(safeId);
+    mod.cancelObscuredBottomInset(safeId, safeToken);
   } catch {
     // best-effort cancel
   }
 }
 
 /**
- * 在支持的 iOS 26+ 宿主体上，向唯一精确 `nativeID`（`RCTViewComponentView.nativeId`）容器内的
- * 唯一附着 `WKWebView` 应用 `obscuredContentInsets.bottom`，并返回经原生回读核验的结构化回执。
+ * 在支持的 iOS 26+ 宿主体上，使用独立 `requestToken` 向唯一精确 `nativeID`
+ * （`RCTViewComponentView.nativeId`）容器内的唯一附着 `WKWebView` 应用 `obscuredContentInsets.bottom`，
+ * 并返回经原生回读核验的结构化回执。
  *
- * 任何模块缺失、系统不支持、查找失败、目标歧义、超时或原生异常均明确返回 `applied: false`
- * 及可诊断 `reason`，供调用方保守回退至 96pt `contentInset` 策略。
+ * - 超时仅按本次 `requestToken` 精确取消，绝不误取消同实例上后续发起的新请求；
+ * - 任何模块缺失、系统不支持、查找失败、目标歧义、超时、token 不匹配或原生异常均明确返回
+ *   `applied: false` 及可诊断 `reason`。
  */
 export async function applyCobrowserObscuredBottomInset(
   nativeTargetId: string,
   bottomInset: number,
-  opts?: { timeoutMs?: number },
+  opts?: { timeoutMs?: number; requestToken?: string },
 ): Promise<CobrowserNativeInsetReceipt> {
+  const requestToken =
+    typeof opts?.requestToken === 'string' && opts.requestToken.trim()
+      ? opts.requestToken.trim()
+      : createOpaqueCobrowserNativeRequestToken();
+
   if (Platform.OS !== 'ios') {
-    return { applied: false, appliedBottom: 0, reason: 'unsupported' };
+    return { applied: false, appliedBottom: 0, reason: 'unsupported', requestToken };
   }
   const mod = getNativeModule();
   if (!mod || !mod.setObscuredBottomInset) {
-    return { applied: false, appliedBottom: 0, reason: 'module_missing' };
+    return { applied: false, appliedBottom: 0, reason: 'module_missing', requestToken };
   }
   if (!mod.isObscuredContentInsetsSupported) {
-    return { applied: false, appliedBottom: 0, reason: 'unsupported' };
+    return { applied: false, appliedBottom: 0, reason: 'unsupported', requestToken };
   }
   const safeId = nativeTargetId.trim();
   if (!safeId) {
-    return { applied: false, appliedBottom: 0, reason: 'empty_id' };
+    return { applied: false, appliedBottom: 0, reason: 'empty_id', requestToken };
   }
   const safeBottom =
     typeof bottomInset === 'number' && Number.isFinite(bottomInset)
@@ -139,19 +173,27 @@ export async function applyCobrowserObscuredBottomInset(
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    const rawCall = mod.setObscuredBottomInset(safeId, safeBottom);
+    const rawCall = mod.setObscuredBottomInset(safeId, safeBottom, requestToken);
     const nativePromise = Promise.resolve(rawCall);
     const timeoutPromise = new Promise<RawNativeReceipt>((resolve) => {
       timer = setTimeout(() => {
         timer = null;
-        cancelCobrowserObscuredBottomInset(safeId);
-        resolve({ applied: false, appliedBottom: 0, reason: 'timeout' });
+        // 严格按本次 requestToken 取消，绝不误取消同 nativeTargetId 上后续发起的新请求
+        cancelCobrowserObscuredBottomInset(safeId, requestToken);
+        resolve({ applied: false, appliedBottom: 0, reason: 'timeout', requestToken });
       }, timeoutMs);
     });
 
     const raw = await Promise.race([nativePromise, timeoutPromise]);
     if (!raw || typeof raw !== 'object') {
-      return { applied: false, appliedBottom: 0, reason: 'error' };
+      return { applied: false, appliedBottom: 0, reason: 'error', requestToken };
+    }
+    if (
+      typeof raw.requestToken === 'string' &&
+      raw.requestToken.trim() &&
+      raw.requestToken.trim() !== requestToken
+    ) {
+      return { applied: false, appliedBottom: 0, reason: 'cancelled', requestToken };
     }
     const applied = raw.applied === true;
     const appliedBottom =
@@ -160,19 +202,32 @@ export async function applyCobrowserObscuredBottomInset(
         : 0;
     const reason = normalizeReason(raw.reason, applied ? 'ok' : 'error');
     if (applied && Math.abs(appliedBottom - safeBottom) <= 1) {
-      return { applied: true, appliedBottom, reason: 'ok' };
+      return { applied: true, appliedBottom, reason: 'ok', requestToken };
     }
     return {
       applied: false,
-      appliedBottom: 0,
+      appliedBottom: reason === 'verify_mismatch' ? appliedBottom : 0,
       reason: applied ? 'verify_mismatch' : reason,
+      requestToken,
     };
   } catch {
-    return { applied: false, appliedBottom: 0, reason: 'error' };
+    return { applied: false, appliedBottom: 0, reason: 'error', requestToken };
   } finally {
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
   }
+}
+
+/**
+ * 显式清除存活原生 `WKWebView` 上已写入的 `obscuredContentInsets.bottom` 至 `0` 并等待回读确认。
+ * 调用方只有在收到 `applied === true && appliedBottom === 0` 回执后，才可将 JS `contentInset.bottom`
+ * 安全切回 96pt 回退策略；若清除本身无法确认，则严禁切回 96pt 以避免与残留原生 inset 叠加。
+ */
+export function clearCobrowserObscuredBottomInset(
+  nativeTargetId: string,
+  opts?: { timeoutMs?: number; requestToken?: string },
+): Promise<CobrowserNativeInsetReceipt> {
+  return applyCobrowserObscuredBottomInset(nativeTargetId, 0, opts);
 }

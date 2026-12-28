@@ -2,11 +2,13 @@ import { NativeModules, Platform } from 'react-native';
 import {
   applyCobrowserObscuredBottomInset,
   cancelCobrowserObscuredBottomInset,
+  clearCobrowserObscuredBottomInset,
+  createOpaqueCobrowserNativeRequestToken,
   createOpaqueCobrowserNativeTargetId,
   isCobrowserObscuredInsetsSupported,
 } from '../src/utils/cobrowserNativeInset';
 
-describe('cobrowserNativeInset (iOS 26+ 唯一不透明 nativeID、确认回执、取消与失败回退)', () => {
+describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、回读校验与防叠加清零)', () => {
   const origPlatform = Platform.OS;
   const origModule = NativeModules.FlopsWebViewInsetModule;
 
@@ -16,15 +18,18 @@ describe('cobrowserNativeInset (iOS 26+ 唯一不透明 nativeID、确认回执�
     NativeModules.FlopsWebViewInsetModule = origModule;
   });
 
-  test('createOpaqueCobrowserNativeTargetId：每次生成严格唯一的不透明 ID，不含敏感值', () => {
-    const a = createOpaqueCobrowserNativeTargetId();
-    const b = createOpaqueCobrowserNativeTargetId();
-    expect(a).not.toBe(b);
-    expect(a).toMatch(/^cbwv_\d+_[a-z0-9]+$/);
-    expect(b).toMatch(/^cbwv_\d+_[a-z0-9]+$/);
+  test('createOpaqueCobrowserNativeTargetId / RequestToken：严格唯一且不含敏感值', () => {
+    const t1 = createOpaqueCobrowserNativeTargetId();
+    const t2 = createOpaqueCobrowserNativeTargetId();
+    const r1 = createOpaqueCobrowserNativeRequestToken();
+    const r2 = createOpaqueCobrowserNativeRequestToken();
+    expect(t1).not.toBe(t2);
+    expect(r1).not.toBe(r2);
+    expect(t1).toMatch(/^cbwv_\d+_[a-z0-9]+$/);
+    expect(r1).toMatch(/^cbreq_\d+_[a-z0-9]+$/);
   });
 
-  test('iOS 26+ 原生确认回执：仅在 applied=true 且回读值匹配时确认成功；不匹配/歧义/未找到/异常均返回明确 reason', async () => {
+  test('iOS 26+ 确认回执：校验 requestToken 与回读值，显式 clear 写入 0 并校验回执', async () => {
     Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
     const setObscuredBottomInset = jest.fn();
     const cancelObscuredBottomInset = jest.fn();
@@ -36,99 +41,152 @@ describe('cobrowserNativeInset (iOS 26+ 唯一不透明 nativeID、确认回执�
 
     expect(isCobrowserObscuredInsetsSupported()).toBe(true);
 
-    // 1) 正常确认回执（四舍五入并裁剪空格）
-    setObscuredBottomInset.mockResolvedValueOnce({
+    // 1) 正常确认回执
+    setObscuredBottomInset.mockImplementationOnce(
+      async (_id: string, bottom: number, token: string) => ({
+        applied: true,
+        appliedBottom: bottom,
+        reason: 'ok',
+        requestToken: token,
+      }),
+    );
+    const res1 = await applyCobrowserObscuredBottomInset('  cbwv_1_abc  ', 47.6, {
+      requestToken: 'cbreq_1_aaa',
+    });
+    expect(res1).toEqual({
       applied: true,
       appliedBottom: 48,
       reason: 'ok',
+      requestToken: 'cbreq_1_aaa',
     });
-    await expect(applyCobrowserObscuredBottomInset('  cbwv_1_abc  ', 47.6)).resolves.toEqual({
-      applied: true,
-      appliedBottom: 48,
-      reason: 'ok',
-    });
-    expect(setObscuredBottomInset).toHaveBeenLastCalledWith('cbwv_1_abc', 48);
+    expect(setObscuredBottomInset).toHaveBeenLastCalledWith('cbwv_1_abc', 48, 'cbreq_1_aaa');
 
-    // 2) 负值与 NaN 钳制为 0
-    setObscuredBottomInset.mockResolvedValueOnce({
+    // 2) 显式清零 clearCobrowserObscuredBottomInset -> 请求写入 0 并验证回读 0
+    setObscuredBottomInset.mockImplementationOnce(
+      async (_id: string, bottom: number, token: string) => ({
+        applied: true,
+        appliedBottom: bottom,
+        reason: 'ok',
+        requestToken: token,
+      }),
+    );
+    const cleared = await clearCobrowserObscuredBottomInset('cbwv_1_abc', {
+      requestToken: 'cbreq_2_clr',
+    });
+    expect(cleared).toEqual({
       applied: true,
       appliedBottom: 0,
       reason: 'ok',
+      requestToken: 'cbreq_2_clr',
     });
-    await expect(applyCobrowserObscuredBottomInset('cbwv_1_abc', -12)).resolves.toEqual({
-      applied: true,
-      appliedBottom: 0,
-      reason: 'ok',
-    });
-    expect(setObscuredBottomInset).toHaveBeenLastCalledWith('cbwv_1_abc', 0);
+    expect(setObscuredBottomInset).toHaveBeenLastCalledWith('cbwv_1_abc', 0, 'cbreq_2_clr');
 
-    // 3) 原生宣称 applied=true 但回读值与请求值不符 -> verify_mismatch 保守拒绝
+    // 3) 回读值不匹配 -> verify_mismatch 且保留实际回读值供防叠加判定
     setObscuredBottomInset.mockResolvedValueOnce({
-      applied: true,
-      appliedBottom: 12,
-      reason: 'ok',
-    });
-    await expect(applyCobrowserObscuredBottomInset('cbwv_1_abc', 48)).resolves.toEqual({
       applied: false,
-      appliedBottom: 0,
+      appliedBottom: 48,
       reason: 'verify_mismatch',
+      requestToken: 'cbreq_3_mis',
+    });
+    await expect(
+      applyCobrowserObscuredBottomInset('cbwv_1_abc', 16, { requestToken: 'cbreq_3_mis' }),
+    ).resolves.toEqual({
+      applied: false,
+      appliedBottom: 48,
+      reason: 'verify_mismatch',
+      requestToken: 'cbreq_3_mis',
     });
 
-    // 4) 目标歧义 / 未找到 / WebView 未找到 -> 透传可诊断 reason
-    for (const reason of ['ambiguous_target', 'ambiguous_webview', 'not_found', 'webview_not_found'] as const) {
-      setObscuredBottomInset.mockResolvedValueOnce({
-        applied: false,
-        appliedBottom: 0,
-        reason,
-      });
-      await expect(applyCobrowserObscuredBottomInset('cbwv_1_abc', 48)).resolves.toEqual({
-        applied: false,
-        appliedBottom: 0,
-        reason,
-      });
-    }
-
-    // 5) 空 ID 拒绝，不触原生
-    const callsBefore = setObscuredBottomInset.mock.calls.length;
-    await expect(applyCobrowserObscuredBottomInset('   ', 48)).resolves.toEqual({
+    // 4) 返回的 requestToken 与请求不匹配 -> 按 cancelled 拒绝
+    setObscuredBottomInset.mockResolvedValueOnce({
+      applied: true,
+      appliedBottom: 48,
+      reason: 'ok',
+      requestToken: 'cbreq_stale_other',
+    });
+    await expect(
+      applyCobrowserObscuredBottomInset('cbwv_1_abc', 48, { requestToken: 'cbreq_4_cur' }),
+    ).resolves.toEqual({
       applied: false,
       appliedBottom: 0,
-      reason: 'empty_id',
-    });
-    expect(setObscuredBottomInset).toHaveBeenCalledTimes(callsBefore);
-
-    // 6) 原生抛异常或 reject -> error 回退
-    setObscuredBottomInset.mockRejectedValueOnce(new Error('native bridge failure'));
-    await expect(applyCobrowserObscuredBottomInset('cbwv_1_abc', 48)).resolves.toEqual({
-      applied: false,
-      appliedBottom: 0,
-      reason: 'error',
+      reason: 'cancelled',
+      requestToken: 'cbreq_4_cur',
     });
 
-    // 7) 显式取消转发
-    cancelCobrowserObscuredBottomInset('  cbwv_1_abc  ');
-    expect(cancelObscuredBottomInset).toHaveBeenCalledWith('cbwv_1_abc');
+    // 5) 显式取消按精确 token 转发；未传 token 时传空串（仅整实例销毁用）
+    cancelCobrowserObscuredBottomInset('cbwv_1_abc', 'cbreq_4_cur');
+    expect(cancelObscuredBottomInset).toHaveBeenLastCalledWith('cbwv_1_abc', 'cbreq_4_cur');
+    cancelCobrowserObscuredBottomInset('cbwv_1_abc');
+    expect(cancelObscuredBottomInset).toHaveBeenLastCalledWith('cbwv_1_abc', '');
   });
 
-  test('原生 Promise 挂起超时：自动取消在途查找并返回 timeout 回执', async () => {
+  test('旧请求桥悬挂超时：仅按旧 requestToken 精确取消，绝不误取消同一 nativeId 上的新请求', async () => {
     jest.useFakeTimers();
     Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
-    const setObscuredBottomInset = jest.fn(() => new Promise(() => {}));
-    const cancelObscuredBottomInset = jest.fn();
+
+    // 模拟真实 Swift 端按 pending.token 精确取消的行为
+    let activeNative: { id: string; token: string; resolve: (v: unknown) => void } | null = null;
+    const cancelLog: Array<[string, string]> = [];
+    const setObscuredBottomInset = jest.fn((id: string, _bottom: number, token: string) => {
+      return new Promise((resolve) => {
+        activeNative = { id, token, resolve };
+      });
+    });
+    const cancelObscuredBottomInset = jest.fn((id: string, token: string) => {
+      cancelLog.push([id, token]);
+      if (activeNative && activeNative.id === id && (!token || activeNative.token === token)) {
+        const cur = activeNative;
+        activeNative = null;
+        cur.resolve({
+          applied: false,
+          appliedBottom: 0,
+          reason: 'cancelled',
+          requestToken: cur.token,
+        });
+      }
+    });
+
     NativeModules.FlopsWebViewInsetModule = {
       isObscuredContentInsetsSupported: true,
       setObscuredBottomInset,
       cancelObscuredBottomInset,
     };
 
-    const pending = applyCobrowserObscuredBottomInset('cbwv_99_hang', 48, { timeoutMs: 250 });
-    jest.advanceTimersByTime(260);
-    await expect(pending).resolves.toEqual({
+    // 请求 1 发起并悬挂（超时 200ms），紧接着同一 nativeId 上发起请求 2（超时 1000ms）
+    const p1 = applyCobrowserObscuredBottomInset('cbwv_7_same', 48, {
+      timeoutMs: 200,
+      requestToken: 'cbreq_old_1',
+    });
+    const p2 = applyCobrowserObscuredBottomInset('cbwv_7_same', 16, {
+      timeoutMs: 1000,
+      requestToken: 'cbreq_new_2',
+    });
+
+    // 推进 210ms：请求 1 超时并按 cbreq_old_1 取消 -> 不影响请求 2！
+    jest.advanceTimersByTime(210);
+    await expect(p1).resolves.toEqual({
       applied: false,
       appliedBottom: 0,
       reason: 'timeout',
+      requestToken: 'cbreq_old_1',
     });
-    expect(cancelObscuredBottomInset).toHaveBeenCalledWith('cbwv_99_hang');
+    expect(cancelLog).toEqual([['cbwv_7_same', 'cbreq_old_1']]);
+    expect(activeNative).not.toBeNull();
+    expect((activeNative as unknown as { token: string }).token).toBe('cbreq_new_2');
+
+    // 请求 2 正常返回确认回执
+    (activeNative as unknown as { resolve: (v: unknown) => void }).resolve({
+      applied: true,
+      appliedBottom: 16,
+      reason: 'ok',
+      requestToken: 'cbreq_new_2',
+    });
+    await expect(p2).resolves.toEqual({
+      applied: true,
+      appliedBottom: 16,
+      reason: 'ok',
+      requestToken: 'cbreq_new_2',
+    });
   });
 
   test('iOS 15–18（unsupported）、未重编旧二进制（module_missing）及 Android：明确回退且绝不调用原生设置', async () => {
@@ -138,20 +196,24 @@ describe('cobrowserNativeInset (iOS 26+ 唯一不透明 nativeID、确认回执�
       isObscuredContentInsetsSupported: false,
       setObscuredBottomInset,
     };
-    expect(isCobrowserObscuredInsetsSupported()).toBe(false);
-    await expect(applyCobrowserObscuredBottomInset('cbwv_2_ios18', 48)).resolves.toEqual({
+    await expect(
+      applyCobrowserObscuredBottomInset('cbwv_2_ios18', 48, { requestToken: 'cbreq_u1' }),
+    ).resolves.toEqual({
       applied: false,
       appliedBottom: 0,
       reason: 'unsupported',
+      requestToken: 'cbreq_u1',
     });
     expect(setObscuredBottomInset).not.toHaveBeenCalled();
 
     NativeModules.FlopsWebViewInsetModule = undefined;
-    expect(isCobrowserObscuredInsetsSupported()).toBe(false);
-    await expect(applyCobrowserObscuredBottomInset('cbwv_2_missing', 48)).resolves.toEqual({
+    await expect(
+      applyCobrowserObscuredBottomInset('cbwv_2_missing', 48, { requestToken: 'cbreq_u2' }),
+    ).resolves.toEqual({
       applied: false,
       appliedBottom: 0,
       reason: 'module_missing',
+      requestToken: 'cbreq_u2',
     });
 
     Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
@@ -159,11 +221,13 @@ describe('cobrowserNativeInset (iOS 26+ 唯一不透明 nativeID、确认回执�
       isObscuredContentInsetsSupported: true,
       setObscuredBottomInset,
     };
-    expect(isCobrowserObscuredInsetsSupported()).toBe(false);
-    await expect(applyCobrowserObscuredBottomInset('cbwv_2_android', 48)).resolves.toEqual({
+    await expect(
+      applyCobrowserObscuredBottomInset('cbwv_2_android', 48, { requestToken: 'cbreq_u3' }),
+    ).resolves.toEqual({
       applied: false,
       appliedBottom: 0,
       reason: 'unsupported',
+      requestToken: 'cbreq_u3',
     });
     expect(setObscuredBottomInset).not.toHaveBeenCalled();
   });

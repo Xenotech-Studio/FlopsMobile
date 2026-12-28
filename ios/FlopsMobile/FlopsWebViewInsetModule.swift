@@ -9,22 +9,24 @@ import WebKit
 /// 1. Targets a strictly unique opaque `nativeID` (`RCTViewComponentView.nativeId`) minted
 ///    per `(ownerIdentity, instanceIdentity)` WebView mount — never leaks account/session/URL
 ///    strings into `accessibilityIdentifier` and never collides across remounts/tabs;
-/// 2. Scans only active foreground UIWindowScene window(s) and requires an unambiguous single
+/// 2. Every request carries its own unique `requestToken`. Cancelling by `(nativeId, requestToken)`
+///    cancels ONLY that matching in-flight request (so a timed-out older request can NEVER cancel
+///    a newer active request on the same `nativeId`). Passing an empty `requestToken` cancels any
+///    in-flight request for `nativeId` (used on unmount / revocation / cross-account teardown);
+/// 3. Scans only active foreground UIWindowScene window(s) and requires an unambiguous single
 ///    attached host view + single attached descendant `WKWebView` (fails closed on ambiguity);
-/// 3. Supports explicit cancellation (`cancelObscuredBottomInset`) on unmount / auth revocation /
-///    cross-account switch / remount, immediately settling superseded promises;
-/// 4. Returns an explicit verification receipt (`applied`, `appliedBottom`, `reason`) by reading
-///    back `webView.obscuredContentInsets.bottom` so JS only switches to the 48pt dual inset
-///    strategy after native confirmation, and cleanly falls back to 96pt otherwise.
+/// 4. Returns an explicit verification receipt (`applied`, `appliedBottom`, `reason`, `requestToken`)
+///    by reading back `webView.obscuredContentInsets.bottom` so JS only switches to the 48pt dual
+///    inset strategy after native confirmation, and can perform a verified rollback to `0` before
+///    reverting to 96pt `contentInset` fallback (preventing inset stacking).
 @objc(FlopsWebViewInsetModule)
 final class FlopsWebViewInsetModule: NSObject {
   private struct PendingRequest {
-    let generation: UInt64
+    let token: String
     let resolve: RCTPromiseResolveBlock
   }
 
   /// Accessed exclusively on the main queue.
-  private var generationById: [String: UInt64] = [:]
   private var pendingById: [String: PendingRequest] = [:]
 
   private static let nativeIdSelector = NSSelectorFromString("nativeId")
@@ -43,45 +45,60 @@ final class FlopsWebViewInsetModule: NSObject {
     ]
   }
 
-  @objc(cancelObscuredBottomInset:)
-  func cancelObscuredBottomInset(_ nativeId: String) {
-    let trimmed = nativeId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
+  /// Cancels an in-flight request on `nativeId`.
+  /// - When `requestToken` is non-empty: cancels ONLY if the active pending request matches that exact token.
+  /// - When `requestToken` is empty: cancels any in-flight request on `nativeId` (instance teardown).
+  @objc(cancelObscuredBottomInset:requestToken:)
+  func cancelObscuredBottomInset(_ nativeId: String, requestToken: String) {
+    let trimmedId = nativeId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedId.isEmpty else { return }
+    let trimmedToken = requestToken.trimmingCharacters(in: .whitespacesAndNewlines)
     DispatchQueue.main.async {
-      let nextGen = (self.generationById[trimmed] ?? 0) &+ 1
-      self.generationById[trimmed] = nextGen
+      guard let pending = self.pendingById[trimmedId] else { return }
+      if !trimmedToken.isEmpty && pending.token != trimmedToken {
+        // Older timed-out request must never cancel a newer request on the same nativeId.
+        return
+      }
       self.settlePendingOnMain(
-        nativeId: trimmed,
+        nativeId: trimmedId,
+        expectedToken: pending.token,
         payload: [
           "applied": false,
           "appliedBottom": 0,
           "reason": "cancelled",
+          "requestToken": pending.token,
         ]
       )
     }
   }
 
-  @objc(setObscuredBottomInset:bottomInset:resolver:rejecter:)
+  @objc(setObscuredBottomInset:bottomInset:requestToken:resolver:rejecter:)
   func setObscuredBottomInset(
     _ nativeId: String,
     bottomInset: NSNumber,
+    requestToken: String,
     resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter _reject: @escaping RCTPromiseRejectBlock
   ) {
+    let trimmedToken = requestToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    let safeToken = trimmedToken.isEmpty ? UUID().uuidString : trimmedToken
+
     guard #available(iOS 26.0, *) else {
       resolve([
         "applied": false,
         "appliedBottom": 0,
         "reason": "unsupported",
+        "requestToken": safeToken,
       ])
       return
     }
-    let trimmed = nativeId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else {
+    let trimmedId = nativeId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedId.isEmpty else {
       resolve([
         "applied": false,
         "appliedBottom": 0,
         "reason": "empty_id",
+        "requestToken": safeToken,
       ])
       return
     }
@@ -89,29 +106,36 @@ final class FlopsWebViewInsetModule: NSObject {
     let clampedBottom: CGFloat = rawBottom.isFinite ? max(0.0, min(400.0, CGFloat(rawBottom))) : 0.0
 
     DispatchQueue.main.async {
-      // Cancel any superseded in-flight retry for the same nativeId so promises never leak.
-      self.settlePendingOnMain(
-        nativeId: trimmed,
-        payload: [
-          "applied": false,
-          "appliedBottom": 0,
-          "reason": "cancelled",
-        ]
-      )
-      let nextGen = (self.generationById[trimmed] ?? 0) &+ 1
-      self.generationById[trimmed] = nextGen
-      self.pendingById[trimmed] = PendingRequest(generation: nextGen, resolve: resolve)
+      // Supersede any older in-flight retry for the same nativeId so promises never leak.
+      if let prev = self.pendingById[trimmedId] {
+        self.settlePendingOnMain(
+          nativeId: trimmedId,
+          expectedToken: prev.token,
+          payload: [
+            "applied": false,
+            "appliedBottom": 0,
+            "reason": "cancelled",
+            "requestToken": prev.token,
+          ]
+        )
+      }
+      self.pendingById[trimmedId] = PendingRequest(token: safeToken, resolve: resolve)
       self.attemptApplyOnMain(
-        nativeId: trimmed,
+        nativeId: trimmedId,
         bottom: clampedBottom,
-        generation: nextGen,
+        token: safeToken,
         retriesRemaining: 6
       )
     }
   }
 
-  private func settlePendingOnMain(nativeId: String, payload: [String: Any]) {
-    guard let pending = pendingById.removeValue(forKey: nativeId) else { return }
+  private func settlePendingOnMain(
+    nativeId: String,
+    expectedToken: String,
+    payload: [String: Any]
+  ) {
+    guard let pending = pendingById[nativeId], pending.token == expectedToken else { return }
+    pendingById.removeValue(forKey: nativeId)
     pending.resolve(payload)
   }
 
@@ -119,11 +143,10 @@ final class FlopsWebViewInsetModule: NSObject {
   private func attemptApplyOnMain(
     nativeId: String,
     bottom: CGFloat,
-    generation: UInt64,
+    token: String,
     retriesRemaining: Int
   ) {
-    guard generationById[nativeId] == generation,
-          pendingById[nativeId]?.generation == generation else {
+    guard pendingById[nativeId]?.token == token else {
       return
     }
 
@@ -138,10 +161,12 @@ final class FlopsWebViewInsetModule: NSObject {
       let verified = abs(actualBottom - Double(bottom)) <= 0.5
       settlePendingOnMain(
         nativeId: nativeId,
+        expectedToken: token,
         payload: [
           "applied": verified,
-          "appliedBottom": verified ? actualBottom : 0,
+          "appliedBottom": verified ? actualBottom : actualBottom,
           "reason": verified ? "ok" : "verify_mismatch",
+          "requestToken": token,
         ]
       )
       return
@@ -149,10 +174,12 @@ final class FlopsWebViewInsetModule: NSObject {
     case .ambiguousTarget:
       settlePendingOnMain(
         nativeId: nativeId,
+        expectedToken: token,
         payload: [
           "applied": false,
           "appliedBottom": 0,
           "reason": "ambiguous_target",
+          "requestToken": token,
         ]
       )
       return
@@ -160,10 +187,12 @@ final class FlopsWebViewInsetModule: NSObject {
     case .ambiguousWebView:
       settlePendingOnMain(
         nativeId: nativeId,
+        expectedToken: token,
         payload: [
           "applied": false,
           "appliedBottom": 0,
           "reason": "ambiguous_webview",
+          "requestToken": token,
         ]
       )
       return
@@ -174,17 +203,19 @@ final class FlopsWebViewInsetModule: NSObject {
           self.attemptApplyOnMain(
             nativeId: nativeId,
             bottom: bottom,
-            generation: generation,
+            token: token,
             retriesRemaining: retriesRemaining - 1
           )
         }
       } else {
         settlePendingOnMain(
           nativeId: nativeId,
+          expectedToken: token,
           payload: [
             "applied": false,
             "appliedBottom": 0,
             "reason": "not_found",
+            "requestToken": token,
           ]
         )
       }
@@ -196,17 +227,19 @@ final class FlopsWebViewInsetModule: NSObject {
           self.attemptApplyOnMain(
             nativeId: nativeId,
             bottom: bottom,
-            generation: generation,
+            token: token,
             retriesRemaining: retriesRemaining - 1
           )
         }
       } else {
         settlePendingOnMain(
           nativeId: nativeId,
+          expectedToken: token,
           payload: [
             "applied": false,
             "appliedBottom": 0,
             "reason": "webview_not_found",
+            "requestToken": token,
           ]
         )
       }
