@@ -341,6 +341,17 @@ export function collabWorkspaceFadeGradient(c: AppColors): string[] {
 }
 
 /**
+ * CoBrowser 网页底部柔和渐变遮罩：
+ * 网页视口底沿对齐当前聊天抽屉上沿且持续延伸在胶囊背后；为避免 96%–100% 实色白/灰墙
+ * 把网站贴底输入栏或固定底栏洗白遮死，仅做轻度渐进羽化（0 → 0.06 → 0.24 → 0.50），
+ * 保留网页自然融入抽屉的视觉过渡，同时让网页底部控件清晰可见。
+ */
+export function cobrowserWorkspaceFadeGradient(c: AppColors): string[] {
+  const bg = c.drawerBackground;
+  return [rgbaFromHex(bg, 0), rgbaFromHex(bg, 0.06), rgbaFromHex(bg, 0.24), rgbaFromHex(bg, 0.5)];
+}
+
+/**
  * 协同 sheet 顶部淡出（把手区 → 消息区）：与 sheet 面同色，往下淡到全透明。
  * 消息区是自带滚动的，内容会一路顶到把手下沿被 overflow 硬切；铺这一条让它淡出去，
  * 顺带把把手那块实色和下面的内容接上，不再是一道生硬的分界。

@@ -106,7 +106,7 @@ jest.mock('react-native-webview', () => {
 });
 
 import React from 'react';
-import { Alert, AppState, Keyboard, Platform, Text } from 'react-native';
+import { Alert, AppState, Keyboard, Platform, ScrollView, Text } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import { WorkspaceBody } from '../src/screens/chat/WorkspaceBody';
 import {
@@ -2014,6 +2014,99 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     expect(
       tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.pointerEvents,
     ).toBe('auto');
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('CoBrowser 底部柔和半透明渐变与紧凑胶囊触摸簇：两侧空白直透底层网页贴底控件，切回文档模式恢复既有样式', async () => {
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(FOUR_RAW_TABS, {
+        conversationId: 'conv-compact-touch',
+        remoteSelectedKey: 'shared:t1',
+      }),
+    );
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 3,
+      layout: {
+        active_mode: 'cobrowser',
+        cobrowser: { open: true },
+        cowriter: { doc_ids: ['doc-1'], active_doc_id: 'doc-1' },
+      },
+    })!;
+    const liveSheetY = { value: 660 } as SharedValue<number>;
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-compact-touch"
+          workspaceVisible
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={192}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={660}
+        />,
+      );
+    });
+
+    // 1) CoBrowser 模式下：bottomFade 使用轻度半透明羽化渐变（末档 0.5 alpha，不再铺 96%–100% 实色白墙）
+    const fadeNode = tree.root.findAllByProps({ testID: 'collab-workspace-bottom-fade' })[0];
+    const gradNode = fadeNode.findAll((n) => Array.isArray(n.props?.colors) && Array.isArray(n.props?.locations))[0];
+    expect(gradNode.props.colors).toEqual([
+      'rgba(237,237,239,0)',
+      'rgba(237,237,239,0.06)',
+      'rgba(237,237,239,0.24)',
+      'rgba(237,237,239,0.5)',
+    ]);
+    expect(gradNode.props.locations).toEqual([0, 0.42, 0.78, 1]);
+
+    // 2) TabIndicator 外层保持 box-none 且无全宽 auto ScrollView 阻挡两侧；仅居中紧凑簇接收触摸与横滑
+    const indicatorWrap = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
+    expect(indicatorWrap.props.pointerEvents).toBe('box-none');
+    expect(flattenStyle(indicatorWrap.props.style)).toMatchObject({
+      alignItems: 'center',
+      justifyContent: 'center',
+    });
+    const cluster = tree.root.findAllByProps({ testID: 'collab-tab-indicator-cluster' })[0];
+    expect(cluster.props.pointerEvents).toBe('auto');
+    expect(flattenStyle(cluster.props.style).alignSelf).toBe('center');
+    // 静态数量（<= 8）下不铺全宽 ScrollView 截胡两侧空白触摸
+    expect(indicatorWrap.findAllByType(ScrollView)).toHaveLength(0);
+
+    // 3) 底部网页视口仍完整对齐抽屉上沿（660 - 84 = 576），绝不裁在胶囊上沿
+    expect(
+      flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style),
+    ).toMatchObject({ height: 576, opacity: 1 });
+
+    // 4) 点击点点切到文档页（cowriter）：立刻恢复既有实色收尾渐变与全宽 TabIndicator 条
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cowriter:doc-1').props.onPress();
+    });
+    const docFadeNode = tree.root.findAllByProps({ testID: 'collab-workspace-bottom-fade' })[0];
+    const docGradNode = docFadeNode.findAll(
+      (n) => Array.isArray(n.props?.colors) && Array.isArray(n.props?.locations),
+    )[0];
+    expect(docGradNode.props.colors).toEqual([
+      'rgba(237,237,239,0)',
+      'rgba(237,237,239,0.5)',
+      'rgba(237,237,239,0.96)',
+      '#ededef',
+    ]);
+    expect(tree.root.findAllByProps({ testID: 'collab-tab-indicator-cluster' })).toHaveLength(0);
+    const docIndicatorWrap = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
+    expect(docIndicatorWrap.findAllByType(ScrollView).length).toBeGreaterThan(0);
 
     await act(async () => {
       tree.unmount();

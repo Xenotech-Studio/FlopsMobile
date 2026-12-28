@@ -54,7 +54,11 @@ import { fetchTasks, type TaskItem } from '../../taskApi';
 import { useSession } from '../../context/SessionContext';
 import { useTask } from '../../context/TaskContext';
 import { useAppTheme } from '../../context/ThemeContext';
-import { collabWorkspaceFadeGradient, type AppColors } from '../../theme/appColors';
+import {
+  cobrowserWorkspaceFadeGradient,
+  collabWorkspaceFadeGradient,
+  type AppColors,
+} from '../../theme/appColors';
 import { shadowSoft, shadowToggleThumb } from '../../theme/shadows';
 import { docsTreeStore } from '../docs/docsTreeStore';
 import { DocBodyView } from '../docs/DocBodyView';
@@ -215,6 +219,7 @@ export function WorkspaceBody({
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const fadeColors = useMemo(() => collabWorkspaceFadeGradient(colors), [colors]);
+  const cobrowserFadeColors = useMemo(() => cobrowserWorkspaceFadeGradient(colors), [colors]);
   const { session } = useSession();
   const { projects } = useTask();
 
@@ -817,6 +822,7 @@ export function WorkspaceBody({
    * 不与画布或网页重叠，所有页（含每个独立的浏览器标签页）都可以拖指示器或点圆点切换。
    */
   const currentMode = tabs[selectedIndex]?.mode;
+  const isCobrowserMode = currentMode === 'cobrowser';
   const carouselSwipeOnPager = currentMode !== 'coplanner' && currentMode !== 'cobrowser';
   const indicatorPan = useMemo(() => buildCarouselPan(), [buildCarouselPan]);
   const contentPan = useMemo(
@@ -1037,15 +1043,17 @@ export function WorkspaceBody({
       {/* 圆角缺口的堵头：接在渐变带下沿之后、探到 sheet 背后（见 WORKSPACE_FADE_OVERHANG）。
           放在渐变带**之前**渲染无所谓 —— 两者同 zIndex、不重叠，各管一段。 */}
       <Reanimated.View style={[styles.bottomFadeOverhang, fadeAnimStyle]} pointerEvents="none" />
-      {/* 工作区底部的渐变遮罩：在正文之上、走马灯之下（zIndex 4 vs 5）。 */}
+      {/* 工作区底部的渐变遮罩：在正文之上、走马灯之下（zIndex 4 vs 5）。
+          CoBrowser 网页模式下改用轻度半透明羽化渐变（最高 0.50 alpha），避免实色墙洗白网站贴底输入栏/固定底栏，
+          同时保持网页本体连续延伸至抽屉上沿；文档/流程图模式保持原有实色收尾不变。 */}
       <Reanimated.View
         style={[styles.bottomFade, fadeAnimStyle]}
         pointerEvents="none"
         testID="collab-workspace-bottom-fade"
       >
         <LinearGradient
-          colors={fadeColors}
-          locations={FADE_LOCATIONS}
+          colors={isCobrowserMode ? cobrowserFadeColors : fadeColors}
+          locations={isCobrowserMode ? COBROWSER_FADE_LOCATIONS : FADE_LOCATIONS}
           style={StyleSheet.absoluteFill}
           start={{ x: 0.5, y: 0 }}
           end={{ x: 0.5, y: 1 }}
@@ -1057,6 +1065,7 @@ export function WorkspaceBody({
         labelOf={labelOf}
         onSelect={setSelectedKey}
         onPressActiveTab={handlePressActiveTab}
+        compactTouchTarget={isCobrowserMode}
         hidden={
           workspaceVisible &&
           !pending &&
@@ -1135,6 +1144,7 @@ function TabIndicator({
   labelOf,
   onSelect,
   onPressActiveTab,
+  compactTouchTarget = false,
   hidden = false,
   pan,
   dragStyle,
@@ -1147,6 +1157,8 @@ function TabIndicator({
   labelOf: (tab: CollabTabRef) => string;
   onSelect: (key: string) => void;
   onPressActiveTab?: (tab: CollabTabRef) => void;
+  /** CoBrowser 网页模式下收紧触摸热区至居中胶囊+圆点簇本身，释放左右两侧空白区域直透底层 WebView 贴底控件。 */
+  compactTouchTarget?: boolean;
   hidden?: boolean;
   pan: ReturnType<typeof Gesture.Pan>;
   dragStyle: ReturnType<typeof useAnimatedStyle>;
@@ -1160,6 +1172,83 @@ function TabIndicator({
    * 常态（四个模式 + 几篇文档）都挂着。
    */
   const scrollable = tabs.length > MAX_STATIC_TABS;
+  const tabItems = tabs.map((tab) =>
+    tab.key === selectedKey ? (
+      tab.mode === 'cobrowser' && tab.id ? (
+        <TouchableOpacity
+          key={tab.key}
+          style={styles.pill}
+          onPress={() => onPressActiveTab?.(tab)}
+          activeOpacity={0.75}
+          hitSlop={HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel={labelOf(tab)}
+          accessibilityHint="再次点击展开或收起底部地址栏与网页操作"
+          testID={`collab-tab-pill-${tab.key}`}
+        >
+          <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
+          <Text numberOfLines={1} style={styles.pillText}>
+            {labelOf(tab)}
+          </Text>
+        </TouchableOpacity>
+      ) : (
+        <View key={tab.key} style={styles.pill} testID={`collab-tab-pill-${tab.key}`}>
+          <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
+          <Text numberOfLines={1} style={styles.pillText}>
+            {labelOf(tab)}
+          </Text>
+        </View>
+      )
+    ) : (
+      <TouchableOpacity
+        key={tab.key}
+        onPress={() => onSelect(tab.key)}
+        activeOpacity={0.6}
+        hitSlop={HIT_SLOP}
+        style={styles.dotHit}
+        testID={`collab-tab-dot-${tab.key}`}
+      >
+        <View style={[styles.dot, compactTouchTarget && styles.dotCompact]} />
+      </TouchableOpacity>
+    ),
+  );
+
+  // CoBrowser 网页模式：外层全宽容器保持 box-none，仅居中胶囊+圆点簇接收点击与横滑翻页，
+  // 两侧空白完全穿透至底层 WebView，令网站贴底输入框/左右按钮直接可点。
+  if (compactTouchTarget) {
+    return (
+      <Reanimated.View
+        style={[styles.tabStripWrap, styles.tabStripWrapCompact, animStyle, hidden && styles.tabStripHidden]}
+        pointerEvents={hidden ? 'none' : 'box-none'}
+        testID="collab-tab-indicator"
+      >
+        {scrollable ? (
+          <ScrollView
+            horizontal
+            scrollEnabled={!hidden}
+            pointerEvents={hidden ? 'none' : 'auto'}
+            showsHorizontalScrollIndicator={false}
+            style={styles.tabStripCompactScroll}
+            contentContainerStyle={styles.tabStripCompactScrollContent}
+            testID="collab-tab-indicator-cluster"
+          >
+            <Reanimated.View style={[styles.tabStripRow, dragStyle]}>{tabItems}</Reanimated.View>
+          </ScrollView>
+        ) : (
+          <GestureDetector gesture={pan}>
+            <Reanimated.View
+              style={[styles.tabStripRow, styles.tabStripCompactCluster, dragStyle]}
+              pointerEvents={hidden ? 'none' : 'auto'}
+              testID="collab-tab-indicator-cluster"
+            >
+              {tabItems}
+            </Reanimated.View>
+          </GestureDetector>
+        )}
+      </Reanimated.View>
+    );
+  }
+
   const body = (
     /* 外层只负责跟着 sheet 平移（transform 走 UI 线程，比逐帧改 top 省一次布局），
        触摸交给里面那条同尺寸的 strip；地址编辑聚焦态下临时隐藏并关闭触摸，避免窄视口遮挡输入框。 */
@@ -1179,48 +1268,7 @@ function TabIndicator({
         contentContainerStyle={styles.tabStripContent}
       >
         {/* 拖拽中整行跟着内容同向微移（见 indicatorDragStyle）。 */}
-        <Reanimated.View style={[styles.tabStripRow, dragStyle]}>
-          {tabs.map((tab) =>
-            tab.key === selectedKey ? (
-              tab.mode === 'cobrowser' && tab.id ? (
-                <TouchableOpacity
-                  key={tab.key}
-                  style={styles.pill}
-                  onPress={() => onPressActiveTab?.(tab)}
-                  activeOpacity={0.75}
-                  hitSlop={HIT_SLOP}
-                  accessibilityRole="button"
-                  accessibilityLabel={labelOf(tab)}
-                  accessibilityHint="再次点击展开或收起底部地址栏与网页操作"
-                  testID={`collab-tab-pill-${tab.key}`}
-                >
-                  <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
-                  <Text numberOfLines={1} style={styles.pillText}>
-                    {labelOf(tab)}
-                  </Text>
-                </TouchableOpacity>
-              ) : (
-                <View key={tab.key} style={styles.pill} testID={`collab-tab-pill-${tab.key}`}>
-                  <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
-                  <Text numberOfLines={1} style={styles.pillText}>
-                    {labelOf(tab)}
-                  </Text>
-                </View>
-              )
-            ) : (
-              <TouchableOpacity
-                key={tab.key}
-                onPress={() => onSelect(tab.key)}
-                activeOpacity={0.6}
-                hitSlop={HIT_SLOP}
-                style={styles.dotHit}
-                testID={`collab-tab-dot-${tab.key}`}
-              >
-                <View style={styles.dot} />
-              </TouchableOpacity>
-            ),
-          )}
-        </Reanimated.View>
+        <Reanimated.View style={[styles.tabStripRow, dragStyle]}>{tabItems}</Reanimated.View>
       </ScrollView>
     </Reanimated.View>
   );
@@ -1402,6 +1450,8 @@ const WORKSPACE_FADE_OVERHANG = 40;
 const FADE_SOLID_AT = (WORKSPACE_FADE_HEIGHT - INDICATOR_SHEET_GAP - PILL_HEIGHT) / WORKSPACE_FADE_HEIGHT;
 /** 四档位置：0 全透明 → 中途 → 胶囊上沿处实色 → 带底（= sheet 顶沿）实色。 */
 const FADE_LOCATIONS = [0, FADE_SOLID_AT * 0.55, FADE_SOLID_AT, 1];
+/** CoBrowser 网页模式轻度渐进羽化节点：保留底部控件清晰可见，仅在最底 20pt 柔和过渡至抽屉上沿。 */
+const COBROWSER_FADE_LOCATIONS = [0, 0.42, 0.78, 1];
 const HIT_SLOP = { top: 8, bottom: 10, left: 6, right: 6 };
 
 function createStyles(c: AppColors) {
@@ -1445,6 +1495,10 @@ function createStyles(c: AppColors) {
       height: INDICATOR_STRIP_HEIGHT,
       zIndex: 5,
     },
+    tabStripWrapCompact: {
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
     tabStripHidden: {
       opacity: 0,
     },
@@ -1452,6 +1506,21 @@ function createStyles(c: AppColors) {
     tabStrip: { flex: 1 },
     tabStripContent: {
       flexGrow: 1,
+      paddingHorizontal: 12,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    /** CoBrowser 紧凑触摸簇：仅包裹居中胶囊与圆点本身，两侧留白直透底层网页。 */
+    tabStripCompactCluster: {
+      alignSelf: 'center',
+      paddingHorizontal: 8,
+      paddingVertical: 6,
+    },
+    tabStripCompactScroll: {
+      flexGrow: 0,
+      maxWidth: '100%',
+    },
+    tabStripCompactScrollContent: {
       paddingHorizontal: 12,
       alignItems: 'center',
       justifyContent: 'center',
@@ -1484,6 +1553,14 @@ function createStyles(c: AppColors) {
       borderRadius: 4,
       backgroundColor: c.placeholder,
       ...shadowToggleThumb,
+    },
+    /** CoBrowser 轻羽化渐变下给未选小圆点加 1px 浅边环，避免落入深色/高饱和网页背景时辨识度下降。 */
+    dotCompact: {
+      width: 9,
+      height: 9,
+      borderRadius: 4.5,
+      borderWidth: 1,
+      borderColor: c.surface,
     },
     errorText: { fontSize: 13, color: c.placeholder, marginVertical: 12 },
     /** coplanner 的 loading / 出错 / 空项目三态：居中在 header 与 sheet 之间那块。 */
