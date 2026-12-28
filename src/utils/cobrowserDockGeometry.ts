@@ -31,6 +31,8 @@ export const COBROWSER_INDICATOR_RESERVE =
   COBROWSER_INDICATOR_SHEET_GAP + COBROWSER_TAB_PILL_HEIGHT + COBROWSER_INDICATOR_PAD;
 /** 工作区底部渐变遮罩高度（与 WorkspaceBody bottomFade 保持单一真源）。 */
 export const COBROWSER_WORKSPACE_FADE_HEIGHT = 96;
+/** iOS 26+ `WKWebView.obscuredContentInsets.bottom` 的目标底部遮挡高度（覆盖走马灯胶囊与 10pt 净空，不裁切 WebView 整框）。 */
+export const COBROWSER_OBSCURED_PILL_INSET = COBROWSER_INDICATOR_RESERVE + 2;
 /** 网页视口真实可用高度低于该阈值时整体收起隐藏（保活不卸载、不虚构最小高度、绝不侵入抽屉或顶栏）。 */
 export const COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT = 24;
 
@@ -43,6 +45,8 @@ export type CobrowserWebViewViewportLayoutInput = {
   bannerHeight: number;
   hostHeight: number;
   fallbackSheetBottomInset: number;
+  /** 宿主原生是否支持 iOS 26+ `WKWebView.obscuredContentInsets`（仅 iOS 26+ 新二进制为 true）。 */
+  usesNativeObscuredInsets?: boolean;
 };
 
 export type CobrowserWebViewViewportLayout = {
@@ -60,7 +64,15 @@ export type CobrowserWebViewViewportLayout = {
   fallbackBottomMargin: number;
   /** 视口当前是否具备真实可见可交互高度 */
   visible: boolean;
-  /** 页尾完整滚出 96pt 底部渐变与胶囊所需的底部滚动余量（正常高度恒为 96pt，极窄平滑缩减，隐藏态归 0） */
+  /** iOS 26+ 原生 `WKWebView.obscuredContentInsets.bottom`（收缩 CSS 布局视口避让底部胶囊而不截断滚动背景；不支持时为 0） */
+  obscuredBottomInset: number;
+  /**
+   * 页尾滚出底部遮挡所需的滚动留白：
+   * - iOS 26+（`usesNativeObscuredInsets = true`）：恒等于 `obscuredBottomInset`（正常 48pt），
+   *   使文档滚动页 `maxScrollY = contentSize - H + O` 恰好把页尾停在胶囊上方，
+   *   同时使 `height: 100%; overflow: hidden` 非文档滚动页满足 `(H - O) + O === H`（`maxScrollY === 0`，零多余文档滚动）；
+   * - iOS 15–18 / Android 回退：96pt（极窄平滑缩减，隐藏态归 0）。
+   */
   scrollBottomInset: number;
 };
 
@@ -76,6 +88,27 @@ export function computeCobrowserWebViewScrollBottomInset(viewportHeight: number)
   if (viewportHeight < COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT) return 0;
   return Math.min(
     COBROWSER_WORKSPACE_FADE_HEIGHT,
+    Math.max(0, Math.round(viewportHeight - COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT)),
+  );
+}
+
+/**
+ * 计算 iOS 26+ `WKWebView.obscuredContentInsets.bottom`：
+ * 正常高度下返回 48pt（覆盖底部走马灯胶囊并保 10pt 净空），极窄空间下按 `viewportHeight - 24pt`
+ * 平滑缩减防止 CSS 布局视口归零；不支持原生 API 或视口隐藏时恒为 0。
+ */
+export function computeCobrowserObscuredBottomInset(
+  viewportHeight: number,
+  usesNativeObscuredInsets: boolean,
+): number {
+  'worklet';
+  if (!usesNativeObscuredInsets) return 0;
+  if (typeof viewportHeight !== 'number' || !Number.isFinite(viewportHeight)) {
+    return COBROWSER_OBSCURED_PILL_INSET;
+  }
+  if (viewportHeight < COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT) return 0;
+  return Math.min(
+    COBROWSER_OBSCURED_PILL_INSET,
     Math.max(0, Math.round(viewportHeight - COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT)),
   );
 }
@@ -105,12 +138,22 @@ export function computeCobrowserWebViewViewportLayout(
     : 0;
   const stageTopY = safeTopInset + safeBannerH;
 
+  const usesNativeObscured = Boolean(input.usesNativeObscuredInsets);
+
   if (input.hasSheetTopY) {
     const effectiveSheetY = Math.min(input.sheetTopY, input.sheetTopYMax);
     const rawHeight = Math.max(0, effectiveSheetY - stageTopY);
     const visible = rawHeight >= COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT;
     const viewportHeight = visible ? rawHeight : 0;
     const viewportBottomY = visible ? stageTopY + viewportHeight : stageTopY;
+    const obscuredBottomInset = visible
+      ? computeCobrowserObscuredBottomInset(viewportHeight, usesNativeObscured)
+      : 0;
+    const scrollBottomInset = !visible
+      ? 0
+      : usesNativeObscured
+        ? obscuredBottomInset
+        : computeCobrowserWebViewScrollBottomInset(viewportHeight);
     return {
       stageTopY,
       effectiveSheetY,
@@ -119,7 +162,8 @@ export function computeCobrowserWebViewViewportLayout(
       usesLiveHeight: true,
       fallbackBottomMargin: 0,
       visible,
-      scrollBottomInset: visible ? computeCobrowserWebViewScrollBottomInset(viewportHeight) : 0,
+      obscuredBottomInset,
+      scrollBottomInset,
     };
   }
 
@@ -139,6 +183,14 @@ export function computeCobrowserWebViewViewportLayout(
     const visible = rawHeight >= COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT;
     const viewportHeight = visible ? rawHeight : 0;
     const viewportBottomY = visible ? stageTopY + viewportHeight : stageTopY;
+    const obscuredBottomInset = visible
+      ? computeCobrowserObscuredBottomInset(viewportHeight, usesNativeObscured)
+      : 0;
+    const scrollBottomInset = !visible
+      ? 0
+      : usesNativeObscured
+        ? obscuredBottomInset
+        : computeCobrowserWebViewScrollBottomInset(viewportHeight);
     return {
       stageTopY,
       effectiveSheetY,
@@ -147,10 +199,12 @@ export function computeCobrowserWebViewViewportLayout(
       usesLiveHeight: true,
       fallbackBottomMargin: 0,
       visible,
-      scrollBottomInset: visible ? computeCobrowserWebViewScrollBottomInset(viewportHeight) : 0,
+      obscuredBottomInset,
+      scrollBottomInset,
     };
   }
 
+  const fallbackObscured = usesNativeObscured ? COBROWSER_OBSCURED_PILL_INSET : 0;
   return {
     stageTopY,
     effectiveSheetY: 0,
@@ -159,7 +213,8 @@ export function computeCobrowserWebViewViewportLayout(
     usesLiveHeight: false,
     fallbackBottomMargin: Math.round(safeFallbackSheet),
     visible: true,
-    scrollBottomInset: COBROWSER_WORKSPACE_FADE_HEIGHT,
+    obscuredBottomInset: fallbackObscured,
+    scrollBottomInset: usesNativeObscured ? fallbackObscured : COBROWSER_WORKSPACE_FADE_HEIGHT,
   };
 }
 

@@ -16,6 +16,7 @@ import {
   AppState,
   BackHandler,
   Keyboard,
+  NativeModules,
   Platform,
   Text,
   type AppStateStatus,
@@ -2880,6 +2881,150 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     } finally {
       Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
       mockAppIsDark = false;
+    }
+  });
+
+  test('iOS 26+ 原生 obscuredContentInsets 集成：WebView 整框延至抽屉上沿、同步设置 48pt obscuredInset 与 48pt contentInset，并在极窄态归零；iOS 15–18 静默回退 96pt', async () => {
+    const flattenStyle = (style: unknown): Record<string, unknown> => {
+      if (!style) return {};
+      if (Array.isArray(style)) {
+        return style.reduce<Record<string, unknown>>(
+          (acc, item) => ({ ...acc, ...flattenStyle(item) }),
+          {},
+        );
+      }
+      return typeof style === 'object' ? (style as Record<string, unknown>) : {};
+    };
+    const origOs = Platform.OS;
+    const origModule = NativeModules.FlopsWebViewInsetModule;
+    const setObscuredBottomInset = jest.fn();
+    try {
+      Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+      NativeModules.FlopsWebViewInsetModule = {
+        isObscuredContentInsetsSupported: true,
+        setObscuredBottomInset,
+      };
+      const tab = makeTab('https://flops.example.com/workspace');
+      const sheetTopY = { value: 644 } as any;
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-ios26"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={276}
+            sheetBottomInset={230}
+          />,
+        );
+      });
+
+      const vpNode = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' });
+      expect(vpNode.props.collapsable).toBe(false);
+      expect(flattenStyle(vpNode.props.style)).toMatchObject({
+        height: 532,
+        opacity: 1,
+      });
+      expect(setObscuredBottomInset).toHaveBeenCalledWith('cobrowser-web-viewport-shared:t1', 48);
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 48,
+        right: 0,
+      });
+
+      // onLoadEnd 再次确认原生 inset 已应用
+      setObscuredBottomInset.mockClear();
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
+            nativeEvent?: { url?: string };
+          }) => void
+        )({ nativeEvent: { url: 'https://flops.example.com/workspace' } });
+      });
+      expect(setObscuredBottomInset).toHaveBeenCalledWith('cobrowser-web-viewport-shared:t1', 48);
+
+      // 极窄压缩（sheetTopY=128 -> rawHeight=16 < 24）：obscuredInset 与 contentInset.bottom 同步归零
+      sheetTopY.value = 128;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-ios26"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={746}
+            sheetBottomInset={700}
+          />,
+        );
+      });
+      expect(setObscuredBottomInset).toHaveBeenLastCalledWith(
+        'cobrowser-web-viewport-shared:t1',
+        0,
+      );
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 0,
+        right: 0,
+      });
+
+      await act(async () => {
+        tree.unmount();
+      });
+
+      // iOS 15–18 回退（isObscuredContentInsetsSupported=false）：不调用原生模块，保持 contentInset.bottom=96
+      setObscuredBottomInset.mockClear();
+      NativeModules.FlopsWebViewInsetModule = {
+        isObscuredContentInsetsSupported: false,
+        setObscuredBottomInset,
+      };
+      sheetTopY.value = 644;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-ios18"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={276}
+            sheetBottomInset={230}
+          />,
+        );
+      });
+      expect(setObscuredBottomInset).not.toHaveBeenCalled();
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 96,
+        right: 0,
+      });
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
+      NativeModules.FlopsWebViewInsetModule = origModule;
     }
   });
 });

@@ -7,12 +7,14 @@ import {
   COBROWSER_DOCK_PILL_GAP,
   COBROWSER_DOCK_SHEET_EDIT_GAP,
   COBROWSER_DOCK_TOP_MARGIN,
+  COBROWSER_OBSCURED_PILL_INSET,
   COBROWSER_SHEET_SNAP_IN_FLIGHT_TIMEOUT_MS,
   COBROWSER_TAB_PILL_HEIGHT,
   COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT,
   COBROWSER_WORKSPACE_FADE_HEIGHT,
   computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
+  computeCobrowserObscuredBottomInset,
   computeCobrowserWebViewScrollBottomInset,
   computeCobrowserWebViewViewportLayout,
   computeTabIndicatorLayout,
@@ -416,7 +418,97 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、防半截裁切与�
       viewportBottomY: 682,
       viewportHeight: 598,
       visible: true,
+      obscuredBottomInset: 0,
       scrollBottomInset: 96,
+    });
+  });
+
+  test('computeCobrowserObscuredBottomInset 与 iOS 26+ 对偶视口布局：obscuredBottomInset === scrollBottomInset，兼顾非文档滚动页零多余滚动与文档页尾避让', () => {
+    expect(computeCobrowserObscuredBottomInset(518, false)).toBe(0);
+    expect(computeCobrowserObscuredBottomInset(518, true)).toBe(COBROWSER_OBSCURED_PILL_INSET);
+    expect(computeCobrowserObscuredBottomInset(280, true)).toBe(COBROWSER_OBSCURED_PILL_INSET);
+    expect(computeCobrowserObscuredBottomInset(60, true)).toBe(
+      60 - COBROWSER_WEBVIEW_HIDE_BELOW_HEIGHT,
+    );
+    expect(computeCobrowserObscuredBottomInset(20, true)).toBe(0);
+    expect(computeCobrowserObscuredBottomInset(Number.NaN, true)).toBe(
+      COBROWSER_OBSCURED_PILL_INSET,
+    );
+
+    // 正常 peek / mid：WebView 整框仍延至抽屉上沿，同时 obscured === scrollBottomInset === 48
+    const ios26Peek = computeCobrowserWebViewViewportLayout({
+      sheetTopY: 644,
+      sheetTopYMax: 682,
+      hasSheetTopY: true,
+      topInset: 112,
+      bannerVisible: false,
+      bannerHeight: 44,
+      hostHeight: 874,
+      fallbackSheetBottomInset: 230,
+      usesNativeObscuredInsets: true,
+    });
+    expect(ios26Peek).toMatchObject({
+      viewportBottomY: 644,
+      viewportHeight: 532,
+      visible: true,
+      obscuredBottomInset: COBROWSER_OBSCURED_PILL_INSET,
+      scrollBottomInset: COBROWSER_OBSCURED_PILL_INSET,
+    });
+
+    // 窄视口（60pt）：两者同步平滑缩至 36pt，仍严格满足 (H - O) + O === H（非文档滚动页零多余滚动）
+    const ios26Narrow = computeCobrowserWebViewViewportLayout({
+      sheetTopY: 172,
+      sheetTopYMax: 682,
+      hasSheetTopY: true,
+      topInset: 112,
+      bannerVisible: false,
+      bannerHeight: 44,
+      hostHeight: 874,
+      fallbackSheetBottomInset: 702,
+      usesNativeObscuredInsets: true,
+    });
+    expect(ios26Narrow).toMatchObject({
+      viewportHeight: 60,
+      visible: true,
+      obscuredBottomInset: 36,
+      scrollBottomInset: 36,
+    });
+
+    // 极窄隐藏态（< 24pt）：两者均归零
+    const ios26Hidden = computeCobrowserWebViewViewportLayout({
+      sheetTopY: 130,
+      sheetTopYMax: 682,
+      hasSheetTopY: true,
+      topInset: 112,
+      bannerVisible: false,
+      bannerHeight: 44,
+      hostHeight: 874,
+      fallbackSheetBottomInset: 744,
+      usesNativeObscuredInsets: true,
+    });
+    expect(ios26Hidden).toMatchObject({
+      viewportHeight: 0,
+      visible: false,
+      obscuredBottomInset: 0,
+      scrollBottomInset: 0,
+    });
+
+    // 独立兜底（未测量 hostHeight）：同样保持 48 / 48 对偶
+    const ios26Standalone = computeCobrowserWebViewViewportLayout({
+      sheetTopY: 0,
+      sheetTopYMax: 0,
+      hasSheetTopY: false,
+      topInset: 112,
+      bannerVisible: false,
+      bannerHeight: 44,
+      hostHeight: 0,
+      fallbackSheetBottomInset: 230,
+      usesNativeObscuredInsets: true,
+    });
+    expect(ios26Standalone).toMatchObject({
+      usesLiveHeight: false,
+      obscuredBottomInset: COBROWSER_OBSCURED_PILL_INSET,
+      scrollBottomInset: COBROWSER_OBSCURED_PILL_INSET,
     });
   });
 });

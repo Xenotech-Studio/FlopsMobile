@@ -30,6 +30,8 @@
 		F095001000000000000000C4 /* FlopsPhotoLibrary.m in Sources */ = {isa = PBXBuildFile; fileRef = F095001000000000000000C3 /* FlopsPhotoLibrary.m */; };
 		F095001000000000000000D2 /* FlopsHapticsModule.swift in Sources */ = {isa = PBXBuildFile; fileRef = F095001000000000000000D1 /* FlopsHapticsModule.swift */; };
 		F095001000000000000000D4 /* FlopsHapticsModule.m in Sources */ = {isa = PBXBuildFile; fileRef = F095001000000000000000D3 /* FlopsHapticsModule.m */; };
+		F095001000000000000000E2 /* FlopsWebViewInsetModule.swift in Sources */ = {isa = PBXBuildFile; fileRef = F095001000000000000000E1 /* FlopsWebViewInsetModule.swift */; };
+		F095001000000000000000E4 /* FlopsWebViewInsetModule.m in Sources */ = {isa = PBXBuildFile; fileRef = F095001000000000000000E3 /* FlopsWebViewInsetModule.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -85,6 +87,8 @@
 		F095001000000000000000C3 /* FlopsPhotoLibrary.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = FlopsPhotoLibrary.m; path = FlopsMobile/FlopsPhotoLibrary.m; sourceTree = "<group>"; };
 		F095001000000000000000D1 /* FlopsHapticsModule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FlopsHapticsModule.swift; path = FlopsMobile/FlopsHapticsModule.swift; sourceTree = "<group>"; };
 		F095001000000000000000D3 /* FlopsHapticsModule.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = FlopsHapticsModule.m; path = FlopsMobile/FlopsHapticsModule.m; sourceTree = "<group>"; };
+		F095001000000000000000E1 /* FlopsWebViewInsetModule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FlopsWebViewInsetModule.swift; path = FlopsMobile/FlopsWebViewInsetModule.swift; sourceTree = "<group>"; };
+		F095001000000000000000E3 /* FlopsWebViewInsetModule.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = FlopsWebViewInsetModule.m; path = FlopsMobile/FlopsWebViewInsetModule.m; sourceTree = "<group>"; };
 		F682D4E7AE626DAEA454F660 /* FlopsBroadcastAttributes.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FlopsBroadcastAttributes.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -120,9 +124,11 @@
 				F095001000000000000000A7 /* FlopsCryptoModule.m */,
 				F095001000000000000000C3 /* FlopsPhotoLibrary.m */,
 				F095001000000000000000D3 /* FlopsHapticsModule.m */,
+				F095001000000000000000E3 /* FlopsWebViewInsetModule.m */,
 				F095001000000000000000A9 /* FlopsCryptoModule.swift */,
 				F095001000000000000000C1 /* FlopsPhotoLibrary.swift */,
 				F095001000000000000000D1 /* FlopsHapticsModule.swift */,
+				F095001000000000000000E1 /* FlopsWebViewInsetModule.swift */,
 				F095001000000000000000B1 /* FlopsAudioModule.swift */,
 				F095001000000000000000B3 /* FlopsAudioModule.m */,
 				13B07FB61A68108700A75B9A /* Info.plist */,
@@ -388,9 +394,11 @@
 				F095001000000000000000AA /* FlopsCryptoModule.swift in Sources */,
 				F095001000000000000000C2 /* FlopsPhotoLibrary.swift in Sources */,
 				F095001000000000000000D2 /* FlopsHapticsModule.swift in Sources */,
+				F095001000000000000000E2 /* FlopsWebViewInsetModule.swift in Sources */,
 				F095001000000000000000A8 /* FlopsCryptoModule.m in Sources */,
 				F095001000000000000000C4 /* FlopsPhotoLibrary.m in Sources */,
 				F095001000000000000000D4 /* FlopsHapticsModule.m in Sources */,
+				F095001000000000000000E4 /* FlopsWebViewInsetModule.m in Sources */,
 				F095001000000000000000B2 /* FlopsAudioModule.swift in Sources */,
 				F095001000000000000000B4 /* FlopsAudioModule.m in Sources */,
 				4D4B93D5F92A75211573B62D /* FlopsBroadcastAttributes.swift in Sources */,

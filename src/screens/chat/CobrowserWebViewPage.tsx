@@ -93,6 +93,10 @@ import {
   normalizeAddressBarInput,
   upgradeHttpToHttpsUrl,
 } from '../../utils/cobrowserUrl';
+import {
+  applyCobrowserObscuredBottomInset,
+  isCobrowserObscuredInsetsSupported,
+} from '../../utils/cobrowserNativeInset';
 
 /** 底部临时地址栏无操作自动收起时长（ms）；编辑地址或展开信息面板时暂停计时。 */
 export const COBROWSER_TOOLBAR_AUTO_HIDE_MS = 4500;
@@ -1480,15 +1484,19 @@ export function CobrowserWebViewPage({
   );
   // 统一视口模型（不按页面 DOM 启发式分类、不做域名特判）：
   //  - 所有网页的 WebView 视口底沿均实时对齐当前聊天抽屉上沿（effectiveSheetY），与底部渐变遮罩 / TabIndicator 同源驱动；
-  //  - 网页内容完整贯穿 96pt 底部渐变与胶囊背后直至抽屉上沿，同时通过 scrollBottomInset=96pt（iOS 原生 contentInset / Android 幂等尾块）
-  //    为文档页尾预留滚出渐变与胶囊上方的空间；
+  //  - iOS 26+ 支持原生 `WKWebView.obscuredContentInsets.bottom = 48pt`：保持 WebView 整框延至抽屉上沿（滚动内容贯穿渐变与胶囊背后），
+  //    同时由 WebKit 原生将 CSS 布局视口（100%/100vh/100dvh/position:fixed bottom:0）收缩到胶囊上方；
+  //  - iOS 15–18 / Android 安全回退至 `scrollBottomInset = 96pt`（iOS 原生 contentInset / Android 幂等尾块）+ 底部柔渐变与紧凑胶囊；
   //  - 极端压缩（< 24pt）：整体隐藏但不卸载 WebView，保护用户表单草稿与浏览历史。
+  const usesNativeObscuredInsets = isCobrowserObscuredInsetsSupported();
+  const viewportTestId = `cobrowser-web-viewport-${tab.key}`;
   const effectiveSheetBottomInset =
     sheetBottomInset ?? Math.max(0, viewportBottomInset - COBROWSER_INDICATOR_RESERVE);
   const [infoOverlayActive, setInfoOverlayActive] = useState<boolean>(false);
   const [viewportMetrics, setViewportMetrics] = useState<{
     visible: boolean;
     scrollBottomInset: number;
+    obscuredBottomInset: number;
   }>(() => {
     const vp = computeCobrowserWebViewViewportLayout({
       sheetTopY: activeSheetTopY.value,
@@ -1499,11 +1507,19 @@ export function CobrowserWebViewPage({
       bannerHeight: bannerHeightSV.value,
       hostHeight: hostHeightSV.value,
       fallbackSheetBottomInset: effectiveSheetBottomInset,
+      usesNativeObscuredInsets,
     });
-    return { visible: vp.visible, scrollBottomInset: vp.scrollBottomInset };
+    return {
+      visible: vp.visible,
+      scrollBottomInset: vp.scrollBottomInset,
+      obscuredBottomInset: vp.obscuredBottomInset,
+    };
   });
   const viewportInteractive = viewportMetrics.visible;
   const scrollBottomInset = viewportMetrics.scrollBottomInset;
+  const obscuredBottomInset = viewportMetrics.obscuredBottomInset;
+  const obscuredBottomInsetRef = useRef(obscuredBottomInset);
+  obscuredBottomInsetRef.current = obscuredBottomInset;
   const webViewContentInset = useMemo(
     () => ({ top: 0, left: 0, bottom: scrollBottomInset, right: 0 }),
     [scrollBottomInset],
@@ -2411,6 +2427,9 @@ export function CobrowserWebViewPage({
       setLoading(true);
       setProgress(0.12);
       setWebError(null);
+      if (usesNativeObscuredInsets) {
+        applyCobrowserObscuredBottomInset(viewportTestId, obscuredBottomInsetRef.current);
+      }
       // 每次真实顶层导航开始（含 A→B 与同 URL 重载）立即推进文档世代并清零旧色，阻断旧文档迟到消息覆盖
       const nextBinding = createDocumentBinding(nextUrl, { pending: true });
       docThemeBindingRef.current = nextBinding;
@@ -2421,7 +2440,14 @@ export function CobrowserWebViewPage({
         surface: null,
       });
     },
-    [ownerIdentity, instanceIdentity, canonicalLoadUrl, createDocumentBinding],
+    [
+      ownerIdentity,
+      instanceIdentity,
+      canonicalLoadUrl,
+      createDocumentBinding,
+      usesNativeObscuredInsets,
+      viewportTestId,
+    ],
   );
 
   const handleLoadProgress = useCallback(
@@ -2486,6 +2512,9 @@ export function CobrowserWebViewPage({
         activeBinding = { ...activeBinding, navigationPending: false };
         docThemeBindingRef.current = activeBinding;
       }
+      if (usesNativeObscuredInsets) {
+        applyCobrowserObscuredBottomInset(viewportTestId, obscuredBottomInsetRef.current);
+      }
       try {
         webViewRef.current?.injectJavaScript(buildCobrowserThemeProbeJs(activeBinding.token));
         if (Platform.OS === 'android') {
@@ -2497,8 +2526,30 @@ export function CobrowserWebViewPage({
         // ignore native race
       }
     },
-    [ownerIdentity, instanceIdentity, createDocumentBinding, scrollBottomInset],
+    [
+      ownerIdentity,
+      instanceIdentity,
+      createDocumentBinding,
+      scrollBottomInset,
+      usesNativeObscuredInsets,
+      viewportTestId,
+    ],
   );
+
+  // iOS 26+ 原生 WKWebView.obscuredContentInsets 同步（零 DOM 启发式、零域名特判；不支持的旧系统/Android 安全空操作）
+  useEffect(() => {
+    if (!usesNativeObscuredInsets) return;
+    if (!canLoad || !activeLoadUrl || processTerminated !== null) return;
+    applyCobrowserObscuredBottomInset(viewportTestId, obscuredBottomInset);
+  }, [
+    usesNativeObscuredInsets,
+    canLoad,
+    activeLoadUrl,
+    processTerminated,
+    instanceIdentity,
+    viewportTestId,
+    obscuredBottomInset,
+  ]);
 
   // Android 端 sheet 档位变更时同步更新透明尾块高度（尽力保证常规网页尾端可滚出渐变与 sheet 上方）
   useEffect(() => {
@@ -2979,15 +3030,24 @@ export function CobrowserWebViewPage({
   const bannerShown = Boolean(activeBanner && bannerUnoccluded);
   bannerVisibleSV.value = bannerShown;
 
-  const updateViewportMetrics = useCallback((visible: boolean, nextInset: number) => {
-    setViewportMetrics((prev) =>
-      prev.visible === visible && prev.scrollBottomInset === nextInset
-        ? prev
-        : { visible, scrollBottomInset: nextInset },
-    );
-  }, []);
+  const updateViewportMetrics = useCallback(
+    (visible: boolean, nextInset: number, nextObscured: number) => {
+      setViewportMetrics((prev) =>
+        prev.visible === visible &&
+        prev.scrollBottomInset === nextInset &&
+        prev.obscuredBottomInset === nextObscured
+          ? prev
+          : {
+              visible,
+              scrollBottomInset: nextInset,
+              obscuredBottomInset: nextObscured,
+            },
+      );
+    },
+    [],
+  );
 
-  // UI 线程同步视口可见性与页尾滚动留白（正常 peek↔mid 拖拽期间 scrollBottomInset 恒为 96，零多余 React 重渲染）
+  // UI 线程同步视口可见性、页尾滚动留白与 iOS 26+ 原生 obscuredBottomInset（正常 peek↔mid 拖拽期间常量不变，零多余 React 重渲染）
   useAnimatedReaction(
     () => {
       const vp = computeCobrowserWebViewViewportLayout({
@@ -2999,16 +3059,28 @@ export function CobrowserWebViewPage({
         bannerHeight: bannerHeightSV.value,
         hostHeight: hostHeightSV.value,
         fallbackSheetBottomInset: effectiveSheetBottomInset,
+        usesNativeObscuredInsets,
       });
-      return `${vp.visible ? 1 : 0}:${vp.scrollBottomInset}`;
+      return `${vp.visible ? 1 : 0}:${vp.scrollBottomInset}:${vp.obscuredBottomInset}`;
     },
     (nextSig, prevSig) => {
       if (nextSig !== prevSig) {
         const parts = nextSig.split(':');
-        runOnJS(updateViewportMetrics)(parts[0] === '1', Number(parts[1]) || 0);
+        runOnJS(updateViewportMetrics)(
+          parts[0] === '1',
+          Number(parts[1]) || 0,
+          Number(parts[2]) || 0,
+        );
       }
     },
-    [hasSheetTopY, sheetTopYMax, topInset, effectiveSheetBottomInset, updateViewportMetrics],
+    [
+      hasSheetTopY,
+      sheetTopYMax,
+      topInset,
+      effectiveSheetBottomInset,
+      usesNativeObscuredInsets,
+      updateViewportMetrics,
+    ],
   );
 
   useEffect(() => {
@@ -3021,8 +3093,9 @@ export function CobrowserWebViewPage({
       bannerHeight: bannerHeightSV.value,
       hostHeight: hostHeightSV.value,
       fallbackSheetBottomInset: effectiveSheetBottomInset,
+      usesNativeObscuredInsets,
     });
-    updateViewportMetrics(vp.visible, vp.scrollBottomInset);
+    updateViewportMetrics(vp.visible, vp.scrollBottomInset, vp.obscuredBottomInset);
   }, [
     hasSheetTopY,
     activeSheetTopY,
@@ -3032,6 +3105,7 @@ export function CobrowserWebViewPage({
     bannerHeightSV,
     hostHeightSV,
     effectiveSheetBottomInset,
+    usesNativeObscuredInsets,
     updateViewportMetrics,
   ]);
 
@@ -3045,6 +3119,7 @@ export function CobrowserWebViewPage({
       bannerHeight: bannerHeightSV.value,
       hostHeight: hostHeightSV.value,
       fallbackSheetBottomInset: effectiveSheetBottomInset,
+      usesNativeObscuredInsets,
     });
     if (vp.usesLiveHeight) {
       return {
@@ -3310,8 +3385,9 @@ export function CobrowserWebViewPage({
         ) : (
           <Reanimated.View
             style={[styles.webViewport, webViewportAnimStyle]}
+            collapsable={false}
             pointerEvents={viewportInteractive && !infoOverlayActive ? 'auto' : 'none'}
-            testID={`cobrowser-web-viewport-${tab.key}`}
+            testID={viewportTestId}
           >
             <WebView
               key={instanceIdentity}
