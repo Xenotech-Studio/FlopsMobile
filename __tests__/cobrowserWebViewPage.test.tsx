@@ -2884,7 +2884,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     }
   });
 
-  test('iOS 26+ 原生 obscuredContentInsets 集成：WebView 整框延至抽屉上沿、同步设置 48pt obscuredInset 与 48pt contentInset，并在极窄态归零；iOS 15–18 静默回退 96pt', async () => {
+  test('iOS 26+ 原生 obscuredContentInsets 安全机制：不透明唯一 nativeID、确认前保守保持 96pt、确认后切 48pt、失败回退 96pt，切账号/失权/重挂载/卸载均取消旧请求并丢弃迟到回执', async () => {
     const flattenStyle = (style: unknown): Record<string, unknown> => {
       if (!style) return {};
       if (Array.isArray(style)) {
@@ -2895,24 +2895,42 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       }
       return typeof style === 'object' ? (style as Record<string, unknown>) : {};
     };
+    type Receipt = { applied: boolean; appliedBottom: number; reason: string };
+    const createDeferred = () => {
+      let resolve!: (v: Receipt) => void;
+      const promise = new Promise<Receipt>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+
     const origOs = Platform.OS;
     const origModule = NativeModules.FlopsWebViewInsetModule;
-    const setObscuredBottomInset = jest.fn();
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const pendingCalls: Array<{ nativeId: string; bottom: number; deferred: ReturnType<typeof createDeferred> }> = [];
+    const setObscuredBottomInset = jest.fn((nativeId: string, bottom: number) => {
+      const deferred = createDeferred();
+      pendingCalls.push({ nativeId, bottom, deferred });
+      return deferred.promise;
+    });
+    const cancelObscuredBottomInset = jest.fn();
+
     try {
       Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
       NativeModules.FlopsWebViewInsetModule = {
         isObscuredContentInsetsSupported: true,
         setObscuredBottomInset,
+        cancelObscuredBottomInset,
       };
-      const tab = makeTab('https://flops.example.com/workspace');
+      const tab = makeTab('https://secret-host.example.com/private?token=abc');
       const sheetTopY = { value: 644 } as any;
       let tree!: TestRenderer.ReactTestRenderer;
       await act(async () => {
         tree = TestRenderer.create(
           <CobrowserWebViewPage
             tab={tab}
-            accountKey="u1|https://flops.test"
-            conversationId="conv-ios26"
+            accountKey="secret-user-1|https://flops.test"
+            conversationId="conv-secret-1"
             isFocused
             workspaceVisible
             deviceSummary={ONLINE_SUMMARY}
@@ -2927,12 +2945,57 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       });
 
       const vpNode = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' });
+      const instNode = tree.root.findByProps({ testID: 'cobrowser-web-instance-shared:t1' });
+      const firstNativeId = String(instNode.props.nativeID || '');
       expect(vpNode.props.collapsable).toBe(false);
-      expect(flattenStyle(vpNode.props.style)).toMatchObject({
-        height: 532,
-        opacity: 1,
+      expect(instNode.props.collapsable).toBe(false);
+      expect(flattenStyle(vpNode.props.style)).toMatchObject({ height: 532, opacity: 1 });
+      // 1) 不透明唯一 ID，绝不泄露账号/会话/URL/tabKey
+      expect(firstNativeId).toMatch(/^cbwv_\d+_[a-z0-9]+$/);
+      expect(firstNativeId).not.toContain('secret-user');
+      expect(firstNativeId).not.toContain('conv-secret');
+      expect(firstNativeId).not.toContain('shared:t1');
+      expect(firstNativeId).not.toContain('secret-host');
+
+      // 2) 原生回执未到达前：必须保守保持 contentInset.bottom=96（绝不提前切 48pt）
+      expect(pendingCalls).toHaveLength(1);
+      expect(pendingCalls[0].nativeId).toBe(firstNativeId);
+      expect(pendingCalls[0].bottom).toBe(48);
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 96,
+        right: 0,
       });
-      expect(setObscuredBottomInset).toHaveBeenCalledWith('cobrowser-web-viewport-shared:t1', 48);
+
+      // 3) 首次查找失败（not_found）-> 明确保持 96pt 并输出非敏感诊断日志
+      await act(async () => {
+        pendingCalls[0].deferred.resolve({ applied: false, appliedBottom: 0, reason: 'not_found' });
+        await Promise.resolve();
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 96,
+        right: 0,
+      });
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('reason=not_found'));
+      expect(warnSpy.mock.calls.flat().join(' ')).not.toContain('secret-user');
+      expect(warnSpy.mock.calls.flat().join(' ')).not.toContain('token=abc');
+
+      // 4) onLoadEnd 时因尚未确认，自动重试并收到原生 applied=true 回执 -> 正式切换至 48pt 对偶策略
+      await act(async () => {
+        (
+          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
+            nativeEvent?: { url?: string };
+          }) => void
+        )({ nativeEvent: { url: 'https://secret-host.example.com/private?token=abc' } });
+      });
+      expect(pendingCalls).toHaveLength(2);
+      await act(async () => {
+        pendingCalls[1].deferred.resolve({ applied: true, appliedBottom: 48, reason: 'ok' });
+        await Promise.resolve();
+      });
       expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
         top: 0,
         left: 0,
@@ -2940,25 +3003,62 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         right: 0,
       });
 
-      // onLoadEnd 再次确认原生 inset 已应用
-      setObscuredBottomInset.mockClear();
+      // 5) 跨账号/跨会话切换（同一 tab.key）：立即取消旧 nativeID、铸造全新 nativeID、先回退 96pt；
+      //    即使旧实例迟到回执返回 applied=true，也绝不污染新实例
+      cancelObscuredBottomInset.mockClear();
       await act(async () => {
-        (
-          mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e?: {
-            nativeEvent?: { url?: string };
-          }) => void
-        )({ nativeEvent: { url: 'https://flops.example.com/workspace' } });
+        tree.update(
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="user-2|https://flops.test"
+            conversationId="conv-2"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={276}
+            sheetBottomInset={230}
+          />,
+        );
       });
-      expect(setObscuredBottomInset).toHaveBeenCalledWith('cobrowser-web-viewport-shared:t1', 48);
+      const secondNativeId = String(
+        tree.root.findByProps({ testID: 'cobrowser-web-instance-shared:t1' }).props.nativeID || '',
+      );
+      expect(secondNativeId).toMatch(/^cbwv_\d+_[a-z0-9]+$/);
+      expect(secondNativeId).not.toBe(firstNativeId);
+      expect(cancelObscuredBottomInset).toHaveBeenCalledWith(firstNativeId);
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 96,
+        right: 0,
+      });
+      const secondCall = pendingCalls[pendingCalls.length - 1];
+      expect(secondCall.nativeId).toBe(secondNativeId);
 
-      // 极窄压缩（sheetTopY=128 -> rawHeight=16 < 24）：obscuredInset 与 contentInset.bottom 同步归零
+      // 确认新实例收到回执后才切换 48pt
+      await act(async () => {
+        secondCall.deferred.resolve({ applied: true, appliedBottom: 48, reason: 'ok' });
+        await Promise.resolve();
+      });
+      expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
+        top: 0,
+        left: 0,
+        bottom: 48,
+        right: 0,
+      });
+
+      // 6) 极窄压缩（sheetTopY=128 -> rawHeight=16 < 24）：目标 inset 归 0，contentInset.bottom 同步归 0
       sheetTopY.value = 128;
       await act(async () => {
         tree.update(
           <CobrowserWebViewPage
             tab={tab}
-            accountKey="u1|https://flops.test"
-            conversationId="conv-ios26"
+            accountKey="user-2|https://flops.test"
+            conversationId="conv-2"
             isFocused
             workspaceVisible
             deviceSummary={ONLINE_SUMMARY}
@@ -2971,10 +3071,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           />,
         );
       });
-      expect(setObscuredBottomInset).toHaveBeenLastCalledWith(
-        'cobrowser-web-viewport-shared:t1',
-        0,
-      );
+      expect(pendingCalls[pendingCalls.length - 1].bottom).toBe(0);
       expect(mockWebViewPropsLog[mockWebViewPropsLog.length - 1].contentInset).toEqual({
         top: 0,
         left: 0,
@@ -2982,15 +3079,54 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         right: 0,
       });
 
+      // 7) 失权（canLoad 变 false）与卸载：立即取消当前 nativeID
+      cancelObscuredBottomInset.mockClear();
+      const revokedTab = {
+        ...tab,
+        provenance: 'unverifiable_no_instance' as const,
+        devices: [],
+        hasOnlineDevice: false,
+      };
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={revokedTab}
+            accountKey="user-2|https://flops.test"
+            conversationId="conv-2"
+            isFocused
+            workspaceVisible
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetTopY}
+            sheetTopYMax={682}
+            topInset={112}
+            viewportBottomInset={276}
+            sheetBottomInset={230}
+          />,
+        );
+      });
+      expect(cancelObscuredBottomInset).toHaveBeenCalledWith(secondNativeId);
+
+      // 即使先前挂起的 secondNativeId 请求在失权后迟到返回 applied=true，也不会触发崩溃或误写入
+      await act(async () => {
+        pendingCalls[pendingCalls.length - 1].deferred.resolve({
+          applied: true,
+          appliedBottom: 0,
+          reason: 'ok',
+        });
+        await Promise.resolve();
+      });
+
       await act(async () => {
         tree.unmount();
       });
 
-      // iOS 15–18 回退（isObscuredContentInsetsSupported=false）：不调用原生模块，保持 contentInset.bottom=96
+      // 8) iOS 15–18 回退（isObscuredContentInsetsSupported=false）：不调用原生模块，保持 contentInset.bottom=96
       setObscuredBottomInset.mockClear();
       NativeModules.FlopsWebViewInsetModule = {
         isObscuredContentInsetsSupported: false,
         setObscuredBottomInset,
+        cancelObscuredBottomInset,
       };
       sheetTopY.value = 644;
       await act(async () => {
@@ -3023,6 +3159,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         tree.unmount();
       });
     } finally {
+      warnSpy.mockRestore();
       Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
       NativeModules.FlopsWebViewInsetModule = origModule;
     }

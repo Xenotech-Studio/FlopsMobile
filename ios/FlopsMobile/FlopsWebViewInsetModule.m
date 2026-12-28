@@ -1,5 +1,9 @@
 #import <React/RCTBridgeModule.h>
 
 @interface RCT_EXTERN_MODULE(FlopsWebViewInsetModule, NSObject)
-RCT_EXTERN_METHOD(setObscuredBottomInset:(NSString *)viewIdentifier bottomInset:(nonnull NSNumber *)bottomInset)
+RCT_EXTERN_METHOD(setObscuredBottomInset:(NSString *)nativeId
+                  bottomInset:(nonnull NSNumber *)bottomInset
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(cancelObscuredBottomInset:(NSString *)nativeId)
 @end
