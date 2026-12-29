@@ -1525,8 +1525,16 @@ export function ChatScreen({
   /* composer 是原生 FlowDocInputView（UITextView / EditText），不在 RN TextInputState 注册
    * 表里——Keyboard.dismiss() 找不到 first responder，且会另起一条 keyboard-will-hide 通知
    * 流跟 native blur 的键盘动画打架，所以这里只调 native blur。 */
+  const [composerFocused, setComposerFocused] = useState(false);
+  const handleComposerFocus = useCallback(() => {
+    setComposerFocused(true);
+  }, []);
+  const handleComposerBlur = useCallback(() => {
+    setComposerFocused(false);
+  }, []);
   const dismissComposer = useCallback(() => {
     composerAdapterRef.current?.blur();
+    setComposerFocused(false);
   }, []);
   /* Android composer 卡片按下放大 —— 跟 TodayScreen 搜索框胶囊同款 RNGH LongPress + worklet
    * spring scale。Tap 在 EditText 区域容易被 native gesture 抢 ownership 提前打断，所以
@@ -1651,6 +1659,11 @@ export function ChatScreen({
     composerAccessRef.current = { edit: composerCanEdit, act: composerCanAct };
     return () => { composerAccessRef.current = { edit: false, act: false }; };
   }, [composerCanEdit, composerCanAct]);
+  useEffect(() => {
+    if (!composerCanEdit) {
+      setComposerFocused(false);
+    }
+  }, [composerCanEdit, conversationId]);
   /** 正在执行 resumeV2Stream（含 AppState 恢复），用于空占位文案显示 Resuming... */
   const [v2ResumeUiActive, setV2ResumeUiActive] = useState(false);
   /** bgPauseRecoveringRef 的渲染镜像：为 true 时不显示「Flops未回复任何内容」，
@@ -2005,8 +2018,15 @@ export function ChatScreen({
     ownerKey: string;
     addressEditing: boolean;
     webInputFocused: boolean;
+    webInputKeyboardDismissed: boolean;
     crossOriginIframe: boolean;
-  }>({ ownerKey: '', addressEditing: false, webInputFocused: false, crossOriginIframe: false });
+  }>({
+    ownerKey: '',
+    addressEditing: false,
+    webInputFocused: false,
+    webInputKeyboardDismissed: false,
+    crossOriginIframe: false,
+  });
   const [cobrowserKeyboardVisible, setCobrowserKeyboardVisible] = useState(false);
   useEffect(() => {
     const onShow = () => setCobrowserKeyboardVisible(true);
@@ -2022,7 +2042,12 @@ export function ChatScreen({
     };
   }, []);
   const handleCobrowserInputFocusChange = useCallback(
-    (next: { addressEditing: boolean; webInputFocused: boolean; crossOriginIframe: boolean }) => {
+    (next: {
+      addressEditing: boolean;
+      webInputFocused: boolean;
+      webInputKeyboardDismissed: boolean;
+      crossOriginIframe: boolean;
+    }) => {
       setCobrowserInputFocusState((prev) => {
         const nextOwner =
           (next.addressEditing || next.webInputFocused || next.crossOriginIframe) &&
@@ -2031,11 +2056,13 @@ export function ChatScreen({
             : '';
         const addr = nextOwner ? next.addressEditing : false;
         const web = nextOwner ? next.webInputFocused : false;
+        const webDismissed = nextOwner && web ? next.webInputKeyboardDismissed : false;
         const xIframe = nextOwner ? next.crossOriginIframe : false;
         if (
           prev.ownerKey === nextOwner &&
           prev.addressEditing === addr &&
           prev.webInputFocused === web &&
+          prev.webInputKeyboardDismissed === webDismissed &&
           prev.crossOriginIframe === xIframe
         ) {
           return prev;
@@ -2044,6 +2071,7 @@ export function ChatScreen({
           ownerKey: nextOwner,
           addressEditing: addr,
           webInputFocused: web,
+          webInputKeyboardDismissed: webDismissed,
           crossOriginIframe: xIframe,
         };
       });
@@ -2421,6 +2449,7 @@ export function ChatScreen({
    * 也是这个意思）。不钳的话最高档 + 全键盘会把把手推到屏幕外、拖都拖不着。
    * peek / mid 这些常用档位留白足够，实际就是完整跟随。
    */
+  const effectiveComposerFocused = composerFocused || Boolean(userMessageEdit);
   const activeCobrowserInputFocus =
     collabActive && cobrowserInputFocusState.ownerKey === collabWorkspaceOwnerKey
       ? cobrowserInputFocusState
@@ -2430,9 +2459,10 @@ export function ChatScreen({
     isCobrowserMode: true,
     addressEditing: Boolean(activeCobrowserInputFocus?.addressEditing),
     webInputFocused: Boolean(activeCobrowserInputFocus?.webInputFocused),
+    webInputKeyboardDismissed: Boolean(activeCobrowserInputFocus?.webInputKeyboardDismissed),
     crossOriginIframeActive: Boolean(activeCobrowserInputFocus?.crossOriginIframe),
     keyboardVisible: cobrowserKeyboardVisible,
-    composerFocused: false,
+    composerFocused: effectiveComposerFocused,
   });
   const cobrowserChatHiddenRef = useRef(cobrowserChatHidden);
   cobrowserChatHiddenRef.current = cobrowserChatHidden;
@@ -8499,6 +8529,7 @@ export function ChatScreen({
               onCobrowserChromeChange={handleCobrowserChromeChange}
               onRequestCobrowserEditingSpace={handleRequestCobrowserEditingSpace}
               onCobrowserInputFocusChange={handleCobrowserInputFocusChange}
+              composerFocused={effectiveComposerFocused}
               kbAnimHeight={kbAnimHeight}
               hostHeight={collabHostHeight}
               bottomSafeInset={restingNavInset}
@@ -9472,6 +9503,8 @@ export function ChatScreen({
                     initialDocument={composerCanEdit ? composerDoc : draftToSlateDocument(EMPTY_COMPOSER_DRAFT).doc}
                     onChange={handleComposerDocChange}
                     onSubmitOnEnter={handleSendMessage}
+                    onFocus={handleComposerFocus}
+                    onBlur={handleComposerBlur}
                     placeholder={showEmpty ? '输入你的第一句话...' : '输入消息'}
                     placeholderColor={colors.placeholder}
                     textColor={colors.textPrimary}

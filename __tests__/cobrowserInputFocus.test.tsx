@@ -174,6 +174,32 @@ jest.mock('../src/hooks/useCobrowserTabs', () => ({
   useCobrowserTabs: (...args: unknown[]) => mockUseCobrowserTabs(...args),
 }));
 
+const mockFlowDocNativeProps: Record<string, unknown> = {};
+jest.mock('../src/flowdoc-native-input/spec/FlowDocInputViewNativeComponent', () => {
+  const ReactLib = require('react');
+  const { View } = require('react-native');
+  const MockNative = ReactLib.forwardRef((props: Record<string, unknown>, ref: unknown) => {
+    Object.assign(mockFlowDocNativeProps, props);
+    return ReactLib.createElement(View, { testID: 'mock-flowdoc-native', ref });
+  });
+  return {
+    __esModule: true,
+    default: MockNative,
+    Commands: {
+      insertPill: jest.fn(),
+      removePill: jest.fn(),
+      setContent: jest.fn(),
+      focus: jest.fn(),
+      blur: jest.fn(),
+      toggleMark: jest.fn(),
+      setLink: jest.fn(),
+      setSelection: jest.fn(),
+      insertEquation: jest.fn(),
+      updateEquation: jest.fn(),
+    },
+  };
+});
+
 import {
   buildCobrowserInputFocusProbeJs,
   COBROWSER_INPUT_FOCUS_MESSAGE_TYPE,
@@ -186,6 +212,7 @@ import { computeCobrowserDockLayout } from '../src/utils/cobrowserDockGeometry';
 import { PRESS_SPRING_CONFIG } from '../src/constants/animation';
 import { GLASS_CAPSULE_RELEASE_SPRING } from '../src/components/BouncyGlassCard';
 import { WorkspaceBody } from '../src/screens/chat/WorkspaceBody';
+import { FlowDocSlateAdapter } from '../src/flowdoc-native-input/FlowDocSlateAdapter';
 import { applyCollabLayoutPayload, EMPTY_COLLAB_LAYOUT } from '../src/utils/collabLayout';
 import { mergeCobrowserTabs, normalizeCobrowserDevices } from '../src/utils/cobrowserTabs';
 
@@ -207,8 +234,8 @@ function findPressable(tree: TestRenderer.ReactTestRenderer, testID: string) {
 
 function makeFakeDomSandbox(opts?: { href?: string; origin?: string }) {
   const posted: string[] = [];
-  const docListeners: Record<string, Array<() => void>> = {};
-  const winListeners: Record<string, Array<() => void>> = {};
+  const docListeners: Record<string, Array<(ev?: unknown) => void>> = {};
+  const winListeners: Record<string, Array<(ev?: unknown) => void>> = {};
   const href = opts?.href ?? 'https://app.example.com/login';
   const origin = opts?.origin ?? 'https://app.example.com';
 
@@ -217,7 +244,7 @@ function makeFakeDomSandbox(opts?: { href?: string; origin?: string }) {
     documentElement: { nodeType: 1, tagName: 'HTML' },
     activeElement: null as unknown,
     hidden: false,
-    addEventListener(type: string, fn: () => void) {
+    addEventListener(type: string, fn: (ev?: unknown) => void) {
       (docListeners[type] = docListeners[type] || []).push(fn);
     },
   };
@@ -230,7 +257,7 @@ function makeFakeDomSandbox(opts?: { href?: string; origin?: string }) {
         posted.push(String(msg));
       },
     },
-    addEventListener(type: string, fn: () => void) {
+    addEventListener(type: string, fn: (ev?: unknown) => void) {
       (winListeners[type] = winListeners[type] || []).push(fn);
     },
     setTimeout,
@@ -245,6 +272,7 @@ function makeFakeDomSandbox(opts?: { href?: string; origin?: string }) {
     document: documentObj,
     setTimeout,
     clearTimeout,
+    Date,
     Symbol,
     WeakSet,
   };
@@ -258,11 +286,11 @@ function makeFakeDomSandbox(opts?: { href?: string; origin?: string }) {
     run(script: string) {
       vm.runInContext(script, sandbox);
     },
-    fireDoc(type: string) {
-      for (const fn of docListeners[type] || []) fn();
+    fireDoc(type: string, ev?: unknown) {
+      for (const fn of docListeners[type] || []) fn(ev);
     },
-    fireWin(type: string) {
-      for (const fn of winListeners[type] || []) fn();
+    fireWin(type: string, ev?: unknown) {
+      for (const fn of winListeners[type] || []) fn(ev);
     },
   };
 }
@@ -286,7 +314,7 @@ describe('cobrowserInputFocus: 网页可编辑焦点探针、跨域边界与横�
       });
 
     // 初始 body：focused = false
-    expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: false });
+    expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: false, reengage: false });
 
     // 1) 普通 div / button / checkbox / readOnly / disabled：绝不误触发 focused=true
     for (const nonEditable of [
@@ -302,7 +330,7 @@ describe('cobrowserInputFocus: 网页可编辑焦点探针、跨域边界与横�
     ]) {
       dom.documentObj.activeElement = nonEditable;
       dom.fireDoc('focusin');
-      expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: false });
+      expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: false, reengage: false });
     }
 
     // 2) text / email / password / textarea / contenteditable：全部精确上报 focused=true 且不包含任何 value/id/name
@@ -323,33 +351,59 @@ describe('cobrowserInputFocus: 网页可编辑焦点探针、跨域边界与横�
       expect(raw).not.toContain('secret');
       expect(raw).not.toContain('alice@example.com');
       expect(raw).not.toContain('user_email');
-      expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false });
+      expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false, reengage: false });
     }
 
-    // 3) 输入框 A→B 切换：focusout 后在 100ms 防抖内落入新 input，绝不闪烁上报 focused=false
+    // 3) 输入框 A→B 切换：focusout 后在 100ms 防抖内落入新 input，绝不闪烁上报 focused=false，且新元素发出最新 focused=true
     const countBeforeHandoff = dom.posted.length;
     dom.documentObj.activeElement = dom.documentObj.body;
     dom.fireDoc('focusout');
     jest.advanceTimersByTime(COBROWSER_WEB_INPUT_BLUR_DEBOUNCE_MS - 20);
-    dom.documentObj.activeElement = { nodeType: 1, tagName: 'INPUT', type: 'password' };
+    const inputB = { nodeType: 1, tagName: 'INPUT', type: 'password', value: 'top-secret-b' };
+    dom.documentObj.activeElement = inputB;
     dom.fireDoc('focusin');
     jest.advanceTimersByTime(200);
-    expect(dom.posted.length).toBe(countBeforeHandoff); // 全程保持 focused=true，零闪烁
+    const handoffMsgs = dom.posted
+      .slice(countBeforeHandoff)
+      .map((raw) =>
+        parseCobrowserInputFocusMessage(raw, {
+          expectedToken: 'tok_focus_1',
+          expectedUrl: 'https://app.example.com/login',
+        }),
+      );
+    expect(handoffMsgs.every((m) => m?.focused === true)).toBe(true); // 全程无 focused=false 闪烁
+
+    // 3b) 再次点按同一已聚焦输入框（浏览器不会再派发 focusin）：被动 pointerdown/click 上报 reengage=true 且零值泄露
+    jest.advanceTimersByTime(200);
+    const countBeforeReengage = dom.posted.length;
+    dom.fireDoc('pointerdown', { target: inputB });
+    expect(dom.posted.length).toBe(countBeforeReengage + 1);
+    expect(dom.posted[dom.posted.length - 1]).not.toContain('top-secret-b');
+    expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false, reengage: true });
 
     // 4) 真正 blur 到 body：100ms 后上报 focused=false
     dom.documentObj.activeElement = dom.documentObj.body;
     dom.fireDoc('focusout');
     jest.advanceTimersByTime(COBROWSER_WEB_INPUT_BLUR_DEBOUNCE_MS + 10);
-    expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: false });
+    expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: false, reengage: false });
 
-    // 5) 开放 Shadow DOM 内输入框：穿透 shadowRoot.activeElement 精确识别
-    dom.documentObj.activeElement = {
+    // 5) 开放 Shadow DOM 内输入框：穿透 shadowRoot.activeElement 精确识别，且支持 composedPath 重触
+    const shadowInnerInput = { nodeType: 1, tagName: 'INPUT', type: 'search', value: 'shadow-q' };
+    const shadowHost = {
       nodeType: 1,
       tagName: 'CUSTOM-INPUT',
-      shadowRoot: { activeElement: { nodeType: 1, tagName: 'INPUT', type: 'search' } },
+      shadowRoot: { activeElement: shadowInnerInput },
     };
+    dom.documentObj.activeElement = shadowHost;
     dom.fireDoc('focusin');
-    expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false });
+    expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false, reengage: false });
+    jest.advanceTimersByTime(200);
+    dom.fireDoc('pointerdown', {
+      target: shadowHost,
+      composedPath: () => [shadowInnerInput, shadowHost, dom.documentObj.body],
+    });
+    expect(dom.posted[dom.posted.length - 1]).not.toContain('shadow-q');
+    expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false, reengage: true });
 
     // 6) 同源 iframe 内 textarea：穿透 contentDocument 精确识别
     const sameOriginDoc = {
@@ -364,7 +418,7 @@ describe('cobrowserInputFocus: 网页可编辑焦点探针、跨域边界与横�
       contentDocument: sameOriginDoc,
     };
     dom.fireDoc('focusin');
-    expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false });
+    expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false, reengage: false });
 
     // 7) 跨域 iframe（SecurityError）：绝不虚报 focused=true，诚实上报 crossOriginIframe=true
     const crossOriginIframe = {
@@ -377,11 +431,11 @@ describe('cobrowserInputFocus: 网页可编辑焦点探针、跨域边界与横�
     dom.documentObj.activeElement = crossOriginIframe;
     dom.fireWin('blur');
     jest.advanceTimersByTime(COBROWSER_WEB_INPUT_BLUR_DEBOUNCE_MS + 10);
-    expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: true });
+    expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: true, reengage: false });
 
     // 8) pagehide 立即清零，无需等防抖
     dom.fireWin('pagehide');
-    expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: false });
+    expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: false, reengage: false });
   });
 
   test('严格拦截伪造/过期 token/非顶层 frame/跨源消息；横竖屏统一隐藏裁决不排除横屏', () => {
@@ -398,7 +452,7 @@ describe('cobrowserInputFocus: 网页可编辑焦点探针、跨域边界与横�
         expectedToken: 'tok_curr',
         expectedUrl: 'https://apple.example.com/sign-in',
       }),
-    ).toEqual({ focused: true, crossOriginIframe: false });
+    ).toEqual({ focused: true, crossOriginIframe: false, reengage: false });
 
     // 过期 token / 跨源 / iframe 均拒绝
     expect(
@@ -477,6 +531,54 @@ describe('cobrowserInputFocus: 网页可编辑焦点探针、跨域边界与横�
         composerFocused: true,
       }),
     ).toBe(false);
+
+    // 统一状态机：网页 DOM 仍聚焦但软键盘收起（webInputKeyboardDismissed=true）时恢复聊天区；
+    // 软键盘再次弹起且 composer 未聚焦时立即再隐藏；若改为聚焦聊天 composer 则保持聊天区可见！
+    expect(
+      resolveCobrowserShouldHideChat({
+        collabActive: true,
+        isCobrowserMode: true,
+        addressEditing: false,
+        webInputFocused: true,
+        webInputKeyboardDismissed: true,
+        keyboardVisible: false,
+        composerFocused: false,
+      }),
+    ).toBe(false);
+    expect(
+      resolveCobrowserShouldHideChat({
+        collabActive: true,
+        isCobrowserMode: true,
+        addressEditing: false,
+        webInputFocused: true,
+        webInputKeyboardDismissed: true,
+        keyboardVisible: true,
+        composerFocused: false,
+      }),
+    ).toBe(true);
+    expect(
+      resolveCobrowserShouldHideChat({
+        collabActive: true,
+        isCobrowserMode: true,
+        addressEditing: false,
+        webInputFocused: true,
+        webInputKeyboardDismissed: true,
+        keyboardVisible: true,
+        composerFocused: true,
+      }),
+    ).toBe(false);
+    // 即使在 IME 切换瞬间（keyboardVisible 短暂 false 但 webInputKeyboardDismissed 仍 false），绝不闪烁恢复
+    expect(
+      resolveCobrowserShouldHideChat({
+        collabActive: true,
+        isCobrowserMode: true,
+        addressEditing: false,
+        webInputFocused: true,
+        webInputKeyboardDismissed: false,
+        keyboardVisible: false,
+        composerFocused: false,
+      }),
+    ).toBe(true);
   });
 
   test('编辑态地址栏跟键盘几何（followKeyboardWhenEditing）复刻 TodayScreen 搜索框：键盘收起保安全区、键盘弹起贴紧 12pt 且不侵入顶栏', () => {
@@ -646,6 +748,7 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
         convId?: string;
         chatHidden?: boolean;
         workspaceVisible?: boolean;
+        composerFocused?: boolean;
       }) => (
         <WorkspaceBody
           conversationId={opts?.convId ?? 'conv-focus'}
@@ -653,6 +756,7 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
           workspaceVisible={opts?.workspaceVisible ?? true}
           onSelectTab={jest.fn()}
           onCobrowserInputFocusChange={onInputFocusChange}
+          composerFocused={opts?.composerFocused ?? false}
           kbAnimHeight={kbAnimHeight}
           hostHeight={852}
           bottomSafeInset={34}
@@ -729,6 +833,7 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       expect(onInputFocusChange).toHaveBeenLastCalledWith({
         addressEditing: true,
         webInputFocused: false,
+        webInputKeyboardDismissed: false,
         crossOriginIframe: false,
       });
 
@@ -746,7 +851,61 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       );
       expect(fadeStyle.opacity).toBe(0);
 
-      // 3) Android 物理返回键退出地址编辑 → 立即恢复 addressEditing=false
+      // 2b) 缺口 1 专项回归：地址编辑期软键盘关闭（keyboardDidHide）但 TextInput.isFocused() 仍为 true：
+      //     - 120ms 内 IME/表情键盘切换（hide → show）不退出编辑、不闪烁；
+      //     - 真正关闭软键盘（hide 后超过 260ms 无 show）时，即使 TextInput.isFocused() 仍返回 true，
+      //       也必须主动 blur 并退出 addressEditing=false 恢复聊天区！
+      const addrInputNode = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+      const addrInputInstance = addrInputNode.instance as {
+        isFocused?: () => boolean;
+        blur?: () => void;
+      } | null;
+      const blurSpy = jest.fn();
+      if (addrInputInstance) {
+        addrInputInstance.isFocused = () => true;
+        addrInputInstance.blur = blurSpy;
+      }
+      act(() => {
+        for (const fn of kbListeners.keyboardDidShow || []) fn();
+        for (const fn of kbListeners.keyboardDidHide || []) fn();
+      });
+      act(() => {
+        jest.advanceTimersByTime(120);
+        for (const fn of kbListeners.keyboardDidShow || []) fn();
+        jest.advanceTimersByTime(COBROWSER_KEYBOARD_HIDE_RECOVERY_MS + 50);
+      });
+      expect(onInputFocusChange).toHaveBeenLastCalledWith({
+        addressEditing: true,
+        webInputFocused: false,
+        webInputKeyboardDismissed: false,
+        crossOriginIframe: false,
+      });
+      expect(blurSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        for (const fn of kbListeners.keyboardDidHide || []) fn();
+        jest.advanceTimersByTime(COBROWSER_KEYBOARD_HIDE_RECOVERY_MS + 20);
+      });
+      expect(onInputFocusChange).toHaveBeenLastCalledWith({
+        addressEditing: false,
+        webInputFocused: false,
+        webInputKeyboardDismissed: false,
+        crossOriginIframe: false,
+      });
+      if (addrInputInstance) {
+        expect(blurSpy).toHaveBeenCalledTimes(1);
+      }
+
+      // 3) 再次进入地址编辑并用 Android 物理返回键退出 → 立即恢复 addressEditing=false
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      expect(onInputFocusChange).toHaveBeenLastCalledWith({
+        addressEditing: true,
+        webInputFocused: false,
+        webInputKeyboardDismissed: false,
+        crossOriginIframe: false,
+      });
       expect(backHandlerFn).not.toBeNull();
       await act(async () => {
         expect(backHandlerFn?.()).toBe(true);
@@ -754,6 +913,7 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       expect(onInputFocusChange).toHaveBeenLastCalledWith({
         addressEditing: false,
         webInputFocused: false,
+        webInputKeyboardDismissed: false,
         crossOriginIframe: false,
       });
 
@@ -791,10 +951,11 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       expect(onInputFocusChange).toHaveBeenLastCalledWith({
         addressEditing: false,
         webInputFocused: true,
+        webInputKeyboardDismissed: false,
         crossOriginIframe: false,
       });
 
-      // 5) 键盘弹起后，先模拟中英文/表情键盘切换瞬间（hide 后 120ms 内立刻 re-show）→ 绝不误恢复
+      // 5) 键盘弹起后，先模拟中英文/表情键盘切换瞬间（hide 后 120ms 内立刻 re-show）→ 绝不误恢复、不闪烁
       act(() => {
         for (const fn of kbListeners.keyboardDidShow || []) fn();
         for (const fn of kbListeners.keyboardDidHide || []) fn();
@@ -807,21 +968,115 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       expect(onInputFocusChange).toHaveBeenLastCalledWith({
         addressEditing: false,
         webInputFocused: true,
+        webInputKeyboardDismissed: false,
         crossOriginIframe: false,
       });
 
-      // 6) 真正异常关闭键盘（Android 返回键收起输入法但 DOM 未发 blur）：260ms 后自动恢复，杜绝残留隐藏
+      // 6) 缺口 2 核心回归：软键盘收起但网页 DOM 仍保持焦点（无 blur / 无新 focusin）：
+      //    a) 260ms 后不抹除 webInputFocused，而是切为 webInputKeyboardDismissed=true → 聊天区恢复可见；
       await act(async () => {
         for (const fn of kbListeners.keyboardDidHide || []) fn();
         jest.advanceTimersByTime(COBROWSER_KEYBOARD_HIDE_RECOVERY_MS + 20);
       });
-      expect(onInputFocusChange).toHaveBeenLastCalledWith({
+      const suspendedState =
+        onInputFocusChange.mock.calls[onInputFocusChange.mock.calls.length - 1][0];
+      expect(suspendedState).toEqual({
         addressEditing: false,
-        webInputFocused: false,
+        webInputFocused: true,
+        webInputKeyboardDismissed: true,
         crossOriginIframe: false,
       });
+      expect(
+        resolveCobrowserShouldHideChat({
+          collabActive: true,
+          isCobrowserMode: true,
+          addressEditing: suspendedState.addressEditing,
+          webInputFocused: suspendedState.webInputFocused,
+          webInputKeyboardDismissed: suspendedState.webInputKeyboardDismissed,
+          crossOriginIframeActive: suspendedState.crossOriginIframe,
+          keyboardVisible: false,
+          composerFocused: false,
+        }),
+      ).toBe(false);
 
-      // 7) 再次聚焦网页输入后切会话 / 收起工作区 → 立刻复位为 false，绝不跨会话残留隐藏
+      //    b) 用户再次点击同一个仍聚焦的输入框（零新 DOM focus 消息！）：系统键盘再次弹起 → 立即清零 keyboardDismissed 并重新隐藏聊天区！
+      await act(async () => {
+        for (const fn of kbListeners.keyboardDidShow || []) fn();
+      });
+      const reopenedState =
+        onInputFocusChange.mock.calls[onInputFocusChange.mock.calls.length - 1][0];
+      expect(reopenedState).toEqual({
+        addressEditing: false,
+        webInputFocused: true,
+        webInputKeyboardDismissed: false,
+        crossOriginIframe: false,
+      });
+      expect(
+        resolveCobrowserShouldHideChat({
+          collabActive: true,
+          isCobrowserMode: true,
+          addressEditing: reopenedState.addressEditing,
+          webInputFocused: reopenedState.webInputFocused,
+          webInputKeyboardDismissed: reopenedState.webInputKeyboardDismissed,
+          crossOriginIframeActive: reopenedState.crossOriginIframe,
+          keyboardVisible: true,
+          composerFocused: false,
+        }),
+      ).toBe(true);
+
+      //    c) 再次收起键盘恢复聊天区后，改为点击聊天 composer（真实 composerFocused=true + keyboardDidShow）：
+      //       绝不误重隐藏聊天区，且 composer 随后失焦收键盘时也不得反手隐藏聊天区！
+      await act(async () => {
+        for (const fn of kbListeners.keyboardDidHide || []) fn();
+        jest.advanceTimersByTime(COBROWSER_KEYBOARD_HIDE_RECOVERY_MS + 20);
+      });
+      await act(async () => {
+        tree.update(renderBody({ composerFocused: true }));
+      });
+      await act(async () => {
+        for (const fn of kbListeners.keyboardDidShow || []) fn();
+      });
+      const whileComposerState =
+        onInputFocusChange.mock.calls[onInputFocusChange.mock.calls.length - 1][0];
+      expect(whileComposerState).toEqual({
+        addressEditing: false,
+        webInputFocused: true,
+        webInputKeyboardDismissed: true,
+        crossOriginIframe: false,
+      });
+      expect(
+        resolveCobrowserShouldHideChat({
+          collabActive: true,
+          isCobrowserMode: true,
+          addressEditing: whileComposerState.addressEditing,
+          webInputFocused: whileComposerState.webInputFocused,
+          webInputKeyboardDismissed: whileComposerState.webInputKeyboardDismissed,
+          crossOriginIframeActive: whileComposerState.crossOriginIframe,
+          keyboardVisible: true,
+          composerFocused: true,
+        }),
+      ).toBe(false);
+
+      // composer 失焦并收起键盘：聊天区仍保持可见，不误隐藏
+      await act(async () => {
+        tree.update(renderBody({ composerFocused: false }));
+        for (const fn of kbListeners.keyboardDidHide || []) fn();
+        jest.advanceTimersByTime(COBROWSER_KEYBOARD_HIDE_RECOVERY_MS + 20);
+      });
+      expect(
+        resolveCobrowserShouldHideChat({
+          collabActive: true,
+          isCobrowserMode: true,
+          addressEditing: false,
+          webInputFocused: true,
+          webInputKeyboardDismissed: true,
+          crossOriginIframeActive: false,
+          keyboardVisible: false,
+          composerFocused: false,
+        }),
+      ).toBe(false);
+
+      //    d) 探针被动 tap 重触（reengage: true）也能在无新 focusin 时立刻解除挂起态并重新隐藏聊天区
       await act(async () => {
         (wv.onMessage as (e: unknown) => void)?.({
           nativeEvent: {
@@ -833,6 +1088,7 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
               frameOrigin: 'https://apple.example.com',
               focused: true,
               crossOriginIframe: false,
+              reengage: true,
             }),
           },
         });
@@ -840,14 +1096,18 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       expect(onInputFocusChange).toHaveBeenLastCalledWith({
         addressEditing: false,
         webInputFocused: true,
+        webInputKeyboardDismissed: false,
         crossOriginIframe: false,
       });
+
+      // 7) 收起工作区 / 切会话 → 立刻全部复位为 false，绝不跨会话残留隐藏
       await act(async () => {
         tree.update(renderBody({ workspaceVisible: false }));
       });
       expect(onInputFocusChange).toHaveBeenLastCalledWith({
         addressEditing: false,
         webInputFocused: false,
+        webInputKeyboardDismissed: false,
         crossOriginIframe: false,
       });
 
@@ -858,5 +1118,166 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
       Object.defineProperty(Platform, 'Version', { value: origVer, configurable: true });
     }
+  });
+
+  test('FlowDocSlateAdapter 真实透传原生 onFocusNative / onBlurNative 至 composerFocused，且 keyboardDidShow 早于 focusin / 切会话 / 切 tab 均隔离无残留', async () => {
+    // 1) 验证 FlowDocSlateAdapter -> FlowDocInput -> FlowDocInputViewNativeComponent 完整透传真实焦点事件
+    const onComposerFocus = jest.fn();
+    const onComposerBlur = jest.fn();
+    let adapterTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      adapterTree = TestRenderer.create(
+        <FlowDocSlateAdapter
+          initialDocument={[{ type: 'paragraph', children: [{ text: '' }] }]}
+          onFocus={onComposerFocus}
+          onBlur={onComposerBlur}
+        />,
+      );
+    });
+    expect(typeof mockFlowDocNativeProps.onFocusNative).toBe('function');
+    expect(typeof mockFlowDocNativeProps.onBlurNative).toBe('function');
+    act(() => {
+      (mockFlowDocNativeProps.onFocusNative as () => void)();
+    });
+    expect(onComposerFocus).toHaveBeenCalledTimes(1);
+    act(() => {
+      (mockFlowDocNativeProps.onBlurNative as () => void)();
+    });
+    expect(onComposerBlur).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      adapterTree.unmount();
+    });
+
+    // 2) 验证 keyboardDidShow 早于 focusin 到达时，后续 keyboardDidHide 仍能正常置 webInputKeyboardDismissed=true 恢复聊天区，
+    //    以及切换会话（conv-a -> conv-b）立即清零旧会话焦点
+    const kbListeners: Record<string, Array<() => void>> = {};
+    jest.spyOn(Keyboard, 'addListener').mockImplementation(((event: string, cb: () => void) => {
+      (kbListeners[event] = kbListeners[event] || []).push(cb);
+      return {
+        remove: () => {
+          kbListeners[event] = (kbListeners[event] || []).filter((fn) => fn !== cb);
+        },
+      };
+    }) as never);
+
+    const onInputFocusChange = jest.fn();
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 1,
+      layout: { active_mode: 'cobrowser', cobrowser: { open: true } },
+    })!;
+    mockUseCobrowserTabs.mockImplementation((args: { conversationId: string | null }) =>
+      makeSingleTabState(args.conversationId || 'conv-a'),
+    );
+    const kbAnimHeight = { value: 0 } as SharedValue<number>;
+    const sheetTopY = { value: 520 } as SharedValue<number>;
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          conversationId="conv-a"
+          layout={layout}
+          workspaceVisible
+          onSelectTab={jest.fn()}
+          onCobrowserInputFocusChange={onInputFocusChange}
+          composerFocused={false}
+          kbAnimHeight={kbAnimHeight}
+          hostHeight={852}
+          bottomSafeInset={34}
+          followKeyboardWhenEditing
+          cobrowserChatHidden={false}
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={192}
+          sheetTopY={sheetTopY}
+          sheetTopYMax={660}
+          settledSheetTopY={520}
+        />,
+      );
+    });
+
+    const wv = mockWebViewPropsByTestId['cobrowser-webview-shared:t1'];
+    await act(async () => {
+      (wv.onLoadEnd as (e: unknown) => void)?.({
+        nativeEvent: { url: 'https://apple.example.com/sign-in' },
+      });
+    });
+    const focusScript = mockInjectedScripts.find((s) =>
+      s.includes(COBROWSER_INPUT_FOCUS_MESSAGE_TYPE),
+    );
+    const activeToken = /var NEXT_TOKEN = '([^']+)'/.exec(focusScript!)![1];
+
+    // keyboardDidShow 先到，focusin 后到
+    act(() => {
+      for (const fn of kbListeners.keyboardDidShow || []) fn();
+    });
+    await act(async () => {
+      (wv.onMessage as (e: unknown) => void)?.({
+        nativeEvent: {
+          url: 'https://apple.example.com/sign-in',
+          data: JSON.stringify({
+            type: COBROWSER_INPUT_FOCUS_MESSAGE_TYPE,
+            token: activeToken,
+            isTopFrame: true,
+            frameOrigin: 'https://apple.example.com',
+            focused: true,
+            crossOriginIframe: false,
+          }),
+        },
+      });
+    });
+    expect(onInputFocusChange).toHaveBeenLastCalledWith({
+      addressEditing: false,
+      webInputFocused: true,
+      webInputKeyboardDismissed: false,
+      crossOriginIframe: false,
+    });
+
+    // 随后 keyboardDidHide 越过 260ms：仍能正常进入 keyboardDismissed=true 恢复聊天区！
+    await act(async () => {
+      for (const fn of kbListeners.keyboardDidHide || []) fn();
+      jest.advanceTimersByTime(COBROWSER_KEYBOARD_HIDE_RECOVERY_MS + 20);
+    });
+    expect(onInputFocusChange).toHaveBeenLastCalledWith({
+      addressEditing: false,
+      webInputFocused: true,
+      webInputKeyboardDismissed: true,
+      crossOriginIframe: false,
+    });
+
+    // 切到新会话 conv-b：旧焦点立即清零，不跨会话泄漏
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          conversationId="conv-b"
+          layout={layout}
+          workspaceVisible
+          onSelectTab={jest.fn()}
+          onCobrowserInputFocusChange={onInputFocusChange}
+          composerFocused={false}
+          kbAnimHeight={kbAnimHeight}
+          hostHeight={852}
+          bottomSafeInset={34}
+          followKeyboardWhenEditing
+          cobrowserChatHidden={false}
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={192}
+          sheetTopY={sheetTopY}
+          sheetTopYMax={660}
+          settledSheetTopY={520}
+        />,
+      );
+    });
+    expect(onInputFocusChange).toHaveBeenLastCalledWith({
+      addressEditing: false,
+      webInputFocused: false,
+      webInputKeyboardDismissed: false,
+      crossOriginIframe: false,
+    });
+
+    await act(async () => {
+      tree.unmount();
+    });
   });
 });

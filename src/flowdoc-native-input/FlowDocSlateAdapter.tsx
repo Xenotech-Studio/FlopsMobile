@@ -169,6 +169,9 @@ export type FlowDocSlateAdapterProps = {
   initialDocument: SlateDocument;
   onChange?: (document: SlateDocument) => void;
   onChangeSelection?: (start: number, end: number) => void;
+  /** 透传原生 FlowDocInput 焦点变化（iOS UITextView / Android EditText 真实焦点真源）。 */
+  onFocus?: () => void;
+  onBlur?: () => void;
   /** Native 把 Enter 拆段事件交给我们时 → 调用 onSubmitOnEnter 视为"发送本条消息"。
    *  设了这个 prop 之后用户就 *不能* 用 Enter 输入换行（多段必须通过别的方式凑齐，
    *  比如粘贴）。chat composer 场景下这是用户期望的行为。 */
@@ -233,6 +236,8 @@ export const FlowDocSlateAdapter = forwardRef(
         textContainerInset={props.textContainerInset}
         onChangeContent={handleContent}
         onChangeSelection={props.onChangeSelection}
+        onFocus={props.onFocus}
+        onBlur={props.onBlur}
         onSplitRequest={handleSplit}
       />
     );

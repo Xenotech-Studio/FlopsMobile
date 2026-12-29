@@ -182,11 +182,13 @@ export type CobrowserWebViewPageProps = {
   onTopChromeThemeChange?: (tabKey: string, theme: CobrowserTopChromeTheme | null) => void;
   /** 通知外层当前标签是否正处于底部地址栏编辑聚焦态（编辑态下底部走马灯胶囊临时让位，隐藏聊天抽屉/composer 并令地址栏贴紧键盘顶部）。 */
   onAddressEditingChange?: (tabKey: string, editing: boolean) => void;
-  /** 通知外层当前网页内可编辑输入控件是否获得焦点（含同源 iframe / Shadow DOM 与跨域 iframe 标记），用于隐藏下方/侧边聊天区。 */
+  /** 通知外层当前网页内可编辑输入控件是否获得焦点（含同源 iframe / Shadow DOM、跨域 iframe 及软键盘收起挂起态），用于隐藏下方/侧边聊天区。 */
   onWebInputFocusChange?: (
     tabKey: string,
-    state: { focused: boolean; crossOriginIframe: boolean },
+    state: { focused: boolean; crossOriginIframe: boolean; keyboardDismissed: boolean },
   ) => void;
+  /** 聊天 composer 当前是否持有真实原生焦点：为 true 时不把软键盘重开误判为网页输入重激活。 */
+  composerFocused?: boolean;
   /** 进入地址编辑且未启用隐藏聊天区模式时，请求外层复用既有 sheet 机制回落至 peek 腾出真实编辑空间。 */
   onRequestEditingSpace?: () => void;
   /** 实时键盘高度（负数 offset 语义，来自 ChatScreen 的 useReanimatedKeyboardAnimation），用于编辑态地址栏跟键盘顶沿逐帧同步。 */
@@ -1301,6 +1303,7 @@ export function CobrowserWebViewPage({
   onTopChromeThemeChange,
   onAddressEditingChange,
   onWebInputFocusChange,
+  composerFocused = false,
   onRequestEditingSpace,
   kbAnimHeight,
   hostHeight: hostHeightProp = 0,
@@ -1857,16 +1860,28 @@ export function CobrowserWebViewPage({
 
   const fallbackKbHeightSV = useSharedValue(0);
   const activeKbHeightSV = kbAnimHeight ?? fallbackKbHeightSV;
-  /** 网页内可编辑控件（input/textarea/contenteditable/同源 iframe）与跨域 iframe 焦点状态（按 owner/instance 严格隔离）。 */
-  const webInputFocusRef = useRef<{ focused: boolean; crossOriginIframe: boolean }>({
-    focused: false,
-    crossOriginIframe: false,
-  });
-  const [webInputFocusState, setWebInputFocusState] = useState<{
+  const composerFocusedRef = useRef(composerFocused);
+  composerFocusedRef.current = composerFocused;
+  /** 网页内可编辑控件（input/textarea/contenteditable/同源 iframe）与跨域 iframe 焦点状态（按 owner/instance 严格隔离）。
+   *  `keyboardDismissed`: 软键盘收起但 DOM 仍持有焦点时置 true（临时恢复聊天区，绝不抹除 `focused`），
+   *  待用户再次点击同一输入框（探针 `reengage` 或系统键盘重新弹起且 composer 未聚焦）时清回 false。 */
+  const webInputFocusRef = useRef<{
+    ownerIdentity: string;
     focused: boolean;
     crossOriginIframe: boolean;
-  }>({ focused: false, crossOriginIframe: false });
-  const keyboardVisibleDuringWebFocusRef = useRef(false);
+    keyboardDismissed: boolean;
+  }>({
+    ownerIdentity,
+    focused: false,
+    crossOriginIframe: false,
+    keyboardDismissed: false,
+  });
+  const [webInputFocusState, setWebInputFocusState] = useState<{
+    ownerIdentity: string;
+    focused: boolean;
+    crossOriginIframe: boolean;
+    keyboardDismissed: boolean;
+  }>({ ownerIdentity, focused: false, crossOriginIframe: false, keyboardDismissed: false });
   const keyboardHideRecoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clearKeyboardHideRecoveryTimer = useCallback(() => {
     if (keyboardHideRecoveryTimerRef.current !== null) {
@@ -1875,22 +1890,36 @@ export function CobrowserWebViewPage({
     }
   }, []);
   const updateWebInputFocusState = useCallback(
-    (next: { focused: boolean; crossOriginIframe: boolean }) => {
+    (next: { focused: boolean; crossOriginIframe: boolean; keyboardDismissed?: boolean }) => {
+      const normalized = {
+        ownerIdentity: ownerIdentityRef.current,
+        focused: next.focused,
+        crossOriginIframe: next.crossOriginIframe,
+        keyboardDismissed: next.focused ? Boolean(next.keyboardDismissed) : false,
+      };
       const prev = webInputFocusRef.current;
-      if (prev.focused === next.focused && prev.crossOriginIframe === next.crossOriginIframe) {
+      if (
+        prev.ownerIdentity === normalized.ownerIdentity &&
+        prev.focused === normalized.focused &&
+        prev.crossOriginIframe === normalized.crossOriginIframe &&
+        prev.keyboardDismissed === normalized.keyboardDismissed
+      ) {
         return;
       }
-      webInputFocusRef.current = next;
-      if (!next.focused && !next.crossOriginIframe) {
-        keyboardVisibleDuringWebFocusRef.current = false;
+      webInputFocusRef.current = normalized;
+      if (!normalized.focused && !normalized.crossOriginIframe) {
         clearKeyboardHideRecoveryTimer();
       }
-      setWebInputFocusState(next);
+      setWebInputFocusState(normalized);
     },
     [clearKeyboardHideRecoveryTimer],
   );
   const resetWebInputFocus = useCallback(() => {
-    updateWebInputFocusState({ focused: false, crossOriginIframe: false });
+    updateWebInputFocusState({
+      focused: false,
+      crossOriginIframe: false,
+      keyboardDismissed: false,
+    });
   }, [updateWebInputFocusState]);
 
   const handleCrampedEditingTransition = useCallback(
@@ -2586,16 +2615,39 @@ export function CobrowserWebViewPage({
 
   const effectiveWebInputFocus = useMemo(
     () =>
-      isPageActive && canLoad && processTerminated === null
-        ? webInputFocusState
-        : { focused: false, crossOriginIframe: false },
-    [isPageActive, canLoad, processTerminated, webInputFocusState],
+      isPageActive &&
+      canLoad &&
+      processTerminated === null &&
+      webInputFocusState.ownerIdentity === ownerIdentity
+        ? {
+            focused: webInputFocusState.focused,
+            crossOriginIframe: webInputFocusState.crossOriginIframe,
+            keyboardDismissed: webInputFocusState.keyboardDismissed,
+          }
+        : { focused: false, crossOriginIframe: false, keyboardDismissed: false },
+    [isPageActive, canLoad, processTerminated, ownerIdentity, webInputFocusState],
   );
   useEffect(() => {
     if (!isPageActive || !canLoad || processTerminated !== null) {
       resetWebInputFocus();
     }
-  }, [isPageActive, canLoad, processTerminated, ownerIdentity, resetWebInputFocus]);
+  }, [isPageActive, canLoad, processTerminated, resetWebInputFocus]);
+  useEffect(() => {
+    resetWebInputFocus();
+  }, [ownerIdentity, resetWebInputFocus]);
+
+  // 用户改为聚焦聊天 composer 时，若网页 DOM 仍残余聚焦态则保持为 keyboardDismissed=true，
+  // 避免 composer 随后失焦/收起键盘时意外重新隐藏聊天区。
+  useEffect(() => {
+    if (!composerFocused) return;
+    if (webInputFocusRef.current.focused && !webInputFocusRef.current.keyboardDismissed) {
+      updateWebInputFocusState({
+        focused: true,
+        crossOriginIframe: webInputFocusRef.current.crossOriginIframe,
+        keyboardDismissed: true,
+      });
+    }
+  }, [composerFocused, updateWebInputFocusState]);
 
   useEffect(() => {
     onWebInputFocusChange?.(tab.key, effectiveWebInputFocus);
@@ -2604,13 +2656,21 @@ export function CobrowserWebViewPage({
   useEffect(
     () => () => {
       clearKeyboardHideRecoveryTimer();
-      onWebInputFocusChange?.(tab.key, { focused: false, crossOriginIframe: false });
+      onWebInputFocusChange?.(tab.key, {
+        focused: false,
+        crossOriginIframe: false,
+        keyboardDismissed: false,
+      });
     },
     [clearKeyboardHideRecoveryTimer, onWebInputFocusChange, tab.key],
   );
 
-  // 键盘异常收起兜底（如 Android 返回键或系统「收起键盘」按钮关闭输入法，但 WebView DOM 未触发 blur，
-  // 或地址栏输入被外部打断失焦）：留 260ms 宽限避开中英文/表情键盘切换瞬间，仍处于隐藏态则恢复聊天区，绝不残留隐藏。
+  // 统一系统键盘与真实 DOM/地址栏焦点状态：
+  // 1) 地址栏编辑期若软键盘关闭且越过 260ms 输入法切换宽限，即便 RN TextInput.isFocused() 仍为 true（Android/iOS 常见），
+  //    也主动 blur 并退出地址编辑，立刻恢复聊天区（纯外接物理键盘未触发 keyboardDidHide 时不受影响）；
+  // 2) 网页输入聚焦期若软键盘收起且越过 260ms 宽限，不抹除 `webInputFocusRef.focused`，仅切为 `keyboardDismissed: true` 恢复聊天区；
+  //    当用户再次点按同一已聚焦输入框（系统键盘重开且 composer 未聚焦，或 DOM 被动重触 `reengage`）时立即清零 `keyboardDismissed` 重新隐藏聊天区；
+  // 3) 260ms 内的 `keyboardDidHide` → `keyboardWillShow`/`keyboardDidShow`（中英文/表情键盘切换）会被 onShow 取消计时器，全程不闪烁。
   useEffect(() => {
     if (!isPageActive || !canLoad) {
       clearKeyboardHideRecoveryTimer();
@@ -2618,31 +2678,34 @@ export function CobrowserWebViewPage({
     }
     const onShow = () => {
       clearKeyboardHideRecoveryTimer();
-      if (webInputFocusRef.current.focused || webInputFocusRef.current.crossOriginIframe) {
-        keyboardVisibleDuringWebFocusRef.current = true;
+      if (
+        !composerFocusedRef.current &&
+        webInputFocusRef.current.focused &&
+        webInputFocusRef.current.keyboardDismissed
+      ) {
+        updateWebInputFocusState({
+          focused: true,
+          crossOriginIframe: webInputFocusRef.current.crossOriginIframe,
+          keyboardDismissed: false,
+        });
       }
     };
     const onHide = () => {
-      const shouldRecoverWeb =
-        (webInputFocusRef.current.focused || webInputFocusRef.current.crossOriginIframe) &&
-        keyboardVisibleDuringWebFocusRef.current;
-      const shouldCheckAddr = addressEditingRef.current;
-      if (!shouldRecoverWeb && !shouldCheckAddr) return;
+      const shouldSuspendWeb = webInputFocusRef.current.focused;
+      const shouldExitAddr = addressEditingRef.current;
+      if (!shouldSuspendWeb && !shouldExitAddr) return;
       clearKeyboardHideRecoveryTimer();
       keyboardHideRecoveryTimerRef.current = setTimeout(() => {
         keyboardHideRecoveryTimerRef.current = null;
         if (!mountedRef.current) return;
-        if (
-          (webInputFocusRef.current.focused || webInputFocusRef.current.crossOriginIframe) &&
-          keyboardVisibleDuringWebFocusRef.current
-        ) {
-          resetWebInputFocus();
+        if (webInputFocusRef.current.focused && !webInputFocusRef.current.keyboardDismissed) {
+          updateWebInputFocusState({
+            focused: true,
+            crossOriginIframe: webInputFocusRef.current.crossOriginIframe,
+            keyboardDismissed: true,
+          });
         }
-        if (
-          addressEditingRef.current &&
-          typeof addressInputRef.current?.isFocused === 'function' &&
-          !addressInputRef.current.isFocused()
-        ) {
+        if (addressEditingRef.current) {
           addressInputRef.current?.blur();
           editSessionEpochRef.current += 1;
           addressEditingRef.current = false;
@@ -2666,7 +2729,7 @@ export function CobrowserWebViewPage({
     isPageActive,
     canLoad,
     clearKeyboardHideRecoveryTimer,
-    resetWebInputFocus,
+    updateWebInputFocusState,
     addressEditingSV,
   ]);
 
@@ -3868,7 +3931,11 @@ export function CobrowserWebViewPage({
           !binding.expectedOrigin ||
           nativeUrlInfo.origin === binding.expectedOrigin
         ) {
-          updateWebInputFocusState(focusMsg);
+          updateWebInputFocusState({
+            focused: focusMsg.focused,
+            crossOriginIframe: focusMsg.crossOriginIframe,
+            keyboardDismissed: false,
+          });
         }
         return;
       }

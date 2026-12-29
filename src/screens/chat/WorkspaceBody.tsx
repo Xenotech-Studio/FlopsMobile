@@ -123,12 +123,15 @@ export type WorkspaceBodyProps = {
   onCobrowserChromeChange?: (chrome: CobrowserTopChromeTheme | null) => void;
   /** 浏览器地址栏进入编辑且未启用隐藏聊天区模式时，请求外层复用既有 sheet 机制回落至 peek 腾出真实编辑空间。 */
   onRequestCobrowserEditingSpace?: () => void;
-  /** 通知外层当前活跃 CoBrowser 标签的输入焦点状态（地址栏编辑 / 网页内可编辑输入 / 跨域 iframe），用于横竖屏统一隐藏下方或右侧聊天区。 */
+  /** 通知外层当前活跃 CoBrowser 标签的输入焦点状态（地址栏编辑 / 网页内可编辑输入 / 键盘收起挂起态 / 跨域 iframe），用于横竖屏统一隐藏下方或右侧聊天区。 */
   onCobrowserInputFocusChange?: (state: {
     addressEditing: boolean;
     webInputFocused: boolean;
+    webInputKeyboardDismissed: boolean;
     crossOriginIframe: boolean;
   }) => void;
+  /** 聊天 composer 当前是否持有真实原生焦点（用于防止软键盘因 composer 弹起时误触网页重激活）。 */
+  composerFocused?: boolean;
   /** 实时键盘高度（负数 offset 语义，来自 ChatScreen 的 useReanimatedKeyboardAnimation），供编辑态地址栏紧贴键盘顶沿。 */
   kbAnimHeight?: SharedValue<number>;
   /** 工作区宿主容器高度（pt，供编辑态地址栏按键盘顶沿定位）。 */
@@ -231,6 +234,7 @@ export function WorkspaceBody({
   onCobrowserChromeChange,
   onRequestCobrowserEditingSpace,
   onCobrowserInputFocusChange,
+  composerFocused = false,
   kbAnimHeight,
   hostHeight,
   bottomSafeInset,
@@ -354,18 +358,30 @@ export function WorkspaceBody({
     tabId: string | null;
     focused: boolean;
     crossOriginIframe: boolean;
-  }>({ ownerKey: titleOwnerKey, tabId: null, focused: false, crossOriginIframe: false });
+    keyboardDismissed: boolean;
+  }>({
+    ownerKey: titleOwnerKey,
+    tabId: null,
+    focused: false,
+    crossOriginIframe: false,
+    keyboardDismissed: false,
+  });
   const handleCobrowserWebInputFocusChange = useCallback(
-    (tabKey: string, next: { focused: boolean; crossOriginIframe: boolean }) => {
+    (
+      tabKey: string,
+      next: { focused: boolean; crossOriginIframe: boolean; keyboardDismissed: boolean },
+    ) => {
       setCobrowserWebInputState((prev) => {
         const sameOwner = prev.ownerKey === titleOwnerKey;
         const isActive = next.focused || next.crossOriginIframe;
+        const nextDismissed = next.focused ? Boolean(next.keyboardDismissed) : false;
         if (isActive) {
           if (
             sameOwner &&
             prev.tabId === tabKey &&
             prev.focused === next.focused &&
-            prev.crossOriginIframe === next.crossOriginIframe
+            prev.crossOriginIframe === next.crossOriginIframe &&
+            prev.keyboardDismissed === nextDismissed
           ) {
             return prev;
           }
@@ -374,11 +390,18 @@ export function WorkspaceBody({
             tabId: tabKey,
             focused: next.focused,
             crossOriginIframe: next.crossOriginIframe,
+            keyboardDismissed: nextDismissed,
           };
         }
         if (sameOwner && prev.tabId === tabKey) {
           if (!prev.focused && !prev.crossOriginIframe && prev.tabId === null) return prev;
-          return { ownerKey: titleOwnerKey, tabId: null, focused: false, crossOriginIframe: false };
+          return {
+            ownerKey: titleOwnerKey,
+            tabId: null,
+            focused: false,
+            crossOriginIframe: false,
+            keyboardDismissed: false,
+          };
         }
         return prev;
       });
@@ -955,6 +978,8 @@ export function WorkspaceBody({
     Boolean(selectedTab?.mode === 'cobrowser' && selectedTab.id) &&
     cobrowserWebInputState.tabId === selectedTab?.id &&
     cobrowserWebInputState.focused;
+  const isCobrowserWebInputKeyboardDismissed =
+    isCobrowserWebInputFocused && cobrowserWebInputState.keyboardDismissed;
   const isCobrowserCrossOriginIframeFocused =
     workspaceVisible &&
     !pending &&
@@ -967,12 +992,14 @@ export function WorkspaceBody({
     onCobrowserInputFocusChange?.({
       addressEditing: isCobrowserAddressEditing,
       webInputFocused: isCobrowserWebInputFocused,
+      webInputKeyboardDismissed: isCobrowserWebInputKeyboardDismissed,
       crossOriginIframe: isCobrowserCrossOriginIframeFocused,
     });
   }, [
     onCobrowserInputFocusChange,
     isCobrowserAddressEditing,
     isCobrowserWebInputFocused,
+    isCobrowserWebInputKeyboardDismissed,
     isCobrowserCrossOriginIframeFocused,
   ]);
   useEffect(
@@ -980,6 +1007,7 @@ export function WorkspaceBody({
       onCobrowserInputFocusChange?.({
         addressEditing: false,
         webInputFocused: false,
+        webInputKeyboardDismissed: false,
         crossOriginIframe: false,
       });
     },
@@ -1095,6 +1123,7 @@ export function WorkspaceBody({
                         onTopChromeThemeChange={handleCobrowserTopChromeChange}
                         onAddressEditingChange={handleCobrowserAddressEditingChange}
                         onWebInputFocusChange={handleCobrowserWebInputFocusChange}
+                        composerFocused={composerFocused}
                         onRequestEditingSpace={onRequestCobrowserEditingSpace}
                         kbAnimHeight={kbAnimHeight}
                         hostHeight={hostHeight}
