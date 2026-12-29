@@ -197,20 +197,21 @@ export function createCobrowserSheetSettleController(
     syncInitialOrLayout: (nextTopY, opts) => {
       if (disposed) return;
       const force = Boolean(opts?.force);
-      if (!force && (phase === 'dragging' || phase === 'snapping' || phase === 'dismissing')) {
+      if (!force) {
+        // 非强制同步仅用于首次初始化（settledTopY === undefined）；
+        // 已停稳后绝不凭旧档位覆盖实际停稳位置（如 finalize 取消停在非档位 530 或停死他档）。
+        if (settledTopY !== undefined || phase !== 'idle' || keyboardAnimating) {
+          return;
+        }
+        commitIfChanged(nextTopY, false);
         return;
       }
-      if (!force && keyboardAnimating && settledTopY !== undefined) {
-        return;
-      }
-      if (force) {
-        gen += 1;
-        clearTimers();
-        setRestWatch(false);
-        phase = 'idle';
-        snappingToDifferentDetent = false;
-      }
-      commitIfChanged(nextTopY, force);
+      gen += 1;
+      clearTimers();
+      setRestWatch(false);
+      phase = 'idle';
+      snappingToDifferentDetent = false;
+      commitIfChanged(nextTopY, true);
     },
 
     onDragStart: () => {

@@ -4287,6 +4287,94 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       NativeModules.FlopsWebViewInsetModule = origModule;
     }
   });
+
+  test('内网提示条与网页舞台顶沿起点在拖拽期间冻结：拖越遮挡阈值绝不中途挂载/移除提示条，停稳后一次性同步且保留关闭提示功能', async () => {
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+
+    const lanTab = makeTab('http://192.168.1.50:3000/app');
+    const liveSheetTopY = { value: 660 };
+    let settledY = 660;
+
+    const renderPage = () => (
+      <CobrowserWebViewPage
+        tab={lanTab}
+        accountKey="u1|https://flops.test"
+        conversationId="conv-lan-freeze"
+        isFocused
+        workspaceVisible
+        deviceSummary={ONLINE_SUMMARY}
+        onRefreshTabs={jest.fn()}
+        sheetTopY={liveSheetTopY as never}
+        sheetTopYMax={660}
+        settledSheetTopY={settledY}
+        topInset={84}
+        viewportBottomInset={192}
+      />
+    );
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(renderPage());
+    });
+
+    const readViewportHeight = () =>
+      Number(
+        flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style)
+          .height,
+      );
+    const hasBanner = () => tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' }).length > 0;
+
+    // 初始停稳在 660：内网提示条挂载，舞台起点 = 84 + 44 = 128，视口高度 = 660 - 128 = 532
+    expect(hasBanner()).toBe(true);
+    expect(readViewportHeight()).toBe(532);
+
+    // 1) 拖拽抽屉反复越过提示条遮挡临界线（660 -> 300 -> 160 -> 128 -> 160 -> 300），settledY 保持 660 冻结：
+    //    提示条挂载态与网页舞台高度全程纹丝不动（0 次中途移除/重挂、0 次视口重排）！
+    for (const y of [450, 260, 160, 128, 150, 300]) {
+      liveSheetTopY.value = y;
+      await act(async () => {
+        tree.update(renderPage());
+      });
+      expect(hasBanner()).toBe(true);
+      expect(readViewportHeight()).toBe(532);
+    }
+
+    // 2) 抽屉停稳在极窄遮挡位（settledY = 128）：停稳时刻一次性移除提示条并同步高度至 128 - 84 = 44
+    liveSheetTopY.value = 128;
+    settledY = 128;
+    await act(async () => {
+      tree.update(renderPage());
+    });
+    expect(hasBanner()).toBe(false);
+    expect(readViewportHeight()).toBe(44);
+
+    // 3) 抽屉停稳回安全可见位（settledY = 220）：一次性恢复提示条并同步高度至 220 - 128 = 92
+    liveSheetTopY.value = 220;
+    settledY = 220;
+    await act(async () => {
+      tree.update(renderPage());
+    });
+    expect(hasBanner()).toBe(true);
+    expect(readViewportHeight()).toBe(92);
+
+    // 4) 既有手动关闭提示条功能不受影响：点击关闭按钮立即收起提示条并释放 44pt 空间至 220 - 84 = 136
+    const closeBtn = tree.root.findByProps({ accessibilityLabel: '关闭提示' });
+    await act(async () => {
+      closeBtn.props.onPress();
+    });
+    expect(hasBanner()).toBe(false);
+    expect(readViewportHeight()).toBe(136);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
 });
 
 describe('CobrowserStatusPage: 各类状态槽位诚实展示', () => {

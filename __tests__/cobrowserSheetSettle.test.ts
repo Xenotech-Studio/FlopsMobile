@@ -349,4 +349,63 @@ describe('cobrowserSheetSettle: 抽屉停稳视口同步状态机', () => {
 
     ctrl.dispose();
   });
+
+  test('Gorhom finalize 取消手势不回档（644 → 停在 530）：仅 1 次提交 530，后续非强制旧档同步绝不跳回 644，键盘仍基于实际 530 保持一致', () => {
+    let liveY = 644;
+    const commits: Array<number | undefined> = [];
+    const ctrl = createCobrowserSheetSettleController({
+      onCommit: (v) => commits.push(v),
+      readLiveVisualTopY: () => liveY,
+    });
+
+    ctrl.syncInitialOrLayout(644, { force: true });
+    expect(commits).toEqual([644]);
+    commits.length = 0;
+
+    // 1) 从 644 拖至 530 后手势被系统取消（仅触发 handleOnFinalize -> onDragEnd(530)，无 onAnimate/onChange）
+    ctrl.onDragStart();
+    liveY = 530;
+    ctrl.onDragEnd(530);
+    expect(commits).toEqual([]);
+
+    // 静止 140ms 确认停稳在 530：精确 1 次提交 530
+    jest.advanceTimersByTime(COBROWSER_SHEET_REST_CONFIRM_MS + 10);
+    expect(commits).toEqual([530]);
+    expect(ctrl.getState()).toMatchObject({ phase: 'idle', settledTopY: 530 });
+
+    // 2) 后续非强制布局同步（例如 collabOpenIndex / 渲染 effect 传入旧档位 644）：绝不覆盖实际停稳位置 530！
+    ctrl.syncInitialOrLayout(644, { force: false });
+    ctrl.syncInitialOrLayout(644);
+    expect(commits).toEqual([530]);
+    expect(ctrl.getState().settledTopY).toBe(530);
+
+    // 3) 停在 530 期间键盘弹出（-200 -> 330）与收起（0 -> 530）：始终基于实际位置 530 同步，绝不跳回 644
+    ctrl.onKeyboardMotion(true);
+    liveY = 330;
+    ctrl.onKeyboardMotion(false, 330);
+    expect(commits).toEqual([530, 330]);
+
+    ctrl.onKeyboardMotion(true);
+    liveY = 530;
+    ctrl.onKeyboardMotion(false, 530);
+    expect(commits).toEqual([530, 330, 530]);
+
+    // 4) 若在 finalize 后的 140ms 确认窗内用户再次抓起拖拽到 444：530 绝不被提前提交，最终仅提交 444 一次
+    commits.length = 0;
+    ctrl.onDragStart();
+    liveY = 490;
+    ctrl.onDragEnd(490);
+    jest.advanceTimersByTime(60);
+    expect(commits).toEqual([]);
+
+    ctrl.onDragStart();
+    liveY = 444;
+    ctrl.onAnimateStart(0, 1);
+    ctrl.onDragEnd(444);
+    ctrl.onChangeSettled(1, 444);
+    jest.advanceTimersByTime(COBROWSER_SHEET_SNAP_FALLBACK_MS * 2);
+    expect(commits).toEqual([444]);
+
+    ctrl.dispose();
+  });
 });

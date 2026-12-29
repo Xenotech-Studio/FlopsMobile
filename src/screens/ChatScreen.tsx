@@ -2439,6 +2439,21 @@ export function ChatScreen({
   if (!cobrowserSheetSettleRef.current) {
     cobrowserSheetSettleRef.current = createCobrowserSheetSettleController({
       onCommit: (nextTopY) => {
+        // 若无 onChange 停稳（例如停死另一档位像素），且实时位置恰好落在某档位，同步修正档位索引，
+        // 避免后续真正容器尺寸变更时仍沿用过期档位；若停在非档位（如 finalize 取消），绝不误改档位或跳回。
+        const g = collabSheetGeometryRef.current;
+        if (!g.collabSideBySide && g.collabHostHeight > 0 && g.collabSheetSnapHeights.length > 0) {
+          const rawPos = collabSheetPosition.value;
+          if (Number.isFinite(rawPos) && rawPos < COLLAB_SHEET_POSITION_UNSET / 2) {
+            const matchedIdx = g.collabSheetSnapHeights.findIndex((h) => {
+              const detentTopY = Math.max(g.headerHeight, g.collabHostHeight - h);
+              return Math.abs(rawPos - detentTopY) <= 2;
+            });
+            if (matchedIdx >= 0) {
+              collabSettledDetentIndexRef.current = matchedIdx;
+            }
+          }
+        }
         setCobrowserSettledSheetTopY((prev) => (prev === nextTopY ? prev : nextTopY));
       },
       onRestWatchChange: (watching) => {
@@ -2525,6 +2540,10 @@ export function ChatScreen({
       collabSettledDetentIndexRef.current = collabSideBySide
         ? COLLAB_SHEET_MAX_INDEX
         : collabOpenIndex;
+    }
+    if (!layoutChanged && controller.getState().settledTopY !== undefined) {
+      // 宿主尺寸/方向未变且已停稳时，严禁用旧档位索引反算并覆盖实际停稳位置（如 finalize 取消停在 530）
+      return;
     }
     const nextTopY = computeExpectedSheetVisualTopY({
       collabSideBySide,

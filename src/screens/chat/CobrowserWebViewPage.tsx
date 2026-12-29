@@ -1613,25 +1613,33 @@ export function CobrowserWebViewPage({
     [clearCrampedGraceTimer, handleSettleSnapGuard],
   );
 
-  // 监测顶部提示条是否处于真实无遮挡、可命中点击的安全区（严格位于底部全宽标签触摸条与实色渐变之上）
+  // 监测顶部提示条是否处于真实无遮挡、可命中点击的安全区（严格位于底部全宽标签触摸条与实色渐变之上）。
+  // 当宿主提供停稳态 settledSheetTopY 时，提示条挂载与网页舞台顶沿起点在拖拽期间保持冻结，
+  // 待抽屉停稳后随 settledViewportLayout 一次性同步，避免拖拽中途提示条挂载/移除推挤网页舞台重排。
+  const hasSettledSheetTopY =
+    typeof settledSheetTopY === 'number' && Number.isFinite(settledSheetTopY);
   useAnimatedReaction(
-    () =>
-      computeCobrowserBannerVisibility({
+    () => {
+      if (hasSettledSheetTopY) return true;
+      return computeCobrowserBannerVisibility({
         sheetTopY: activeSheetTopY.value,
         sheetTopYMax,
         topInset,
         hasSheetTopY,
         bannerHeight: bannerHeightSV.value,
-      }).unoccluded,
+      }).unoccluded;
+    },
     (nextUnoccluded, prevUnoccluded) => {
+      if (hasSettledSheetTopY) return;
       if (nextUnoccluded !== prevUnoccluded) {
         runOnJS(setBannerUnoccluded)(nextUnoccluded);
       }
     },
-    [hasSheetTopY, sheetTopYMax, topInset],
+    [hasSettledSheetTopY, hasSheetTopY, sheetTopYMax, topInset],
   );
 
   useEffect(() => {
+    if (hasSettledSheetTopY) return;
     const nextUnoccluded = computeCobrowserBannerVisibility({
       sheetTopY: activeSheetTopY.value,
       sheetTopYMax,
@@ -1640,7 +1648,7 @@ export function CobrowserWebViewPage({
       bannerHeight: bannerHeightSV.value,
     }).unoccluded;
     setBannerUnoccluded((prev) => (prev === nextUnoccluded ? prev : nextUnoccluded));
-  }, [hasSheetTopY, activeSheetTopY, sheetTopYMax, topInset, bannerHeightSV]);
+  }, [hasSettledSheetTopY, hasSheetTopY, activeSheetTopY, sheetTopYMax, topInset, bannerHeightSV]);
 
   // sheet 抵达最低档或被用户向上反向拖拽中断时，及时恢复幂等在途保护
   const handleInspectSnapProgress = useCallback(
@@ -1936,8 +1944,6 @@ export function CobrowserWebViewPage({
   const nativeViewportTargetId = nativeTargetStateRef.current.targetId;
   const effectiveSheetBottomInset =
     sheetBottomInset ?? Math.max(0, viewportBottomInset - COBROWSER_INDICATOR_RESERVE);
-  const hasSettledSheetTopY =
-    typeof settledSheetTopY === 'number' && Number.isFinite(settledSheetTopY);
   const backgroundRetainedCount = Math.max(0, retainedWebViewCount - 1);
   const currentUrlInfo = useMemo(
     () => classifyCobrowserUrl(currentUrl || activeLoadUrl || ''),
@@ -1996,6 +2002,7 @@ export function CobrowserWebViewPage({
       : computeCobrowserWebViewScrollBottomInset(vp.viewportHeight);
     return {
       ...vp,
+      bannerUnoccluded: settledBannerUnoccluded,
       fallbackScrollBottomInset,
     };
   }, [
@@ -4028,7 +4035,10 @@ export function CobrowserWebViewPage({
                     }
                   : null;
 
-  const bannerShown = Boolean(activeBanner && bannerUnoccluded);
+  const effectiveBannerUnoccluded = settledViewportLayout
+    ? settledViewportLayout.bannerUnoccluded
+    : bannerUnoccluded;
+  const bannerShown = Boolean(activeBanner && effectiveBannerUnoccluded);
   bannerVisibleSV.value = bannerShown;
 
   const updateViewportMetrics = useCallback(

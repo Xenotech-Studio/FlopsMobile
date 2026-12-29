@@ -2492,4 +2492,123 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       jest.useRealTimers();
     }
   });
+
+  test('WorkspaceBody 联调回归：内网提示条拖拽期冻结 + Gorhom finalize 取消停在 530 仅 1 次提交且后续旧档同步不跳回 644', async () => {
+    jest.useFakeTimers();
+    try {
+      const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+        if (!styleProp) return {};
+        if (Array.isArray(styleProp)) {
+          return Object.assign({}, ...styleProp.map(flattenStyle));
+        }
+        return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+      };
+
+      const lanRawTab = {
+        id: 'lan1',
+        url: 'http://192.168.1.50:3000/dashboard',
+        title: 'LAN Dashboard',
+      };
+      mockUseCobrowserTabs.mockReturnValue(
+        makeHookState([lanRawTab], {
+          conversationId: 'conv-lan-finalize',
+          remoteSelectedKey: 'shared:lan1',
+        }),
+      );
+      const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+        seq: 1,
+        layout: {
+          active_mode: 'cobrowser',
+          cobrowser: { open: true },
+        },
+      })!;
+
+      const liveSheetY = { value: 644 } as SharedValue<number>;
+      let settledY: number | undefined = 644;
+      const commitLog: Array<number | undefined> = [];
+      const ctrl = createCobrowserSheetSettleController({
+        onCommit: (next) => {
+          settledY = next;
+          commitLog.push(next);
+        },
+        readLiveVisualTopY: () => liveSheetY.value,
+      });
+      ctrl.syncInitialOrLayout(644, { force: true });
+      commitLog.length = 0;
+
+      const renderWs = () => (
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-lan-finalize"
+          workspaceVisible
+          topInset={84}
+          bottomInset={230}
+          viewportBottomInset={230}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={644}
+          settledSheetTopY={settledY}
+        />
+      );
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(renderWs());
+      });
+
+      const readHeight = () =>
+        Number(
+          flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:lan1' }).props.style)
+            .height,
+        );
+      const hasBanner = () => tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' }).length > 0;
+      const readFadeTopY = () => {
+        const st = flattenStyle(
+          tree.root.findAllByProps({ testID: 'collab-workspace-bottom-fade' })[0].props.style,
+        );
+        return (st.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0;
+      };
+
+      // 初始停稳 644：内网提示条显示，高度 = 644 - (84 + 44) = 516
+      expect(hasBanner()).toBe(true);
+      expect(readHeight()).toBe(516);
+
+      // 1) 拖拽 644 -> 128（越过提示条遮挡线）-> 530 后被 Gorhom finalize 取消：
+      //    拖拽中底部渐变实时跟手，但提示条绝不中途卸载、视口高度全程 516（0 次重排）
+      ctrl.onDragStart();
+      for (const y of [400, 128, 320, 530]) {
+        liveSheetY.value = y;
+        await act(async () => {
+          tree.update(renderWs());
+        });
+        expect(readFadeTopY()).toBe(y - 96);
+        expect(hasBanner()).toBe(true);
+        expect(readHeight()).toBe(516);
+      }
+
+      // finalize 取消，抽屉实际停在 530
+      ctrl.onDragEnd(530);
+      jest.advanceTimersByTime(COBROWSER_SHEET_REST_CONFIRM_MS + 10);
+      await act(async () => {
+        tree.update(renderWs());
+      });
+      expect(commitLog).toEqual([530]);
+      expect(hasBanner()).toBe(true);
+      expect(readHeight()).toBe(530 - 128); // 402
+
+      // 2) 后续非强制布局同步传入旧档位 644：绝不跳回 644，提交总数仍严格为 1 次！
+      ctrl.syncInitialOrLayout(644, { force: false });
+      await act(async () => {
+        tree.update(renderWs());
+      });
+      expect(commitLog).toEqual([530]);
+      expect(readHeight()).toBe(402);
+
+      ctrl.dispose();
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
