@@ -857,8 +857,9 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       // 2) 进入地址栏编辑态 + 键盘升至 320pt + 宿主隐藏聊天区：
       //    - 通知宿主 addressEditing=true；
       //    - 底部渐变、堵头与走马灯胶囊全部隐藏；
-      //    - 编辑态地址栏精确贴紧键盘顶沿 12pt（852 - 320 - 12 - 44 = 476）！
-      kbAnimHeight.value = -320;
+      //    - 键盘尚未移动时地址栏停在浏览态起点（520 - 8 - 44 = 468，绝不瞬移屏底）；
+      //    - 键盘按真实 onStart/onMove/onEnd 升至 320pt 后精确贴紧键盘顶沿 12pt（852 - 320 - 12 - 44 = 476）！
+      const kbHandler1 = mockKeyboardHandlers[mockKeyboardHandlers.length - 1];
       await act(async () => {
         findPressable(tree, 'cobrowser-address-bar').props.onPress();
       });
@@ -869,6 +870,24 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
         crossOriginIframe: false,
       });
 
+      // 首帧（键盘未动）不瞬移至屏底 770
+      await act(async () => {
+        tree.update(renderBody({ chatHidden: true }));
+      });
+      const dockStyleBeforeKb = flattenStyle(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.style,
+      );
+      expect((dockStyleBeforeKb.transform as Array<{ translateY?: number }>)?.[0]?.translateY).toBe(
+        520 - 8 - 44,
+      );
+
+      // 真实键盘帧升至 320pt
+      await act(async () => {
+        kbHandler1?.onStart?.({ height: 320, progress: 1, duration: 250, target: 0 });
+        kbAnimHeight.value = -320;
+        kbHandler1?.onMove?.({ height: 320, progress: 1 });
+        kbHandler1?.onEnd?.({ height: 320, progress: 1 });
+      });
       await act(async () => {
         tree.update(renderBody({ chatHidden: true }));
       });
@@ -1362,7 +1381,14 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       (preMountedInput.instance as { focus?: () => void; blur?: () => void }).blur = blurSpy;
     }
 
-    // 2) 点小胶囊展开三浮岛：同实例原地激活（零重建），pointerEvents 立即切为 'box-none'
+    const getDockTranslateY = () => {
+      const style = flattenStyle(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.style,
+      );
+      return (style.transform as Array<{ translateY?: number }>)?.[0]?.translateY;
+    };
+
+    // 2) 点小胶囊展开三浮岛：同实例原地激活（零重建），pointerEvents 立即切为 'box-none'，浏览态 top === 608
     await act(async () => {
       findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
     });
@@ -1372,9 +1398,12 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
     expect(
       tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
     ).toBe('none');
+    expect(getDockTranslateY()).toBe(608);
 
-    // 3) 点中间地址栏进入编辑：同步调用 preMountedInput.focus()（零等 React 挂载），
-    //    随后真实 keyboard-controller onStart(336) + onMove(0.25/0.5/1) 逐帧驱动共享 sharedEditProgressSV
+    // 3) 点中间地址栏进入编辑（独立验收实测场景复现：sheetTopY=660，浏览态 top=608）：
+    //    - 同步调用 preMountedInput.focus()（零等 React 挂载）；
+    //    - 键盘尚未移动（kb=0, editProgress=0）时，真实 Dock translateY 必须保持在 608（绝不跳到 770！）；
+    //    - 即使宿主此时将 sheetTopY 朝 852 漂移，进度 25%/50%/75%/100% 仍严格单调：608 -> 571 -> 534 -> 497 -> 460（绝不出现 712 回跳！）
     const latestKbHandler = mockKeyboardHandlers[mockKeyboardHandlers.length - 1];
     expect(latestKbHandler).toBeTruthy();
 
@@ -1384,19 +1413,44 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
     if (preMountedInput.instance) {
       expect(focusSpy).toHaveBeenCalledTimes(1);
     }
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(sharedEditProgressSV.value).toBe(0);
+    expect(getDockTranslateY()).toBe(608);
 
     act(() => {
       latestKbHandler.onStart?.({ height: 336, progress: 1, duration: 250, target: 0 });
+      sheetTopY.value = 720; // 模拟 ChatScreen 抽屉淡隐期 collabSheetVisualTopY 漂移
       kbAnimHeight.value = -84;
       latestKbHandler.onMove?.({ height: 84, progress: 0.25 });
     });
+    await act(async () => {
+      tree.update(renderWith());
+    });
     expect(sharedEditProgressSV.value).toBeCloseTo(0.25, 2);
+    expect(getDockTranslateY()).toBeCloseTo(571, 1);
 
     act(() => {
+      sheetTopY.value = 768;
       kbAnimHeight.value = -168;
       latestKbHandler.onMove?.({ height: 168, progress: 0.5 });
     });
+    await act(async () => {
+      tree.update(renderWith());
+    });
     expect(sharedEditProgressSV.value).toBeCloseTo(0.5, 2);
+    expect(getDockTranslateY()).toBeCloseTo(534, 1);
+
+    act(() => {
+      kbAnimHeight.value = -252;
+      latestKbHandler.onMove?.({ height: 252, progress: 0.75 });
+    });
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(sharedEditProgressSV.value).toBeCloseTo(0.75, 2);
+    expect(getDockTranslateY()).toBeCloseTo(497, 1);
 
     await act(async () => {
       kbAnimHeight.value = -336;
@@ -1409,31 +1463,116 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
     await act(async () => {
       tree.update(renderWith());
     });
-    const openDockStyle = flattenStyle(
-      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.style,
-    );
-    expect((openDockStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY).toBe(460);
+    expect(getDockTranslateY()).toBe(460);
 
-    // 4) 点 × 取消：同步触发 blur() + keyboard-controller 反向帧（0.5 -> 0），sharedEditProgressSV 平滑归零！
+    // 4) 点 × 取消：键盘未动前保持 460 零回弹，随键盘反向帧 75%->50%->25%->0% 对称滑回 497->534->571->608！
     await act(async () => {
       findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
     });
     if (preMountedInput.instance) {
       expect(blurSpy).toHaveBeenCalledTimes(1);
     }
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(getDockTranslateY()).toBe(460);
+
     act(() => {
       latestKbHandler.onStart?.({ height: 0, progress: 0, duration: 250, target: 0 });
+      kbAnimHeight.value = -252;
+      latestKbHandler.onMove?.({ height: 252, progress: 0.75 });
+    });
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(getDockTranslateY()).toBeCloseTo(497, 1);
+
+    act(() => {
       kbAnimHeight.value = -168;
       latestKbHandler.onMove?.({ height: 168, progress: 0.5 });
     });
+    await act(async () => {
+      tree.update(renderWith());
+    });
     expect(sharedEditProgressSV.value).toBeCloseTo(0.5, 2);
+    expect(getDockTranslateY()).toBeCloseTo(534, 1);
+
+    act(() => {
+      kbAnimHeight.value = -84;
+      latestKbHandler.onMove?.({ height: 84, progress: 0.25 });
+    });
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(getDockTranslateY()).toBeCloseTo(571, 1);
 
     await act(async () => {
+      sheetTopY.value = 660;
       kbAnimHeight.value = 0;
       latestKbHandler.onMove?.({ height: 0, progress: 0 });
       latestKbHandler.onEnd?.({ height: 0, progress: 0 });
     });
+    await act(async () => {
+      tree.update(renderWith());
+    });
     expect(sharedEditProgressSV.value).toBe(0);
+    expect(getDockTranslateY()).toBe(608);
+
+    // 4b) Mid 抽屉档位（sheetTopY=420 -> 浏览态 top=368）：点击编辑同样起点不跳（368），
+    //     25%->391, 50%->414, 75%->437, 100%->460，取消对称回到 368！
+    sheetTopY.value = 420;
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(getDockTranslateY()).toBe(368);
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-bar').props.onPress();
+    });
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(getDockTranslateY()).toBe(368);
+
+    act(() => {
+      latestKbHandler.onStart?.({ height: 336, progress: 1, duration: 250, target: 0 });
+      kbAnimHeight.value = -84;
+      latestKbHandler.onMove?.({ height: 84, progress: 0.25 });
+    });
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(getDockTranslateY()).toBeCloseTo(391, 1);
+
+    act(() => {
+      kbAnimHeight.value = -168;
+      latestKbHandler.onMove?.({ height: 168, progress: 0.5 });
+    });
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(getDockTranslateY()).toBeCloseTo(414, 1);
+
+    await act(async () => {
+      kbAnimHeight.value = -336;
+      latestKbHandler.onMove?.({ height: 336, progress: 1 });
+      latestKbHandler.onEnd?.({ height: 336, progress: 1 });
+    });
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(getDockTranslateY()).toBe(460);
+
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+      latestKbHandler.onStart?.({ height: 0, progress: 0, duration: 250, target: 0 });
+      kbAnimHeight.value = 0;
+      latestKbHandler.onMove?.({ height: 0, progress: 0 });
+      latestKbHandler.onEnd?.({ height: 0, progress: 0 });
+    });
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(getDockTranslateY()).toBe(368);
 
     // 5) 再次中途展开后立刻切会话：旧动画立即 reset 为 0，绝不把旧会话进度带入新会话
     await act(async () => {

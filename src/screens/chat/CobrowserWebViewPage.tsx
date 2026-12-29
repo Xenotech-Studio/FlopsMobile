@@ -370,6 +370,8 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
   const navWidthSV = useSharedValue(
     navMode === 'dual_arrows' ? COBROWSER_NAV_EXPANDED_WIDTH : COBROWSER_ISLAND_HEIGHT,
   );
+  /** 进入地址编辑瞬间锁存的浏览态抽屉顶沿 y（pt）：防止宿主隐藏抽屉期间 collabSheetVisualTopY 漂移拉偏过渡起点。 */
+  const editStartSheetTopYSV = useSharedValue(0);
   const addressInputTargetSV = useSharedValue(0);
   const syncAddressInputTarget = useCallback(() => {
     const tag = props.addressInputRef.current ? findNodeHandle(props.addressInputRef.current) : null;
@@ -387,18 +389,39 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     onEditOpenedRef.current?.();
   }, []);
   const handleEditTransitionClosed = useCallback(() => {
+    editStartSheetTopYSV.value = 0;
     onEditClosedRef.current?.();
-  }, []);
+  }, [editStartSheetTopYSV]);
 
   const {
     progress: editProgressSV,
     openKeyboardHeight: editOpenKbHeightSV,
-    request: requestEditTransition,
-    reset: resetEditTransition,
+    request: requestEditTransitionRaw,
+    reset: resetEditTransitionRaw,
   } = useSearchKeyboardTransition(handleEditTransitionOpened, handleEditTransitionClosed, {
     inputTarget: addressInputTargetSV,
     externalProgress: externalEditProgressSV,
   });
+
+  const requestEditTransition = useCallback(
+    (direction: 1 | -1) => {
+      if (direction === 1 && editStartSheetTopYSV.value <= 0 && hasSheetTopY) {
+        editStartSheetTopYSV.value = Math.min(activeSheetTopY.value, sheetTopYMax);
+      }
+      requestEditTransitionRaw(direction);
+    },
+    [
+      editStartSheetTopYSV,
+      hasSheetTopY,
+      activeSheetTopY,
+      sheetTopYMax,
+      requestEditTransitionRaw,
+    ],
+  );
+  const resetEditTransition = useCallback(() => {
+    editStartSheetTopYSV.value = 0;
+    resetEditTransitionRaw();
+  }, [editStartSheetTopYSV, resetEditTransitionRaw]);
 
   // 同步注册命令式控制句柄，保证点击地址栏 / 取消 / 返回键首帧（同步）触发 UI 线程过渡与原生 focus/blur
   editTransitionControlRef.current = {
@@ -502,9 +525,14 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       const effectiveHostH = hostHeight > 0 ? hostHeight : hostHeightSV.value;
       const fallbackBottom =
         effectiveHostH > 0 ? effectiveHostH - viewportBottomInset - 8 : topInset + 320;
+      const lockBrowseSheetY =
+        followKeyboardWhenEditing &&
+        editStartSheetTopYSV.value > 0 &&
+        editProgressSV.value > 0 &&
+        editProgressSV.value < 0.999;
       const d = computeCobrowserDockLayout({
-        sheetTopY: activeSheetTopY.value,
-        sheetTopYMax,
+        sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
+        sheetTopYMax: lockBrowseSheetY ? editStartSheetTopYSV.value : sheetTopYMax,
         topInset,
         hasSheetTopY,
         fallbackAnchorBottomY: fallbackBottom,
@@ -537,9 +565,14 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       const effectiveHostH = hostHeight > 0 ? hostHeight : hostHeightSV.value;
       const fallbackBottom =
         effectiveHostH > 0 ? effectiveHostH - viewportBottomInset - 8 : topInset + 320;
+      const lockBrowseSheetY =
+        followKeyboardWhenEditing &&
+        editStartSheetTopYSV.value > 0 &&
+        editProgressSV.value > 0 &&
+        editProgressSV.value < 0.999;
       const d = computeCobrowserDockLayout({
-        sheetTopY: activeSheetTopY.value,
-        sheetTopYMax,
+        sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
+        sheetTopYMax: lockBrowseSheetY ? editStartSheetTopYSV.value : sheetTopYMax,
         topInset,
         hasSheetTopY,
         fallbackAnchorBottomY: fallbackBottom,
@@ -577,9 +610,14 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     const effectiveHostH = hostHeight > 0 ? hostHeight : hostHeightSV.value;
     const fallbackBottom =
       effectiveHostH > 0 ? effectiveHostH - viewportBottomInset - 8 : topInset + 320;
+    const lockBrowseSheetY =
+      followKeyboardWhenEditing &&
+      editStartSheetTopYSV.value > 0 &&
+      editProgressSV.value > 0 &&
+      editProgressSV.value < 0.999;
     const d = computeCobrowserDockLayout({
-      sheetTopY: activeSheetTopY.value,
-      sheetTopYMax,
+      sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
+      sheetTopYMax: lockBrowseSheetY ? editStartSheetTopYSV.value : sheetTopYMax,
       topInset,
       hasSheetTopY,
       fallbackAnchorBottomY: fallbackBottom,
@@ -606,6 +644,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     activeKbHeightSV,
     hostHeightSV,
     barHeightSV,
+    editStartSheetTopYSV,
     editProgressSV,
     editOpenKbHeightSV,
     infoOpen,
@@ -617,15 +656,22 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     const effectiveHostH = hostHeight > 0 ? hostHeight : hostHeightSV.value;
     const fallbackBottom =
       effectiveHostH > 0 ? effectiveHostH - viewportBottomInset - 8 : topInset + 320;
+    const lockBrowseSheetY =
+      followKeyboardWhenEditing &&
+      editStartSheetTopYSV.value > 0 &&
+      editProgressSV.value > 0 &&
+      editProgressSV.value < 0.999;
     const dock = computeCobrowserDockLayout({
-      sheetTopY: activeSheetTopY.value,
-      sheetTopYMax,
+      sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
+      sheetTopYMax: lockBrowseSheetY ? editStartSheetTopYSV.value : sheetTopYMax,
       topInset,
       hasSheetTopY,
       fallbackAnchorBottomY: fallbackBottom,
       barHeight: barHeightSV.value,
       infoOpen: infoOpenSV.value,
       addressEditing: addressEditingSV.value,
+      editTransitionProgress: editProgressSV.value,
+      openKeyboardHeight: editOpenKbHeightSV.value,
       followKeyboardWhenEditing,
       keyboardHeight: Math.max(0, -activeKbHeightSV.value),
       hostHeight: effectiveHostH,
@@ -641,15 +687,22 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     const effectiveHostH = hostHeight > 0 ? hostHeight : hostHeightSV.value;
     const fallbackBottom =
       effectiveHostH > 0 ? effectiveHostH - viewportBottomInset - 8 : topInset + 320;
+    const lockBrowseSheetY =
+      followKeyboardWhenEditing &&
+      editStartSheetTopYSV.value > 0 &&
+      editProgressSV.value > 0 &&
+      editProgressSV.value < 0.999;
     const dock = computeCobrowserDockLayout({
-      sheetTopY: activeSheetTopY.value,
-      sheetTopYMax,
+      sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
+      sheetTopYMax: lockBrowseSheetY ? editStartSheetTopYSV.value : sheetTopYMax,
       topInset,
       hasSheetTopY,
       fallbackAnchorBottomY: fallbackBottom,
       barHeight: barHeightSV.value,
       infoOpen: infoOpenSV.value,
       addressEditing: addressEditingSV.value,
+      editTransitionProgress: editProgressSV.value,
+      openKeyboardHeight: editOpenKbHeightSV.value,
       followKeyboardWhenEditing,
       keyboardHeight: Math.max(0, -activeKbHeightSV.value),
       hostHeight: effectiveHostH,
@@ -666,15 +719,22 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     const effectiveHostH = hostHeight > 0 ? hostHeight : hostHeightSV.value;
     const fallbackBottom =
       effectiveHostH > 0 ? effectiveHostH - viewportBottomInset - 8 : topInset + 320;
+    const lockBrowseSheetY =
+      followKeyboardWhenEditing &&
+      editStartSheetTopYSV.value > 0 &&
+      editProgressSV.value > 0 &&
+      editProgressSV.value < 0.999;
     const dock = computeCobrowserDockLayout({
-      sheetTopY: activeSheetTopY.value,
-      sheetTopYMax,
+      sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
+      sheetTopYMax: lockBrowseSheetY ? editStartSheetTopYSV.value : sheetTopYMax,
       topInset,
       hasSheetTopY,
       fallbackAnchorBottomY: fallbackBottom,
       barHeight: barHeightSV.value,
       infoOpen: infoOpenSV.value,
       addressEditing: addressEditingSV.value,
+      editTransitionProgress: editProgressSV.value,
+      openKeyboardHeight: editOpenKbHeightSV.value,
       followKeyboardWhenEditing,
       keyboardHeight: Math.max(0, -activeKbHeightSV.value),
       hostHeight: effectiveHostH,
@@ -691,15 +751,22 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     const effectiveHostH = hostHeight > 0 ? hostHeight : hostHeightSV.value;
     const fallbackBottom =
       effectiveHostH > 0 ? effectiveHostH - viewportBottomInset - 8 : topInset + 320;
+    const lockBrowseSheetY =
+      followKeyboardWhenEditing &&
+      editStartSheetTopYSV.value > 0 &&
+      editProgressSV.value > 0 &&
+      editProgressSV.value < 0.999;
     const dock = computeCobrowserDockLayout({
-      sheetTopY: activeSheetTopY.value,
-      sheetTopYMax,
+      sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
+      sheetTopYMax: lockBrowseSheetY ? editStartSheetTopYSV.value : sheetTopYMax,
       topInset,
       hasSheetTopY,
       fallbackAnchorBottomY: fallbackBottom,
       barHeight: barHeightSV.value,
       infoOpen: infoOpenSV.value,
       addressEditing: addressEditingSV.value,
+      editTransitionProgress: editProgressSV.value,
+      openKeyboardHeight: editOpenKbHeightSV.value,
       followKeyboardWhenEditing,
       keyboardHeight: Math.max(0, -activeKbHeightSV.value),
       hostHeight: effectiveHostH,
