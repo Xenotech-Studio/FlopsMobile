@@ -196,6 +196,11 @@ import { computeMessageBlocksCodeRefSuppression } from '../components/stableMark
 import { BlurHeaderBackground } from '../components/BlurHeaderBackground';
 import { SystemBars } from 'react-native-edge-to-edge';
 import { createSheetSnapInFlightGuard } from '../utils/cobrowserDockGeometry';
+import {
+  computeExpectedSheetVisualTopY,
+  createCobrowserSheetSettleController,
+  type CobrowserSheetSettleController,
+} from '../utils/cobrowserSheetSettle';
 import type { CobrowserTopChromeTheme } from '../utils/cobrowserPageTheme';
 import { AnimatedBouncyGlassCard } from '../components/BouncyGlassCard';
 import {
@@ -730,7 +735,9 @@ export function ChatScreen({
    *
    * useReanimatedKeyboardAnimation: keyboard frame SharedValue（height **负数** offset 语义,
    * -300 = 键盘 300pt 高）。 */
-  const { height: kbAnimHeight } = useReanimatedKeyboardAnimation();
+  const { height: kbAnimHeight, progress: kbAnimProgress } = useReanimatedKeyboardAnimation();
+  const fallbackKbProgress = useSharedValue(0);
+  const activeKbProgress = kbAnimProgress ?? fallbackKbProgress;
   /* 键盘开/关不再走 React state：唯一的消费点（meta row 淡出 + pointerEvents）已改由 kbAnimHeight
    * SharedValue 在 UI 线程驱动（见 kbMetaRowStyle）。去掉 keyboardOpen state + Keyboard 监听后，
    * 键盘每次开合不再触发 composer 重渲染 —— 这正是「+」菜单弹出/关闭时 glass card 圆角闪烁的根因
@@ -2395,6 +2402,222 @@ export function ChatScreen({
   const collabSheetRef = useRef<BottomSheet>(null);
   /** 仅用于浏览器地址编辑降 sheet 的幂等在途保护：同一过渡中连续点击不重复 snap，落位/中断/切会话/卸载即恢复，不影响其他调用方。 */
   const cobrowserEditingSnapGuardRef = useRef(createSheetSnapInFlightGuard());
+  /** 仅用于 CoBrowser WebView 视口的停稳位置状态机：拖拽与吸附弹簧期间冻结，落位停稳后一次同步，抽屉/渐变/胶囊继续逐帧实时动画。 */
+  const collabSettledDetentIndexRef = useRef(collabOpenIndex);
+  const collabSheetRestWatchingSV = useSharedValue(false);
+  const collabSheetGeometryRef = useRef({
+    collabSideBySide,
+    collabHostHeight,
+    headerHeight,
+    bottomInset,
+    collabSheetSnapHeights,
+    collabReopenPhase,
+  });
+  collabSheetGeometryRef.current = {
+    collabSideBySide,
+    collabHostHeight,
+    headerHeight,
+    bottomInset,
+    collabSheetSnapHeights,
+    collabReopenPhase,
+  };
+  const [cobrowserSettledSheetTopY, setCobrowserSettledSheetTopY] = useState<number | undefined>(
+    () =>
+      collabActive
+        ? computeExpectedSheetVisualTopY({
+            collabSideBySide,
+            collabHostHeight,
+            headerHeight,
+            bottomInset,
+            snapHeights: collabSheetSnapHeights,
+            detentIndex: collabSideBySide ? COLLAB_SHEET_MAX_INDEX : collabOpenIndex,
+            kbAnimHeight: kbAnimHeight.value,
+          })
+        : undefined,
+  );
+  const cobrowserSheetSettleRef = useRef<CobrowserSheetSettleController | null>(null);
+  if (!cobrowserSheetSettleRef.current) {
+    cobrowserSheetSettleRef.current = createCobrowserSheetSettleController({
+      onCommit: (nextTopY) => {
+        setCobrowserSettledSheetTopY((prev) => (prev === nextTopY ? prev : nextTopY));
+      },
+      onRestWatchChange: (watching) => {
+        collabSheetRestWatchingSV.value = watching;
+      },
+      readLiveVisualTopY: () => {
+        const live = collabSheetVisualTopY.value;
+        if (Number.isFinite(live) && live < COLLAB_SHEET_POSITION_UNSET / 2) {
+          return live;
+        }
+        const g = collabSheetGeometryRef.current;
+        return computeExpectedSheetVisualTopY({
+          collabSideBySide: g.collabSideBySide,
+          collabHostHeight: g.collabHostHeight,
+          headerHeight: g.headerHeight,
+          bottomInset: g.bottomInset,
+          snapHeights: g.collabSheetSnapHeights,
+          detentIndex: collabSettledDetentIndexRef.current,
+          kbAnimHeight: kbAnimHeight.value,
+        });
+      },
+    });
+  }
+  useEffect(() => {
+    return () => {
+      cobrowserSheetSettleRef.current?.dispose();
+    };
+  }, []);
+  const prevCollabSettleEnvRef = useRef({
+    convId: conversationId,
+    active: collabActive,
+    sideBySide: collabSideBySide,
+    hostH: collabHostHeight,
+    headerH: headerHeight,
+    bottomI: bottomInset,
+  });
+  useLayoutEffect(() => {
+    const controller = cobrowserSheetSettleRef.current;
+    if (!controller) return;
+    const prev = prevCollabSettleEnvRef.current;
+    const convChanged = prev.convId !== conversationId;
+    const activeChanged = prev.active !== collabActive;
+    const sideBySideChanged = prev.sideBySide !== collabSideBySide;
+    const layoutChanged =
+      sideBySideChanged ||
+      prev.hostH !== collabHostHeight ||
+      prev.headerH !== headerHeight ||
+      prev.bottomI !== bottomInset;
+    prevCollabSettleEnvRef.current = {
+      convId: conversationId,
+      active: collabActive,
+      sideBySide: collabSideBySide,
+      hostH: collabHostHeight,
+      headerH: headerHeight,
+      bottomI: bottomInset,
+    };
+
+    if (!collabActive) {
+      collabSettledDetentIndexRef.current = collabOpenIndex;
+      if (activeChanged || convChanged) {
+        controller.onReset(undefined);
+      }
+      return;
+    }
+
+    if (convChanged || activeChanged) {
+      collabSettledDetentIndexRef.current = collabSideBySide
+        ? COLLAB_SHEET_MAX_INDEX
+        : collabOpenIndex;
+      const nextTopY = computeExpectedSheetVisualTopY({
+        collabSideBySide,
+        collabHostHeight,
+        headerHeight,
+        bottomInset,
+        snapHeights: collabSheetSnapHeights,
+        detentIndex: collabSettledDetentIndexRef.current,
+        kbAnimHeight: kbAnimHeight.value,
+      });
+      controller.onReset(nextTopY);
+      return;
+    }
+
+    if (sideBySideChanged) {
+      collabSettledDetentIndexRef.current = collabSideBySide
+        ? COLLAB_SHEET_MAX_INDEX
+        : collabOpenIndex;
+    }
+    const nextTopY = computeExpectedSheetVisualTopY({
+      collabSideBySide,
+      collabHostHeight,
+      headerHeight,
+      bottomInset,
+      snapHeights: collabSheetSnapHeights,
+      detentIndex: collabSettledDetentIndexRef.current,
+      kbAnimHeight: kbAnimHeight.value,
+    });
+    controller.syncInitialOrLayout(nextTopY, { force: layoutChanged });
+  }, [
+    conversationId,
+    collabActive,
+    collabSideBySide,
+    collabHostHeight,
+    headerHeight,
+    bottomInset,
+    collabSheetSnapHeights,
+    collabOpenIndex,
+    kbAnimHeight,
+  ]);
+
+  const handleCobrowserSheetDragStart = useCallback(() => {
+    cobrowserSheetSettleRef.current?.onDragStart();
+  }, []);
+  const handleCobrowserSheetDismissCommit = useCallback(() => {
+    cobrowserSheetSettleRef.current?.onDragDismissCommit();
+  }, []);
+  const handleCobrowserSheetDragEnd = useCallback((releaseTopY: number) => {
+    cobrowserSheetSettleRef.current?.onDragEnd(releaseTopY);
+  }, []);
+  const handleCobrowserSheetLiveSample = useCallback((liveTopY: number) => {
+    cobrowserSheetSettleRef.current?.onLivePositionSample(liveTopY);
+  }, []);
+  const handleCobrowserKeyboardMotion = useCallback((animating: boolean, kbH: number) => {
+    const controller = cobrowserSheetSettleRef.current;
+    if (!controller) return;
+    if (animating) {
+      controller.onKeyboardMotion(true);
+      return;
+    }
+    const g = collabSheetGeometryRef.current;
+    const rawPos = collabSheetPosition.value;
+    const hasLivePos = Number.isFinite(rawPos) && rawPos < COLLAB_SHEET_POSITION_UNSET / 2;
+    const expectedTopY =
+      !g.collabSideBySide && hasLivePos
+        ? (() => {
+            const safeHeader = Number.isFinite(g.headerHeight) ? Math.max(0, g.headerHeight) : 0;
+            const pos = Math.max(safeHeader, rawPos);
+            const kb = Math.max(0, -kbH);
+            return pos - Math.min(kb, Math.max(0, pos - safeHeader));
+          })()
+        : computeExpectedSheetVisualTopY({
+            collabSideBySide: g.collabSideBySide,
+            collabHostHeight: g.collabHostHeight,
+            headerHeight: g.headerHeight,
+            bottomInset: g.bottomInset,
+            snapHeights: g.collabSheetSnapHeights,
+            detentIndex: collabSettledDetentIndexRef.current,
+            kbAnimHeight: kbH,
+          });
+    controller.onKeyboardMotion(false, expectedTopY);
+  }, [collabSheetPosition]);
+
+  // 仅在松手后无 onAnimate（回弹同档或停死某档像素）期间短暂观察是否已静止，其余全程零 JS 桥接
+  useAnimatedReaction(
+    () => (collabSheetRestWatchingSV.value ? collabSheetVisualTopY.value : -1),
+    (y, prevY) => {
+      if (collabSheetRestWatchingSV.value && y >= 0 && y !== prevY) {
+        runOnJS(handleCobrowserSheetLiveSample)(y);
+      }
+    },
+    [handleCobrowserSheetLiveSample],
+  );
+
+  // 键盘升降动画期间冻结 WebView 视口，待键盘动画停稳（或开启态切换输入法候选栏高度）时一次同步
+  useAnimatedReaction(
+    () => {
+      const p = activeKbProgress.value;
+      const animating = p > 0.001 && p < 0.999;
+      return animating ? 'anim' : `rest:${Math.round(kbAnimHeight.value * 2) / 2}`;
+    },
+    (next, prev) => {
+      if (prev === null || next === prev) return;
+      if (next === 'anim') {
+        runOnJS(handleCobrowserKeyboardMotion)(true, kbAnimHeight.value);
+      } else {
+        runOnJS(handleCobrowserKeyboardMotion)(false, kbAnimHeight.value);
+      }
+    },
+    [handleCobrowserKeyboardMotion],
+  );
   useEffect(() => {
     const guard = cobrowserEditingSnapGuardRef.current;
     guard.settle();
@@ -2478,6 +2701,8 @@ export function ChatScreen({
         handleOnStart: (source, payload) => {
           'worklet';
           collabAwaitingHandleGesture.value = false;
+          collabSheetRestWatchingSV.value = false;
+          runOnJS(handleCobrowserSheetDragStart)();
           defaults.handleOnStart(source, payload);
         },
         handleOnEnd: (source, payload) => {
@@ -2487,6 +2712,8 @@ export function ChatScreen({
             collabDismissProgress.value >= COLLAB_SHEET_DISMISS_COMMIT
           ) {
             collabDismissCommitted.value = true;
+            collabSheetRestWatchingSV.value = false;
+            runOnJS(handleCobrowserSheetDismissCommit)();
             /* 补完剩下那截再切状态。这里**不**交回默认处理 —— sheet 不必回弹，
                它下一刻就要卸载了，让它停在手指松开的位置上化完即可。 */
             collabDismissProgress.value = withTiming(1, { duration: 140 }, (finished) => {
@@ -2497,6 +2724,12 @@ export function ChatScreen({
           }
           /* 不够 COMMIT：交回默认 —— 它会把 sheet 弹回档位，进度随位置连续退回 0。 */
           defaults.handleOnEnd(source, payload);
+          runOnJS(handleCobrowserSheetDragEnd)(collabSheetVisualTopY.value);
+        },
+        handleOnFinalize: (source, payload) => {
+          'worklet';
+          defaults.handleOnFinalize(source, payload);
+          runOnJS(handleCobrowserSheetDragEnd)(collabSheetVisualTopY.value);
         },
       }),
       /* setCollabDismissedSettled 是 useCallback([])，恒定；linter 认不出 worklet 闭包里的
@@ -8168,6 +8401,7 @@ export function ChatScreen({
               /* 走马灯指示器贴着 sheet 上沿走：sheet 拖到哪档，tabs 就跟到哪 */
               sheetTopY={collabSheetVisualTopY}
               sheetTopYMax={collabSideBySide ? collabHostHeight : collabSheetLowestTopY}
+              settledSheetTopY={cobrowserSettledSheetTopY}
             />
           </Reanimated.View>
           </DeferredWidthView>
@@ -8219,16 +8453,34 @@ export function ChatScreen({
           /* 档位变化 → 聊天区高度要跟着变（见 collabSheetChatHeight）。
              onAnimate 给的是**目标**档，动画一开始就把 ScrollView 调到位（展开时新露出来的
              那块当场就有内容）；onChange 是收尾确认，兜住拖拽甩到别档的情况。 */
-          onAnimate={(_from, to) => {
+          onAnimate={(from, to) => {
             if (to !== 0) {
               cobrowserEditingSnapGuardRef.current.settle();
             }
-            if (!collabSideBySide && !collabAwaitingHandleGesture.value && to >= 0) setCollabSheetIndex(to);
+            if (!collabSideBySide && !collabAwaitingHandleGesture.value && to >= 0) {
+              setCollabSheetIndex(to);
+              if (collabReopenPhase !== 'placing') {
+                cobrowserSheetSettleRef.current?.onAnimateStart(from, to);
+              }
+            }
           }}
           onChange={(index) => {
             cobrowserEditingSnapGuardRef.current.settle();
             if (collabSideBySide || collabAwaitingHandleGesture.value || index < 0) return;
             setCollabSheetIndex(index);
+            if (collabReopenPhase !== 'placing') {
+              collabSettledDetentIndexRef.current = index;
+              const exactSettledTopY = computeExpectedSheetVisualTopY({
+                collabSideBySide,
+                collabHostHeight,
+                headerHeight,
+                bottomInset,
+                snapHeights: collabSheetSnapHeights,
+                detentIndex: index,
+                kbAnimHeight: kbAnimHeight.value,
+              });
+              cobrowserSheetSettleRef.current?.onChangeSettled(index, exactSettledTopY);
+            }
             /* 落位了 → 交还默认弹簧。onChange 由 animateToPositionCompleted 触发，
                此刻那次 0ms 动画早已把 configs 取走用完，收回是安全的。 */
             setCollabSheetInstantMount(false);

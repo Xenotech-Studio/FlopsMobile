@@ -187,6 +187,12 @@ export type CobrowserWebViewPageProps = {
   sheetTopY?: SharedValue<number>;
   /** sheet 最低档顶沿 y，防止首帧哨兵值把底栏推到屏外。 */
   sheetTopYMax?: number;
+  /**
+   * 聊天抽屉停稳后的视觉顶沿 y（仅驱动 WebView 视口高度与原生 obscuredContentInsets）：
+   * 拖拽抽屉与吸附弹簧期间保持不变，待抽屉真正落到最终档位后再一次性同步至准确位置；
+   * 底部工具栏、提示条避让等外层 UI 仍由实时 `sheetTopY` 逐帧驱动。
+   */
+  settledSheetTopY?: number;
   /** 顶部浮动 header 高度（保留左右按钮与标题，其正下方即网页本体）。 */
   topInset: number;
   /** 当前可见区底部占用高度（含 sheet 当前档 + 走马灯指示器，用于阻塞/报错居中及底栏兜底定位）。 */
@@ -1179,6 +1185,7 @@ export function CobrowserWebViewPage({
   toolbarToggleNonce = 0,
   sheetTopY,
   sheetTopYMax = 0,
+  settledSheetTopY,
   topInset,
   viewportBottomInset,
   sheetBottomInset,
@@ -1306,6 +1313,9 @@ export function CobrowserWebViewPage({
   const hostHeightSV = useSharedValue(0);
   const barHeightSV = useSharedValue(COBROWSER_DOCK_DEFAULT_BAR_HEIGHT);
   const bannerHeightSV = useSharedValue(COBROWSER_BANNER_CLEARANCE_HEIGHT);
+  const [bannerHeightMeasured, setBannerHeightMeasured] = useState(
+    COBROWSER_BANNER_CLEARANCE_HEIGHT,
+  );
   const bannerVisibleSV = useSharedValue(false);
   const toolbarOpenSV = useSharedValue(toolbarOpen);
   const infoOpenSV = useSharedValue(infoOpen);
@@ -1355,6 +1365,7 @@ export function CobrowserWebViewPage({
       const h = e.nativeEvent.layout.height;
       if (Number.isFinite(h) && h > 0) {
         bannerHeightSV.value = h;
+        setBannerHeightMeasured((prev) => (Math.abs(prev - h) >= 0.5 ? h : prev));
       }
     },
     [bannerHeightSV],
@@ -1925,6 +1936,77 @@ export function CobrowserWebViewPage({
   const nativeViewportTargetId = nativeTargetStateRef.current.targetId;
   const effectiveSheetBottomInset =
     sheetBottomInset ?? Math.max(0, viewportBottomInset - COBROWSER_INDICATOR_RESERVE);
+  const hasSettledSheetTopY =
+    typeof settledSheetTopY === 'number' && Number.isFinite(settledSheetTopY);
+  const backgroundRetainedCount = Math.max(0, retainedWebViewCount - 1);
+  const currentUrlInfo = useMemo(
+    () => classifyCobrowserUrl(currentUrl || activeLoadUrl || ''),
+    [currentUrl, activeLoadUrl],
+  );
+  const activeDeferredNav =
+    pendingDeferredNav &&
+    pendingDeferredNav.ownerIdentity === ownerIdentity &&
+    pendingDeferredNav.instanceIdentity === instanceIdentity
+      ? pendingDeferredNav
+      : null;
+  const activeProcessTerminated =
+    processTerminated && processTerminated.ownerIdentity === ownerIdentity
+      ? processTerminated
+      : null;
+  const showMemoryWarningBanner = memoryWarningActive && backgroundRetainedCount > 0;
+  const showCountAdvisoryBanner =
+    !memoryWarningActive &&
+    retainedWebViewCount > COBROWSER_MEMORY_ADVISORY_THRESHOLD &&
+    backgroundRetainedCount > 0 &&
+    dismissedAdvisoryCount < retainedWebViewCount;
+  const hasActiveBanner = Boolean(
+    showMemoryWarningBanner ||
+      (activeDeferredNav && !activeProcessTerminated) ||
+      pendingRemoteUrl ||
+      ephemeralNotice ||
+      refreshError ||
+      showCountAdvisoryBanner ||
+      (!dismissedContextHint &&
+        (currentUrlInfo.kind === 'remote_lan' || currentUrlInfo.kind === 'public_http')),
+  );
+  // 停稳态视口布局：当宿主传入 settledSheetTopY 时，WebView 视口高度、可见性与原生 obscuredContentInsets
+  // 完全以停稳态坐标为唯一真源（含停稳态 banner 遮挡判定），拖拽与吸附期间绝不因实时 sheetTopY 逐帧重排。
+  const settledViewportLayout = useMemo(() => {
+    if (!hasSettledSheetTopY) return null;
+    const settledBannerUnoccluded = computeCobrowserBannerVisibility({
+      sheetTopY: settledSheetTopY as number,
+      sheetTopYMax,
+      topInset,
+      hasSheetTopY: true,
+      bannerHeight: bannerHeightMeasured,
+    }).unoccluded;
+    const vp = computeCobrowserWebViewViewportLayout({
+      sheetTopY: settledSheetTopY as number,
+      sheetTopYMax,
+      hasSheetTopY: true,
+      topInset,
+      bannerVisible: hasActiveBanner && settledBannerUnoccluded,
+      bannerHeight: bannerHeightMeasured,
+      hostHeight: 0,
+      fallbackSheetBottomInset: 0,
+      usesNativeObscuredInsets,
+    });
+    const fallbackScrollBottomInset = !vp.visible
+      ? 0
+      : computeCobrowserWebViewScrollBottomInset(vp.viewportHeight);
+    return {
+      ...vp,
+      fallbackScrollBottomInset,
+    };
+  }, [
+    hasSettledSheetTopY,
+    settledSheetTopY,
+    sheetTopYMax,
+    topInset,
+    hasActiveBanner,
+    bannerHeightMeasured,
+    usesNativeObscuredInsets,
+  ]);
   const [infoOverlayActive, setInfoOverlayActive] = useState<boolean>(false);
   const [viewportMetrics, setViewportMetrics] = useState<{
     visible: boolean;
@@ -1932,9 +2014,9 @@ export function CobrowserWebViewPage({
     desiredObscuredBottomInset: number;
   }>(() => {
     const vp = computeCobrowserWebViewViewportLayout({
-      sheetTopY: activeSheetTopY.value,
+      sheetTopY: hasSettledSheetTopY ? (settledSheetTopY as number) : activeSheetTopY.value,
       sheetTopYMax,
-      hasSheetTopY,
+      hasSheetTopY: hasSettledSheetTopY || hasSheetTopY,
       topInset,
       bannerVisible: false,
       bannerHeight: bannerHeightSV.value,
@@ -1968,8 +2050,15 @@ export function CobrowserWebViewPage({
     nativeAppliedBottom: 0,
     lastReason: usesNativeObscuredInsets ? 'not_found' : 'unsupported',
   });
-  const viewportInteractive = viewportMetrics.visible;
-  const desiredObscuredBottomInset = viewportMetrics.desiredObscuredBottomInset;
+  const viewportInteractive = settledViewportLayout
+    ? settledViewportLayout.visible
+    : viewportMetrics.visible;
+  const effectiveFallbackScrollBottomInset = settledViewportLayout
+    ? settledViewportLayout.fallbackScrollBottomInset
+    : viewportMetrics.fallbackScrollBottomInset;
+  const desiredObscuredBottomInset = settledViewportLayout
+    ? settledViewportLayout.obscuredBottomInset
+    : viewportMetrics.desiredObscuredBottomInset;
   const desiredObscuredBottomInsetRef = useRef(desiredObscuredBottomInset);
   desiredObscuredBottomInsetRef.current = desiredObscuredBottomInset;
   const isSameInstanceNativeState =
@@ -1993,15 +2082,15 @@ export function CobrowserWebViewPage({
   // 1) 视口隐藏态：0；
   // 2) 原生已回读确认当前目标值：使用对偶值（正常 48pt）；
   // 3) 原生已对该存活实例写入非零值但后续更新失败且未能确认清零（liveNativeAppliedBottom > 0）：
-  //    严禁跳回 96pt 与残留原生 inset 叠加，上限钳制为 min(fallbackScrollBottomInset, liveNativeAppliedBottom)；
+  //    严禁跳回 96pt 与残留原生 inset 叠加，上限钳制为 min(effectiveFallbackScrollBottomInset, liveNativeAppliedBottom)；
   // 4) 初始未写入或已收到显式清零至 0 的回执（liveNativeAppliedBottom === 0）：安全回退至 96pt。
   const scrollBottomInset = !viewportInteractive
     ? 0
     : isNativeObscuredConfirmed
       ? liveNativeAppliedBottom
       : liveNativeAppliedBottom > 0
-        ? Math.min(viewportMetrics.fallbackScrollBottomInset, liveNativeAppliedBottom)
-        : viewportMetrics.fallbackScrollBottomInset;
+        ? Math.min(effectiveFallbackScrollBottomInset, liveNativeAppliedBottom)
+        : effectiveFallbackScrollBottomInset;
   const webViewContentInset = useMemo(
     () => ({ top: 0, left: 0, bottom: scrollBottomInset, right: 0 }),
     [scrollBottomInset],
@@ -2514,11 +2603,6 @@ export function CobrowserWebViewPage({
       return true;
     },
     [ownerIdentity, instanceIdentity, renderAuthEpoch, renderProcessExitEpoch, tab],
-  );
-
-  const currentUrlInfo = useMemo(
-    () => classifyCobrowserUrl(currentUrl || activeLoadUrl || ''),
-    [currentUrl, activeLoadUrl],
   );
 
   // 严禁任何 Flops 授权头或桌面凭据进入 WebView 请求
@@ -3652,7 +3736,6 @@ export function CobrowserWebViewPage({
     [ownerIdentity, instanceIdentity, createDocumentBinding, addressEditingSV],
   );
 
-  const backgroundRetainedCount = Math.max(0, retainedWebViewCount - 1);
   const handleRefreshTabs = useCallback(() => {
     if (
       !mountedRef.current ||
@@ -3887,25 +3970,7 @@ export function CobrowserWebViewPage({
     [renderDockInHost, onBottomDockPropsChange, tab.key],
   );
 
-  const activeDeferredNav =
-    pendingDeferredNav &&
-    pendingDeferredNav.ownerIdentity === ownerIdentity &&
-    pendingDeferredNav.instanceIdentity === instanceIdentity
-      ? pendingDeferredNav
-      : null;
-  const activeProcessTerminated =
-    processTerminated && processTerminated.ownerIdentity === ownerIdentity
-      ? processTerminated
-      : null;
-
   // 上下文提示优先级：系统内存警告 > 后台拦截的新窗口/跳转请求 > 远端新地址 > 拦截/错误提示 > 后台刷新报错 > 多页驻留温和提示 > 内网/HTTP 提示
-  const showMemoryWarningBanner = memoryWarningActive && backgroundRetainedCount > 0;
-  const showCountAdvisoryBanner =
-    !memoryWarningActive &&
-    retainedWebViewCount > COBROWSER_MEMORY_ADVISORY_THRESHOLD &&
-    backgroundRetainedCount > 0 &&
-    dismissedAdvisoryCount < retainedWebViewCount;
-
   const activeBanner: InlineNotice | null = showMemoryWarningBanner
     ? {
         tone: 'warn',
@@ -3983,9 +4048,11 @@ export function CobrowserWebViewPage({
     [],
   );
 
-  // UI 线程同步视口可见性、保守回退留白与 iOS 26+ 目标 obscuredBottomInset（正常 peek↔mid 拖拽期间常量不变，零多余 React 重渲染）
+  // UI 线程同步视口可见性、保守回退留白与 iOS 26+ 目标 obscuredBottomInset：
+  // 若宿主提供了停稳态 settledSheetTopY，则直接由 settledViewportLayout 同步驱动，此处绝不订阅实时 sheetTopY。
   useAnimatedReaction(
     () => {
+      if (hasSettledSheetTopY) return '';
       const vp = computeCobrowserWebViewViewportLayout({
         sheetTopY: activeSheetTopY.value,
         sheetTopYMax,
@@ -4005,6 +4072,7 @@ export function CobrowserWebViewPage({
       return `${vp.visible ? 1 : 0}:${fallbackInset}:${vp.obscuredBottomInset}`;
     },
     (nextSig, prevSig) => {
+      if (hasSettledSheetTopY || !nextSig) return;
       if (nextSig !== prevSig) {
         const parts = nextSig.split(':');
         runOnJS(updateViewportMetrics)(
@@ -4015,6 +4083,7 @@ export function CobrowserWebViewPage({
       }
     },
     [
+      hasSettledSheetTopY,
       hasSheetTopY,
       sheetTopYMax,
       topInset,
@@ -4025,6 +4094,7 @@ export function CobrowserWebViewPage({
   );
 
   useEffect(() => {
+    if (hasSettledSheetTopY) return;
     const vp = computeCobrowserWebViewViewportLayout({
       sheetTopY: activeSheetTopY.value,
       sheetTopYMax,
@@ -4043,6 +4113,7 @@ export function CobrowserWebViewPage({
         : COBROWSER_WORKSPACE_FADE_HEIGHT;
     updateViewportMetrics(vp.visible, fallbackInset, vp.obscuredBottomInset);
   }, [
+    hasSettledSheetTopY,
     hasSheetTopY,
     activeSheetTopY,
     sheetTopYMax,
@@ -4055,7 +4126,24 @@ export function CobrowserWebViewPage({
     updateViewportMetrics,
   ]);
 
+  const settledViewportHeight = settledViewportLayout?.viewportHeight;
+  const settledViewportVisible = settledViewportLayout?.visible;
+  const webViewportStaticStyle = useMemo(() => {
+    if (settledViewportHeight === undefined || settledViewportVisible === undefined) return null;
+    return {
+      position: 'absolute' as const,
+      top: 0,
+      left: 0,
+      right: 0,
+      height: settledViewportHeight,
+      opacity: settledViewportVisible ? 1 : 0,
+    };
+  }, [settledViewportHeight, settledViewportVisible]);
+
   const webViewportAnimStyle = useAnimatedStyle(() => {
+    if (hasSettledSheetTopY) {
+      return {};
+    }
     const vp = computeCobrowserWebViewViewportLayout({
       sheetTopY: activeSheetTopY.value,
       sheetTopYMax,
@@ -4082,7 +4170,14 @@ export function CobrowserWebViewPage({
       marginBottom: vp.fallbackBottomMargin,
       opacity: 1,
     };
-  });
+  }, [
+    hasSettledSheetTopY,
+    hasSheetTopY,
+    sheetTopYMax,
+    topInset,
+    effectiveSheetBottomInset,
+    usesNativeObscuredInsets,
+  ]);
 
   // UI 线程同步网址信息临时浮层交互锁（展开且空间允许显示时锁底层网页防误触，窄空间自动让位解锁）
   useAnimatedReaction(
@@ -4330,7 +4425,7 @@ export function CobrowserWebViewPage({
           </View>
         ) : (
           <Reanimated.View
-            style={[styles.webViewport, webViewportAnimStyle]}
+            style={[styles.webViewport, webViewportStaticStyle ?? webViewportAnimStyle]}
             collapsable={false}
             pointerEvents={viewportInteractive && !infoOverlayActive ? 'auto' : 'none'}
             onStartShouldSetResponderCapture={handleWebViewportTouchCapture}

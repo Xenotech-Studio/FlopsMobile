@@ -115,6 +115,10 @@ import {
   resolveEffectiveCollabLayout,
 } from '../src/utils/collabLayout';
 import {
+  COBROWSER_SHEET_REST_CONFIRM_MS,
+  createCobrowserSheetSettleController,
+} from '../src/utils/cobrowserSheetSettle';
+import {
   mergeCobrowserTabs,
   normalizeCobrowserDevices,
   type CobrowserTabItem,
@@ -2256,5 +2260,236 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     await act(async () => {
       tree.unmount();
     });
+  });
+
+  test('WorkspaceBody 多标签 + 抽屉停稳控制器联调：拖拽期间胶囊/渐变实时跟随、多 WebView 0 次重排，落位后精确 1 次同步；取消与中断不应用过期位置', async () => {
+    jest.useFakeTimers();
+    try {
+      const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+        if (!styleProp) return {};
+        if (Array.isArray(styleProp)) {
+          return Object.assign({}, ...styleProp.map(flattenStyle));
+        }
+        return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+      };
+
+      mockUseCobrowserTabs.mockReturnValue(
+        makeHookState(FOUR_RAW_TABS.slice(0, 3), {
+          conversationId: 'conv-multi-settle',
+          remoteSelectedKey: 'shared:t1',
+        }),
+      );
+      const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+        seq: 1,
+        layout: {
+          active_mode: 'cobrowser',
+          cobrowser: { open: true },
+        },
+      })!;
+
+      const liveSheetY = { value: 444 } as SharedValue<number>;
+      let settledY: number | undefined = 444;
+      const ctrl = createCobrowserSheetSettleController({
+        onCommit: (next) => {
+          settledY = next;
+        },
+        readLiveVisualTopY: () => liveSheetY.value,
+      });
+      ctrl.syncInitialOrLayout(444, { force: true });
+
+      const renderWs = (convId = 'conv-multi-settle') => (
+        <WorkspaceBody
+          layout={layout}
+          conversationId={convId}
+          workspaceVisible
+          topInset={84}
+          bottomInset={192}
+          viewportBottomInset={430}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={660}
+          settledSheetTopY={settledY}
+        />
+      );
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(renderWs());
+      });
+
+      // 先依次访问 t2、t3 再回到 t1，使 3 个标签均作为驻留 WebView 存活在工作区中
+      await act(async () => {
+        findPressable(tree, 'collab-tab-dot-cobrowser:shared:t2').props.onPress();
+      });
+      await act(async () => {
+        findPressable(tree, 'collab-tab-dot-cobrowser:shared:t3').props.onPress();
+      });
+      await act(async () => {
+        findPressable(tree, 'collab-tab-dot-cobrowser:shared:t1').props.onPress();
+      });
+
+      const tabIds = ['shared:t1', 'shared:t2', 'shared:t3'];
+      const heightHistory: Record<string, number[]> = {
+        'shared:t1': [],
+        'shared:t2': [],
+        'shared:t3': [],
+      };
+      const recordHeights = () => {
+        for (const id of tabIds) {
+          const h = Number(
+            flattenStyle(tree.root.findByProps({ testID: `cobrowser-web-viewport-${id}` }).props.style)
+              .height,
+          );
+          const arr = heightHistory[id];
+          if (arr.length === 0 || arr[arr.length - 1] !== h) {
+            arr.push(h);
+          }
+        }
+      };
+      const readFadeTopY = () => {
+        const st = flattenStyle(
+          tree.root.findAllByProps({ testID: 'collab-workspace-bottom-fade' })[0].props.style,
+        );
+        return (st.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0;
+      };
+      const readIndicatorTopY = () => {
+        const st = flattenStyle(
+          tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.style,
+        );
+        return (st.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? 0;
+      };
+
+      // 初始停在 mid(444)：3 个标签高度均为 444 - 84 = 360
+      recordHeights();
+      expect(heightHistory).toEqual({
+        'shared:t1': [360],
+        'shared:t2': [360],
+        'shared:t3': [360],
+      });
+
+      // 1) 拖拽抽屉 mid(444) → peek(660) 含多帧拖拽与弹簧吸附：
+      //    - 底部渐变与走马灯胶囊逐帧实时移动；
+      //    - 3 个 WebView 视口高度全程保持 360（0 次重排）；
+      ctrl.onDragStart();
+      for (const y of [490, 540, 600, 640]) {
+        liveSheetY.value = y;
+        await act(async () => {
+          tree.update(renderWs());
+        });
+        expect(readFadeTopY()).toBe(y - 96);
+        expect(readIndicatorTopY()).toBe(y - 46);
+        recordHeights();
+      }
+      ctrl.onAnimateStart(1, 0);
+      ctrl.onDragEnd(640);
+      for (const y of [652, 658]) {
+        liveSheetY.value = y;
+        await act(async () => {
+          tree.update(renderWs());
+        });
+        expect(readFadeTopY()).toBe(y - 96);
+        recordHeights();
+      }
+      expect(heightHistory).toEqual({
+        'shared:t1': [360],
+        'shared:t2': [360],
+        'shared:t3': [360],
+      });
+
+      // 抽屉在 peek(660) 停稳触发 onChange：3 个标签统一精确同步 1 次至 576
+      liveSheetY.value = 660;
+      ctrl.onChangeSettled(0, 660);
+      await act(async () => {
+        tree.update(renderWs());
+      });
+      recordHeights();
+      expect(heightHistory).toEqual({
+        'shared:t1': [360, 576],
+        'shared:t2': [360, 576],
+        'shared:t3': [360, 576],
+      });
+
+      // 2) 拖拽取消回弹回 peek(660)：回弹与停稳后 3 个标签均为 0 次额外重排
+      ctrl.onDragStart();
+      for (const y of [580, 520]) {
+        liveSheetY.value = y;
+        await act(async () => {
+          tree.update(renderWs());
+        });
+        recordHeights();
+      }
+      ctrl.onDragEnd(520);
+      for (const y of [590, 660]) {
+        jest.advanceTimersByTime(40);
+        liveSheetY.value = y;
+        ctrl.onLivePositionSample(y);
+        await act(async () => {
+          tree.update(renderWs());
+        });
+        recordHeights();
+      }
+      jest.advanceTimersByTime(COBROWSER_SHEET_REST_CONFIRM_MS + 10);
+      await act(async () => {
+        tree.update(renderWs());
+      });
+      recordHeights();
+      expect(heightHistory).toEqual({
+        'shared:t1': [360, 576],
+        'shared:t2': [360, 576],
+        'shared:t3': [360, 576],
+      });
+
+      // 3) 连续拖拽打断吸附（peek 朝 mid 释放 → 半途抓起拉到 max=220 停稳）：跳过中间态，仅 1 次同步至 136
+      ctrl.onDragStart();
+      liveSheetY.value = 560;
+      ctrl.onAnimateStart(0, 1);
+      ctrl.onDragEnd(560);
+      await act(async () => {
+        tree.update(renderWs());
+      });
+      recordHeights();
+
+      ctrl.onDragStart();
+      ctrl.onChangeSettled(1, 444); // 过期回调被拒绝
+      liveSheetY.value = 260;
+      ctrl.onAnimateStart(0, 2);
+      ctrl.onDragEnd(260);
+      await act(async () => {
+        tree.update(renderWs());
+      });
+      recordHeights();
+      expect(heightHistory['shared:t1']).toEqual([360, 576]);
+
+      liveSheetY.value = 220;
+      ctrl.onChangeSettled(2, 220);
+      await act(async () => {
+        tree.update(renderWs());
+      });
+      recordHeights();
+      expect(heightHistory).toEqual({
+        'shared:t1': [360, 576, 136],
+        'shared:t2': [360, 576, 136],
+        'shared:t3': [360, 576, 136],
+      });
+
+      // 4) 停稳后立即切换到 t2：t2 已处于最终精确高度 136，0 次额外重排
+      await act(async () => {
+        findPressable(tree, 'collab-tab-dot-cobrowser:shared:t2').props.onPress();
+      });
+      recordHeights();
+      expect(heightHistory['shared:t2']).toEqual([360, 576, 136]);
+
+      // 5) 卸载清理：在途未完成拖拽的定时器全部作废
+      ctrl.onDragStart();
+      liveSheetY.value = 500;
+      ctrl.onDragEnd(500);
+      ctrl.dispose();
+      await act(async () => {
+        tree.unmount();
+      });
+      jest.advanceTimersByTime(2000);
+      expect(settledY).toBe(220);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

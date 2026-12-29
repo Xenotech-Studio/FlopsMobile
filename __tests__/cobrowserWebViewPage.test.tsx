@@ -4147,6 +4147,146 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       Object.defineProperty(Platform, 'Version', { value: origVer, configurable: true });
     }
   });
+
+  test('拖拽抽屉期间冻结 WebView 视口高度与原生 obscuredContentInsets，待停稳后一次同步；底部三浮岛与提示条避让继续逐帧实时动画', async () => {
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+    const origOs = Platform.OS;
+    const origModule = NativeModules.FlopsWebViewInsetModule;
+    const nativeApplyCalls: Array<{ nativeId: string; bottom: number }> = [];
+    const mockInsetModule = {
+      isObscuredContentInsetsSupported: true,
+      setObscuredBottomInset: jest.fn(
+        (nativeId: string, bottom: number, requestToken: string) => {
+          nativeApplyCalls.push({ nativeId, bottom });
+          return Promise.resolve({
+            applied: true,
+            reason: 'ok',
+            appliedBottom: bottom,
+            requestToken,
+          });
+        },
+      ),
+      cancelObscuredBottomInset: jest.fn(),
+    };
+
+    try {
+      Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+      NativeModules.FlopsWebViewInsetModule = mockInsetModule;
+
+      const tab = makeTab('https://docs.example.com/settled-drag');
+      const liveSheetTopY = { value: 660 };
+      let settledY = 660;
+      const recordedHeights: number[] = [];
+
+      const renderAt = (nonce = 1) => (
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-settled"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={nonce}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          sheetTopY={liveSheetTopY as never}
+          sheetTopYMax={660}
+          settledSheetTopY={settledY}
+          topInset={84}
+          viewportBottomInset={192}
+        />
+      );
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(renderAt(0));
+      });
+      await act(async () => {
+        tree.update(renderAt(1));
+      });
+
+      const readViewportHeight = () =>
+        Number(
+          flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style)
+            .height,
+        );
+      const readDockTranslateY = () => {
+        const dockNodes = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' });
+        if (!dockNodes.length) return null;
+        const st = flattenStyle(dockNodes[0].props.style);
+        return (st.transform as Array<{ translateY?: number }>)?.[0]?.translateY ?? null;
+      };
+
+      const initialHeight = readViewportHeight();
+      expect(initialHeight).toBe(576); // 660 - 84
+      expect(nativeApplyCalls).toHaveLength(1);
+      expect(nativeApplyCalls[0].bottom).toBe(48);
+      recordedHeights.push(initialHeight);
+
+      // 1) 模拟拖拽抽屉从 peek(660) 一路拖经 mid(444) 到极窄(136) 再回到 460（期间 settledY 保持 660 冻结）：
+      //    - WebView 高度恒为 576（0 次重排）；
+      //    - 原生 obscuredContentInsets 0 次额外调用；
+      //    - 底部三浮岛跟随实时 sheetTopY 逐帧平滑移动！
+      const dragFrames = [610, 540, 444, 320, 220, 148];
+      for (const y of dragFrames) {
+        liveSheetTopY.value = y;
+        await act(async () => {
+          tree.update(renderAt(1));
+        });
+        const h = readViewportHeight();
+        if (h !== recordedHeights[recordedHeights.length - 1]) {
+          recordedHeights.push(h);
+        }
+        // 底部三浮岛在非极窄帧上实时跟随 liveSheetTopY（barTopY = y - 8 - 44）
+        if (y >= 150) {
+          expect(readDockTranslateY()).toBe(y - 8 - 44);
+        }
+      }
+      expect(recordedHeights).toEqual([576]);
+      expect(nativeApplyCalls).toHaveLength(1);
+
+      // 2) 抽屉真正停稳到高档窄位 (settledY = 140 -> 高度 56pt -> obscuredInset 32pt)：
+      //    仅在停稳这一刻一次性同步高度 (576 -> 56) 与原生 obscured inset (48 -> 32)！
+      liveSheetTopY.value = 140;
+      settledY = 140;
+      await act(async () => {
+        tree.update(renderAt(1));
+      });
+      const settledHeight = readViewportHeight();
+      if (settledHeight !== recordedHeights[recordedHeights.length - 1]) {
+        recordedHeights.push(settledHeight);
+      }
+      expect(recordedHeights).toEqual([576, 56]);
+      expect(nativeApplyCalls).toHaveLength(2);
+      expect(nativeApplyCalls[1].bottom).toBe(32);
+
+      // 3) 模拟取消拖拽回弹回 140（liveSheetTopY 波动 140 -> 480 -> 140，settledY 不变）：0 次重排、0 次原生调用
+      for (const y of [260, 480, 310, 140]) {
+        liveSheetTopY.value = y;
+        await act(async () => {
+          tree.update(renderAt(1));
+        });
+        const h = readViewportHeight();
+        if (h !== recordedHeights[recordedHeights.length - 1]) {
+          recordedHeights.push(h);
+        }
+      }
+      expect(recordedHeights).toEqual([576, 56]);
+      expect(nativeApplyCalls).toHaveLength(2);
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
+      NativeModules.FlopsWebViewInsetModule = origModule;
+    }
+  });
 });
 
 describe('CobrowserStatusPage: 各类状态槽位诚实展示', () => {

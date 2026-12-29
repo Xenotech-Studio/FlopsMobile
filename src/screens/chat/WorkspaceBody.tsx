@@ -158,6 +158,11 @@ export type WorkspaceBodyProps = {
   sheetTopY: SharedValue<number>;
   /** sheet 最低档时顶沿的 y：指示器不跟着哨兵值（首帧 / 入场动画）飘到屏幕外。 */
   sheetTopYMax: number;
+  /**
+   * 抽屉停稳后的视觉顶沿 y（仅供 CoBrowser WebView 视口高度与原生 obscuredContentInsets 使用）：
+   * 拖拽与吸附弹簧期间冻结，落位停稳后一次同步；底部渐变、走马灯胶囊与三浮岛工具栏仍由实时 `sheetTopY` 逐帧驱动。
+   */
+  settledSheetTopY?: number;
 };
 
 type IoniconName = React.ComponentProps<typeof Ionicons>['name'];
@@ -215,6 +220,7 @@ export function WorkspaceBody({
   viewportBottomInset,
   sheetTopY,
   sheetTopYMax,
+  settledSheetTopY,
 }: WorkspaceBodyProps) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -991,6 +997,7 @@ export function WorkspaceBody({
                         }
                         sheetTopY={sheetTopY}
                         sheetTopYMax={sheetTopYMax}
+                        settledSheetTopY={settledSheetTopY}
                         topInset={contentTopInset}
                         viewportBottomInset={viewportBottomInset + INDICATOR_RESERVE}
                         sheetBottomInset={viewportBottomInset}
