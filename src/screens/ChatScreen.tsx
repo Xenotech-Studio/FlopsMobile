@@ -202,6 +202,7 @@ import {
   type CobrowserSheetSettleController,
 } from '../utils/cobrowserSheetSettle';
 import type { CobrowserTopChromeTheme } from '../utils/cobrowserPageTheme';
+import { resolveCobrowserShouldHideChat } from '../utils/cobrowserInputFocus';
 import { AnimatedBouncyGlassCard } from '../components/BouncyGlassCard';
 import {
   HEADER_CAPSULE_ICON_PRESS_OPACITY,
@@ -1999,6 +2000,56 @@ export function ChatScreen({
     },
     [collabWorkspaceOwnerKey],
   );
+  /** 浏览器地址栏编辑态 / 网页内可编辑输入焦点状态（按会话+账号 owner 隔离，横竖屏统一隐藏聊天区，不破坏原抽屉档位与聊天草稿）。 */
+  const [cobrowserInputFocusState, setCobrowserInputFocusState] = useState<{
+    ownerKey: string;
+    addressEditing: boolean;
+    webInputFocused: boolean;
+    crossOriginIframe: boolean;
+  }>({ ownerKey: '', addressEditing: false, webInputFocused: false, crossOriginIframe: false });
+  const [cobrowserKeyboardVisible, setCobrowserKeyboardVisible] = useState(false);
+  useEffect(() => {
+    const onShow = () => setCobrowserKeyboardVisible(true);
+    const onHide = () => setCobrowserKeyboardVisible(false);
+    const subWillShow =
+      Platform.OS === 'ios' ? Keyboard.addListener('keyboardWillShow', onShow) : null;
+    const subDidShow = Keyboard.addListener('keyboardDidShow', onShow);
+    const subDidHide = Keyboard.addListener('keyboardDidHide', onHide);
+    return () => {
+      subWillShow?.remove?.();
+      subDidShow?.remove?.();
+      subDidHide?.remove?.();
+    };
+  }, []);
+  const handleCobrowserInputFocusChange = useCallback(
+    (next: { addressEditing: boolean; webInputFocused: boolean; crossOriginIframe: boolean }) => {
+      setCobrowserInputFocusState((prev) => {
+        const nextOwner =
+          (next.addressEditing || next.webInputFocused || next.crossOriginIframe) &&
+          collabWorkspaceOwnerKey
+            ? collabWorkspaceOwnerKey
+            : '';
+        const addr = nextOwner ? next.addressEditing : false;
+        const web = nextOwner ? next.webInputFocused : false;
+        const xIframe = nextOwner ? next.crossOriginIframe : false;
+        if (
+          prev.ownerKey === nextOwner &&
+          prev.addressEditing === addr &&
+          prev.webInputFocused === web &&
+          prev.crossOriginIframe === xIframe
+        ) {
+          return prev;
+        }
+        return {
+          ownerKey: nextOwner,
+          addressEditing: addr,
+          webInputFocused: web,
+          crossOriginIframe: xIframe,
+        };
+      });
+    },
+    [collabWorkspaceOwnerKey],
+  );
   const serverCollabAvailableRef = useRef(false);
   const collabPrefRef = useRef({
     convId: conversationId,
@@ -2370,18 +2421,52 @@ export function ChatScreen({
    * 也是这个意思）。不钳的话最高档 + 全键盘会把把手推到屏幕外、拖都拖不着。
    * peek / mid 这些常用档位留白足够，实际就是完整跟随。
    */
+  const activeCobrowserInputFocus =
+    collabActive && cobrowserInputFocusState.ownerKey === collabWorkspaceOwnerKey
+      ? cobrowserInputFocusState
+      : null;
+  const cobrowserChatHidden = resolveCobrowserShouldHideChat({
+    collabActive,
+    isCobrowserMode: true,
+    addressEditing: Boolean(activeCobrowserInputFocus?.addressEditing),
+    webInputFocused: Boolean(activeCobrowserInputFocus?.webInputFocused),
+    crossOriginIframeActive: Boolean(activeCobrowserInputFocus?.crossOriginIframe),
+    keyboardVisible: cobrowserKeyboardVisible,
+    composerFocused: false,
+  });
+  const cobrowserChatHiddenRef = useRef(cobrowserChatHidden);
+  cobrowserChatHiddenRef.current = cobrowserChatHidden;
+  const cobrowserChatHiddenSV = useSharedValue(cobrowserChatHidden ? 1 : 0);
+  useEffect(() => {
+    cobrowserChatHiddenSV.value = withTiming(cobrowserChatHidden ? 1 : 0, { duration: 180 });
+  }, [cobrowserChatHidden, cobrowserChatHiddenSV]);
+  const cobrowserChatHideStyle = useAnimatedStyle(() => ({
+    opacity: 1 - cobrowserChatHiddenSV.value,
+    transform: [{ translateY: collabSideBySide ? 0 : cobrowserChatHiddenSV.value * 36 }],
+  }));
+  const cobrowserSideBySideChromeHideStyle = useAnimatedStyle(() => ({
+    opacity: 1 - cobrowserChatHiddenSV.value,
+  }));
+
   const collabSheetKbShift = useDerivedValue(() => {
-    if (collabSideBySide) return 0;
+    if (collabSideBySide || cobrowserChatHiddenSV.value > 0.01) return 0;
     const kb = Math.max(0, -kbAnimHeight.value); // kbAnimHeight 是负数偏移语义
     const room = Math.max(0, collabSheetPosition.value - headerHeight);
     return Math.min(kb, room);
   });
   /** sheet 平移后的**视觉**顶沿。走马灯指示器 / 工作区底部渐变跟的是看得见的那条边。
    *  档位判定（顶部淡出带、回底热区、过顶溶解）一律仍用未平移的 collabSheetPosition ——
-   *  键盘只是把 sheet 整体挪了一下，它停在哪一档没变。 */
-  const collabSheetVisualTopY = useDerivedValue(
-    () => collabSideBySide ? collabHostHeight + kbAnimHeight.value - bottomInset : collabSheetPosition.value - collabSheetKbShift.value,
-  );
+   *  键盘只是把 sheet 整体挪了一下，它停在哪一档没变。
+   *  浏览器输入态隐藏底部抽屉时，网页底部边界延展至键盘顶沿（collabHostHeight + kbAnimHeight）。 */
+  const collabSheetVisualTopY = useDerivedValue(() => {
+    if (collabSideBySide) {
+      return collabHostHeight + kbAnimHeight.value - bottomInset;
+    }
+    if (cobrowserChatHiddenSV.value > 0.5 && collabHostHeight > 0) {
+      return Math.max(headerHeight, collabHostHeight + kbAnimHeight.value);
+    }
+    return collabSheetPosition.value - collabSheetKbShift.value;
+  });
   /** sheet 整体跟随键盘的位移。挂在 BottomSheet 外面一层，gorhom 内部坐标系不受影响 ——
    *  拖拽用的是手势位移增量，常量父级 transform 不会让它算错。 */
   const collabSheetKbStyle = useAnimatedStyle(() => ({
@@ -2590,7 +2675,9 @@ export function ChatScreen({
     const rawPos = collabSheetPosition.value;
     const hasLivePos = Number.isFinite(rawPos) && rawPos < COLLAB_SHEET_POSITION_UNSET / 2;
     const expectedTopY =
-      !g.collabSideBySide && hasLivePos
+      cobrowserChatHiddenRef.current && !g.collabSideBySide && g.collabHostHeight > 0
+        ? Math.max(Number.isFinite(g.headerHeight) ? Math.max(0, g.headerHeight) : 0, g.collabHostHeight + kbH)
+        : !g.collabSideBySide && hasLivePos
         ? (() => {
             const safeHeader = Number.isFinite(g.headerHeight) ? Math.max(0, g.headerHeight) : 0;
             const pos = Math.max(safeHeader, rawPos);
@@ -2637,6 +2724,21 @@ export function ChatScreen({
     },
     [handleCobrowserKeyboardMotion],
   );
+  const effectiveCobrowserSettledSheetTopY = useMemo(() => {
+    if (cobrowserChatHidden && !collabSideBySide && collabHostHeight > 0) {
+      return Math.max(headerHeight, collabHostHeight + kbAnimHeight.value);
+    }
+    return cobrowserSettledSheetTopY;
+  }, [
+    cobrowserChatHidden,
+    collabSideBySide,
+    collabHostHeight,
+    headerHeight,
+    kbAnimHeight,
+    cobrowserSettledSheetTopY,
+    cobrowserKeyboardVisible,
+  ]);
+
   useEffect(() => {
     const guard = cobrowserEditingSnapGuardRef.current;
     guard.settle();
@@ -8354,7 +8456,7 @@ export function ChatScreen({
             {collabActive && collabSideBySide ? workspaceTitle : (conversationId ? (conversationTitle || '新对话') : 'Flops')}
           </Text>
         </Reanimated.View>
-        {collabActive && collabSideBySide ? (
+        {collabActive && collabSideBySide && !cobrowserChatHidden ? (
           <View style={[styles.headerTitleWrap, styles.collabChatTitle]} pointerEvents="none" testID="collab-chat-title">
             <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
               {conversationId ? (conversationTitle || '新对话') : 'Flops'}
@@ -8396,6 +8498,12 @@ export function ChatScreen({
               onCobrowserRetainedChange={handleCobrowserRetainedChange}
               onCobrowserChromeChange={handleCobrowserChromeChange}
               onRequestCobrowserEditingSpace={handleRequestCobrowserEditingSpace}
+              onCobrowserInputFocusChange={handleCobrowserInputFocusChange}
+              kbAnimHeight={kbAnimHeight}
+              hostHeight={collabHostHeight}
+              bottomSafeInset={restingNavInset}
+              followKeyboardWhenEditing
+              cobrowserChatHidden={cobrowserChatHidden}
               onTitleChange={collabActive && collabSideBySide ? setWorkspaceTitle : undefined}
               /* 乐观展开、数据还没到：先转圈。见 collabWorkspacePending。 */
               pending={collabWorkspacePending}
@@ -8419,8 +8527,10 @@ export function ChatScreen({
               viewportBottomInset={collabSideBySide ? bottomInset : collabSheetVisibleHeight}
               /* 走马灯指示器贴着 sheet 上沿走：sheet 拖到哪档，tabs 就跟到哪 */
               sheetTopY={collabSheetVisualTopY}
-              sheetTopYMax={collabSideBySide ? collabHostHeight : collabSheetLowestTopY}
-              settledSheetTopY={cobrowserSettledSheetTopY}
+              sheetTopYMax={
+                collabSideBySide || cobrowserChatHidden ? collabHostHeight : collabSheetLowestTopY
+              }
+              settledSheetTopY={effectiveCobrowserSettledSheetTopY}
             />
           </Reanimated.View>
           </DeferredWidthView>
@@ -8435,8 +8545,17 @@ export function ChatScreen({
        * 浮层 box-none：它铺满整页，不能把触摸从底下的工作区抢走。 */}
       {collabActive ? (
         <Reanimated.View
-          style={[StyleSheet.absoluteFill, collabSheetKbStyle, collabRightShellStyle, collabSideBySide && styles.collabClip]}
-          pointerEvents="box-none"
+          style={[
+            StyleSheet.absoluteFill,
+            collabSheetKbStyle,
+            collabRightShellStyle,
+            collabSideBySide && styles.collabClip,
+            cobrowserChatHideStyle,
+          ]}
+          pointerEvents={cobrowserChatHidden ? 'none' : 'box-none'}
+          accessibilityElementsHidden={cobrowserChatHidden}
+          importantForAccessibility={cobrowserChatHidden ? 'no-hide-descendants' : 'auto'}
+          testID="collab-chat-sheet-shell"
         >
         <DeferredWidthView controlledWidth={collabSideBySide ? 0 : undefined} contentStyle={collabRightContentStyle} anchor="right"
           testID="collab-frozen-right" onContentLayout={e => onCollabContentLayout('right', e.nativeEvent.layout.width)}>
@@ -8619,7 +8738,11 @@ export function ChatScreen({
         <>
           <Reanimated.View
             pointerEvents="none"
-            style={[styles.collabColumnDivider, collabRightShellStyle]}
+            style={[
+              styles.collabColumnDivider,
+              collabRightShellStyle,
+              cobrowserSideBySideChromeHideStyle,
+            ]}
           />
           <GestureDetector gesture={collabColumnGesture}>
           <Reanimated.View
@@ -8627,9 +8750,15 @@ export function ChatScreen({
             accessibilityLabel="调整协同分栏宽度"
             // Let the native button receive presses; retain this wrapper's
             // existing hitSlop for drags starting beside the capsule.
-            pointerEvents="auto"
+            pointerEvents={cobrowserChatHidden ? 'none' : 'auto'}
+            accessibilityElementsHidden={cobrowserChatHidden}
+            importantForAccessibility={cobrowserChatHidden ? 'no-hide-descendants' : 'auto'}
             hitSlop={{ top: 28, bottom: 28, left: 28, right: 28 }}
-            style={[dividerHandleStyles.dividerToggle, collabHandlePositionStyle]}
+            style={[
+              dividerHandleStyles.dividerToggle,
+              collabHandlePositionStyle,
+              cobrowserSideBySideChromeHideStyle,
+            ]}
           >
             <DividerHandle onPress={() => {}} iconColor={colors.textSecondary} />
           </Reanimated.View>
@@ -8644,8 +8773,11 @@ export function ChatScreen({
          *  edge-to-edge 模式下 adjustResize 行为已被 fitsSystemWindows=false 改变。 */
         behavior="padding"
         keyboardVerticalOffset={0}
-        /* 协同模式：本层只有底部 composer 是实体，其余让位给 sheet（见下面 scrollAndGradientWrap）。 */
-        pointerEvents={collabActive ? 'box-none' : 'auto'}
+        /* 协同模式：本层只有底部 composer 是实体，其余让位给 sheet（见下面 scrollAndGradientWrap）。
+         * 浏览器输入态隐藏聊天区时整层置 none，绝不拦截下方网页或地址栏触摸。 */
+        pointerEvents={cobrowserChatHidden ? 'none' : collabActive ? 'box-none' : 'auto'}
+        accessibilityElementsHidden={cobrowserChatHidden}
+        importantForAccessibility={cobrowserChatHidden ? 'no-hide-descendants' : 'auto'}
       >
         {error ? (
           <Text style={[styles.globalError, { marginTop: headerHeight + 8 }]}>{error}</Text>
@@ -8667,7 +8799,16 @@ export function ChatScreen({
           {collabActive ? null : chatMessageArea}
           {/* 底部整块贴屏底：渐变铺满整块并延伸到底，输入行叠在渐变底部，无单独白底；点渐变区（未点到输入/发送）可滚到底。
               用 Reanimated.View + kbBottomStyle 让 bottom 在键盘动画中逐帧跟随。 */}
-          <Reanimated.View style={[styles.bottomOverlay, { height: bottomOverlayHeight }, kbBottomStyle]}>
+          <Reanimated.View
+            style={[
+              styles.bottomOverlay,
+              { height: bottomOverlayHeight },
+              kbBottomStyle,
+              cobrowserChatHideStyle,
+            ]}
+            pointerEvents={cobrowserChatHidden ? 'none' : 'auto'}
+            testID="chat-composer-bottom-overlay"
+          >
             <LinearGradient
               colors={chatInputOverlayGradient(colors)}
               locations={[0, 0.45, 0.7, 1]}

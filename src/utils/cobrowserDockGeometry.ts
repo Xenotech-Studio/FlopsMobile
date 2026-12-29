@@ -281,6 +281,15 @@ export type CobrowserDockLayoutInput = {
   barHeight: number;
   infoOpen: boolean;
   addressEditing: boolean;
+  /** 地址栏编辑态跟随键盘顶沿（复用 TodayScreen 底部搜索框的同源 kbAnimHeight 紧贴策略）：
+   *  仅当 followKeyboardWhenEditing=true 且 hostHeight > 0 时生效；缺省保持原有 sheetTopY 锚点。 */
+  followKeyboardWhenEditing?: boolean;
+  /** 实时键盘高度（非负 pt，来自 Math.max(0, -kbAnimHeight.value)）。 */
+  keyboardHeight?: number;
+  /** 工作区容器总高（pt），用于计算距屏底/键盘顶沿的坐标。 */
+  hostHeight?: number;
+  /** 底部安全区高度（pt，键盘收起时贴合 home indicator / 导航栏，键盘弹起后平滑收敛至 12pt 净空）。 */
+  bottomSafeInset?: number;
 };
 
 export type CobrowserDockLayout = {
@@ -376,7 +385,28 @@ export function computeCobrowserDockLayout(
   let anchorBottomY: number;
   let usesSheetSafeAnchor = false;
 
-  if (input.hasSheetTopY) {
+  if (
+    input.addressEditing &&
+    input.followKeyboardWhenEditing &&
+    typeof input.hostHeight === 'number' &&
+    Number.isFinite(input.hostHeight) &&
+    input.hostHeight > 0
+  ) {
+    // 复刻 TodayScreen 底部搜索框键盘跟随公式：
+    // 键盘收起时保留 restingGap = max(bottomSafeInset, 12) + 4，随键盘高度 0→30pt 平滑收敛至 12pt 紧贴键盘顶沿。
+    const kbH =
+      typeof input.keyboardHeight === 'number' && Number.isFinite(input.keyboardHeight)
+        ? Math.max(0, input.keyboardHeight)
+        : 0;
+    const safeBottom =
+      typeof input.bottomSafeInset === 'number' && Number.isFinite(input.bottomSafeInset)
+        ? Math.max(0, input.bottomSafeInset)
+        : 0;
+    const restingGap = Math.max(safeBottom, 12) + 4;
+    const gap = kbH >= 30 ? 12 : restingGap + ((12 - restingGap) * kbH) / 30;
+    anchorBottomY = input.hostHeight - kbH - gap;
+    usesSheetSafeAnchor = true;
+  } else if (input.hasSheetTopY) {
     const ind = computeTabIndicatorLayout(input.sheetTopY, input.sheetTopYMax, input.topInset);
     // 单层原地过渡：展开后的三岛浏览器工具栏与编辑栏均原地替代底部走马灯胶囊，
     // 直接锚定在实时抽屉顶沿上方安全间距处（不双行堆叠、不改变 WebView 视口与留白）。

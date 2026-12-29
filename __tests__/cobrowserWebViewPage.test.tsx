@@ -43,6 +43,52 @@ const mockWebViewInstances: Array<{
 
 let mockAppIsDark = false;
 
+jest.mock('react-native-gesture-handler', () => {
+  const ReactLib = require('react');
+  const makeChain = () => {
+    const handlers: Record<string, unknown> = {};
+    const chain: Record<string, unknown> = { __handlers: handlers };
+    for (const m of [
+      'activeOffsetX',
+      'failOffsetY',
+      'enabled',
+      'maxDuration',
+      'maxDistance',
+      'hitSlop',
+      'onBegin',
+      'onStart',
+      'onUpdate',
+      'onFinalize',
+      'onEnd',
+    ]) {
+      chain[m] = (arg: unknown) => {
+        handlers[m] = arg;
+        return chain;
+      };
+    }
+    return chain;
+  };
+  return {
+    Gesture: { Pan: makeChain, Tap: makeChain },
+    GestureDetector: ({
+      gesture,
+      children,
+    }: {
+      gesture?: unknown;
+      children: React.ReactNode;
+    }) =>
+      ReactLib.createElement(
+        ReactLib.Fragment,
+        null,
+        ReactLib.isValidElement(children)
+          ? ReactLib.cloneElement(children as React.ReactElement<Record<string, unknown>>, {
+              __gesture: gesture,
+            })
+          : children,
+      ),
+  };
+});
+
 jest.mock('react-native-reanimated', () => {
   const ReactLib = require('react');
   const { View } = require('react-native');
@@ -4060,52 +4106,14 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       }
       return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
     };
-    const parseRgba = (color: string): [number, number, number, number] => {
-      const rgbaMatch = /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/.exec(
-        color,
-      );
-      if (rgbaMatch) {
-        return [
-          Number(rgbaMatch[1]),
-          Number(rgbaMatch[2]),
-          Number(rgbaMatch[3]),
-          rgbaMatch[4] !== undefined ? Number(rgbaMatch[4]) : 1,
-        ];
-      }
-      const hex = color.replace('#', '');
-      return [
-        parseInt(hex.slice(0, 2), 16),
-        parseInt(hex.slice(2, 4), 16),
-        parseInt(hex.slice(4, 6), 16),
-        1,
-      ];
-    };
-    const relLuminance = ([r, g, b]: [number, number, number]) => {
-      const toLinear = (v: number) => {
-        const s = v / 255;
-        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-      };
-      return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
-    };
-    const contrastOverBackdrop = (fgHex: string, scrimRgba: string, pageRgb: [number, number, number]) => {
-      const [sr, sg, sb, sa] = parseRgba(scrimRgba);
-      const comp: [number, number, number] = [
-        sr * sa + pageRgb[0] * (1 - sa),
-        sg * sa + pageRgb[1] * (1 - sa),
-        sb * sa + pageRgb[2] * (1 - sa),
-      ];
-      const [fr, fg, fb] = parseRgba(fgHex);
-      const l1 = relLuminance([fr, fg, fb]);
-      const l2 = relLuminance(comp);
-      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-    };
-
     const appColors = require('../src/theme/appColors');
     const tab = makeTab('https://theme.example.com/page');
     const origOs = Platform.OS;
     const origVer = Platform.Version;
     try {
-      // 1) 暗黑模式 + Android 回退实底/磨砂壳（含清晰底色、描边、圆角）
+      // 1) 暗黑模式 + Android 等效降级组件校验：
+      //    - 单圆钮复用 AnimatedCircleButton（AndroidWorkletBouncy，c.surface + 圆角 22 + 真实 Tap 手势弹簧放大）
+      //    - 中间地址胶囊复用 CrossPlatformGlassCapsule（c.surface + 圆角 22 + raw touch 弹簧放大）
       mockAppIsDark = true;
       Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
       Object.defineProperty(Platform, 'Version', { value: 34, configurable: true });
@@ -4142,25 +4150,31 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           />,
         );
       });
-      for (const tid of ['cobrowser-left-island', 'cobrowser-center-island', 'cobrowser-right-island']) {
-        const hostNodes = tree.root.findAll(
-          (n) => n.props?.testID === tid && n.props?.style !== undefined,
+      for (const btnTid of ['cobrowser-back-btn', 'cobrowser-collapse-btn']) {
+        const nodes = tree.root.findAll(
+          (n) => n.props?.testID === btnTid && n.props?.style !== undefined,
         );
-        expect(hostNodes.length).toBeGreaterThan(0);
-        const st = flattenStyle(hostNodes[0].props.style);
-        expect(typeof st.backgroundColor).toBe('string');
-        expect(st.backgroundColor).not.toBe('transparent');
+        expect(nodes.length).toBeGreaterThan(0);
+        const st = flattenStyle(nodes[nodes.length - 1].props.style);
+        expect(st.backgroundColor).toBe(appColors.darkColors.surface);
         expect(st.borderRadius).toBe(22);
       }
+      const centerNodes = tree.root.findAll(
+        (n) => n.props?.testID === 'cobrowser-center-island' && n.props?.style !== undefined,
+      );
+      expect(centerNodes.length).toBeGreaterThan(0);
+      const centerSt = flattenStyle(centerNodes[centerNodes.length - 1].props.style);
+      expect(centerSt.backgroundColor).toBe(appColors.darkColors.surface);
+      expect(centerSt.borderRadius).toBe(22);
+      expect(typeof centerNodes[centerNodes.length - 1].props.onTouchStart).toBe('function');
       await act(async () => {
         tree.unmount();
       });
 
       // 2) iOS 26+ Liquid Glass（浅色 & 暗黑双主题）：
-      //    - 宿主 BouncyGlassCard 严禁带 overflow:'hidden' / borderRadius / backgroundColor（避免 UIKit 裁掉 UIGlassEffect），
-      //      且带 cornerRadius=22、glassStyle='regular' 与轻投影；
-      //    - 祖先 cobrowser-bottom-toolbar-card 保持 opacity=1（不触 allowsGroupOpacity）；
-      //    - 内部轻磨砂衬底（*-scrim）在纯白(#fff) 与纯黑(#000) 网页上对文字/图标的对比度均 >= 4.5:1！
+      //    - 单圆钮复用 AnimatedCircleButton（BouncyButtonNative + 原生 SF Symbol，自动剥离 backgroundColor/border/shadow，绝不嵌套双层玻璃）；
+      //    - 组合胶囊复用 CrossPlatformGlassCapsule（BouncyGlassCard interactive=true + cornerRadius=22，无 overflow/borderRadius 裁剪、无遮挡玻璃的不透明内衬）；
+      //    - 祖先 cobrowser-bottom-toolbar-card 保持 opacity=1（不触发 allowsGroupOpacity）。
       Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
       Object.defineProperty(Platform, 'Version', { value: '26.1', configurable: true });
       for (const darkFlag of [false, true]) {
@@ -4204,58 +4218,63 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         );
         expect(dockCardStyle.opacity).toBe(1);
 
-        const verifyGlassIsland = (tid: string) => {
+        const verifyNativeGlassButton = (
+          tid: string,
+          expectedSfSymbol: string,
+          expectedColor: string,
+        ) => {
+          const nativeBtns = tree.root.findAll(
+            (n) => n.props?.testID === tid && n.props?.sfSymbolName !== undefined,
+          );
+          expect(nativeBtns.length).toBeGreaterThan(0);
+          const nativeBtn = nativeBtns[0];
+          expect(nativeBtn.props.sfSymbolName).toBe(expectedSfSymbol);
+          expect(nativeBtn.props.sfSymbolPointSize).toBe(16);
+          expect(nativeBtn.props.sfSymbolColorHex).toBe(expectedColor);
+          const strippedStyle = flattenStyle(nativeBtn.props.style);
+          expect(strippedStyle.width).toBe(44);
+          expect(strippedStyle.height).toBe(44);
+          expect(strippedStyle.backgroundColor).toBeUndefined();
+          expect(strippedStyle.borderWidth).toBeUndefined();
+          expect(strippedStyle.shadowOpacity).toBeUndefined();
+        };
+
+        const verifyGlassCapsule = (tid: string) => {
           const glassHosts = tree.root.findAll(
             (n) =>
               n.props?.testID === tid &&
               n.props?.style !== undefined &&
-              n.props?.cornerRadius !== undefined,
+              n.props?.cornerRadius !== undefined &&
+              n.props?.interactive !== undefined,
           );
           expect(glassHosts.length).toBeGreaterThan(0);
           const glassHost = glassHosts[0];
           expect(glassHost.props.cornerRadius).toBe(22);
           expect(glassHost.props.glassStyle).toBe('regular');
-          expect(glassHost.props.interactive).toBe(false);
+          expect(glassHost.props.interactive).toBe(true);
           const hostStyle = flattenStyle(glassHost.props.style);
           expect(Number(hostStyle.height)).toBe(44);
           expect(hostStyle.overflow).toBeUndefined();
           expect(hostStyle.borderRadius).toBeUndefined();
           expect(hostStyle.backgroundColor).toBeUndefined();
           expect(Number(hostStyle.shadowOpacity)).toBeGreaterThan(0);
-
-          const scrim = tree.root.findByProps({ testID: `${tid}-scrim` });
-          const scrimStyle = flattenStyle(scrim.props.style);
-          expect(typeof scrimStyle.backgroundColor).toBe('string');
-          expect(scrimStyle.borderRadius).toBe(22);
-          expect(Number(scrimStyle.borderWidth)).toBeGreaterThan(0);
-
-          // 校验在纯白网页与纯黑网页背景下均保持 WCAG AA >= 4.5:1 可读对比度
+          // 绝不再套遮挡原生 Liquid Glass 的不透明内衬，也绝不嵌套 BouncyButtonNative
+          expect(tree.root.findAllByProps({ testID: `${tid}-scrim` })).toHaveLength(0);
           expect(
-            contrastOverBackdrop(
-              themeColors.textPrimary,
-              String(scrimStyle.backgroundColor),
-              [255, 255, 255],
-            ),
-          ).toBeGreaterThanOrEqual(4.5);
-          expect(
-            contrastOverBackdrop(
-              themeColors.textPrimary,
-              String(scrimStyle.backgroundColor),
-              [0, 0, 0],
-            ),
-          ).toBeGreaterThanOrEqual(4.5);
+            glassHost.findAll((n) => typeof n.props?.sfSymbolName === 'string'),
+          ).toHaveLength(0);
         };
 
-        verifyGlassIsland('cobrowser-left-island');
-        verifyGlassIsland('cobrowser-center-island');
-        verifyGlassIsland('cobrowser-right-island');
+        verifyNativeGlassButton('cobrowser-back-btn', 'chevron.backward', themeColors.placeholder);
+        verifyNativeGlassButton('cobrowser-collapse-btn', 'chevron.down', themeColors.textPrimary);
+        verifyGlassCapsule('cobrowser-center-island');
 
-        // 切入编辑态，同样校验编辑胶囊与取消圆钮宿主无 mask 且有清晰衬底
+        // 切入编辑态，校验编辑胶囊走 BouncyGlassCard interactive，取消圆钮走 AnimatedCircleButton xmark
         act(() => {
           findPressable(tree, 'cobrowser-address-bar').props.onPress();
         });
-        verifyGlassIsland('cobrowser-edit-island');
-        verifyGlassIsland('cobrowser-edit-cancel-island');
+        verifyGlassCapsule('cobrowser-edit-island');
+        verifyNativeGlassButton('cobrowser-address-cancel-btn', 'xmark', themeColors.textPrimary);
 
         await act(async () => {
           tree.unmount();
@@ -4559,13 +4578,25 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
       expectedSize: number,
       expectedTransform: Array<{ translateX?: number; translateY?: number }> | null,
       expectFullHit: 'circle' | 'dualHalf',
+      expectedSfSymbol?: string,
     ) => {
       const btn = findPressable(tree, btnTestId);
-      const btnStyle = flattenStyle(btn.props.style);
-      expect(btnStyle.flex).toBe(1);
-      expect(btnStyle.height).toBe('100%');
+      const rawStyle = btn.props.style;
+      const btnStyle = flattenStyle(
+        typeof rawStyle === 'function' ? rawStyle({ pressed: false }) : rawStyle,
+      );
       if (expectFullHit === 'circle') {
-        expect(btnStyle.width).toBe('100%');
+        expect(btnStyle.width).toBe(44);
+        expect(btnStyle.height).toBe(44);
+        expect(btnStyle.borderRadius).toBe(22);
+        if (Platform.OS === 'ios' && expectedSfSymbol) {
+          const nativeBtns = btn.findAll((n) => n.props?.sfSymbolName === expectedSfSymbol);
+          expect(nativeBtns.length).toBeGreaterThan(0);
+          expect(nativeBtns[0].props.sfSymbolPointSize).toBe(16);
+        }
+      } else {
+        expect(btnStyle.flex).toBe(1);
+        expect(btnStyle.height).toBe('100%');
       }
       expect(btnStyle.alignItems).toBe('center');
       expect(btnStyle.justifyContent).toBe('center');
@@ -4634,6 +4665,7 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
           20,
           [{ translateX: -1 }],
           'circle',
+          'chevron.backward',
         );
         assertGlyphCentered(
           tree,
@@ -4642,6 +4674,7 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
           20,
           [{ translateY: 1 }],
           'circle',
+          'chevron.down',
         );
 
         // 2) 仅前进历史（direct_forward）
@@ -4662,6 +4695,7 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
           20,
           [{ translateX: 1 }],
           'circle',
+          'chevron.forward',
         );
 
         // 3) 同时存在后退与前进历史：先显示单圆钮 expand_trigger，点击后展开双箭头 [ < | > ]
@@ -4682,6 +4716,7 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
           20,
           [{ translateX: -1 }],
           'circle',
+          'chevron.backward',
         );
 
         act(() => {
@@ -4711,13 +4746,22 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
           20,
           [{ translateY: 1 }],
           'circle',
+          'chevron.down',
         );
 
         // 4) 编辑态取消按钮 × 同样具备完整 44×44 热区与归一化字形盒（对称字形无多余平移）
         act(() => {
           findPressable(tree, 'cobrowser-address-bar').props.onPress();
         });
-        assertGlyphCentered(tree, 'cobrowser-address-cancel-btn', 'close', 20, null, 'circle');
+        assertGlyphCentered(
+          tree,
+          'cobrowser-address-cancel-btn',
+          'close',
+          20,
+          null,
+          'circle',
+          'xmark',
+        );
 
         await act(async () => {
           tree.unmount();

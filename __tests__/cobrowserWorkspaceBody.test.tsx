@@ -148,15 +148,31 @@ jest.mock('react-native-linear-gradient', () => {
 
 jest.mock('react-native-gesture-handler', () => {
   const ReactLib = require('react');
-  const makePan = () => {
-    const chain: Record<string, unknown> = {};
-    for (const m of ['activeOffsetX', 'failOffsetY', 'onStart', 'onUpdate', 'onEnd', 'enabled']) {
-      chain[m] = () => chain;
+  const makeChain = () => {
+    const handlers: Record<string, unknown> = {};
+    const chain: Record<string, unknown> = { __handlers: handlers };
+    for (const m of [
+      'activeOffsetX',
+      'failOffsetY',
+      'enabled',
+      'maxDuration',
+      'maxDistance',
+      'hitSlop',
+      'onBegin',
+      'onStart',
+      'onUpdate',
+      'onFinalize',
+      'onEnd',
+    ]) {
+      chain[m] = (arg: unknown) => {
+        handlers[m] = arg;
+        return chain;
+      };
     }
     return chain;
   };
   return {
-    Gesture: { Pan: makePan },
+    Gesture: { Pan: makeChain, Tap: makeChain },
     GestureDetector: ({ children }: { children: React.ReactNode }) =>
       ReactLib.createElement(ReactLib.Fragment, null, children),
   };
@@ -2668,6 +2684,19 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       );
       expect(heightBefore).toBe(576);
 
+      // 0) 底部网站标签胶囊在 iOS 26+ 使用 BouncyGlassCard interactive（无 mask、无不透明背景）
+      const tabPillHosts = tree.root.findAll(
+        (n) =>
+          n.props?.testID === 'collab-tab-pill-cobrowser:shared:t1' &&
+          n.props?.cornerRadius !== undefined &&
+          n.props?.interactive === true,
+      );
+      expect(tabPillHosts.length).toBeGreaterThan(0);
+      expect(tabPillHosts[0].props.cornerRadius).toBe(14);
+      const tabPillHostStyle = flattenStyle(tabPillHosts[0].props.style);
+      expect(tabPillHostStyle.backgroundColor).toBeUndefined();
+      expect(tabPillHostStyle.overflow).toBeUndefined();
+
       // 点击网站标签气泡展开三浮岛工具栏
       await act(async () => {
         findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
@@ -2683,28 +2712,32 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       const dockCard = tree.root.findByProps({ testID: 'cobrowser-bottom-toolbar-card' });
       expect(flattenStyle(dockCard.props.style).opacity).toBe(1);
 
-      // 2) 三浮岛均使用无 overflow/borderRadius 裁剪的 BouncyGlassCard + 可见磨砂衬底 + 图标/域名地址
-      for (const tid of ['cobrowser-left-island', 'cobrowser-center-island', 'cobrowser-right-island']) {
-        const hosts = tree.root.findAll(
-          (n) =>
-            n.props?.testID === tid &&
-            n.props?.style !== undefined &&
-            n.props?.cornerRadius !== undefined,
-        );
-        expect(hosts.length).toBeGreaterThan(0);
-        const host = hosts[0];
-        const hostStyle = flattenStyle(host.props.style);
-        expect(host.props.cornerRadius).toBe(22);
-        expect(Number(hostStyle.height)).toBe(44);
-        expect(hostStyle.overflow).toBeUndefined();
-        expect(hostStyle.borderRadius).toBeUndefined();
-        expect(Number(hostStyle.shadowOpacity)).toBeGreaterThan(0);
+      // 2) 左右单圆钮复用 AnimatedCircleButton（原生 BouncyButtonNative + SF Symbol，剥离 backgroundColor/border），
+      //    中间地址胶囊复用 CrossPlatformGlassCapsule（无 mask 的 BouncyGlassCard interactive=true + 图标/域名地址）
+      const leftBtnNative = tree.root.findAll(
+        (n) => n.props?.testID === 'cobrowser-back-btn' && n.props?.sfSymbolName === 'chevron.backward',
+      );
+      expect(leftBtnNative.length).toBeGreaterThan(0);
+      const rightBtnNative = tree.root.findAll(
+        (n) => n.props?.testID === 'cobrowser-collapse-btn' && n.props?.sfSymbolName === 'chevron.down',
+      );
+      expect(rightBtnNative.length).toBeGreaterThan(0);
 
-        const scrim = tree.root.findByProps({ testID: `${tid}-scrim` });
-        const scrimStyle = flattenStyle(scrim.props.style);
-        expect(typeof scrimStyle.backgroundColor).toBe('string');
-        expect(scrimStyle.backgroundColor).not.toBe('transparent');
-      }
+      const centerHosts = tree.root.findAll(
+        (n) =>
+          n.props?.testID === 'cobrowser-center-island' &&
+          n.props?.style !== undefined &&
+          n.props?.cornerRadius !== undefined &&
+          n.props?.interactive === true,
+      );
+      expect(centerHosts.length).toBeGreaterThan(0);
+      const centerHost = centerHosts[0];
+      const centerHostStyle = flattenStyle(centerHost.props.style);
+      expect(centerHost.props.cornerRadius).toBe(22);
+      expect(Number(centerHostStyle.height)).toBe(44);
+      expect(centerHostStyle.overflow).toBeUndefined();
+      expect(centerHostStyle.borderRadius).toBeUndefined();
+      expect(Number(centerHostStyle.shadowOpacity)).toBeGreaterThan(0);
       expect(tree.root.findAllByProps({ testID: 'cobrowser-address-bar' }).length).toBeGreaterThan(0);
       expect(tree.root.findAllByProps({ testID: 'cobrowser-collapse-btn' }).length).toBeGreaterThan(0);
       expect(collectAllText(tree)).toContain('1.example.com');

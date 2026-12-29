@@ -59,7 +59,9 @@ import {
   collabWorkspaceFadeGradient,
   type AppColors,
 } from '../../theme/appColors';
-import { shadowSoft, shadowToggleThumb } from '../../theme/shadows';
+import { shadowCircleButtonThemed, shadowToggleThumb } from '../../theme/shadows';
+import { isIosLiquidGlassRuntime } from '../../components/AnimatedCircleButton';
+import { CrossPlatformGlassCapsule } from '../../components/BouncyGlassCard';
 import { docsTreeStore } from '../docs/docsTreeStore';
 import { DocBodyView } from '../docs/DocBodyView';
 import { TaskFlowChartView } from '../../components/TaskFlowChartView';
@@ -119,8 +121,24 @@ export type WorkspaceBodyProps = {
   onCobrowserRetainedChange?: (hasRetained: boolean) => void;
   /** 通知外层当前活跃浏览器标签的相容顶栏配色（仅当与当前 App 深浅主题相容且可读时非空）。 */
   onCobrowserChromeChange?: (chrome: CobrowserTopChromeTheme | null) => void;
-  /** 浏览器地址栏进入编辑且底部聊天 sheet 处于中高档时，请求外层复用既有 sheet 机制回落至 peek 腾出真实编辑空间。 */
+  /** 浏览器地址栏进入编辑且未启用隐藏聊天区模式时，请求外层复用既有 sheet 机制回落至 peek 腾出真实编辑空间。 */
   onRequestCobrowserEditingSpace?: () => void;
+  /** 通知外层当前活跃 CoBrowser 标签的输入焦点状态（地址栏编辑 / 网页内可编辑输入 / 跨域 iframe），用于横竖屏统一隐藏下方或右侧聊天区。 */
+  onCobrowserInputFocusChange?: (state: {
+    addressEditing: boolean;
+    webInputFocused: boolean;
+    crossOriginIframe: boolean;
+  }) => void;
+  /** 实时键盘高度（负数 offset 语义，来自 ChatScreen 的 useReanimatedKeyboardAnimation），供编辑态地址栏紧贴键盘顶沿。 */
+  kbAnimHeight?: SharedValue<number>;
+  /** 工作区宿主容器高度（pt，供编辑态地址栏按键盘顶沿定位）。 */
+  hostHeight?: number;
+  /** 底部安全区高度（pt，键盘收起时保留与 TodayScreen 搜索框一致的底部净空）。 */
+  bottomSafeInset?: number;
+  /** 地址栏编辑态是否直接跟随键盘顶沿。 */
+  followKeyboardWhenEditing?: boolean;
+  /** 聊天区当前是否因浏览器输入态而隐藏（为 true 时同步隐藏底部渐变、堵头与走马灯胶囊，避免悬空残留）。 */
+  cobrowserChatHidden?: boolean;
   /**
    * 工作区里任何一次触摸开始时调一下（调用方用来收键盘）。
    *
@@ -212,6 +230,12 @@ export function WorkspaceBody({
   onCobrowserRetainedChange,
   onCobrowserChromeChange,
   onRequestCobrowserEditingSpace,
+  onCobrowserInputFocusChange,
+  kbAnimHeight,
+  hostHeight,
+  bottomSafeInset,
+  followKeyboardWhenEditing = false,
+  cobrowserChatHidden = false,
   onUserTouch,
   onSelectTab,
   onTitleChange,
@@ -324,6 +348,43 @@ export function WorkspaceBody({
     },
     [titleOwnerKey],
   );
+  /** 活跃浏览器标签网页内可编辑控件（input/textarea/contenteditable/同源 iframe）与跨域 iframe 焦点状态（按 titleOwnerKey 隔离）。 */
+  const [cobrowserWebInputState, setCobrowserWebInputState] = useState<{
+    ownerKey: string;
+    tabId: string | null;
+    focused: boolean;
+    crossOriginIframe: boolean;
+  }>({ ownerKey: titleOwnerKey, tabId: null, focused: false, crossOriginIframe: false });
+  const handleCobrowserWebInputFocusChange = useCallback(
+    (tabKey: string, next: { focused: boolean; crossOriginIframe: boolean }) => {
+      setCobrowserWebInputState((prev) => {
+        const sameOwner = prev.ownerKey === titleOwnerKey;
+        const isActive = next.focused || next.crossOriginIframe;
+        if (isActive) {
+          if (
+            sameOwner &&
+            prev.tabId === tabKey &&
+            prev.focused === next.focused &&
+            prev.crossOriginIframe === next.crossOriginIframe
+          ) {
+            return prev;
+          }
+          return {
+            ownerKey: titleOwnerKey,
+            tabId: tabKey,
+            focused: next.focused,
+            crossOriginIframe: next.crossOriginIframe,
+          };
+        }
+        if (sameOwner && prev.tabId === tabKey) {
+          if (!prev.focused && !prev.crossOriginIframe && prev.tabId === null) return prev;
+          return { ownerKey: titleOwnerKey, tabId: null, focused: false, crossOriginIframe: false };
+        }
+        return prev;
+      });
+    },
+    [titleOwnerKey],
+  );
   /** 托管渲染当前聚焦浏览器标签的底部临时地址栏与信息面板（位于 bottomFade zIndex:4 与 TabIndicator zIndex:5 之上）。 */
   const [cobrowserDockSlot, setCobrowserDockSlot] = useState<{
     ownerKey: string;
@@ -349,6 +410,10 @@ export function WorkspaceBody({
             a.editSessionEpoch === b.editSessionEpoch &&
             a.hasSheetTopY === b.hasSheetTopY &&
             a.sheetTopYMax === b.sheetTopYMax &&
+            a.kbAnimHeight === b.kbAnimHeight &&
+            a.hostHeight === b.hostHeight &&
+            a.bottomSafeInset === b.bottomSafeInset &&
+            a.followKeyboardWhenEditing === b.followKeyboardWhenEditing &&
             a.topInset === b.topInset &&
             a.viewportBottomInset === b.viewportBottomInset &&
             a.infoOpen === b.infoOpen &&
@@ -877,6 +942,50 @@ export function WorkspaceBody({
     return false;
   }, [onUserTouch]);
 
+  const isCobrowserAddressEditing =
+    workspaceVisible &&
+    !pending &&
+    cobrowserAddressEditingState.ownerKey === titleOwnerKey &&
+    Boolean(selectedTab?.mode === 'cobrowser' && selectedTab.id) &&
+    cobrowserAddressEditingState.tabId === selectedTab?.id;
+  const isCobrowserWebInputFocused =
+    workspaceVisible &&
+    !pending &&
+    cobrowserWebInputState.ownerKey === titleOwnerKey &&
+    Boolean(selectedTab?.mode === 'cobrowser' && selectedTab.id) &&
+    cobrowserWebInputState.tabId === selectedTab?.id &&
+    cobrowserWebInputState.focused;
+  const isCobrowserCrossOriginIframeFocused =
+    workspaceVisible &&
+    !pending &&
+    cobrowserWebInputState.ownerKey === titleOwnerKey &&
+    Boolean(selectedTab?.mode === 'cobrowser' && selectedTab.id) &&
+    cobrowserWebInputState.tabId === selectedTab?.id &&
+    cobrowserWebInputState.crossOriginIframe;
+
+  useEffect(() => {
+    onCobrowserInputFocusChange?.({
+      addressEditing: isCobrowserAddressEditing,
+      webInputFocused: isCobrowserWebInputFocused,
+      crossOriginIframe: isCobrowserCrossOriginIframeFocused,
+    });
+  }, [
+    onCobrowserInputFocusChange,
+    isCobrowserAddressEditing,
+    isCobrowserWebInputFocused,
+    isCobrowserCrossOriginIframeFocused,
+  ]);
+  useEffect(
+    () => () => {
+      onCobrowserInputFocusChange?.({
+        addressEditing: false,
+        webInputFocused: false,
+        crossOriginIframe: false,
+      });
+    },
+    [onCobrowserInputFocusChange],
+  );
+
   /* 数据没到就只画 loading + 那条底部渐变：走马灯、指示器一概不挂 —— 挂了就得先按
      EMPTY_COLLAB_LAYOUT 铺出两个占位 tab，等数据到了再整个换掉，闪一次。 */
   if (pending) {
@@ -924,13 +1033,8 @@ export function WorkspaceBody({
     cobrowserDockSlot.tabKey === selectedTab.id
       ? cobrowserDockSlot
       : null;
-  const isCobrowserAddressEditing =
-    workspaceVisible &&
-    !pending &&
-    cobrowserAddressEditingState.ownerKey === titleOwnerKey &&
-    Boolean(selectedTab?.mode === 'cobrowser' && selectedTab.id) &&
-    cobrowserAddressEditingState.tabId === selectedTab?.id;
-  const isTabIndicatorHidden = Boolean(activeCobrowserDockSlot) || isCobrowserAddressEditing;
+  const isTabIndicatorHidden =
+    Boolean(activeCobrowserDockSlot) || isCobrowserAddressEditing || cobrowserChatHidden;
 
   return (
     <View style={styles.body} onStartShouldSetResponderCapture={handleUserTouch}>
@@ -990,7 +1094,12 @@ export function WorkspaceBody({
                         onLiveTitleChange={handleLiveBrowserTitleChange}
                         onTopChromeThemeChange={handleCobrowserTopChromeChange}
                         onAddressEditingChange={handleCobrowserAddressEditingChange}
+                        onWebInputFocusChange={handleCobrowserWebInputFocusChange}
                         onRequestEditingSpace={onRequestCobrowserEditingSpace}
+                        kbAnimHeight={kbAnimHeight}
+                        hostHeight={hostHeight}
+                        bottomSafeInset={bottomSafeInset}
+                        followKeyboardWhenEditing={followKeyboardWhenEditing}
                         renderDockInHost
                         onBottomDockPropsChange={handleCobrowserBottomDockPropsChange}
                         toolbarToggleNonce={
@@ -1079,6 +1188,7 @@ export function WorkspaceBody({
       {(() => {
         const activeFadeColors = isCobrowserMode ? cobrowserFadeColors : fadeColors;
         const bottomFadeOverhangBg = activeFadeColors[activeFadeColors.length - 1];
+        const hideBottomFade = isCobrowserMode && cobrowserChatHidden;
         return (
           <>
             <Reanimated.View
@@ -1086,6 +1196,7 @@ export function WorkspaceBody({
                 styles.bottomFadeOverhang,
                 { backgroundColor: bottomFadeOverhangBg },
                 fadeAnimStyle,
+                hideBottomFade && styles.tabStripHidden,
               ]}
               pointerEvents="none"
               testID="collab-workspace-bottom-fade-overhang"
@@ -1094,7 +1205,11 @@ export function WorkspaceBody({
                 CoBrowser 网页模式下改用轻度半透明羽化渐变（最高 0.50 alpha），避免实色墙洗白网站贴底输入栏/固定底栏，
                 同时保持网页本体连续延伸至抽屉上沿；文档/流程图模式保持原有实色收尾不变。 */}
             <Reanimated.View
-              style={[styles.bottomFade, fadeAnimStyle]}
+              style={[
+                styles.bottomFade,
+                fadeAnimStyle,
+                hideBottomFade && styles.tabStripHidden,
+              ]}
               pointerEvents="none"
               testID="collab-workspace-bottom-fade"
             >
@@ -1209,6 +1324,7 @@ function TabIndicator({
    * 常态（四个模式 + 几篇文档）都挂着。
    */
   const scrollable = tabs.length > MAX_STATIC_TABS;
+  const useLiquidGlass = isIosLiquidGlassRuntime();
   /** 三浮岛收起回归小点+小胶囊时的自然微弹过渡（约 250–280ms），与三浮岛弹簧手感呼应。 */
   const revealProgress = useSharedValue(hidden ? 0 : 1);
   useEffect(() => {
@@ -1219,19 +1335,25 @@ function TabIndicator({
   const revealAnimStyle = useAnimatedStyle(() => {
     const p = revealProgress.value;
     return {
-      opacity: p,
+      // iOS 26 UIGlassEffect 祖先在可见期保持 opacity: 1，避免触发离屏 allowsGroupOpacity 导致玻璃闪烁
+      opacity: useLiquidGlass ? (hidden ? 0 : 1) : p,
       transform: [{ scale: 0.94 + 0.06 * p }],
     };
-  });
+  }, [useLiquidGlass, hidden]);
   const tabItems = tabs.map((tab) =>
     tab.key === selectedKey ? (
       tab.mode === 'cobrowser' && tab.id ? (
-        <TouchableOpacity
+        <CrossPlatformGlassCapsule
           key={tab.key}
-          style={styles.pill}
+          glassStyle={styles.pillGlass}
+          fallbackStyle={styles.pill}
+          cornerRadius={PILL_HEIGHT / 2}
+          interactive
+          pressScale={1.12}
+          fallbackTouchMode="pressable"
           onPress={() => onPressActiveTab?.(tab)}
-          activeOpacity={0.75}
           hitSlop={HIT_SLOP}
+          accessible
           accessibilityRole="button"
           accessibilityLabel={labelOf(tab)}
           accessibilityHint="点击展开底部浏览器工具栏"
@@ -1241,7 +1363,7 @@ function TabIndicator({
           <Text numberOfLines={1} style={styles.pillText}>
             {labelOf(tab)}
           </Text>
-        </TouchableOpacity>
+        </CrossPlatformGlassCapsule>
       ) : (
         <View key={tab.key} style={styles.pill} testID={`collab-tab-pill-${tab.key}`}>
           <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
@@ -1583,8 +1705,7 @@ function createStyles(c: AppColors) {
     /** 胶囊 + 圆点那一行。单独一层是为了让它整体跟着拖拽微移（indicatorDragStyle）；
      *  横排与间距原本在 contentContainerStyle 上，一并挪过来。 */
     tabStripRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-    /** 当前页：展开成带图标的名字胶囊。浮在正文上（不再压在 header 下沿），
-     *  所以给一层轻阴影把它从文字里托起来。 */
+    /** 当前页：展开成带图标的名字胶囊（Android / iOS<26 视觉等效样式，对齐顶栏胶囊与搜索框阴影层次）。 */
     pill: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -1596,7 +1717,20 @@ function createStyles(c: AppColors) {
       backgroundColor: c.surface,
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: c.border,
-      ...shadowSoft,
+      ...shadowCircleButtonThemed(c),
+    },
+    /** iOS 26+ CoBrowser 网站胶囊：BouncyGlassCard 宿主布局（无背景色/圆角/overflow，原生 Liquid Glass 负责材质与交互放大）。 */
+    pillGlass: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      height: PILL_HEIGHT,
+      paddingHorizontal: 12,
+      maxWidth: 180,
+      shadowColor: '#000',
+      shadowOffset: { width: 0, height: 1 },
+      shadowOpacity: 0.1,
+      shadowRadius: 8,
     },
     pillText: { flexShrink: 1, fontSize: 13, fontWeight: '600', color: c.textPrimary },
     /** 其余页：收成小圆点，点一下直达（触区放到胶囊同高，免得难点）。 */

@@ -18,6 +18,34 @@ const mockShouldStartLoadWithLockIdentifier = jest.fn();
 const mockLoadUrl = jest.fn();
 const mockNativeWebViewPropsLog: Array<Record<string, unknown>> = [];
 
+jest.mock('react-native-gesture-handler', () => {
+  const ReactLib = require('react');
+  const makeChain = () => {
+    const chain: Record<string, unknown> = {};
+    for (const m of [
+      'activeOffsetX',
+      'failOffsetY',
+      'enabled',
+      'maxDuration',
+      'maxDistance',
+      'hitSlop',
+      'onBegin',
+      'onStart',
+      'onUpdate',
+      'onFinalize',
+      'onEnd',
+    ]) {
+      chain[m] = () => chain;
+    }
+    return chain;
+  };
+  return {
+    Gesture: { Pan: makeChain, Tap: makeChain },
+    GestureDetector: ({ children }: { children: React.ReactNode }) =>
+      ReactLib.createElement(ReactLib.Fragment, null, children),
+  };
+});
+
 jest.mock('react-native-webview', () => {
   const RealIOSWebView = require('react-native-webview/lib/WebView.ios').default;
   return {

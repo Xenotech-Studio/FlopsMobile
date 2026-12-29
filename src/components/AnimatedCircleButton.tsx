@@ -19,6 +19,8 @@ import {
   Platform,
   StyleSheet,
   View,
+  type AccessibilityRole,
+  type AccessibilityState,
   type StyleProp,
   type ViewStyle,
   type NativeSyntheticEvent,
@@ -121,15 +123,25 @@ type Props = {
    *  显式传 'always' / 'never' 可覆盖（少见，主要给同时想画 native title + 自定义 React
    *  badge 的场景）。 */
   childrenRendering?: 'auto' | 'always' | 'never';
+  /** 可选测试与无障碍标识：透传至原生 BouncyButtonNative（iOS）与 Animated.View（Android）。 */
+  testID?: string;
+  accessible?: boolean;
+  accessibilityRole?: AccessibilityRole;
+  accessibilityLabel?: string;
+  accessibilityHint?: string;
+  accessibilityState?: AccessibilityState;
 };
 
 const RELEASE_SPRING = { mass: 1, stiffness: 220, damping: 14 };
 
+export function isIosLiquidGlassRuntime(): boolean {
+  return Platform.OS === 'ios' && parseFloat(String(Platform.Version)) >= 26;
+}
+
 /* iOS 26+ 判定：让 BouncyButton 走 Liquid Glass 路径。Platform.Version 在 iOS 上是
    字符串形式的主版本号（"26.0" / "26" 都可能），用 parseFloat 兜底；非 iOS 时直接 false。
    export 出来给上层 screen 决定走原生 UIMenu (iOS 26+) 还是 MenuView fallback (iOS 24/25)。 */
-export const IS_IOS_LIQUID_GLASS =
-  Platform.OS === 'ios' && parseFloat(String(Platform.Version)) >= 26;
+export const IS_IOS_LIQUID_GLASS = isIosLiquidGlassRuntime();
 
 // 一次性诊断输出：跑起来后看 metro 日志，确认 JS 这边走的是哪条路
 if (__DEV__) {
@@ -194,7 +206,14 @@ function IosNativeBouncy({
   iosGlassTintColor,
   iosGlassProminent,
   childrenRendering = 'auto',
+  testID,
+  accessible,
+  accessibilityRole,
+  accessibilityLabel,
+  accessibilityHint,
+  accessibilityState,
 }: Props) {
+  const isGlass = isIosLiquidGlassRuntime();
   const handleNativePress = useCallback(
     (_e: NativeSyntheticEvent<Readonly<{}>>) => {
       onPress?.();
@@ -219,13 +238,13 @@ function IosNativeBouncy({
     },
     [onMenuDidDismiss],
   );
-  const finalStyle = IS_IOS_LIQUID_GLASS ? stripForGlass(style) : style;
+  const finalStyle = isGlass ? stripForGlass(style) : style;
   /* menuActions 仅在 iOS 26+ glass 路径上生效（原生 UIButton.menu）。其它情况上层应当走
      MenuView / 自绘 popover，所以这里不序列化避免噪声。
      用 useMemo 缓存 JSON 字符串：menuActions 通常是稳定数组，避免每渲染 stringify 触发 native
      的 menuActionsJson diff（diff 不等就会重建 UIMenu，里面用户已经展开的弹层会被吞）。 */
   const menuActionsJson = useMemo(() => {
-    if (!IS_IOS_LIQUID_GLASS) return '';
+    if (!isGlass) return '';
     if (!menuActions || menuActions.length === 0) return '';
     return JSON.stringify(
       menuActions.map((a) => ({
@@ -238,7 +257,7 @@ function IosNativeBouncy({
         ...(a.disabled ? { disabled: true } : null),
       })),
     );
-  }, [menuActions]);
+  }, [isGlass, menuActions]);
   /* iOS 26+ glass 路径下 native content 三件套：SF Symbol image / native title / spinner。
      任一存在时让 UIButton 自己画。
      但 React children 我们**始终渲染**（除非 callsite 显式 childrenRendering='never'）——
@@ -247,17 +266,27 @@ function IosNativeBouncy({
      iOS 26 有 native content 时给 children 套一个 opacity:0 wrapper，视觉隐藏但仍贡献
      layout sizing。iOS<26 / Android 没 native content，children 完全可见（fallback 路径）。 */
   const hasNativeSymbol =
-    IS_IOS_LIQUID_GLASS && !!iosSfSymbol && iosSfSymbol.name.length > 0;
+    isGlass && !!iosSfSymbol && iosSfSymbol.name.length > 0;
   const hasNativeTitle =
-    IS_IOS_LIQUID_GLASS && !!iosNativeTitle && iosNativeTitle.text.length > 0;
-  const hasSpinner = IS_IOS_LIQUID_GLASS && !!iosShowsSpinner;
+    isGlass && !!iosNativeTitle && iosNativeTitle.text.length > 0;
+  const hasSpinner = isGlass && !!iosShowsSpinner;
   const usingAnyNativeContent = hasNativeSymbol || hasNativeTitle || hasSpinner;
   const shouldRenderChildren = childrenRendering !== 'never';
   /* 仅 iOS 26 + 有 native content 时把 children 套 opacity:0 wrapper —— layout 还在，视觉
      消失，让 UIButton 的 native content 独占可见性。 */
-  const hideChildrenForNativeContent = IS_IOS_LIQUID_GLASS && usingAnyNativeContent;
+  const hideChildrenForNativeContent = isGlass && usingAnyNativeContent;
+  const mergedA11yState =
+    accessibilityState || disabled !== undefined
+      ? { ...accessibilityState, ...(disabled !== undefined ? { disabled: !!disabled } : null) }
+      : undefined;
   return (
     <BouncyButtonNative
+      testID={testID}
+      accessible={accessible}
+      accessibilityRole={accessibilityRole}
+      accessibilityLabel={accessibilityLabel}
+      accessibilityHint={accessibilityHint}
+      accessibilityState={mergedA11yState}
       style={finalStyle}
       pressScale={pressScale}
       bouncyDisabled={!!disabled}
@@ -270,8 +299,8 @@ function IosNativeBouncy({
       nativeTitle={hasNativeTitle ? iosNativeTitle!.text : ''}
       nativeTitleColorHex={hasNativeTitle ? (iosNativeTitle!.color ?? '') : ''}
       showsActivityIndicator={hasSpinner}
-      glassTintColorHex={IS_IOS_LIQUID_GLASS ? (iosGlassTintColor ?? '') : ''}
-      glassProminent={IS_IOS_LIQUID_GLASS ? !!iosGlassProminent : false}
+      glassTintColorHex={isGlass ? (iosGlassTintColor ?? '') : ''}
+      glassProminent={isGlass ? !!iosGlassProminent : false}
       onBouncyPress={handleNativePress}
       onMenuAction={handleNativeMenuAction}
       onMenuWillShow={handleNativeMenuWillShow}
@@ -308,6 +337,12 @@ function AndroidWorkletBouncy({
   onPress,
   disabled,
   hitSlop,
+  testID,
+  accessible,
+  accessibilityRole,
+  accessibilityLabel,
+  accessibilityHint,
+  accessibilityState,
 }: Props) {
   const scale = useSharedValue(1);
   const pressProgress = useSharedValue(0);
@@ -358,9 +393,22 @@ function AndroidWorkletBouncy({
     return g;
   }, [disabled, onPress, hitSlop, pressProgress, pressScale, scale]);
 
+  const mergedA11yState =
+    accessibilityState || disabled !== undefined
+      ? { ...accessibilityState, ...(disabled !== undefined ? { disabled: !!disabled } : null) }
+      : undefined;
+
   return (
     <GestureDetector gesture={gesture}>
-      <Animated.View style={[style, animatedStyle]}>
+      <Animated.View
+        testID={testID}
+        accessible={accessible}
+        accessibilityRole={accessibilityRole}
+        accessibilityLabel={accessibilityLabel}
+        accessibilityHint={accessibilityHint}
+        accessibilityState={mergedA11yState}
+        style={[style, animatedStyle]}
+      >
         {children}
       </Animated.View>
     </GestureDetector>
