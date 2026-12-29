@@ -282,13 +282,18 @@ export type CobrowserBottomDockProps = {
 
 function DockIslandSurface({
   children,
-  style,
+  glassStyle,
+  glassScrimStyle,
   fallbackStyle,
   cornerRadius = COBROWSER_ISLAND_HEIGHT / 2,
   testID,
 }: {
   children: React.ReactNode;
-  style?: object | object[];
+  /** iOS 26+ BouncyGlassCard 宿主布局与阴影（严禁传 overflow:'hidden' 或 borderRadius，否则 UIKit 会裁掉 UIGlassEffect 玻璃材质）。 */
+  glassStyle?: object | object[];
+  /** iOS 26+ 挂在 effectView.contentView 内部的轻磨砂衬底与细描边，保证纯白/纯黑网页上清晰可见且图标文字可读。 */
+  glassScrimStyle?: object | object[];
+  /** iOS < 26 / Android 回退实底/磨砂样式（含圆角、裁剪、底色、描边与投影）。 */
   fallbackStyle?: object | object[];
   cornerRadius?: number;
   testID?: string;
@@ -298,15 +303,21 @@ function DockIslandSurface({
       <BouncyGlassCard
         cornerRadius={cornerRadius}
         interactive={false}
-        style={style}
+        glassStyle="regular"
+        style={glassStyle}
         testID={testID}
       >
-        {children}
+        <View
+          style={glassScrimStyle}
+          testID={testID ? `${testID}-scrim` : undefined}
+        >
+          {children}
+        </View>
       </BouncyGlassCard>
     );
   }
   return (
-    <View style={[fallbackStyle, style]} testID={testID}>
+    <View style={fallbackStyle} testID={testID}>
       {children}
     </View>
   );
@@ -337,6 +348,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     navExpanded,
   } = props;
 
+  const useLiquidGlass = isIosLiquidGlassRuntime();
   const navMode = resolveCobrowserNavControlMode(props.canGoBack, props.canGoForward, navExpanded);
   const dockEnterSV = useSharedValue(0);
   const navWidthSV = useSharedValue(
@@ -354,13 +366,17 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     );
   }, [navMode, navWidthSV]);
 
-  const dockEnterAnimStyle = useAnimatedStyle(() => ({
-    opacity: dockEnterSV.value,
-    transform: [
-      { translateY: (1 - dockEnterSV.value) * 8 },
-      { scale: 0.93 + 0.07 * dockEnterSV.value },
-    ],
-  }));
+  const dockEnterAnimStyle = useAnimatedStyle(() => {
+    const p = dockEnterSV.value;
+    return {
+      // iOS 26 UIGlassEffect 祖先必须保持 opacity: 1，避免触发 UIKit allowsGroupOpacity 离屏合成导致玻璃材质不绘制
+      opacity: useLiquidGlass ? 1 : p,
+      transform: [
+        { translateY: (1 - p) * 8 },
+        { scale: 0.94 + 0.06 * p },
+      ],
+    };
+  }, [useLiquidGlass]);
 
   const navIslandWidthStyle = useAnimatedStyle(() => ({
     width: navWidthSV.value,
@@ -723,9 +739,11 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
             <View style={styles.editIslandsWrap} pointerEvents="box-none">
               <View style={styles.islandsRow} pointerEvents="box-none">
                 <DockIslandSurface
-                  style={styles.editInputIsland}
-                  fallbackStyle={styles.islandSurfaceFallback}
+                  glassStyle={styles.editInputIslandGlass}
+                  glassScrimStyle={styles.glassIslandInnerScrim}
+                  fallbackStyle={[styles.islandSurfaceFallback, styles.editInputIsland]}
                   cornerRadius={COBROWSER_ISLAND_HEIGHT / 2}
+                  testID="cobrowser-edit-island"
                 >
                   <View
                     style={styles.addressEditRow}
@@ -801,9 +819,11 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                 </DockIslandSurface>
 
                 <DockIslandSurface
-                  style={styles.circleIsland}
-                  fallbackStyle={styles.islandSurfaceFallback}
+                  glassStyle={styles.circleIslandGlass}
+                  glassScrimStyle={styles.glassCircleInnerScrim}
+                  fallbackStyle={[styles.islandSurfaceFallback, styles.circleIsland]}
                   cornerRadius={COBROWSER_ISLAND_HEIGHT / 2}
+                  testID="cobrowser-edit-cancel-island"
                 >
                   <TouchableOpacity
                     style={styles.circleIslandHit}
@@ -839,9 +859,11 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                 testID="cobrowser-nav-island"
               >
                 <DockIslandSurface
-                  style={styles.navIslandSurface}
-                  fallbackStyle={styles.islandSurfaceFallback}
+                  glassStyle={styles.navIslandGlass}
+                  glassScrimStyle={styles.glassIslandInnerScrim}
+                  fallbackStyle={[styles.islandSurfaceFallback, styles.navIslandSurface]}
                   cornerRadius={COBROWSER_ISLAND_HEIGHT / 2}
+                  testID="cobrowser-left-island"
                 >
                   {navMode === 'dual_arrows' ? (
                     <View style={styles.navDualRow} testID="cobrowser-nav-capsule">
@@ -933,8 +955,9 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
 
               {/* ── 中间浮岛：浏览器菜单 ≡ + 居中地址编辑区 + 刷新/停止（加载中附内嵌细进度条） ── */}
               <DockIslandSurface
-                style={styles.centerAddressIsland}
-                fallbackStyle={styles.islandSurfaceFallback}
+                glassStyle={styles.centerAddressIslandGlass}
+                glassScrimStyle={styles.glassIslandInnerScrim}
+                fallbackStyle={[styles.islandSurfaceFallback, styles.centerAddressIsland]}
                 cornerRadius={COBROWSER_ISLAND_HEIGHT / 2}
                 testID="cobrowser-center-island"
               >
@@ -1024,8 +1047,9 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
 
               {/* ── 右侧浮岛：向下箭头，点击立即收起工具栏回「小点 + 小胶囊」 ── */}
               <DockIslandSurface
-                style={styles.circleIsland}
-                fallbackStyle={styles.islandSurfaceFallback}
+                glassStyle={styles.circleIslandGlass}
+                glassScrimStyle={styles.glassCircleInnerScrim}
+                fallbackStyle={[styles.islandSurfaceFallback, styles.circleIsland]}
                 cornerRadius={COBROWSER_ISLAND_HEIGHT / 2}
                 testID="cobrowser-right-island"
               >
@@ -4792,6 +4816,13 @@ export function CobrowserStatusPage({
 }
 
 function createStyles(c: AppColors, isDark: boolean) {
+  /** iOS 26+ BouncyGlassCard 宿主轻投影：仅布局与阴影，严禁写 overflow:'hidden' / borderRadius / backgroundColor（由原生 cornerConfiguration + UIGlassEffect 负责）。 */
+  const glassHostShadow = {
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: isDark ? 0.28 : 0.12,
+    shadowRadius: 10,
+  };
   return StyleSheet.create({
     container: {
       flex: 1,
@@ -4832,6 +4863,50 @@ function createStyles(c: AppColors, isDark: boolean) {
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: c.border,
       ...shadowSoft,
+    },
+    /** iOS 26+ 挂在 effectView.contentView 内部的轻磨砂衬底与细边环：保留玻璃折光，同时保证纯白/纯黑网页及“降低透明度”模式下均有清晰轮廓与 >= 4.5:1 对比度。 */
+    glassIslandInnerScrim: {
+      flex: 1,
+      width: '100%',
+      height: '100%',
+      borderRadius: COBROWSER_ISLAND_HEIGHT / 2,
+      overflow: 'hidden',
+      backgroundColor: isDark ? 'rgba(28, 28, 32, 0.68)' : 'rgba(255, 255, 255, 0.56)',
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(15, 23, 42, 0.08)',
+    },
+    glassCircleInnerScrim: {
+      flex: 1,
+      width: '100%',
+      height: '100%',
+      borderRadius: COBROWSER_ISLAND_HEIGHT / 2,
+      overflow: 'hidden',
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: isDark ? 'rgba(28, 28, 32, 0.68)' : 'rgba(255, 255, 255, 0.56)',
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(15, 23, 42, 0.08)',
+    },
+    circleIslandGlass: {
+      width: COBROWSER_ISLAND_HEIGHT,
+      height: COBROWSER_ISLAND_HEIGHT,
+      ...glassHostShadow,
+    },
+    navIslandGlass: {
+      flex: 1,
+      width: '100%',
+      height: COBROWSER_ISLAND_HEIGHT,
+      ...glassHostShadow,
+    },
+    centerAddressIslandGlass: {
+      flex: 1,
+      height: COBROWSER_ISLAND_HEIGHT,
+      ...glassHostShadow,
+    },
+    editInputIslandGlass: {
+      flex: 1,
+      height: COBROWSER_ISLAND_HEIGHT,
+      ...glassHostShadow,
     },
     circleIsland: {
       width: COBROWSER_ISLAND_HEIGHT,

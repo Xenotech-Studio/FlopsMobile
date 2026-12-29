@@ -2611,4 +2611,125 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       jest.useRealTimers();
     }
   });
+
+  test('WorkspaceBody 真实渲染链（iOS 26+）：点击网站气泡展开三浮岛具备无 mask 的 BouncyGlassCard + 可见衬底、图标与地址，且不改网页视口高度', async () => {
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+    const origOs = Platform.OS;
+    const origVer = Platform.Version;
+    try {
+      Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+      Object.defineProperty(Platform, 'Version', { value: '26.1', configurable: true });
+
+      mockUseCobrowserTabs.mockReturnValue(
+        makeHookState(FOUR_RAW_TABS.slice(0, 2), {
+          conversationId: 'conv-ios26-chain',
+          remoteSelectedKey: 'shared:t1',
+        }),
+      );
+      const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+        seq: 1,
+        layout: {
+          active_mode: 'cobrowser',
+          cobrowser: { open: true },
+        },
+      })!;
+      const liveSheetY = { value: 660 } as SharedValue<number>;
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <WorkspaceBody
+            layout={layout}
+            conversationId="conv-ios26-chain"
+            workspaceVisible
+            topInset={84}
+            bottomInset={192}
+            viewportBottomInset={192}
+            sheetTopY={liveSheetY}
+            sheetTopYMax={660}
+            settledSheetTopY={660}
+          />,
+        );
+      });
+
+      const heightBefore = Number(
+        flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style)
+          .height,
+      );
+      expect(heightBefore).toBe(576);
+
+      // 点击网站标签气泡展开三浮岛工具栏
+      await act(async () => {
+        findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+      });
+
+      // 1) 工具栏处于 WorkspaceBody 最顶层（zIndex 6, opacity 1, translateY 608），TabIndicator 隐藏让位
+      const dockWrap = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
+      const dockWrapStyle = flattenStyle(dockWrap.props.style);
+      expect(Number(dockWrapStyle.zIndex)).toBe(6);
+      expect(dockWrapStyle.opacity).toBe(1);
+      expect((dockWrapStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY).toBe(608);
+
+      const dockCard = tree.root.findByProps({ testID: 'cobrowser-bottom-toolbar-card' });
+      expect(flattenStyle(dockCard.props.style).opacity).toBe(1);
+
+      // 2) 三浮岛均使用无 overflow/borderRadius 裁剪的 BouncyGlassCard + 可见磨砂衬底 + 图标/域名地址
+      for (const tid of ['cobrowser-left-island', 'cobrowser-center-island', 'cobrowser-right-island']) {
+        const hosts = tree.root.findAll(
+          (n) =>
+            n.props?.testID === tid &&
+            n.props?.style !== undefined &&
+            n.props?.cornerRadius !== undefined,
+        );
+        expect(hosts.length).toBeGreaterThan(0);
+        const host = hosts[0];
+        const hostStyle = flattenStyle(host.props.style);
+        expect(host.props.cornerRadius).toBe(22);
+        expect(Number(hostStyle.height)).toBe(44);
+        expect(hostStyle.overflow).toBeUndefined();
+        expect(hostStyle.borderRadius).toBeUndefined();
+        expect(Number(hostStyle.shadowOpacity)).toBeGreaterThan(0);
+
+        const scrim = tree.root.findByProps({ testID: `${tid}-scrim` });
+        const scrimStyle = flattenStyle(scrim.props.style);
+        expect(typeof scrimStyle.backgroundColor).toBe('string');
+        expect(scrimStyle.backgroundColor).not.toBe('transparent');
+      }
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-bar' }).length).toBeGreaterThan(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-collapse-btn' }).length).toBeGreaterThan(0);
+      expect(collectAllText(tree)).toContain('1.example.com');
+
+      // 3) 展开工具栏绝不改变网页视口高度，且触摸网页仍不抢触摸并收起回标签气泡
+      const heightAfter = Number(
+        flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style)
+          .height,
+      );
+      expect(heightAfter).toBe(576);
+
+      let captureRet: unknown;
+      await act(async () => {
+        captureRet = tree.root
+          .findByProps({ testID: 'cobrowser-web-viewport-shared:t1' })
+          .props.onStartShouldSetResponderCapture();
+      });
+      expect(captureRet).toBe(false);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
+      ).toBe('box-none');
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
+      Object.defineProperty(Platform, 'Version', { value: origVer, configurable: true });
+    }
+  });
 });

@@ -4052,12 +4052,60 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     });
   });
 
-  test('深浅色与 iOS 26+ Liquid Glass / iOS < 26 & Android 回退外观正常渲染', async () => {
+  test('深浅色与 iOS 26+ Liquid Glass / iOS < 26 & Android 回退外观：绝不给 BouncyGlassCard 宿主挂 overflow/borderRadius 或 opacity:0，且深浅网页对比度均 >= 4.5:1', async () => {
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+    const parseRgba = (color: string): [number, number, number, number] => {
+      const rgbaMatch = /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/.exec(
+        color,
+      );
+      if (rgbaMatch) {
+        return [
+          Number(rgbaMatch[1]),
+          Number(rgbaMatch[2]),
+          Number(rgbaMatch[3]),
+          rgbaMatch[4] !== undefined ? Number(rgbaMatch[4]) : 1,
+        ];
+      }
+      const hex = color.replace('#', '');
+      return [
+        parseInt(hex.slice(0, 2), 16),
+        parseInt(hex.slice(2, 4), 16),
+        parseInt(hex.slice(4, 6), 16),
+        1,
+      ];
+    };
+    const relLuminance = ([r, g, b]: [number, number, number]) => {
+      const toLinear = (v: number) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+    };
+    const contrastOverBackdrop = (fgHex: string, scrimRgba: string, pageRgb: [number, number, number]) => {
+      const [sr, sg, sb, sa] = parseRgba(scrimRgba);
+      const comp: [number, number, number] = [
+        sr * sa + pageRgb[0] * (1 - sa),
+        sg * sa + pageRgb[1] * (1 - sa),
+        sb * sa + pageRgb[2] * (1 - sa),
+      ];
+      const [fr, fg, fb] = parseRgba(fgHex);
+      const l1 = relLuminance([fr, fg, fb]);
+      const l2 = relLuminance(comp);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    const appColors = require('../src/theme/appColors');
     const tab = makeTab('https://theme.example.com/page');
     const origOs = Platform.OS;
     const origVer = Platform.Version;
     try {
-      // 1) 暗黑模式 + Android 回退实底/磨砂壳
+      // 1) 暗黑模式 + Android 回退实底/磨砂壳（含清晰底色、描边、圆角）
       mockAppIsDark = true;
       Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
       Object.defineProperty(Platform, 'Version', { value: 34, configurable: true });
@@ -4094,53 +4142,125 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           />,
         );
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-center-island' }).length).toBeGreaterThan(0);
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-right-island' }).length).toBeGreaterThan(0);
+      for (const tid of ['cobrowser-left-island', 'cobrowser-center-island', 'cobrowser-right-island']) {
+        const hostNodes = tree.root.findAll(
+          (n) => n.props?.testID === tid && n.props?.style !== undefined,
+        );
+        expect(hostNodes.length).toBeGreaterThan(0);
+        const st = flattenStyle(hostNodes[0].props.style);
+        expect(typeof st.backgroundColor).toBe('string');
+        expect(st.backgroundColor).not.toBe('transparent');
+        expect(st.borderRadius).toBe(22);
+      }
       await act(async () => {
         tree.unmount();
       });
 
-      // 2) 浅色模式 + iOS 26+ BouncyGlassCard 路径
-      mockAppIsDark = false;
+      // 2) iOS 26+ Liquid Glass（浅色 & 暗黑双主题）：
+      //    - 宿主 BouncyGlassCard 严禁带 overflow:'hidden' / borderRadius / backgroundColor（避免 UIKit 裁掉 UIGlassEffect），
+      //      且带 cornerRadius=22、glassStyle='regular' 与轻投影；
+      //    - 祖先 cobrowser-bottom-toolbar-card 保持 opacity=1（不触 allowsGroupOpacity）；
+      //    - 内部轻磨砂衬底（*-scrim）在纯白(#fff) 与纯黑(#000) 网页上对文字/图标的对比度均 >= 4.5:1！
       Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
       Object.defineProperty(Platform, 'Version', { value: '26.1', configurable: true });
-      await act(async () => {
-        tree = TestRenderer.create(
-          <CobrowserWebViewPage
-            tab={tab}
-            accountKey="u1|https://flops.test"
-            conversationId="conv-theme"
-            isFocused
-            workspaceVisible
-            toolbarToggleNonce={0}
-            deviceSummary={ONLINE_SUMMARY}
-            onRefreshTabs={jest.fn()}
-            topInset={84}
-            viewportBottomInset={192}
-          />,
+      for (const darkFlag of [false, true]) {
+        mockAppIsDark = darkFlag;
+        const themeColors = darkFlag ? appColors.darkColors : appColors.lightColors;
+        await act(async () => {
+          tree = TestRenderer.create(
+            <CobrowserWebViewPage
+              tab={tab}
+              accountKey="u1|https://flops.test"
+              conversationId="conv-theme-ios26"
+              isFocused
+              workspaceVisible
+              toolbarToggleNonce={0}
+              deviceSummary={ONLINE_SUMMARY}
+              onRefreshTabs={jest.fn()}
+              topInset={84}
+              viewportBottomInset={192}
+            />,
+          );
+        });
+        await act(async () => {
+          tree.update(
+            <CobrowserWebViewPage
+              tab={tab}
+              accountKey="u1|https://flops.test"
+              conversationId="conv-theme-ios26"
+              isFocused
+              workspaceVisible
+              toolbarToggleNonce={1}
+              deviceSummary={ONLINE_SUMMARY}
+              onRefreshTabs={jest.fn()}
+              topInset={84}
+              viewportBottomInset={192}
+            />,
+          );
+        });
+
+        const dockCardStyle = flattenStyle(
+          tree.root.findByProps({ testID: 'cobrowser-bottom-toolbar-card' }).props.style,
         );
-      });
-      await act(async () => {
-        tree.update(
-          <CobrowserWebViewPage
-            tab={tab}
-            accountKey="u1|https://flops.test"
-            conversationId="conv-theme"
-            isFocused
-            workspaceVisible
-            toolbarToggleNonce={1}
-            deviceSummary={ONLINE_SUMMARY}
-            onRefreshTabs={jest.fn()}
-            topInset={84}
-            viewportBottomInset={192}
-          />,
-        );
-      });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-center-island' }).length).toBeGreaterThan(0);
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-right-island' }).length).toBeGreaterThan(0);
-      await act(async () => {
-        tree.unmount();
-      });
+        expect(dockCardStyle.opacity).toBe(1);
+
+        const verifyGlassIsland = (tid: string) => {
+          const glassHosts = tree.root.findAll(
+            (n) =>
+              n.props?.testID === tid &&
+              n.props?.style !== undefined &&
+              n.props?.cornerRadius !== undefined,
+          );
+          expect(glassHosts.length).toBeGreaterThan(0);
+          const glassHost = glassHosts[0];
+          expect(glassHost.props.cornerRadius).toBe(22);
+          expect(glassHost.props.glassStyle).toBe('regular');
+          expect(glassHost.props.interactive).toBe(false);
+          const hostStyle = flattenStyle(glassHost.props.style);
+          expect(Number(hostStyle.height)).toBe(44);
+          expect(hostStyle.overflow).toBeUndefined();
+          expect(hostStyle.borderRadius).toBeUndefined();
+          expect(hostStyle.backgroundColor).toBeUndefined();
+          expect(Number(hostStyle.shadowOpacity)).toBeGreaterThan(0);
+
+          const scrim = tree.root.findByProps({ testID: `${tid}-scrim` });
+          const scrimStyle = flattenStyle(scrim.props.style);
+          expect(typeof scrimStyle.backgroundColor).toBe('string');
+          expect(scrimStyle.borderRadius).toBe(22);
+          expect(Number(scrimStyle.borderWidth)).toBeGreaterThan(0);
+
+          // 校验在纯白网页与纯黑网页背景下均保持 WCAG AA >= 4.5:1 可读对比度
+          expect(
+            contrastOverBackdrop(
+              themeColors.textPrimary,
+              String(scrimStyle.backgroundColor),
+              [255, 255, 255],
+            ),
+          ).toBeGreaterThanOrEqual(4.5);
+          expect(
+            contrastOverBackdrop(
+              themeColors.textPrimary,
+              String(scrimStyle.backgroundColor),
+              [0, 0, 0],
+            ),
+          ).toBeGreaterThanOrEqual(4.5);
+        };
+
+        verifyGlassIsland('cobrowser-left-island');
+        verifyGlassIsland('cobrowser-center-island');
+        verifyGlassIsland('cobrowser-right-island');
+
+        // 切入编辑态，同样校验编辑胶囊与取消圆钮宿主无 mask 且有清晰衬底
+        act(() => {
+          findPressable(tree, 'cobrowser-address-bar').props.onPress();
+        });
+        verifyGlassIsland('cobrowser-edit-island');
+        verifyGlassIsland('cobrowser-edit-cancel-island');
+
+        await act(async () => {
+          tree.unmount();
+        });
+      }
     } finally {
       mockAppIsDark = false;
       Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
