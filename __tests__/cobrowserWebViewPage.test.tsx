@@ -4539,3 +4539,194 @@ describe('CobrowserStatusPage: 各类状态槽位诚实展示', () => {
     }
   });
 });
+
+describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
+  test('展开浏览器工具栏左右箭头（单左/单右/双向展开态/右侧向下/编辑取消）字形盒归一化、光学居中微调与完整触摸热区（亮暗主题 + iOS26/Android）', async () => {
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+    const origOs = Platform.OS;
+    const origVer = Platform.Version;
+
+    const assertGlyphCentered = (
+      tree: TestRenderer.ReactTestRenderer,
+      btnTestId: string,
+      expectedIconName: string,
+      expectedSize: number,
+      expectedTransform: Array<{ translateX?: number; translateY?: number }> | null,
+      expectFullHit: 'circle' | 'dualHalf',
+    ) => {
+      const btn = findPressable(tree, btnTestId);
+      const btnStyle = flattenStyle(btn.props.style);
+      expect(btnStyle.flex).toBe(1);
+      expect(btnStyle.height).toBe('100%');
+      if (expectFullHit === 'circle') {
+        expect(btnStyle.width).toBe('100%');
+      }
+      expect(btnStyle.alignItems).toBe('center');
+      expect(btnStyle.justifyContent).toBe('center');
+      // 光学微调仅作用在图标字形自身，绝不平移按钮触摸热区
+      expect(btnStyle.transform).toBeUndefined();
+
+      const icons = btn.findAll((n) => n.props?.name === expectedIconName && n.props?.size === expectedSize);
+      expect(icons.length).toBeGreaterThan(0);
+      const iconStyle = flattenStyle(icons[0].props.style);
+      expect(iconStyle.width).toBe(expectedSize);
+      expect(iconStyle.height).toBe(expectedSize);
+      expect(iconStyle.lineHeight).toBe(expectedSize);
+      expect(iconStyle.textAlign).toBe('center');
+      expect(iconStyle.textAlignVertical).toBe('center');
+      expect(iconStyle.includeFontPadding).toBe(false);
+      if (expectedTransform) {
+        expect(iconStyle.transform).toEqual(expectedTransform);
+      } else {
+        expect(iconStyle.transform).toBeUndefined();
+      }
+    };
+
+    try {
+      const envMatrix: Array<{ os: 'ios' | 'android'; version: string | number; isDark: boolean }> = [
+        { os: 'ios', version: '26.2', isDark: false },
+        { os: 'ios', version: '26.2', isDark: true },
+        { os: 'android', version: 35, isDark: false },
+        { os: 'android', version: 35, isDark: true },
+      ];
+
+      for (const env of envMatrix) {
+        Object.defineProperty(Platform, 'OS', { value: env.os, configurable: true });
+        Object.defineProperty(Platform, 'Version', { value: env.version, configurable: true });
+        mockAppIsDark = env.isDark;
+
+        const tab = makeTab('https://apple.example.com/sign-in');
+        const renderDock = (nonce: number) => (
+          <CobrowserWebViewPage
+            tab={tab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-arrow-align"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={nonce}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={{ value: 660 } as never}
+            sheetTopYMax={660}
+            topInset={84}
+            viewportBottomInset={260}
+          />
+        );
+        let tree!: TestRenderer.ReactTestRenderer;
+        await act(async () => {
+          tree = TestRenderer.create(renderDock(0));
+        });
+        await act(async () => {
+          tree.update(renderDock(1));
+        });
+
+        // 1) 空历史（禁用左箭头）+ 右侧向下箭头
+        assertGlyphCentered(
+          tree,
+          'cobrowser-back-btn',
+          'chevron-back',
+          20,
+          [{ translateX: -1 }],
+          'circle',
+        );
+        assertGlyphCentered(
+          tree,
+          'cobrowser-collapse-btn',
+          'chevron-down',
+          20,
+          [{ translateY: 1 }],
+          'circle',
+        );
+
+        // 2) 仅前进历史（direct_forward）
+        act(() => {
+          const latestNav = mockWebViewPropsLog[mockWebViewPropsLog.length - 1]
+            .onNavigationStateChange as ((s: Record<string, unknown>) => void) | undefined;
+          latestNav?.({
+            url: 'https://apple.example.com/sign-in',
+            canGoBack: false,
+            canGoForward: true,
+            loading: false,
+          });
+        });
+        assertGlyphCentered(
+          tree,
+          'cobrowser-forward-btn',
+          'chevron-forward',
+          20,
+          [{ translateX: 1 }],
+          'circle',
+        );
+
+        // 3) 同时存在后退与前进历史：先显示单圆钮 expand_trigger，点击后展开双箭头 [ < | > ]
+        act(() => {
+          const latestNav = mockWebViewPropsLog[mockWebViewPropsLog.length - 1]
+            .onNavigationStateChange as ((s: Record<string, unknown>) => void) | undefined;
+          latestNav?.({
+            url: 'https://apple.example.com/step2',
+            canGoBack: true,
+            canGoForward: true,
+            loading: false,
+          });
+        });
+        assertGlyphCentered(
+          tree,
+          'cobrowser-nav-expand-btn',
+          'chevron-back',
+          20,
+          [{ translateX: -1 }],
+          'circle',
+        );
+
+        act(() => {
+          findPressable(tree, 'cobrowser-nav-expand-btn').props.onPress();
+        });
+        expect(tree.root.findAllByProps({ testID: 'cobrowser-nav-capsule' }).length).toBeGreaterThan(0);
+        assertGlyphCentered(
+          tree,
+          'cobrowser-back-btn',
+          'chevron-back',
+          19,
+          [{ translateX: -1 }],
+          'dualHalf',
+        );
+        assertGlyphCentered(
+          tree,
+          'cobrowser-forward-btn',
+          'chevron-forward',
+          19,
+          [{ translateX: 1 }],
+          'dualHalf',
+        );
+        assertGlyphCentered(
+          tree,
+          'cobrowser-collapse-btn',
+          'chevron-down',
+          20,
+          [{ translateY: 1 }],
+          'circle',
+        );
+
+        // 4) 编辑态取消按钮 × 同样具备完整 44×44 热区与归一化字形盒（对称字形无多余平移）
+        act(() => {
+          findPressable(tree, 'cobrowser-address-bar').props.onPress();
+        });
+        assertGlyphCentered(tree, 'cobrowser-address-cancel-btn', 'close', 20, null, 'circle');
+
+        await act(async () => {
+          tree.unmount();
+        });
+      }
+    } finally {
+      mockAppIsDark = false;
+      Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
+      Object.defineProperty(Platform, 'Version', { value: origVer, configurable: true });
+    }
+  });
+});

@@ -891,7 +891,11 @@ export function WorkspaceBody({
         >
           <ActivityIndicator size="small" color={colors.textSecondary} />
         </View>
-        <Reanimated.View style={[styles.bottomFadeOverhang, fadeAnimStyle]} pointerEvents="none" />
+        <Reanimated.View
+          style={[styles.bottomFadeOverhang, fadeAnimStyle]}
+          pointerEvents="none"
+          testID="collab-workspace-bottom-fade-overhang"
+        />
         <Reanimated.View
         style={[styles.bottomFade, fadeAnimStyle]}
         pointerEvents="none"
@@ -1069,24 +1073,42 @@ export function WorkspaceBody({
         </View>
       </GestureDetector>
       {/* 圆角缺口的堵头：接在渐变带下沿之后、探到 sheet 背后（见 WORKSPACE_FADE_OVERHANG）。
-          放在渐变带**之前**渲染无所谓 —— 两者同 zIndex、不重叠，各管一段。 */}
-      <Reanimated.View style={[styles.bottomFadeOverhang, fadeAnimStyle]} pointerEvents="none" />
-      {/* 工作区底部的渐变遮罩：在正文之上、走马灯之下（zIndex 4 vs 5）。
-          CoBrowser 网页模式下改用轻度半透明羽化渐变（最高 0.50 alpha），避免实色墙洗白网站贴底输入栏/固定底栏，
-          同时保持网页本体连续延伸至抽屉上沿；文档/流程图模式保持原有实色收尾不变。 */}
-      <Reanimated.View
-        style={[styles.bottomFade, fadeAnimStyle]}
-        pointerEvents="none"
-        testID="collab-workspace-bottom-fade"
-      >
-        <LinearGradient
-          colors={isCobrowserMode ? cobrowserFadeColors : fadeColors}
-          locations={isCobrowserMode ? COBROWSER_FADE_LOCATIONS : FADE_LOCATIONS}
-          style={StyleSheet.absoluteFill}
-          start={{ x: 0.5, y: 0 }}
-          end={{ x: 0.5, y: 1 }}
-        />
-      </Reanimated.View>
+          与 bottomFade 末档颜色保持完全一致（CoBrowser 网页模式下为 cobrowserFadeColors 末档 0.50 alpha，
+          直接叠在 webStage 动态 pageCanvasBg 之上，消除抽屉上沿左右圆角外侧的 0.50→1.00 亮度断层；
+          文档/流程图模式仍取 fadeColors 末档 100% 实色 c.drawerBackground，防止正文穿透圆角缺口）。 */}
+      {(() => {
+        const activeFadeColors = isCobrowserMode ? cobrowserFadeColors : fadeColors;
+        const bottomFadeOverhangBg = activeFadeColors[activeFadeColors.length - 1];
+        return (
+          <>
+            <Reanimated.View
+              style={[
+                styles.bottomFadeOverhang,
+                { backgroundColor: bottomFadeOverhangBg },
+                fadeAnimStyle,
+              ]}
+              pointerEvents="none"
+              testID="collab-workspace-bottom-fade-overhang"
+            />
+            {/* 工作区底部的渐变遮罩：在正文之上、走马灯之下（zIndex 4 vs 5）。
+                CoBrowser 网页模式下改用轻度半透明羽化渐变（最高 0.50 alpha），避免实色墙洗白网站贴底输入栏/固定底栏，
+                同时保持网页本体连续延伸至抽屉上沿；文档/流程图模式保持原有实色收尾不变。 */}
+            <Reanimated.View
+              style={[styles.bottomFade, fadeAnimStyle]}
+              pointerEvents="none"
+              testID="collab-workspace-bottom-fade"
+            >
+              <LinearGradient
+                colors={activeFadeColors}
+                locations={isCobrowserMode ? COBROWSER_FADE_LOCATIONS : FADE_LOCATIONS}
+                style={StyleSheet.absoluteFill}
+                start={{ x: 0.5, y: 0 }}
+                end={{ x: 0.5, y: 1 }}
+              />
+            </Reanimated.View>
+          </>
+        );
+      })()}
       <TabIndicator
         tabs={tabs}
         selectedKey={selectedKey}
@@ -1509,7 +1531,7 @@ function createStyles(c: AppColors) {
       zIndex: 4,
     },
     /** 圆角缺口的堵头：跟渐变带同一个 transform，接在它下沿之后（top = 带高），
-     *  所以恰好从 sheet 顶沿开始往下铺。实色取渐变的终点色 = 工作区底色。 */
+     *  所以恰好从 sheet 顶沿开始往下铺。默认实色为工作区底色，渲染时按当前模式对齐 bottomFade 末档色。 */
     bottomFadeOverhang: {
       position: 'absolute',
       top: WORKSPACE_FADE_HEIGHT,

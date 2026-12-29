@@ -837,7 +837,12 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                     accessibilityLabel="取消编辑网址"
                     testID="cobrowser-address-cancel-btn"
                   >
-                    <Ionicons name="close" size={20} color={colors.textPrimary} />
+                    <Ionicons
+                      name="close"
+                      size={20}
+                      color={colors.textPrimary}
+                      style={styles.dockIconGlyph20}
+                    />
                   </TouchableOpacity>
                 </DockIslandSurface>
               </View>
@@ -882,6 +887,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                           name="chevron-back"
                           size={19}
                           color={props.canGoBack ? colors.textPrimary : colors.placeholder}
+                          style={styles.dockChevronBack19}
                         />
                       </TouchableOpacity>
                       <View style={styles.navDualDivider} />
@@ -900,6 +906,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                           name="chevron-forward"
                           size={19}
                           color={props.canGoForward ? colors.textPrimary : colors.placeholder}
+                          style={styles.dockChevronForward19}
                         />
                       </TouchableOpacity>
                     </View>
@@ -915,7 +922,12 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                       accessibilityHint="存在前进历史，点击展开后退与前进双箭头"
                       testID="cobrowser-nav-expand-btn"
                     >
-                      <Ionicons name="chevron-back" size={20} color={colors.textPrimary} />
+                      <Ionicons
+                        name="chevron-back"
+                        size={20}
+                        color={colors.textPrimary}
+                        style={styles.dockChevronBack20}
+                      />
                       <View style={styles.navForwardHintDot} pointerEvents="none" />
                     </TouchableOpacity>
                   ) : navMode === 'direct_forward' ? (
@@ -929,7 +941,12 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                       accessibilityLabel="前进"
                       testID="cobrowser-forward-btn"
                     >
-                      <Ionicons name="chevron-forward" size={20} color={colors.textPrimary} />
+                      <Ionicons
+                        name="chevron-forward"
+                        size={20}
+                        color={colors.textPrimary}
+                        style={styles.dockChevronForward20}
+                      />
                     </TouchableOpacity>
                   ) : (
                     <TouchableOpacity
@@ -947,6 +964,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                         name="chevron-back"
                         size={20}
                         color={props.canGoBack ? colors.textPrimary : colors.placeholder}
+                        style={styles.dockChevronBack20}
                       />
                     </TouchableOpacity>
                   )}
@@ -982,6 +1000,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                       name="menu-outline"
                       size={19}
                       color={infoOpen ? colors.textPrimary : colors.textSecondary}
+                      style={styles.dockIconGlyph19}
                     />
                   </TouchableOpacity>
 
@@ -1025,6 +1044,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                       name={props.loading ? 'close' : 'refresh'}
                       size={18}
                       color={colors.textPrimary}
+                      style={styles.dockIconGlyph18}
                     />
                   </TouchableOpacity>
 
@@ -1063,7 +1083,12 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                   accessibilityLabel="收起浏览器工具栏"
                   testID="cobrowser-collapse-btn"
                 >
-                  <Ionicons name="chevron-down" size={20} color={colors.textPrimary} />
+                  <Ionicons
+                    name="chevron-down"
+                    size={20}
+                    color={colors.textPrimary}
+                    style={styles.dockChevronDown20}
+                  />
                 </TouchableOpacity>
               </DockIslandSurface>
             </View>
@@ -4916,11 +4941,86 @@ function createStyles(c: AppColors, isDark: boolean) {
       justifyContent: 'center',
     },
     circleIslandHit: {
+      flex: 1,
       width: '100%',
       height: '100%',
       borderRadius: COBROWSER_ISLAND_HEIGHT / 2,
       alignItems: 'center',
       justifyContent: 'center',
+    },
+    /** 底部工具栏图标字形盒归一化：锁定 lineHeight=width=height 并关闭 Android 额外字体内边距，避免 Ionicons 文本基线漂移。 */
+    dockIconGlyph20: {
+      width: 20,
+      height: 20,
+      lineHeight: 20,
+      textAlign: 'center',
+      textAlignVertical: 'center',
+      includeFontPadding: false,
+    },
+    dockIconGlyph19: {
+      width: 19,
+      height: 19,
+      lineHeight: 19,
+      textAlign: 'center',
+      textAlignVertical: 'center',
+      includeFontPadding: false,
+    },
+    dockIconGlyph18: {
+      width: 18,
+      height: 18,
+      lineHeight: 18,
+      textAlign: 'center',
+      textAlignVertical: 'center',
+      includeFontPadding: false,
+    },
+    /** 方向型 chevron 视觉重心微调（与字形盒归一化合并为单对象 TextStyle，仅作用于字形本身，不改变 44×44 / 半胶囊触摸热区）：
+     *  - chevron-back (<) 开口朝右、视觉重心偏右，左移 1pt 与圆心/左半圆对齐；
+     *  - chevron-forward (>) 开口朝左、视觉重心偏左，右移 1pt 与圆心/右半圆对称对齐；
+     *  - chevron-down (v) 开口朝上、视觉重心偏上约 1.4pt，下移 1pt 与圆心对齐。 */
+    dockChevronBack20: {
+      width: 20,
+      height: 20,
+      lineHeight: 20,
+      textAlign: 'center',
+      textAlignVertical: 'center',
+      includeFontPadding: false,
+      transform: [{ translateX: -1 }],
+    },
+    dockChevronForward20: {
+      width: 20,
+      height: 20,
+      lineHeight: 20,
+      textAlign: 'center',
+      textAlignVertical: 'center',
+      includeFontPadding: false,
+      transform: [{ translateX: 1 }],
+    },
+    dockChevronDown20: {
+      width: 20,
+      height: 20,
+      lineHeight: 20,
+      textAlign: 'center',
+      textAlignVertical: 'center',
+      includeFontPadding: false,
+      transform: [{ translateY: 1 }],
+    },
+    dockChevronBack19: {
+      width: 19,
+      height: 19,
+      lineHeight: 19,
+      textAlign: 'center',
+      textAlignVertical: 'center',
+      includeFontPadding: false,
+      transform: [{ translateX: -1 }],
+    },
+    dockChevronForward19: {
+      width: 19,
+      height: 19,
+      lineHeight: 19,
+      textAlign: 'center',
+      textAlignVertical: 'center',
+      includeFontPadding: false,
+      transform: [{ translateX: 1 }],
     },
     navIslandAnimWrap: {
       height: COBROWSER_ISLAND_HEIGHT,

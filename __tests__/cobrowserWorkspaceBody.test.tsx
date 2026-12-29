@@ -186,10 +186,14 @@ jest.mock('react-native-reanimated', () => {
   };
 });
 
+let mockWorkspaceThemeIsDark = false;
 jest.mock('../src/context/ThemeContext', () => ({
   useAppTheme: () => {
     const appColors = require('../src/theme/appColors');
-    return { colors: appColors.lightColors, isDark: false };
+    return {
+      colors: mockWorkspaceThemeIsDark ? appColors.darkColors : appColors.lightColors,
+      isDark: mockWorkspaceThemeIsDark,
+    };
   },
 }));
 
@@ -2730,6 +2734,162 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     } finally {
       Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
       Object.defineProperty(Platform, 'Version', { value: origVer, configurable: true });
+    }
+  });
+
+  test('CoBrowser 抽屉上沿左右圆角外侧 bottomFadeOverhang 与 bottomFade 末档色精确衔接（亮/暗主题 + 多抽屉高度），非浏览器模式与 pending 保持实色回归', async () => {
+    const appColors = require('../src/theme/appColors');
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+    const linearGradientModule = require('react-native-linear-gradient');
+    const LinearGradientComp = linearGradientModule.default || linearGradientModule;
+
+    try {
+      for (const isDark of [false, true]) {
+        mockWorkspaceThemeIsDark = isDark;
+        const themeColors = isDark ? appColors.darkColors : appColors.lightColors;
+        const expectedCobrowserFade = appColors.cobrowserWorkspaceFadeGradient(themeColors);
+        const expectedStandardFade = appColors.collabWorkspaceFadeGradient(themeColors);
+
+        // 1) CoBrowser 模式下遍历 peek / mid / max 三个抽屉高度：
+        //    bottomFadeOverhang 背景色必须精确等于 cobrowserFadeColors 末档（0.50 alpha），绝不能回退为 100% 实色 drawerBackground，
+        //    且与 bottomFade 共享同一 translateY（= sheetTopY - 96）与 zIndex: 4，top 精确等于 96（从 sheet 顶沿向下衔接圆角外侧）。
+        const cobrowserLayout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+          seq: 1,
+          layout: {
+            active_mode: 'cobrowser',
+            cobrowser: { open: true },
+          },
+        })!;
+
+        for (const sheetY of [660, 480, 300]) {
+          mockUseCobrowserTabs.mockReturnValue(
+            makeHookState(FOUR_RAW_TABS.slice(0, 1), {
+              conversationId: 'conv-corner-seam',
+              remoteSelectedKey: 'shared:t1',
+            }),
+          );
+
+          const sheetTopY = { value: sheetY } as SharedValue<number>;
+          let tree!: TestRenderer.ReactTestRenderer;
+          await act(async () => {
+            tree = TestRenderer.create(
+              <WorkspaceBody
+                conversationId="conv-corner-seam"
+                layout={cobrowserLayout}
+                workspaceVisible
+                onSelectTab={jest.fn()}
+                topInset={84}
+                bottomInset={192}
+                viewportBottomInset={192}
+                sheetTopY={sheetTopY}
+                sheetTopYMax={660}
+                settledSheetTopY={sheetY}
+              />,
+            );
+          });
+
+          const fadeNode = tree.root.findByProps({ testID: 'collab-workspace-bottom-fade' });
+          const overhangNode = tree.root.findByProps({
+            testID: 'collab-workspace-bottom-fade-overhang',
+          });
+          const gradNode = fadeNode.findByType(LinearGradientComp);
+          expect(gradNode.props.colors).toEqual(expectedCobrowserFade);
+
+          const fadeStyle = flattenStyle(fadeNode.props.style);
+          const overhangStyle = flattenStyle(overhangNode.props.style);
+          expect(overhangNode.props.pointerEvents).toBe('none');
+          expect(overhangStyle.zIndex).toBe(4);
+          expect(overhangStyle.top).toBe(fadeStyle.height);
+          expect(overhangStyle.transform).toEqual(fadeStyle.transform);
+          expect((overhangStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY).toBe(
+            sheetY - 96,
+          );
+          // 关键断言：末档衔接无 0.50→1.00 亮度断层
+          expect(overhangStyle.backgroundColor).toBe(
+            expectedCobrowserFade[expectedCobrowserFade.length - 1],
+          );
+          expect(overhangStyle.backgroundColor).not.toBe(themeColors.drawerBackground);
+
+          await act(async () => {
+            tree.unmount();
+          });
+        }
+
+        // 2) 非 CoBrowser 模式（cowriter）与 pending 态仍保持 100% 实色 drawerBackground 堵头，防止文档/流程图正文穿透圆角缺口
+        const cowriterLayout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+          seq: 2,
+          layout: {
+            active_mode: 'cowriter',
+            cowriter: { open: true, tabs: ['doc-1'], active_tab: 'doc-1' },
+          },
+        })!;
+        let cowriterTree!: TestRenderer.ReactTestRenderer;
+        await act(async () => {
+          cowriterTree = TestRenderer.create(
+            <WorkspaceBody
+              conversationId="conv-corner-cowriter"
+              layout={cowriterLayout}
+              workspaceVisible
+              onSelectTab={jest.fn()}
+              topInset={84}
+              bottomInset={192}
+              viewportBottomInset={192}
+              sheetTopY={{ value: 600 } as SharedValue<number>}
+              sheetTopYMax={660}
+            />,
+          );
+        });
+        const cowriterFade = cowriterTree.root.findByProps({
+          testID: 'collab-workspace-bottom-fade',
+        });
+        const cowriterOverhang = cowriterTree.root.findByProps({
+          testID: 'collab-workspace-bottom-fade-overhang',
+        });
+        expect(cowriterFade.findByType(LinearGradientComp).props.colors).toEqual(
+          expectedStandardFade,
+        );
+        expect(flattenStyle(cowriterOverhang.props.style).backgroundColor).toBe(
+          themeColors.drawerBackground,
+        );
+        await act(async () => {
+          cowriterTree.unmount();
+        });
+
+        let pendingTree!: TestRenderer.ReactTestRenderer;
+        await act(async () => {
+          pendingTree = TestRenderer.create(
+            <WorkspaceBody
+              conversationId="conv-corner-pending"
+              layout={cobrowserLayout}
+              pending
+              workspaceVisible
+              onSelectTab={jest.fn()}
+              topInset={84}
+              bottomInset={192}
+              viewportBottomInset={192}
+              sheetTopY={{ value: 600 } as SharedValue<number>}
+              sheetTopYMax={660}
+            />,
+          );
+        });
+        const pendingOverhang = pendingTree.root.findByProps({
+          testID: 'collab-workspace-bottom-fade-overhang',
+        });
+        expect(flattenStyle(pendingOverhang.props.style).backgroundColor).toBe(
+          themeColors.drawerBackground,
+        );
+        await act(async () => {
+          pendingTree.unmount();
+        });
+      }
+    } finally {
+      mockWorkspaceThemeIsDark = false;
     }
   });
 });
