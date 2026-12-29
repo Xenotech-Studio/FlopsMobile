@@ -178,13 +178,20 @@ jest.mock('react-native-gesture-handler', () => {
   };
 });
 
+jest.mock('react-native-keyboard-controller', () => ({
+  useKeyboardHandler: jest.fn(),
+}));
+
 jest.mock('react-native-reanimated', () => {
   const ReactLib = require('react');
   const { View } = require('react-native');
   return {
     __esModule: true,
     default: { View, createAnimatedComponent: (Comp: unknown) => Comp },
+    cancelAnimation: jest.fn(),
     runOnJS: (fn: unknown) => fn,
+    runOnUI: (fn: unknown) => fn,
+    useReducedMotion: () => false,
     useAnimatedReaction: (
       prepare: () => unknown,
       react: (next: unknown, prev: unknown) => void,
@@ -198,6 +205,11 @@ jest.mock('react-native-reanimated', () => {
     },
     useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
     useSharedValue: (v: unknown) => ReactLib.useRef({ value: v }).current,
+    withDelay: (_delay: number, next: unknown) => next,
+    withTiming: (v: unknown, _cfg?: unknown, cb?: (finished: boolean) => void) => {
+      if (typeof cb === 'function') cb(true);
+      return v;
+    },
     withSpring: (v: unknown) => v,
   };
 });
@@ -370,8 +382,10 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     expect(mockSimWebViewsByTestId['cobrowser-webview-shared:t4']).toBeUndefined();
 
     const t1Record = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
-    // 底部临时地址栏默认收起，再次点击底部当前网站胶囊唤出后再编辑跳转
-    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+    // 底部临时地址栏默认常驻预挂但收起禁触摸（pointerEvents='none'），点击小胶囊原地平滑展开后再编辑跳转
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('none');
     await act(async () => {
       findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
     });
@@ -1010,9 +1024,9 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       expect(Number(fadeStyle.zIndex)).toBe(4);
       expect(Number(indicatorStyle.zIndex)).toBe(5);
       expect(Number(dockStyle.zIndex)).toBe(6);
-      // 原地接管证明：展开态下 TabIndicator 隐藏且禁触摸
+      // 原地接管证明：展开态下 TabIndicator 立即禁触摸并同步隐藏（内层 revealAnimStyle 随共享 toolbarProgressSV 置 opacity:0）
       expect(indicatorNode.props.pointerEvents).toBe('none');
-      expect(indicatorStyle.opacity).toBe(0);
+      expect(indicatorNode.props.accessibilityElementsHidden).toBe(true);
 
       // 真实兄弟顺序证明：cobrowser-bottom-toolbar 不再陷在 pager 内，而是与 bottomFade / TabIndicator 同级且排在最后
       const jsonStr = JSON.stringify(tree.toJSON());
@@ -1088,7 +1102,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       });
       expect(kbDismissSpy).toHaveBeenCalled();
       expect(onRequestEditingSpace).toHaveBeenCalledTimes(1);
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
       expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' })).toHaveLength(0);
       const indicatorAfterCramp = tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0];
       expect(indicatorAfterCramp.props.pointerEvents).toBe('box-none');
@@ -1112,7 +1126,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
           />,
         );
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
       const bannerNodes = tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' });
       expect(bannerNodes.length).toBeGreaterThan(0);
 
@@ -1360,7 +1374,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         });
       });
       expect(latestT1Uri()).toBe('https://1.example.com/same-batch-native');
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
 
       // 2) 同 React 批次探针 B：onChangeText + 无 nativeEvent.text 的 onSubmitEditing() -> 命中同步 addressDraftRef
       await openHostedEditor();
@@ -1370,7 +1384,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         inputB.props.onSubmitEditing();
       });
       expect(latestT1Uri()).toBe('https://1.example.com/same-batch-no-event');
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
 
       // 3) 同 React 批次探针 C：onChangeText + 虚拟「前往」按钮 onPress（无提交事件文本）-> 命中同步 addressDraftRef
       await openHostedEditor();
@@ -1381,7 +1395,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         goBtnC.props.onPress();
       });
       expect(latestT1Uri()).toBe('https://1.example.com/same-batch-go-btn');
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
 
       // 4) 中文输入法组合态直接回车上屏：onChangeText 尚停留在带空格拼音中间态，
       //    原生 onSubmitEditing.nativeEvent.text 携带最终上屏汉字 -> 原生事件文本优先于旧 ref 并正确编码加载
@@ -1394,7 +1408,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         });
       });
       expect(latestT1Uri()).toBe('https://1.example.com/%E6%B5%8B%E8%AF%95');
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
 
       // 5) 同批次清空为 ""（nativeEvent.text === ''）不得错误回退加载旧地址；同批次输入危险协议同样被拦截
       await openHostedEditor();
@@ -1516,7 +1530,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         staleGoPress1();
       });
       expect(latestT1Uri()).toBe('https://a.example.com/start');
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
 
       // 2) 重新打开编辑会话 #2：草稿必须已清空复位为当前网址，且会话 #1 的异步旧回调绝不能覆盖/取消/提交会话 #2
       await act(async () => {
@@ -1572,7 +1586,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         );
       });
       expect(latestT1Uri()).toBe('https://b.example.com/home');
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
 
       // 在 B 账号打开托管地址栏编辑后，重放 A 账号保留的异步旧输入/提交/取消回调 -> 绝不污染 B 账号
       await act(async () => {
@@ -2188,8 +2202,10 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       );
     });
 
-    // 初始态：显示小点 + 小胶囊，无三浮岛，视口高度 = 660 - 84 = 576
-    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+    // 初始态：显示小点 + 小胶囊，底部三浮岛预挂但收起禁触摸，视口高度 = 660 - 84 = 576
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('none');
     expect(
       tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
     ).toBe('box-none');
@@ -2201,13 +2217,16 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     await act(async () => {
       findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
     });
-    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('box-none');
     expect(
       tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
     ).toBe('none');
     expect(
-      flattenStyle(tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.style).opacity,
-    ).toBe(0);
+      tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props
+        .accessibilityElementsHidden,
+    ).toBe(true);
     expect(
       flattenStyle(tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' }).props.style),
     ).toMatchObject({ height: 576, opacity: 1 });
@@ -2232,7 +2251,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     });
     expect(tree.root.findAllByProps({ testID: 'cobrowser-nav-capsule' }).length).toBeGreaterThan(0);
 
-    // 3) 模拟内部滚动网页（如 Flops Web）触摸交互：捕获返回 false 不抢网页触摸，并收起三浮岛恢复小点+小胶囊
+    // 3) 模拟内部滚动网页（如 Flops Web）触摸交互：捕获返回 false 不抢网页触摸，并平滑收起三浮岛（预挂禁触摸）恢复小点+小胶囊
     let captureRet: unknown;
     await act(async () => {
       captureRet = tree.root
@@ -2240,32 +2259,40 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
         .props.onStartShouldSetResponderCapture();
     });
     expect(captureRet).toBe(false);
-    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('none');
     expect(
       tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
     ).toBe('box-none');
 
-    // 4) 再次展开后点击右侧向下箭头：立即收起并恢复小点+小胶囊
+    // 4) 再次展开后点击右侧向下箭头：立即平滑收起并恢复小点+小胶囊
     await act(async () => {
       findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
     });
-    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('box-none');
     await act(async () => {
       findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
     });
-    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('none');
     expect(
       tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
     ).toBe('box-none');
 
-    // 5) 切到第二个浏览器标签 t2，再切到 cowriter 文档页：均不影响既有非浏览器模式
+    // 5) 切到第二个浏览器标签 t2，再切到 cowriter 文档页：切出浏览器模式彻底卸载 Dock，不影响既有非浏览器模式
     await act(async () => {
       findPressable(tree, 'collab-tab-dot-cobrowser:shared:t2').props.onPress();
     });
     await act(async () => {
       findPressable(tree, 'collab-tab-pill-cobrowser:shared:t2').props.onPress();
     });
-    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('box-none');
     await act(async () => {
       findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
     });
@@ -2756,7 +2783,9 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
           .props.onStartShouldSetResponderCapture();
       });
       expect(captureRet).toBe(false);
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('none');
       expect(
         tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
       ).toBe('box-none');

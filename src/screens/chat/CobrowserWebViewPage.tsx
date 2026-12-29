@@ -24,13 +24,14 @@
  *          且 Android 不透传 `isForMainFrame`（本组件按最严格主框架规则兜底）。
  *     - 对 `unverifiable_no_instance`、`internal`、`remote_loopback`、`credentials_embedded` 与
  *       `dangerous` 初始地址绝不挂载 `<WebView>`。 */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
   ActivityIndicator,
   Alert,
   AppState,
   BackHandler,
+  findNodeHandle,
   Keyboard,
   Platform,
   Pressable,
@@ -44,6 +45,7 @@ import {
 } from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import Reanimated, {
+  cancelAnimation,
   runOnJS,
   useAnimatedReaction,
   useAnimatedStyle,
@@ -58,6 +60,7 @@ import {
 } from '../../components/AnimatedCircleButton';
 import { CrossPlatformGlassCapsule } from '../../components/BouncyGlassCard';
 import { useAppTheme } from '../../context/ThemeContext';
+import { useSearchKeyboardTransition } from '../../hooks/useSearchKeyboardTransition';
 import type { AppColors } from '../../theme/appColors';
 import { HEADER_CAPSULE_ICON_PRESS_OPACITY } from '../../theme/layout';
 import { shadowCircleButtonThemed, shadowMenu, shadowSoft } from '../../theme/shadows';
@@ -98,6 +101,7 @@ import {
   COBROWSER_WORKSPACE_FADE_HEIGHT,
   computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
+  computeCobrowserToolbarMorphTransforms,
   computeCobrowserWebViewScrollBottomInset,
   computeCobrowserWebViewViewportLayout,
   createSheetSnapInFlightGuard,
@@ -121,7 +125,7 @@ import {
 } from '../../utils/cobrowserNativeInset';
 
 /** 三浮岛展开/收起与左侧单圆钮↔双箭头胶囊形变的自然弹簧参数（约 250–290ms）。 */
-const COBROWSER_TOOLBAR_SPRING = {
+export const COBROWSER_TOOLBAR_SPRING = {
   damping: 22,
   stiffness: 260,
   mass: 0.85,
@@ -205,6 +209,10 @@ export type CobrowserWebViewPageProps = {
   onBottomDockPropsChange?: (tabKey: string, props: CobrowserBottomDockProps | null) => void;
   /** 再次点击底部当前网站胶囊时递增：用于唤出或收起底部临时地址栏（默认收起）。 */
   toolbarToggleNonce?: number;
+  /** 与 TabIndicator 共享的 UI 线程展开/收起进度（0 = 小胶囊，1 = 三浮岛工具栏），消除双组件割裂与帧差。 */
+  toolbarProgressSV?: SharedValue<number>;
+  /** 与 ChatScreen 共享的 UI 线程地址编辑键盘同步进度（0 = 浏览态，1 = 键盘上方编辑态），使抽屉隐藏与输入框跟键盘同帧。 */
+  editProgressSV?: SharedValue<number>;
   /** 聊天 sheet 视觉顶沿（含键盘位移），供底部临时地址栏 1:1 跟随走马灯并避让键盘。 */
   sheetTopY?: SharedValue<number>;
   /** sheet 最低档顶沿 y，防止首帧哨兵值把底栏推到屏外。 */
@@ -262,6 +270,11 @@ export type CobrowserBottomDockHandlers = {
   onToolbarInteract: () => void;
 };
 
+export type CobrowserEditTransitionControl = {
+  request: (direction: 1 | -1) => void;
+  reset: () => void;
+};
+
 export type CobrowserBottomDockProps = {
   ownerIdentity: string;
   authEpoch: number;
@@ -280,8 +293,15 @@ export type CobrowserBottomDockProps = {
   barHeightSV: SharedValue<number>;
   infoOpenSV: SharedValue<boolean>;
   addressEditingSV: SharedValue<boolean>;
+  toolbarOpen: boolean;
+  toolbarProgressSV: SharedValue<number>;
+  editProgressSV?: SharedValue<number>;
+  editTransitionControlRef: React.MutableRefObject<CobrowserEditTransitionControl | null>;
+  onEditTransitionOpened?: () => void;
+  onEditTransitionClosed?: () => void;
   infoOpen: boolean;
   addressEditing: boolean;
+  addressEditClosing: boolean;
   navExpanded: boolean;
   addressDraft: string;
   addressError: string | null;
@@ -331,8 +351,15 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     barHeightSV,
     infoOpenSV,
     addressEditingSV,
+    toolbarOpen,
+    toolbarProgressSV,
+    editProgressSV: externalEditProgressSV,
+    editTransitionControlRef,
+    onEditTransitionOpened,
+    onEditTransitionClosed,
     infoOpen,
     addressEditing,
+    addressEditClosing,
     navExpanded,
   } = props;
 
@@ -340,14 +367,56 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
   const activeKbHeightSV = kbAnimHeight ?? fallbackKbHeightSV;
   const useLiquidGlass = isIosLiquidGlassRuntime();
   const navMode = resolveCobrowserNavControlMode(props.canGoBack, props.canGoForward, navExpanded);
-  const dockEnterSV = useSharedValue(0);
   const navWidthSV = useSharedValue(
     navMode === 'dual_arrows' ? COBROWSER_NAV_EXPANDED_WIDTH : COBROWSER_ISLAND_HEIGHT,
   );
+  const addressInputTargetSV = useSharedValue(0);
+  const syncAddressInputTarget = useCallback(() => {
+    const tag = props.addressInputRef.current ? findNodeHandle(props.addressInputRef.current) : null;
+    addressInputTargetSV.value = typeof tag === 'number' ? tag : 0;
+  }, [props.addressInputRef, addressInputTargetSV]);
+  useLayoutEffect(() => {
+    syncAddressInputTarget();
+  }, [syncAddressInputTarget]);
 
+  const onEditOpenedRef = useRef(onEditTransitionOpened);
+  onEditOpenedRef.current = onEditTransitionOpened;
+  const onEditClosedRef = useRef(onEditTransitionClosed);
+  onEditClosedRef.current = onEditTransitionClosed;
+  const handleEditTransitionOpened = useCallback(() => {
+    onEditOpenedRef.current?.();
+  }, []);
+  const handleEditTransitionClosed = useCallback(() => {
+    onEditClosedRef.current?.();
+  }, []);
+
+  const {
+    progress: editProgressSV,
+    openKeyboardHeight: editOpenKbHeightSV,
+    request: requestEditTransition,
+    reset: resetEditTransition,
+  } = useSearchKeyboardTransition(handleEditTransitionOpened, handleEditTransitionClosed, {
+    inputTarget: addressInputTargetSV,
+    externalProgress: externalEditProgressSV,
+  });
+
+  // 同步注册命令式控制句柄，保证点击地址栏 / 取消 / 返回键首帧（同步）触发 UI 线程过渡与原生 focus/blur
+  editTransitionControlRef.current = {
+    request: requestEditTransition,
+    reset: resetEditTransition,
+  };
   useEffect(() => {
-    dockEnterSV.value = withSpring(1, COBROWSER_TOOLBAR_SPRING);
-  }, [dockEnterSV]);
+    editTransitionControlRef.current = {
+      request: requestEditTransition,
+      reset: resetEditTransition,
+    };
+    return () => {
+      resetEditTransition();
+      if (editTransitionControlRef.current?.reset === resetEditTransition) {
+        editTransitionControlRef.current = null;
+      }
+    };
+  }, [editTransitionControlRef, requestEditTransition, resetEditTransition]);
 
   useEffect(() => {
     navWidthSV.value = withSpring(
@@ -356,21 +425,77 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     );
   }, [navMode, navWidthSV]);
 
-  const dockEnterAnimStyle = useAnimatedStyle(() => {
-    const p = dockEnterSV.value;
+  const browseRowAnimStyle = useAnimatedStyle(() => {
+    const m = computeCobrowserToolbarMorphTransforms(
+      toolbarProgressSV.value,
+      editProgressSV.value,
+      useLiquidGlass,
+    );
     return {
-      // iOS 26 UIGlassEffect 祖先必须保持 opacity: 1，避免触发 UIKit allowsGroupOpacity 离屏合成导致玻璃材质不绘制
-      opacity: useLiquidGlass ? 1 : p,
-      transform: [
-        { translateY: (1 - p) * 8 },
-        { scale: 0.94 + 0.06 * p },
-      ],
+      transform: [{ translateY: m.browseRowTranslateY }],
     };
   }, [useLiquidGlass]);
 
-  const navIslandWidthStyle = useAnimatedStyle(() => ({
-    width: navWidthSV.value,
-  }));
+  const leftIslandMorphStyle = useAnimatedStyle(() => {
+    const m = computeCobrowserToolbarMorphTransforms(
+      toolbarProgressSV.value,
+      editProgressSV.value,
+      useLiquidGlass,
+    );
+    return {
+      width: navWidthSV.value,
+      opacity: m.leftOpacity,
+      transform: [{ translateX: m.leftTranslateX }, { scale: m.leftScale }],
+    };
+  }, [useLiquidGlass]);
+
+  const centerIslandMorphStyle = useAnimatedStyle(() => {
+    const m = computeCobrowserToolbarMorphTransforms(
+      toolbarProgressSV.value,
+      editProgressSV.value,
+      useLiquidGlass,
+    );
+    return {
+      opacity: m.centerOpacity,
+      transform: [{ scaleX: m.centerScaleX }, { scaleY: m.centerScaleY }],
+    };
+  }, [useLiquidGlass]);
+
+  const rightIslandMorphStyle = useAnimatedStyle(() => {
+    const m = computeCobrowserToolbarMorphTransforms(
+      toolbarProgressSV.value,
+      editProgressSV.value,
+      useLiquidGlass,
+    );
+    return {
+      opacity: m.rightOpacity,
+      transform: [{ translateX: m.rightTranslateX }, { scale: m.rightScale }],
+    };
+  }, [useLiquidGlass]);
+
+  const editInputMorphStyle = useAnimatedStyle(() => {
+    const m = computeCobrowserToolbarMorphTransforms(
+      toolbarProgressSV.value,
+      editProgressSV.value,
+      useLiquidGlass,
+    );
+    return {
+      opacity: m.editInputOpacity,
+      transform: [{ scaleX: m.editInputScaleX }, { scaleY: m.editInputScaleY }],
+    };
+  }, [useLiquidGlass]);
+
+  const editCancelMorphStyle = useAnimatedStyle(() => {
+    const m = computeCobrowserToolbarMorphTransforms(
+      toolbarProgressSV.value,
+      editProgressSV.value,
+      useLiquidGlass,
+    );
+    return {
+      opacity: m.editCancelOpacity,
+      transform: [{ translateX: m.editCancelTranslateX }, { scale: m.editCancelScale }],
+    };
+  }, [useLiquidGlass]);
 
   const [dockVisibility, setDockVisibility] = useState<{ visible: boolean; infoVisible: boolean }>(
     () => {
@@ -386,6 +511,8 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
         barHeight: barHeightSV.value,
         infoOpen: infoOpenSV.value,
         addressEditing: addressEditingSV.value,
+        editTransitionProgress: editProgressSV.value,
+        openKeyboardHeight: editOpenKbHeightSV.value,
         followKeyboardWhenEditing,
         keyboardHeight: Math.max(0, -activeKbHeightSV.value),
         hostHeight: effectiveHostH,
@@ -419,6 +546,8 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
         barHeight: barHeightSV.value,
         infoOpen: infoOpenSV.value,
         addressEditing: addressEditingSV.value,
+        editTransitionProgress: editProgressSV.value,
+        openKeyboardHeight: editOpenKbHeightSV.value,
         followKeyboardWhenEditing,
         keyboardHeight: Math.max(0, -activeKbHeightSV.value),
         hostHeight: effectiveHostH,
@@ -457,6 +586,8 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       barHeight: barHeightSV.value,
       infoOpen,
       addressEditing,
+      editTransitionProgress: editProgressSV.value,
+      openKeyboardHeight: editOpenKbHeightSV.value,
       followKeyboardWhenEditing,
       keyboardHeight: Math.max(0, -activeKbHeightSV.value),
       hostHeight: effectiveHostH,
@@ -475,6 +606,8 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     activeKbHeightSV,
     hostHeightSV,
     barHeightSV,
+    editProgressSV,
+    editOpenKbHeightSV,
     infoOpen,
     addressEditing,
     updateDockVisibility,
@@ -596,9 +729,12 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     );
   };
 
+  const browseRowInteractive = dockVisible && toolbarOpen && !addressEditing && !addressEditClosing;
+  const editRowInteractive = dockVisible && addressEditing && !addressEditClosing;
+
   return (
     <>
-      {infoOpen ? (
+      {infoOpen && toolbarOpen ? (
         <>
           {/* 临时浮层遮罩（仅覆于 [topInset, barTopY] 网页区之上、信息卡片与底栏之下）：
               明确浮层边界，阻断误点被遮网页；点击卡片外区域直接收起浮层并立即恢复网页操作，不影响顶栏/底栏/标签与聊天区。 */}
@@ -764,285 +900,173 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
 
       <Reanimated.View
         style={[styles.floatingBottomDock, addressBarAnimStyle]}
-        pointerEvents={dockVisible ? 'box-none' : 'none'}
+        pointerEvents={browseRowInteractive || editRowInteractive ? 'box-none' : 'none'}
+        accessibilityElementsHidden={!browseRowInteractive && !editRowInteractive}
+        importantForAccessibility={
+          browseRowInteractive || editRowInteractive ? 'auto' : 'no-hide-descendants'
+        }
         testID="cobrowser-bottom-toolbar"
       >
-        <Reanimated.View
-          style={[styles.bottomDockContainer, dockEnterAnimStyle]}
+        <View
+          style={styles.bottomDockContainer}
           onLayout={(e) => props.handlersRef.current.onToolbarCardLayout(e)}
           pointerEvents="box-none"
           testID="cobrowser-bottom-toolbar-card"
         >
-          {addressEditing ? (
-            <View style={styles.editIslandsWrap} pointerEvents="box-none">
-              <View style={styles.islandsRow} pointerEvents="box-none">
-                {/* 编辑态网址输入胶囊：与 TodayScreen 底部搜索框同款跨平台容器（iOS 26 原生 BouncyGlassCard interactive，Android 同款 PRESS_SPRING_CONFIG raw touch 弹簧） */}
+          {/* 浏览态三浮岛（常驻预挂，与 TabIndicator 共享 toolbarProgressSV 中心外扩/内收形变，避免反复冷挂载原生玻璃） */}
+          <Reanimated.View
+            style={[styles.islandsRow, browseRowAnimStyle]}
+            pointerEvents={browseRowInteractive ? 'box-none' : 'none'}
+            accessibilityElementsHidden={!browseRowInteractive}
+            importantForAccessibility={browseRowInteractive ? 'auto' : 'no-hide-descendants'}
+          >
+            {/* ── 左侧浮岛：单圆钮复用 AnimatedCircleButton（同顶栏左右圆钮），双箭头胶囊复用 CrossPlatformGlassCapsule（同顶栏多按钮胶囊，绝不嵌套双层玻璃） ── */}
+            <Reanimated.View
+              style={[styles.navIslandAnimWrap, leftIslandMorphStyle]}
+              pointerEvents={browseRowInteractive ? 'auto' : 'none'}
+              testID="cobrowser-nav-island"
+            >
+              {navMode === 'dual_arrows' ? (
                 <CrossPlatformGlassCapsule
-                  glassStyle={styles.editInputIslandGlass}
-                  fallbackStyle={[styles.islandSurfaceFallback, styles.editInputIsland]}
+                  glassStyle={styles.navIslandGlass}
+                  fallbackStyle={[styles.islandSurfaceFallback, styles.navIslandSurface]}
                   cornerRadius={COBROWSER_ISLAND_HEIGHT / 2}
                   interactive
-                  pressScale={1.03}
-                  onPress={() => {
-                    props.addressInputRef.current?.focus();
-                  }}
-                  testID="cobrowser-edit-island"
+                  pressScale={1.08}
+                  testID="cobrowser-left-island"
                 >
-                  <View
-                    style={styles.addressEditRow}
-                    onStartShouldSetResponder={() => true}
-                    onResponderGrant={() => {
-                      if (isDockActionCurrent()) props.handlersRef.current.onToolbarInteract();
-                    }}
-                  >
-                    <TextInput
-                      ref={props.addressInputRef}
-                      style={styles.addressInput}
-                      value={props.addressDraft}
-                      onChangeText={(v) => {
-                        if (isDockEditActionCurrent()) {
-                          props.handlersRef.current.onAddressDraftChange(v, props.editSessionEpoch);
-                        }
-                      }}
-                      onSubmitEditing={(e) => {
-                        if (isDockEditActionCurrent()) {
-                          const nativeText =
-                            typeof e?.nativeEvent?.text === 'string' ? e.nativeEvent.text : undefined;
-                          props.handlersRef.current.onSubmitAddress(
-                            nativeText,
-                            props.editSessionEpoch,
-                          );
-                        }
-                      }}
-                      placeholder="输入 http(s) 网址（仅本机访问）"
-                      placeholderTextColor={colors.placeholder}
-                      accessibilityLabel="网址输入框"
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      keyboardType="url"
-                      returnKeyType="go"
-                      selectTextOnFocus
-                      autoFocus
-                      testID="cobrowser-address-input"
-                    />
-                    {props.addressDraft.length > 0 ? (
-                      <Pressable
-                        style={({ pressed }) => [
-                          styles.clearDraftBtn,
-                          pressed && styles.capsuleIconPressed,
-                        ]}
-                        onPress={() => {
-                          if (isDockEditActionCurrent()) {
-                            props.handlersRef.current.onClearAddressDraft(props.editSessionEpoch);
-                          }
-                        }}
-                        accessibilityRole="button"
-                        accessibilityLabel="清空输入网址"
-                        testID="cobrowser-address-clear-btn"
-                      >
-                        <Ionicons name="close-circle" size={17} color={colors.textMuted} />
-                      </Pressable>
-                    ) : null}
+                  <View style={styles.navDualRow} testID="cobrowser-nav-capsule">
                     <Pressable
                       style={({ pressed }) => [
-                        styles.addressSubmitBtn,
-                        pressed && styles.capsuleIconPressed,
+                        styles.navDualHalf,
+                        !props.canGoBack && styles.iconBtnDisabled,
+                        pressed && props.canGoBack && styles.capsuleIconPressed,
                       ]}
                       onPress={() => {
-                        if (isDockEditActionCurrent()) {
-                          props.handlersRef.current.onSubmitAddress(
-                            undefined,
-                            props.editSessionEpoch,
-                          );
-                        }
+                        if (isDockActionCurrent()) props.handlersRef.current.onGoBack();
                       }}
+                      disabled={!props.canGoBack}
                       accessibilityRole="button"
-                      accessibilityLabel="前往该网址"
-                      testID="cobrowser-address-go-btn"
-                    >
-                      <Text style={styles.addressSubmitText}>前往</Text>
-                    </Pressable>
-                  </View>
-                </CrossPlatformGlassCapsule>
-
-                {/* 编辑态取消圆钮 ×：复用与顶栏圆钮/今日页关闭钮同一 AnimatedCircleButton（iOS 26 原生玻璃按钮 + SF Symbol xmark，Android 同款弹簧放大） */}
-                <View style={styles.circleIslandSlot} testID="cobrowser-edit-cancel-island">
-                  <AnimatedCircleButton
-                    style={styles.circleIsland}
-                    onPress={() => {
-                      if (isDockEditActionCurrent()) {
-                        props.handlersRef.current.onCancelAddressEditor(props.editSessionEpoch);
-                      }
-                    }}
-                    iosSfSymbol={{ name: 'xmark', size: 16, color: colors.textPrimary }}
-                    accessible
-                    accessibilityRole="button"
-                    accessibilityLabel="取消编辑网址"
-                    testID="cobrowser-address-cancel-btn"
-                  >
-                    <Ionicons
-                      name="close"
-                      size={20}
-                      color={colors.textPrimary}
-                      style={styles.dockIconGlyph20}
-                    />
-                  </AnimatedCircleButton>
-                </View>
-              </View>
-
-              {props.addressError ? (
-                <View style={styles.addressErrorCard}>
-                  <Text style={styles.addressErrorText} testID="cobrowser-address-error">
-                    {props.addressError}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-          ) : (
-            <View style={styles.islandsRow} pointerEvents="box-none">
-              {/* ── 左侧浮岛：单圆钮复用 AnimatedCircleButton（同顶栏左右圆钮），双箭头胶囊复用 CrossPlatformGlassCapsule（同顶栏多按钮胶囊，绝不嵌套双层玻璃） ── */}
-              <Reanimated.View
-                style={[styles.navIslandAnimWrap, navIslandWidthStyle]}
-                pointerEvents="auto"
-                testID="cobrowser-nav-island"
-              >
-                {navMode === 'dual_arrows' ? (
-                  <CrossPlatformGlassCapsule
-                    glassStyle={styles.navIslandGlass}
-                    fallbackStyle={[styles.islandSurfaceFallback, styles.navIslandSurface]}
-                    cornerRadius={COBROWSER_ISLAND_HEIGHT / 2}
-                    interactive
-                    pressScale={1.08}
-                    testID="cobrowser-left-island"
-                  >
-                    <View style={styles.navDualRow} testID="cobrowser-nav-capsule">
-                      <Pressable
-                        style={({ pressed }) => [
-                          styles.navDualHalf,
-                          !props.canGoBack && styles.iconBtnDisabled,
-                          pressed && props.canGoBack && styles.capsuleIconPressed,
-                        ]}
-                        onPress={() => {
-                          if (isDockActionCurrent()) props.handlersRef.current.onGoBack();
-                        }}
-                        disabled={!props.canGoBack}
-                        accessibilityRole="button"
-                        accessibilityLabel="后退"
-                        testID="cobrowser-back-btn"
-                      >
-                        <Ionicons
-                          name="chevron-back"
-                          size={19}
-                          color={props.canGoBack ? colors.textPrimary : colors.placeholder}
-                          style={styles.dockChevronBack19}
-                        />
-                      </Pressable>
-                      <View style={styles.navDualDivider} />
-                      <Pressable
-                        style={({ pressed }) => [
-                          styles.navDualHalf,
-                          !props.canGoForward && styles.iconBtnDisabled,
-                          pressed && props.canGoForward && styles.capsuleIconPressed,
-                        ]}
-                        onPress={() => {
-                          if (isDockActionCurrent()) props.handlersRef.current.onGoForward();
-                        }}
-                        disabled={!props.canGoForward}
-                        accessibilityRole="button"
-                        accessibilityLabel="前进"
-                        testID="cobrowser-forward-btn"
-                      >
-                        <Ionicons
-                          name="chevron-forward"
-                          size={19}
-                          color={props.canGoForward ? colors.textPrimary : colors.placeholder}
-                          style={styles.dockChevronForward19}
-                        />
-                      </Pressable>
-                    </View>
-                  </CrossPlatformGlassCapsule>
-                ) : navMode === 'expand_trigger' ? (
-                  <View style={styles.circleIslandSlot} testID="cobrowser-left-island">
-                    <AnimatedCircleButton
-                      style={styles.circleIsland}
-                      onPress={() => {
-                        if (isDockActionCurrent()) props.handlersRef.current.onExpandNavArrows();
-                      }}
-                      iosSfSymbol={{
-                        name: 'chevron.backward',
-                        size: 16,
-                        color: colors.textPrimary,
-                      }}
-                      accessible
-                      accessibilityRole="button"
-                      accessibilityLabel="展开后退与前进选项"
-                      accessibilityHint="存在前进历史，点击展开后退与前进双箭头"
-                      testID="cobrowser-nav-expand-btn"
+                      accessibilityLabel="后退"
+                      testID="cobrowser-back-btn"
                     >
                       <Ionicons
                         name="chevron-back"
-                        size={20}
-                        color={colors.textPrimary}
-                        style={styles.dockChevronBack20}
+                        size={19}
+                        color={props.canGoBack ? colors.textPrimary : colors.placeholder}
+                        style={styles.dockChevronBack19}
                       />
-                    </AnimatedCircleButton>
-                    <View style={styles.navForwardHintDot} pointerEvents="none" />
-                  </View>
-                ) : navMode === 'direct_forward' ? (
-                  <View style={styles.circleIslandSlot} testID="cobrowser-left-island">
-                    <AnimatedCircleButton
-                      style={styles.circleIsland}
+                    </Pressable>
+                    <View style={styles.navDualDivider} />
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.navDualHalf,
+                        !props.canGoForward && styles.iconBtnDisabled,
+                        pressed && props.canGoForward && styles.capsuleIconPressed,
+                      ]}
                       onPress={() => {
                         if (isDockActionCurrent()) props.handlersRef.current.onGoForward();
                       }}
-                      iosSfSymbol={{
-                        name: 'chevron.forward',
-                        size: 16,
-                        color: colors.textPrimary,
-                      }}
-                      accessible
+                      disabled={!props.canGoForward}
                       accessibilityRole="button"
                       accessibilityLabel="前进"
                       testID="cobrowser-forward-btn"
                     >
                       <Ionicons
                         name="chevron-forward"
-                        size={20}
-                        color={colors.textPrimary}
-                        style={styles.dockChevronForward20}
+                        size={19}
+                        color={props.canGoForward ? colors.textPrimary : colors.placeholder}
+                        style={styles.dockChevronForward19}
                       />
-                    </AnimatedCircleButton>
+                    </Pressable>
                   </View>
-                ) : (
-                  <View style={styles.circleIslandSlot} testID="cobrowser-left-island">
-                    <AnimatedCircleButton
-                      style={[styles.circleIsland, !props.canGoBack && styles.iconBtnDisabled]}
-                      onPress={() => {
-                        if (isDockActionCurrent()) props.handlersRef.current.onGoBack();
-                      }}
-                      disabled={!props.canGoBack}
-                      iosSfSymbol={{
-                        name: 'chevron.backward',
-                        size: 16,
-                        color: props.canGoBack ? colors.textPrimary : colors.placeholder,
-                      }}
-                      accessible
-                      accessibilityRole="button"
-                      accessibilityLabel={props.canGoBack ? '后退' : '后退（暂无历史记录）'}
-                      testID="cobrowser-back-btn"
-                    >
-                      <Ionicons
-                        name="chevron-back"
-                        size={20}
-                        color={props.canGoBack ? colors.textPrimary : colors.placeholder}
-                        style={styles.dockChevronBack20}
-                      />
-                    </AnimatedCircleButton>
-                  </View>
-                )}
-              </Reanimated.View>
+                </CrossPlatformGlassCapsule>
+              ) : navMode === 'expand_trigger' ? (
+                <View style={styles.circleIslandSlot} testID="cobrowser-left-island">
+                  <AnimatedCircleButton
+                    style={styles.circleIsland}
+                    onPress={() => {
+                      if (isDockActionCurrent()) props.handlersRef.current.onExpandNavArrows();
+                    }}
+                    iosSfSymbol={{
+                      name: 'chevron.backward',
+                      size: 16,
+                      color: colors.textPrimary,
+                    }}
+                    accessible={browseRowInteractive}
+                    accessibilityRole="button"
+                    accessibilityLabel="展开后退与前进选项"
+                    accessibilityHint="存在前进历史，点击展开后退与前进双箭头"
+                    testID="cobrowser-nav-expand-btn"
+                  >
+                    <Ionicons
+                      name="chevron-back"
+                      size={20}
+                      color={colors.textPrimary}
+                      style={styles.dockChevronBack20}
+                    />
+                  </AnimatedCircleButton>
+                  <View style={styles.navForwardHintDot} pointerEvents="none" />
+                </View>
+              ) : navMode === 'direct_forward' ? (
+                <View style={styles.circleIslandSlot} testID="cobrowser-left-island">
+                  <AnimatedCircleButton
+                    style={styles.circleIsland}
+                    onPress={() => {
+                      if (isDockActionCurrent()) props.handlersRef.current.onGoForward();
+                    }}
+                    iosSfSymbol={{
+                      name: 'chevron.forward',
+                      size: 16,
+                      color: colors.textPrimary,
+                    }}
+                    accessible={browseRowInteractive}
+                    accessibilityRole="button"
+                    accessibilityLabel="前进"
+                    testID="cobrowser-forward-btn"
+                  >
+                    <Ionicons
+                      name="chevron-forward"
+                      size={20}
+                      color={colors.textPrimary}
+                      style={styles.dockChevronForward20}
+                    />
+                  </AnimatedCircleButton>
+                </View>
+              ) : (
+                <View style={styles.circleIslandSlot} testID="cobrowser-left-island">
+                  <AnimatedCircleButton
+                    style={[styles.circleIsland, !props.canGoBack && styles.iconBtnDisabled]}
+                    onPress={() => {
+                      if (isDockActionCurrent()) props.handlersRef.current.onGoBack();
+                    }}
+                    disabled={!props.canGoBack}
+                    iosSfSymbol={{
+                      name: 'chevron.backward',
+                      size: 16,
+                      color: props.canGoBack ? colors.textPrimary : colors.placeholder,
+                    }}
+                    accessible={browseRowInteractive}
+                    accessibilityRole="button"
+                    accessibilityLabel={props.canGoBack ? '后退' : '后退（暂无历史记录）'}
+                    testID="cobrowser-back-btn"
+                  >
+                    <Ionicons
+                      name="chevron-back"
+                      size={20}
+                      color={props.canGoBack ? colors.textPrimary : colors.placeholder}
+                      style={styles.dockChevronBack20}
+                    />
+                  </AnimatedCircleButton>
+                </View>
+              )}
+            </Reanimated.View>
 
-              {/* ── 中间浮岛：菜单 ≡ + 居中地址编辑区 + 刷新/停止（复用 CrossPlatformGlassCapsule，同顶栏多按钮胶囊/底部搜索栏） ── */}
+            {/* ── 中间浮岛：菜单 ≡ + 居中地址编辑区 + 刷新/停止（复用 CrossPlatformGlassCapsule，同顶栏多按钮胶囊/底部搜索栏） ── */}
+            <Reanimated.View
+              style={[styles.centerIslandFlexWrap, centerIslandMorphStyle]}
+              pointerEvents={browseRowInteractive ? 'auto' : 'none'}
+            >
               <CrossPlatformGlassCapsule
                 glassStyle={styles.centerAddressIslandGlass}
                 fallbackStyle={[styles.islandSurfaceFallback, styles.centerAddressIsland]}
@@ -1143,31 +1167,177 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                   ) : null}
                 </View>
               </CrossPlatformGlassCapsule>
+            </Reanimated.View>
 
-              {/* ── 右侧浮岛：向下箭头（复用 AnimatedCircleButton，与聊天页顶栏左右圆钮同一跨平台玻璃/弹簧组件） ── */}
-              <View style={styles.circleIslandSlot} testID="cobrowser-right-island">
-                <AnimatedCircleButton
-                  style={styles.circleIsland}
-                  onPress={() => {
-                    if (isDockActionCurrent()) props.handlersRef.current.onCollapseToolbar();
+            {/* ── 右侧浮岛：向下箭头（复用 AnimatedCircleButton，与聊天页顶栏左右圆钮同一跨平台玻璃/弹簧组件） ── */}
+            <Reanimated.View
+              style={[styles.circleIslandSlot, rightIslandMorphStyle]}
+              pointerEvents={browseRowInteractive ? 'auto' : 'none'}
+              testID="cobrowser-right-island"
+            >
+              <AnimatedCircleButton
+                style={styles.circleIsland}
+                onPress={() => {
+                  if (isDockActionCurrent()) props.handlersRef.current.onCollapseToolbar();
+                }}
+                iosSfSymbol={{ name: 'chevron.down', size: 16, color: colors.textPrimary }}
+                accessible={browseRowInteractive}
+                accessibilityRole="button"
+                accessibilityLabel="收起浏览器工具栏"
+                testID="cobrowser-collapse-btn"
+              >
+                <Ionicons
+                  name="chevron-down"
+                  size={20}
+                  color={colors.textPrimary}
+                  style={styles.dockChevronDown20}
+                />
+              </AnimatedCircleButton>
+            </Reanimated.View>
+          </Reanimated.View>
+
+          {/* 编辑态输入胶囊 + 取消圆钮（与 TodayScreen 搜索框同款常驻预挂 + scale 0.001 保活，
+              点击地址栏首帧即可同步 focus() 起键盘，通过 useSearchKeyboardTransition 逐帧跟随真实 OS 键盘上下行） */}
+          <View
+            style={styles.editOverlayRow}
+            pointerEvents={editRowInteractive ? 'box-none' : 'none'}
+            accessibilityElementsHidden={!editRowInteractive}
+            importantForAccessibility={editRowInteractive ? 'auto' : 'no-hide-descendants'}
+          >
+            <Reanimated.View
+              style={[styles.centerIslandFlexWrap, editInputMorphStyle]}
+              pointerEvents={editRowInteractive ? 'auto' : 'none'}
+            >
+              <CrossPlatformGlassCapsule
+                glassStyle={styles.editInputIslandGlass}
+                fallbackStyle={[styles.islandSurfaceFallback, styles.editInputIsland]}
+                cornerRadius={COBROWSER_ISLAND_HEIGHT / 2}
+                interactive
+                pressScale={1.03}
+                onPress={() => {
+                  if (editRowInteractive) props.addressInputRef.current?.focus();
+                }}
+                testID="cobrowser-edit-island"
+              >
+                <View
+                  style={styles.addressEditRow}
+                  onStartShouldSetResponder={() => true}
+                  onResponderGrant={() => {
+                    if (isDockActionCurrent()) props.handlersRef.current.onToolbarInteract();
                   }}
-                  iosSfSymbol={{ name: 'chevron.down', size: 16, color: colors.textPrimary }}
-                  accessible
-                  accessibilityRole="button"
-                  accessibilityLabel="收起浏览器工具栏"
-                  testID="cobrowser-collapse-btn"
                 >
-                  <Ionicons
-                    name="chevron-down"
-                    size={20}
-                    color={colors.textPrimary}
-                    style={styles.dockChevronDown20}
+                  <TextInput
+                    ref={props.addressInputRef}
+                    style={styles.addressInput}
+                    value={props.addressDraft}
+                    editable={!addressEditClosing}
+                    accessible={editRowInteractive}
+                    onLayout={syncAddressInputTarget}
+                    onChangeText={(v) => {
+                      if (isDockEditActionCurrent()) {
+                        props.handlersRef.current.onAddressDraftChange(v, props.editSessionEpoch);
+                      }
+                    }}
+                    onSubmitEditing={(e) => {
+                      if (isDockEditActionCurrent()) {
+                        const nativeText =
+                          typeof e?.nativeEvent?.text === 'string' ? e.nativeEvent.text : undefined;
+                        props.handlersRef.current.onSubmitAddress(
+                          nativeText,
+                          props.editSessionEpoch,
+                        );
+                      }
+                    }}
+                    placeholder="输入 http(s) 网址（仅本机访问）"
+                    placeholderTextColor={colors.placeholder}
+                    accessibilityLabel="网址输入框"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    keyboardType="url"
+                    returnKeyType="go"
+                    selectTextOnFocus
+                    testID="cobrowser-address-input"
                   />
-                </AnimatedCircleButton>
-              </View>
+                  {editRowInteractive && props.addressDraft.length > 0 ? (
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.clearDraftBtn,
+                        pressed && styles.capsuleIconPressed,
+                      ]}
+                      onPress={() => {
+                        if (isDockEditActionCurrent()) {
+                          props.handlersRef.current.onClearAddressDraft(props.editSessionEpoch);
+                        }
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel="清空输入网址"
+                      testID="cobrowser-address-clear-btn"
+                    >
+                      <Ionicons name="close-circle" size={17} color={colors.textMuted} />
+                    </Pressable>
+                  ) : null}
+                  {editRowInteractive ? (
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.addressSubmitBtn,
+                        pressed && styles.capsuleIconPressed,
+                      ]}
+                      onPress={() => {
+                        if (isDockEditActionCurrent()) {
+                          props.handlersRef.current.onSubmitAddress(
+                            undefined,
+                            props.editSessionEpoch,
+                          );
+                        }
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel="前往该网址"
+                      testID="cobrowser-address-go-btn"
+                    >
+                      <Text style={styles.addressSubmitText}>前往</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </CrossPlatformGlassCapsule>
+            </Reanimated.View>
+
+            {/* 编辑态取消圆钮 ×：复用与顶栏圆钮/今日页关闭钮同一 AnimatedCircleButton（iOS 26 原生玻璃按钮 + SF Symbol xmark，Android 同款弹簧放大） */}
+            <Reanimated.View
+              style={[styles.circleIslandSlot, editCancelMorphStyle]}
+              pointerEvents={editRowInteractive ? 'auto' : 'none'}
+              testID="cobrowser-edit-cancel-island"
+            >
+              <AnimatedCircleButton
+                style={styles.circleIsland}
+                onPress={() => {
+                  if (isDockEditActionCurrent()) {
+                    props.handlersRef.current.onCancelAddressEditor(props.editSessionEpoch);
+                  }
+                }}
+                iosSfSymbol={{ name: 'xmark', size: 16, color: colors.textPrimary }}
+                accessible={editRowInteractive}
+                accessibilityRole="button"
+                accessibilityLabel="取消编辑网址"
+                testID="cobrowser-address-cancel-btn"
+              >
+                <Ionicons
+                  name="close"
+                  size={20}
+                  color={colors.textPrimary}
+                  style={styles.dockIconGlyph20}
+                />
+              </AnimatedCircleButton>
+            </Reanimated.View>
+          </View>
+
+          {editRowInteractive && props.addressError ? (
+            <View style={styles.addressErrorFloatingCard} pointerEvents="none">
+              <Text style={styles.addressErrorText} testID="cobrowser-address-error">
+                {props.addressError}
+              </Text>
             </View>
-          )}
-        </Reanimated.View>
+          ) : null}
+        </View>
       </Reanimated.View>
     </>
   );
@@ -1312,6 +1482,8 @@ export function CobrowserWebViewPage({
   renderDockInHost = false,
   onBottomDockPropsChange,
   toolbarToggleNonce = 0,
+  toolbarProgressSV: externalToolbarProgressSV,
+  editProgressSV: externalEditProgressSV,
   sheetTopY,
   sheetTopYMax = 0,
   settledSheetTopY,
@@ -1366,6 +1538,7 @@ export function CobrowserWebViewPage({
   const [toolbarOpen, setToolbarOpen] = useState(false);
   const [navExpanded, setNavExpanded] = useState(false);
   const [addressEditing, setAddressEditing] = useState(false);
+  const [addressEditClosing, setAddressEditClosing] = useState(false);
   const [addressDraft, setAddressDraft] = useState('');
   const [addressError, setAddressError] = useState<string | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
@@ -1373,6 +1546,16 @@ export function CobrowserWebViewPage({
   toolbarOpenRef.current = toolbarOpen;
   const navExpandedRef = useRef(navExpanded);
   navExpandedRef.current = navExpanded;
+  const localToolbarProgressSV = useSharedValue(0);
+  const activeToolbarProgressSV = externalToolbarProgressSV ?? localToolbarProgressSV;
+  const editTransitionControlRef = useRef<CobrowserEditTransitionControl | null>(null);
+  const handleEditTransitionClosed = useCallback(() => {
+    if (!mountedRef.current) return;
+    setAddressEditClosing(false);
+    if (!addressEditingRef.current) {
+      setAddressDraft('');
+    }
+  }, []);
   const webScrollBaselineYRef = useRef<number | null>(null);
   const [ephemeralNotice, setEphemeralNotice] = useState<InlineNotice | null>(null);
   const [dismissedContextHint, setDismissedContextHint] = useState(false);
@@ -1648,8 +1831,10 @@ export function CobrowserWebViewPage({
     if (toolbarOpenRef.current) {
       if (addressEditingRef.current) {
         editSessionEpochRef.current += 1;
+        editTransitionControlRef.current?.request(-1);
         addressInputRef.current?.blur();
         Keyboard.dismiss();
+        setAddressEditClosing(true);
       }
       toolbarOpenRef.current = false;
       toolbarOpenSV.value = false;
@@ -1661,7 +1846,6 @@ export function CobrowserWebViewPage({
       setToolbarOpen(false);
       setNavExpanded(false);
       setAddressEditing(false);
-      setAddressDraft('');
       setAddressError(null);
       setInfoOpen(false);
       return;
@@ -1698,6 +1882,17 @@ export function CobrowserWebViewPage({
     barHeightSV,
   ]);
 
+  // 驱动与 TabIndicator 共享的 UI 线程 toolbarProgressSV（0 ↔ 1 弹簧对称过渡；失焦/切会话/失权立即复位 0，绝不播放旧页动画）
+  useEffect(() => {
+    if (!isPageActive || !canLoad || processTerminated !== null) {
+      cancelAnimation(activeToolbarProgressSV);
+      activeToolbarProgressSV.value = 0;
+      return;
+    }
+    cancelAnimation(activeToolbarProgressSV);
+    activeToolbarProgressSV.value = withSpring(toolbarOpen ? 1 : 0, COBROWSER_TOOLBAR_SPRING);
+  }, [isPageActive, canLoad, processTerminated, toolbarOpen, ownerIdentity, activeToolbarProgressSV]);
+
   // 失焦、收起工作区、权限撤销或 App 退后台时立即收起底部工具栏与编辑/菜单/双箭头态并释放输入焦点
   useEffect(() => {
     if (!isPageActive || !canLoad) {
@@ -1707,11 +1902,13 @@ export function CobrowserWebViewPage({
       if (addressEditingRef.current) {
         addressInputRef.current?.blur();
       }
+      editTransitionControlRef.current?.reset();
       if (!canLoad) {
         preservedDraftRef.current = null;
       }
       handleSettleSnapGuard();
       toolbarOpenRef.current = false;
+      toolbarOpenSV.value = false;
       navExpandedRef.current = false;
       webScrollBaselineYRef.current = null;
       addressEditingRef.current = false;
@@ -1720,11 +1917,12 @@ export function CobrowserWebViewPage({
       setToolbarOpen(false);
       setNavExpanded(false);
       setAddressEditing(false);
+      setAddressEditClosing(false);
       setAddressDraft('');
       setAddressError(null);
       setInfoOpen(false);
     }
-  }, [isPageActive, canLoad, addressEditingSV, handleSettleSnapGuard]);
+  }, [isPageActive, canLoad, toolbarOpenSV, addressEditingSV, handleSettleSnapGuard]);
 
   // 前进历史消失或工具栏收起时自动合拢左侧双箭头胶囊
   useEffect(() => {
@@ -1820,6 +2018,7 @@ export function CobrowserWebViewPage({
         draft: liveDraft,
       };
     }
+    editTransitionControlRef.current?.reset();
     addressInputRef.current?.blur();
     Keyboard.dismiss();
     requestEditingSpaceSafely();
@@ -1835,6 +2034,7 @@ export function CobrowserWebViewPage({
     setNavExpanded(false);
     setInfoOpen(false);
     setAddressEditing(false);
+    setAddressEditClosing(false);
     setAddressDraft('');
     setAddressError(null);
     const noticeText = '当前可视空间不足，已收起网址编辑并保留输入草稿。';
@@ -2706,10 +2906,13 @@ export function CobrowserWebViewPage({
           });
         }
         if (addressEditingRef.current) {
+          editTransitionControlRef.current?.request(-1);
           addressInputRef.current?.blur();
           editSessionEpochRef.current += 1;
           addressEditingRef.current = false;
           addressEditingSV.value = false;
+          addressDraftRef.current = '';
+          setAddressEditClosing(true);
           setAddressEditing(false);
           setAddressError(null);
         }
@@ -2916,11 +3119,14 @@ export function CobrowserWebViewPage({
       if (addressEditingRef.current) {
         editSessionEpochRef.current += 1;
         preservedDraftRef.current = null;
+        editTransitionControlRef.current?.request(-1);
+        addressInputRef.current?.blur();
+        Keyboard.dismiss();
         addressEditingRef.current = false;
         addressEditingSV.value = false;
         addressDraftRef.current = '';
+        setAddressEditClosing(true);
         setAddressEditing(false);
-        setAddressDraft('');
         setAddressError(null);
         return true;
       }
@@ -2975,10 +3181,13 @@ export function CobrowserWebViewPage({
     }
     if (addressEditingRef.current) {
       editSessionEpochRef.current += 1;
+      editTransitionControlRef.current?.request(-1);
       addressInputRef.current?.blur();
       Keyboard.dismiss();
+      setAddressEditClosing(true);
     }
     toolbarOpenRef.current = false;
+    toolbarOpenSV.value = false;
     navExpandedRef.current = false;
     webScrollBaselineYRef.current = null;
     addressEditingRef.current = false;
@@ -2987,10 +3196,9 @@ export function CobrowserWebViewPage({
     setToolbarOpen(false);
     setNavExpanded(false);
     setAddressEditing(false);
-    setAddressDraft('');
     setAddressError(null);
     setInfoOpen(false);
-  }, [ownerIdentity, renderAuthEpoch, addressEditingSV]);
+  }, [ownerIdentity, renderAuthEpoch, toolbarOpenSV, addressEditingSV]);
 
   const handleExpandNavArrows = useCallback(() => {
     if (!isUserActionCurrent({ requireLiveProcess: true })) return;
@@ -3114,11 +3322,17 @@ export function CobrowserWebViewPage({
     setInfoOpen(false);
     navExpandedRef.current = false;
     setNavExpanded(false);
+    setAddressEditClosing(false);
     addressEditingRef.current = true;
     addressEditingSV.value = true;
     setAddressEditing(true);
     toolbarOpenRef.current = true;
+    toolbarOpenSV.value = true;
     setToolbarOpen(true);
+    // 复刻 TodayScreen：先在 UI 线程武装键盘同步过渡并同步调原生 focus()，
+    // 首帧即与系统键盘并行启动，彻底消除等 React 挂载 TextInput 的滞后与跳变。
+    editTransitionControlRef.current?.request(1);
+    addressInputRef.current?.focus();
   }, [
     isUserActionCurrent,
     followKeyboardWhenEditing,
@@ -3135,6 +3349,7 @@ export function CobrowserWebViewPage({
     bottomSafeInset,
     ownerIdentity,
     addressEditingSV,
+    toolbarOpenSV,
   ]);
 
   const handleCancelAddressEditor = useCallback(
@@ -3152,14 +3367,15 @@ export function CobrowserWebViewPage({
       }
       editSessionEpochRef.current += 1;
       preservedDraftRef.current = null;
-      addressInputRef.current?.blur();
-      Keyboard.dismiss();
       addressEditingRef.current = false;
       addressEditingSV.value = false;
       addressDraftRef.current = '';
-      setAddressDraft('');
+      setAddressEditClosing(true);
       setAddressEditing(false);
       setAddressError(null);
+      editTransitionControlRef.current?.request(-1);
+      addressInputRef.current?.blur();
+      Keyboard.dismiss();
     },
     [ownerIdentity, renderAuthEpoch, addressEditingSV],
   );
@@ -3204,6 +3420,7 @@ export function CobrowserWebViewPage({
       }
       editSessionEpochRef.current += 1;
       preservedDraftRef.current = null;
+      editTransitionControlRef.current?.request(-1);
       addressInputRef.current?.blur();
       Keyboard.dismiss();
       pendingDeferredNavRef.current = null;
@@ -3211,10 +3428,11 @@ export function CobrowserWebViewPage({
       addressEditingRef.current = false;
       addressEditingSV.value = false;
       addressDraftRef.current = '';
-      setAddressDraft('');
+      setAddressEditClosing(true);
       setAddressEditing(false);
       setAddressError(null);
       toolbarOpenRef.current = false;
+      toolbarOpenSV.value = false;
       navExpandedRef.current = false;
       setToolbarOpen(false);
       setNavExpanded(false);
@@ -3244,6 +3462,7 @@ export function CobrowserWebViewPage({
       ownerIdentity,
       instanceIdentity,
       createDocumentBinding,
+      toolbarOpenSV,
       addressEditingSV,
     ],
   );
@@ -4261,11 +4480,13 @@ export function CobrowserWebViewPage({
   };
 
   const bottomDockProps = useMemo<CobrowserBottomDockProps | null>(() => {
+    // 只要当前是可加载的活跃网页标签即保持 Dock 预挂（!toolbarOpen 时通过 UI 线程形变收隐且 pointerEvents='none'），
+    // 彻底消除点击小胶囊展开时冷挂载原生玻璃卡的卡顿、收起时 0ms 瞬灭以及地址编辑首帧等待 TextInput 挂载的延迟；
+    // 切页、收起工作区、授权撤销或渲染进程退出时仍同步返回 null 彻底卸载，保证跨账号/会话零泄漏。
     if (
       !canLoad ||
       !activeLoadUrl ||
       !webViewSource ||
-      !toolbarOpen ||
       !isPageActive ||
       processTerminated !== null
     ) {
@@ -4289,8 +4510,14 @@ export function CobrowserWebViewPage({
       barHeightSV,
       infoOpenSV,
       addressEditingSV,
+      toolbarOpen,
+      toolbarProgressSV: activeToolbarProgressSV,
+      editProgressSV: externalEditProgressSV,
+      editTransitionControlRef,
+      onEditTransitionClosed: handleEditTransitionClosed,
       infoOpen,
       addressEditing,
+      addressEditClosing,
       navExpanded,
       addressDraft,
       addressError,
@@ -4338,8 +4565,12 @@ export function CobrowserWebViewPage({
     barHeightSV,
     infoOpenSV,
     addressEditingSV,
+    activeToolbarProgressSV,
+    externalEditProgressSV,
+    handleEditTransitionClosed,
     infoOpen,
     addressEditing,
+    addressEditClosing,
     navExpanded,
     addressDraft,
     addressError,
@@ -5222,11 +5453,27 @@ function createStyles(c: AppColors, isDark: boolean) {
     },
     bottomDockContainer: {
       width: '100%',
+      position: 'relative',
+      opacity: 1,
     },
     islandsRow: {
       flexDirection: 'row',
       alignItems: 'center',
       gap: 8,
+      height: COBROWSER_ISLAND_HEIGHT,
+    },
+    editOverlayRow: {
+      position: 'absolute',
+      left: 0,
+      right: 0,
+      top: 0,
+      height: COBROWSER_ISLAND_HEIGHT,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+    },
+    centerIslandFlexWrap: {
+      flex: 1,
       height: COBROWSER_ISLAND_HEIGHT,
     },
     editIslandsWrap: {
@@ -5440,6 +5687,19 @@ function createStyles(c: AppColors, isDark: boolean) {
       justifyContent: 'center',
     },
     addressErrorCard: {
+      backgroundColor: c.surface,
+      borderRadius: 12,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      ...shadowSoft,
+    },
+    addressErrorFloatingCard: {
+      position: 'absolute',
+      left: 0,
+      right: 0,
+      bottom: COBROWSER_ISLAND_HEIGHT + 6,
       backgroundColor: c.surface,
       borderRadius: 12,
       borderWidth: StyleSheet.hairlineWidth,

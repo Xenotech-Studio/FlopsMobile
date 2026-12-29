@@ -112,13 +112,20 @@ jest.mock('react-native-gesture-handler', () => {
   };
 });
 
+jest.mock('react-native-keyboard-controller', () => ({
+  useKeyboardHandler: jest.fn(),
+}));
+
 jest.mock('react-native-reanimated', () => {
   const ReactLib = require('react');
   const { View } = require('react-native');
   return {
     __esModule: true,
     default: { View, createAnimatedComponent: (Comp: unknown) => Comp },
+    cancelAnimation: jest.fn(),
     runOnJS: (fn: unknown) => fn,
+    runOnUI: (fn: unknown) => fn,
+    useReducedMotion: () => false,
     useAnimatedReaction: (
       prepare: () => unknown,
       react: (next: unknown, prev: unknown) => void,
@@ -132,6 +139,11 @@ jest.mock('react-native-reanimated', () => {
     },
     useAnimatedStyle: () => ({}),
     useSharedValue: (v: unknown) => ReactLib.useRef({ value: v }).current,
+    withDelay: (_delay: number, next: unknown) => next,
+    withTiming: (v: unknown, _cfg?: unknown, cb?: (finished: boolean) => void) => {
+      if (typeof cb === 'function') cb(true);
+      return v;
+    },
     withSpring: (v: unknown) => v,
   };
 });

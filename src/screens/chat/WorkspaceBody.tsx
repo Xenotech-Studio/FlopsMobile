@@ -42,6 +42,7 @@ import {
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Reanimated, {
+  cancelAnimation,
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
@@ -80,9 +81,11 @@ import {
   COBROWSER_INDICATOR_STRIP_HEIGHT,
   COBROWSER_TAB_PILL_HEIGHT,
   COBROWSER_WORKSPACE_FADE_HEIGHT,
+  computeCobrowserTabIndicatorTransition,
   computeTabIndicatorLayout,
 } from '../../utils/cobrowserDockGeometry';
 import {
+  COBROWSER_TOOLBAR_SPRING,
   CobrowserBottomDock,
   CobrowserStatusPage,
   CobrowserWebViewPage,
@@ -142,6 +145,8 @@ export type WorkspaceBodyProps = {
   followKeyboardWhenEditing?: boolean;
   /** 聊天区当前是否因浏览器输入态而隐藏（为 true 时同步隐藏底部渐变、堵头与走马灯胶囊，避免悬空残留）。 */
   cobrowserChatHidden?: boolean;
+  /** 与 ChatScreen 共享的地址栏编辑键盘同步进度（0..1），用于抽屉/渐变/地址栏三端同帧联动。 */
+  cobrowserEditProgressSV?: SharedValue<number>;
   /**
    * 工作区里任何一次触摸开始时调一下（调用方用来收键盘）。
    *
@@ -240,6 +245,7 @@ export function WorkspaceBody({
   bottomSafeInset,
   followKeyboardWhenEditing = false,
   cobrowserChatHidden = false,
+  cobrowserEditProgressSV,
   onUserTouch,
   onSelectTab,
   onTitleChange,
@@ -414,6 +420,10 @@ export function WorkspaceBody({
     tabKey: string;
     props: CobrowserBottomDockProps;
   } | null>(null);
+  /** 与 CobrowserBottomDock 共享的 UI 线程小胶囊↔三浮岛展开进度（0=小胶囊，1=三浮岛），点击胶囊首帧即可起步。 */
+  const cobrowserToolbarProgressSV = useSharedValue(0);
+  const cobrowserDockSlotRef = useRef(cobrowserDockSlot);
+  cobrowserDockSlotRef.current = cobrowserDockSlot;
   const handleCobrowserBottomDockPropsChange = useCallback(
     (tabKey: string, nextProps: CobrowserBottomDockProps | null) => {
       setCobrowserDockSlot((prev) => {
@@ -439,8 +449,12 @@ export function WorkspaceBody({
             a.followKeyboardWhenEditing === b.followKeyboardWhenEditing &&
             a.topInset === b.topInset &&
             a.viewportBottomInset === b.viewportBottomInset &&
+            a.toolbarOpen === b.toolbarOpen &&
+            a.toolbarProgressSV === b.toolbarProgressSV &&
+            a.editProgressSV === b.editProgressSV &&
             a.infoOpen === b.infoOpen &&
             a.addressEditing === b.addressEditing &&
+            a.addressEditClosing === b.addressEditClosing &&
             a.navExpanded === b.navExpanded &&
             a.addressDraft === b.addressDraft &&
             a.addressError === b.addressError &&
@@ -475,13 +489,24 @@ export function WorkspaceBody({
     (tab: CollabTabRef) => {
       if (tab.mode !== 'cobrowser' || !tab.id) return;
       if (titleOwnerKey !== titleOwnerKeyRef.current || !workspaceVisibleRef.current) return;
+      const curSlot = cobrowserDockSlotRef.current;
+      if (
+        curSlot &&
+        curSlot.ownerKey === titleOwnerKey &&
+        curSlot.tabKey === tab.id &&
+        !curSlot.props.toolbarOpen
+      ) {
+        // 首帧直接从 UI 线程启动展开弹簧（零 React 多跳延迟）；若窄屏被拒开，CobrowserWebViewPage effect 会立刻同步回弹
+        cancelAnimation(cobrowserToolbarProgressSV);
+        cobrowserToolbarProgressSV.value = withSpring(1, COBROWSER_TOOLBAR_SPRING);
+      }
       setToolbarToggleState((prev) => ({
         ownerKey: titleOwnerKey,
         tabId: tab.id,
         nonce: prev.ownerKey === titleOwnerKey ? prev.nonce + 1 : 1,
       }));
     },
-    [titleOwnerKey],
+    [titleOwnerKey, cobrowserToolbarProgressSV],
   );
 
   const tabs = useMemo(
@@ -1061,8 +1086,14 @@ export function WorkspaceBody({
     cobrowserDockSlot.tabKey === selectedTab.id
       ? cobrowserDockSlot
       : null;
-  const isTabIndicatorHidden =
-    Boolean(activeCobrowserDockSlot) || isCobrowserAddressEditing || cobrowserChatHidden;
+  const isCobrowserToolbarOpen = Boolean(activeCobrowserDockSlot?.props.toolbarOpen);
+  const isTabIndicatorHardHidden = isCobrowserAddressEditing || cobrowserChatHidden;
+  useEffect(() => {
+    if (!activeCobrowserDockSlot) {
+      cancelAnimation(cobrowserToolbarProgressSV);
+      cobrowserToolbarProgressSV.value = 0;
+    }
+  }, [activeCobrowserDockSlot, cobrowserToolbarProgressSV]);
 
   return (
     <View style={styles.body} onStartShouldSetResponderCapture={handleUserTouch}>
@@ -1137,6 +1168,8 @@ export function WorkspaceBody({
                             ? toolbarToggleState.nonce
                             : 0
                         }
+                        toolbarProgressSV={cobrowserToolbarProgressSV}
+                        editProgressSV={cobrowserEditProgressSV}
                         sheetTopY={sheetTopY}
                         sheetTopYMax={sheetTopYMax}
                         settledSheetTopY={settledSheetTopY}
@@ -1260,7 +1293,9 @@ export function WorkspaceBody({
         onSelect={setSelectedKey}
         onPressActiveTab={handlePressActiveTab}
         compactTouchTarget={isCobrowserMode}
-        hidden={isTabIndicatorHidden}
+        hidden={isTabIndicatorHardHidden}
+        toolbarOpen={isCobrowserToolbarOpen}
+        toolbarProgressSV={cobrowserToolbarProgressSV}
         pan={indicatorPan}
         dragStyle={indicatorDragStyle}
         animStyle={indicatorAnimStyle}
@@ -1327,6 +1362,8 @@ function TabIndicator({
   onPressActiveTab,
   compactTouchTarget = false,
   hidden = false,
+  toolbarOpen = false,
+  toolbarProgressSV,
   pan,
   dragStyle,
   animStyle,
@@ -1341,6 +1378,8 @@ function TabIndicator({
   /** CoBrowser 网页模式下收紧触摸热区至居中胶囊+圆点簇本身，释放左右两侧空白区域直透底层 WebView 贴底控件。 */
   compactTouchTarget?: boolean;
   hidden?: boolean;
+  toolbarOpen?: boolean;
+  toolbarProgressSV?: SharedValue<number>;
   pan: ReturnType<typeof Gesture.Pan>;
   dragStyle: ReturnType<typeof useAnimatedStyle>;
   animStyle: ReturnType<typeof useAnimatedStyle>;
@@ -1354,19 +1393,15 @@ function TabIndicator({
    */
   const scrollable = tabs.length > MAX_STATIC_TABS;
   const useLiquidGlass = isIosLiquidGlassRuntime();
-  /** 三浮岛收起回归小点+小胶囊时的自然微弹过渡（约 250–280ms），与三浮岛弹簧手感呼应。 */
-  const revealProgress = useSharedValue(hidden ? 0 : 1);
-  useEffect(() => {
-    revealProgress.value = hidden
-      ? 0
-      : withSpring(1, { damping: 22, stiffness: 260, mass: 0.85 });
-  }, [hidden, revealProgress]);
+  const fallbackToolbarProgressSV = useSharedValue(toolbarOpen ? 1 : 0);
+  const activeToolbarProgressSV = toolbarProgressSV ?? fallbackToolbarProgressSV;
+  const interactive = !hidden && !toolbarOpen;
+  /** 与 CobrowserBottomDock 共享同一 UI 线程 toolbarProgressSV：小胶囊与三浮岛中心同帧交接，零瞬灭跳变。 */
   const revealAnimStyle = useAnimatedStyle(() => {
-    const p = revealProgress.value;
+    const t = computeCobrowserTabIndicatorTransition(activeToolbarProgressSV.value, useLiquidGlass);
     return {
-      // iOS 26 UIGlassEffect 祖先在可见期保持 opacity: 1，避免触发离屏 allowsGroupOpacity 导致玻璃闪烁
-      opacity: useLiquidGlass ? (hidden ? 0 : 1) : p,
-      transform: [{ scale: 0.94 + 0.06 * p }],
+      opacity: hidden ? 0 : t.opacity,
+      transform: [{ translateY: t.translateY }, { scale: t.scale }],
     };
   }, [useLiquidGlass, hidden]);
   const tabItems = tabs.map((tab) =>
@@ -1421,14 +1456,16 @@ function TabIndicator({
     return (
       <Reanimated.View
         style={[styles.tabStripWrap, styles.tabStripWrapCompact, animStyle, hidden && styles.tabStripHidden]}
-        pointerEvents={hidden ? 'none' : 'box-none'}
+        pointerEvents={interactive ? 'box-none' : 'none'}
+        accessibilityElementsHidden={!interactive}
+        importantForAccessibility={interactive ? 'auto' : 'no-hide-descendants'}
         testID="collab-tab-indicator"
       >
         {scrollable ? (
           <ScrollView
             horizontal
-            scrollEnabled={!hidden}
-            pointerEvents={hidden ? 'none' : 'auto'}
+            scrollEnabled={interactive}
+            pointerEvents={interactive ? 'auto' : 'none'}
             showsHorizontalScrollIndicator={false}
             style={styles.tabStripCompactScroll}
             contentContainerStyle={styles.tabStripCompactScrollContent}
@@ -1440,10 +1477,10 @@ function TabIndicator({
           </ScrollView>
         ) : (
           <GestureDetector gesture={pan}>
-            <Reanimated.View style={revealAnimStyle} pointerEvents={hidden ? 'none' : 'box-none'}>
+            <Reanimated.View style={revealAnimStyle} pointerEvents={interactive ? 'box-none' : 'none'}>
               <Reanimated.View
                 style={[styles.tabStripRow, styles.tabStripCompactCluster, dragStyle]}
-                pointerEvents={hidden ? 'none' : 'auto'}
+                pointerEvents={interactive ? 'auto' : 'none'}
                 testID="collab-tab-indicator-cluster"
               >
                 {tabItems}

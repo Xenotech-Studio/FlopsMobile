@@ -129,6 +129,14 @@ jest.mock('react-native-gesture-handler', () => {
   };
 });
 
+const mockKeyboardHandlers: Array<Record<string, (ev: Record<string, number>) => void>> = [];
+jest.mock('react-native-keyboard-controller', () => ({
+  useKeyboardHandler: (handlers: Record<string, (ev: Record<string, number>) => void>) => {
+    mockKeyboardHandlers.push(handlers);
+  },
+}));
+
+const mockPendingAnimationTimers = new Set<ReturnType<typeof setTimeout>>();
 const mockWithSpringCalls: Array<{ toValue: unknown; config: unknown }> = [];
 jest.mock('react-native-reanimated', () => {
   const ReactLib = require('react');
@@ -141,7 +149,13 @@ jest.mock('react-native-reanimated', () => {
       ),
       createAnimatedComponent: (Comp: unknown) => Comp,
     },
+    cancelAnimation: jest.fn(() => {
+      for (const t of mockPendingAnimationTimers) clearTimeout(t);
+      mockPendingAnimationTimers.clear();
+    }),
     runOnJS: (fn: unknown) => fn,
+    runOnUI: (fn: unknown) => fn,
+    useReducedMotion: () => false,
     useAnimatedReaction: (
       prepare: () => unknown,
       react: (next: unknown, prev: unknown) => void,
@@ -155,6 +169,24 @@ jest.mock('react-native-reanimated', () => {
     },
     useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
     useSharedValue: (v: unknown) => ReactLib.useRef({ value: v }).current,
+    withDelay: (delay: number, next: unknown) => {
+      if (next && typeof next === 'object' && typeof (next as { __run?: () => void }).__run === 'function') {
+        const timer = setTimeout(() => {
+          mockPendingAnimationTimers.delete(timer);
+          (next as { __run: () => void }).__run();
+        }, delay);
+        mockPendingAnimationTimers.add(timer);
+        return (next as { __toValue: unknown }).__toValue;
+      }
+      return next;
+    },
+    withTiming: (toValue: unknown, cfg?: { duration?: number }, cb?: (finished: boolean) => void) => {
+      if (cfg && cfg.duration === 0 && typeof cb === 'function') {
+        return { __toValue: toValue, __run: () => cb(true) };
+      }
+      if (typeof cb === 'function') cb(true);
+      return toValue;
+    },
     withSpring: (toValue: unknown, config?: unknown) => {
       mockWithSpringCalls.push({ toValue, config });
       return toValue;
@@ -1275,6 +1307,147 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       webInputKeyboardDismissed: false,
       crossOriginIframe: false,
     });
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('小胶囊↔三浮岛零冷挂载 + 地址栏同步首帧 focus() 与真实键盘帧（onStart/onMove/onEnd）同源推进 editProgressSV 并在取消/切会话时平滑归零', async () => {
+    mockKeyboardHandlers.length = 0;
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 1,
+      layout: { active_mode: 'cobrowser', cobrowser: { open: true } },
+    })!;
+    mockUseCobrowserTabs.mockReturnValue(makeSingleTabState('conv-smooth'));
+
+    const kbAnimHeight = { value: 0 } as SharedValue<number>;
+    const sheetTopY = { value: 660 } as SharedValue<number>;
+    const sharedEditProgressSV = { value: 0 } as SharedValue<number>;
+
+    const renderWith = (convId = 'conv-smooth') => (
+      <WorkspaceBody
+        conversationId={convId}
+        layout={layout}
+        workspaceVisible
+        onSelectTab={jest.fn()}
+        cobrowserEditProgressSV={sharedEditProgressSV}
+        kbAnimHeight={kbAnimHeight}
+        hostHeight={852}
+        bottomSafeInset={34}
+        followKeyboardWhenEditing
+        cobrowserChatHidden={false}
+        topInset={84}
+        bottomInset={192}
+        viewportBottomInset={192}
+        sheetTopY={sheetTopY}
+        sheetTopYMax={660}
+        settledSheetTopY={660}
+      />
+    );
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(renderWith());
+    });
+
+    // 1) 初始收起态：CobrowserBottomDock 已预挂但 pointerEvents='none'，输入法/TextInput 已预挂
+    const initialDock = tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0];
+    expect(initialDock.props.pointerEvents).toBe('none');
+    const preMountedInput = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+    const focusSpy = jest.fn();
+    const blurSpy = jest.fn();
+    if (preMountedInput.instance) {
+      (preMountedInput.instance as { focus?: () => void; blur?: () => void }).focus = focusSpy;
+      (preMountedInput.instance as { focus?: () => void; blur?: () => void }).blur = blurSpy;
+    }
+
+    // 2) 点小胶囊展开三浮岛：同实例原地激活（零重建），pointerEvents 立即切为 'box-none'
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('box-none');
+    expect(
+      tree.root.findAllByProps({ testID: 'collab-tab-indicator' })[0].props.pointerEvents,
+    ).toBe('none');
+
+    // 3) 点中间地址栏进入编辑：同步调用 preMountedInput.focus()（零等 React 挂载），
+    //    随后真实 keyboard-controller onStart(336) + onMove(0.25/0.5/1) 逐帧驱动共享 sharedEditProgressSV
+    const latestKbHandler = mockKeyboardHandlers[mockKeyboardHandlers.length - 1];
+    expect(latestKbHandler).toBeTruthy();
+
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-bar').props.onPress();
+    });
+    if (preMountedInput.instance) {
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+    }
+
+    act(() => {
+      latestKbHandler.onStart?.({ height: 336, progress: 1, duration: 250, target: 0 });
+      kbAnimHeight.value = -84;
+      latestKbHandler.onMove?.({ height: 84, progress: 0.25 });
+    });
+    expect(sharedEditProgressSV.value).toBeCloseTo(0.25, 2);
+
+    act(() => {
+      kbAnimHeight.value = -168;
+      latestKbHandler.onMove?.({ height: 168, progress: 0.5 });
+    });
+    expect(sharedEditProgressSV.value).toBeCloseTo(0.5, 2);
+
+    await act(async () => {
+      kbAnimHeight.value = -336;
+      latestKbHandler.onMove?.({ height: 336, progress: 1 });
+      latestKbHandler.onEnd?.({ height: 336, progress: 1 });
+    });
+    expect(sharedEditProgressSV.value).toBe(1);
+
+    // 校验编辑稳态地址栏精确贴紧真实 336pt 键盘上方 12pt（852 - 336 - 12 - 44 = 460）
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    const openDockStyle = flattenStyle(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.style,
+    );
+    expect((openDockStyle.transform as Array<{ translateY?: number }>)?.[0]?.translateY).toBe(460);
+
+    // 4) 点 × 取消：同步触发 blur() + keyboard-controller 反向帧（0.5 -> 0），sharedEditProgressSV 平滑归零！
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+    });
+    if (preMountedInput.instance) {
+      expect(blurSpy).toHaveBeenCalledTimes(1);
+    }
+    act(() => {
+      latestKbHandler.onStart?.({ height: 0, progress: 0, duration: 250, target: 0 });
+      kbAnimHeight.value = -168;
+      latestKbHandler.onMove?.({ height: 168, progress: 0.5 });
+    });
+    expect(sharedEditProgressSV.value).toBeCloseTo(0.5, 2);
+
+    await act(async () => {
+      kbAnimHeight.value = 0;
+      latestKbHandler.onMove?.({ height: 0, progress: 0 });
+      latestKbHandler.onEnd?.({ height: 0, progress: 0 });
+    });
+    expect(sharedEditProgressSV.value).toBe(0);
+
+    // 5) 再次中途展开后立刻切会话：旧动画立即 reset 为 0，绝不把旧会话进度带入新会话
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      latestKbHandler.onStart?.({ height: 336, progress: 1, duration: 250, target: 0 });
+      latestKbHandler.onMove?.({ height: 168, progress: 0.5 });
+    });
+    expect(sharedEditProgressSV.value).toBeGreaterThan(0);
+
+    mockUseCobrowserTabs.mockReturnValue(makeSingleTabState('conv-smooth-2'));
+    await act(async () => {
+      tree.update(renderWith('conv-smooth-2'));
+    });
+    expect(sharedEditProgressSV.value).toBe(0);
 
     await act(async () => {
       tree.unmount();

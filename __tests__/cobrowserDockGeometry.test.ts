@@ -14,6 +14,8 @@ import {
   computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
   computeCobrowserObscuredBottomInset,
+  computeCobrowserTabIndicatorTransition,
+  computeCobrowserToolbarMorphTransforms,
   computeCobrowserWebViewScrollBottomInset,
   computeCobrowserWebViewViewportLayout,
   computeTabIndicatorLayout,
@@ -520,5 +522,171 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
     // 4) 同时具备后退与前进：首次点击先展开双箭头胶囊，再按具体箭头实际导航
     expect(resolveCobrowserNavControlMode(true, true, false)).toBe('expand_trigger');
     expect(resolveCobrowserNavControlMode(true, true, true)).toBe('dual_arrows');
+  });
+
+  test('小胶囊↔三浮岛中心外扩/内收连续形变（iOS 26 Liquid Glass 与 Android/回退）：零跳变、中心基线对齐、玻璃祖先恒 opacity=1 且 scale>=0.001', () => {
+    // 1) 垂直基线对齐：p=0 时 browseRowTranslateY === +6（抵消小胶囊中心 effectiveSheetY-24 与三浮岛中心 effectiveSheetY-30 的 6pt 差）
+    for (const useGlass of [true, false]) {
+      const m0 = computeCobrowserToolbarMorphTransforms(0, 0, useGlass);
+      const mHalf = computeCobrowserToolbarMorphTransforms(0.5, 0, useGlass);
+      const m1 = computeCobrowserToolbarMorphTransforms(1, 0, useGlass);
+      expect(m0.browseRowTranslateY).toBe(6);
+      expect(mHalf.browseRowTranslateY).toBe(3);
+      expect(m1.browseRowTranslateY).toBe(0);
+
+      // 左右浮岛严格对称：从中心 ±44pt 向两侧舒展至 0pt
+      expect(m0.leftTranslateX).toBe(44);
+      expect(m0.rightTranslateX).toBe(-44);
+      expect(mHalf.leftTranslateX).toBe(-mHalf.rightTranslateX);
+      expect(m1.leftTranslateX).toBe(0);
+      expect(m1.rightTranslateX).toBe(0);
+
+      // 中间地址胶囊单调舒展至 1.0，展开终点全部精确归位 1.0
+      expect(m1.centerScaleX).toBe(1);
+      expect(m1.centerScaleY).toBe(1);
+      expect(m1.leftScale).toBe(1);
+      expect(m1.rightScale).toBe(1);
+      expect(mHalf.centerScaleX).toBeGreaterThan(m0.centerScaleX);
+      expect(mHalf.centerScaleX).toBeLessThan(1);
+
+      if (useGlass) {
+        // iOS 26 Liquid Glass 硬红线：所有 UIGlassEffect 祖先恒保持 opacity === 1，且隐藏时 scale >= 0.001（非奇异矩阵）
+        for (const p of [0, 0.1, 0.25, 0.5, 0.8, 1]) {
+          for (const e of [0, 0.1, 0.5, 1]) {
+            const m = computeCobrowserToolbarMorphTransforms(p, e, true);
+            expect(m.leftOpacity).toBe(1);
+            expect(m.centerOpacity).toBe(1);
+            expect(m.rightOpacity).toBe(1);
+            expect(m.editInputOpacity).toBe(1);
+            expect(m.editCancelOpacity).toBe(1);
+            expect(m.leftScale).toBeGreaterThanOrEqual(0.001);
+            expect(m.centerScaleX).toBeGreaterThanOrEqual(0.001);
+            expect(m.centerScaleY).toBeGreaterThanOrEqual(0.001);
+            expect(m.editInputScaleX).toBeGreaterThanOrEqual(0.001);
+            expect(m.editInputScaleY).toBeGreaterThanOrEqual(0.001);
+            expect(m.editCancelScale).toBeGreaterThanOrEqual(0.001);
+          }
+        }
+      }
+    }
+
+    // 2) TabIndicator 连续交接：p=0 完整可见，p=1 完全隐退，iOS 26 在可见期恒 opacity=1 并先缩至 0.001 再置 0
+    const indGlass0 = computeCobrowserTabIndicatorTransition(0, true);
+    const indGlassMid = computeCobrowserTabIndicatorTransition(0.2, true);
+    const indGlassEnd = computeCobrowserTabIndicatorTransition(0.5, true);
+    expect(indGlass0).toEqual({ opacity: 1, scale: 1, translateY: 0 });
+    expect(indGlassMid.opacity).toBe(1);
+    expect(indGlassMid.scale).toBeGreaterThan(0.001);
+    expect(indGlassMid.scale).toBeLessThan(1);
+    expect(indGlassEnd).toEqual({ opacity: 0, scale: 0.001, translateY: -5 });
+
+    const indAndroidMid = computeCobrowserTabIndicatorTransition(0.18, false);
+    expect(indAndroidMid.opacity).toBeCloseTo(0.5, 5);
+    expect(indAndroidMid.scale).toBeGreaterThan(1);
+    expect(computeCobrowserTabIndicatorTransition(1, false).opacity).toBe(0);
+  });
+
+  test('地址编辑键盘同步连续轨迹：peek/mid/横屏/物理键盘从浏览位单调滑向真实键盘顶沿，彻底消除 300pt+ 下掉瞬移且取消完全对称', () => {
+    // 1) Peek 抽屉（sheetTopY=660 -> browseAnchorBottomY=652），真实软键盘目标高 336pt（target=852-336-12=504）：
+    //    随 editTransitionProgress 0 → 1 与真实 kbH 0 → 336，anchorBottomY 从 652 严格单调上升至 504，绝不先掉到 814！
+    const peekAnchorYs = [0, 0.25, 0.5, 0.75, 1].map((p) =>
+      computeCobrowserDockLayout({
+        sheetTopY: 660,
+        sheetTopYMax: 660,
+        topInset: 84,
+        hasSheetTopY: true,
+        barHeight: 44,
+        infoOpen: false,
+        addressEditing: true,
+        editTransitionProgress: p,
+        openKeyboardHeight: 336,
+        followKeyboardWhenEditing: true,
+        keyboardHeight: 336 * p,
+        hostHeight: 852,
+        bottomSafeInset: 34,
+      }).anchorBottomY,
+    );
+    expect(peekAnchorYs[0]).toBe(652);
+    expect(peekAnchorYs[4]).toBe(504);
+    for (let i = 1; i < peekAnchorYs.length; i++) {
+      expect(peekAnchorYs[i]).toBeLessThanOrEqual(peekAnchorYs[i - 1]);
+      expect(peekAnchorYs[i]).toBeLessThanOrEqual(652); // 绝不下掉到屏底 814
+    }
+
+    // 2) Mid 抽屉（sheetTopY=420 -> browseAnchorBottomY=412，高于键盘顶沿 504）：
+    //    从 412 严格单调平滑下落到 504，绝不先跳到 814 再弹回！
+    const midAnchorYs = [0, 0.25, 0.5, 0.75, 1].map((p) =>
+      computeCobrowserDockLayout({
+        sheetTopY: 420,
+        sheetTopYMax: 660,
+        topInset: 84,
+        hasSheetTopY: true,
+        barHeight: 44,
+        infoOpen: false,
+        addressEditing: true,
+        editTransitionProgress: p,
+        openKeyboardHeight: 336,
+        followKeyboardWhenEditing: true,
+        keyboardHeight: 336 * p,
+        hostHeight: 852,
+        bottomSafeInset: 34,
+      }).anchorBottomY,
+    );
+    expect(midAnchorYs[0]).toBe(412);
+    expect(midAnchorYs[4]).toBe(504);
+    for (let i = 1; i < midAnchorYs.length; i++) {
+      expect(midAnchorYs[i]).toBeGreaterThanOrEqual(midAnchorYs[i - 1]);
+      expect(midAnchorYs[i]).toBeLessThanOrEqual(504);
+    }
+
+    // 3) 横屏短键盘（hostHeight=390, openKeyboardHeight=190 -> target=188）：不硬编码键盘高度，同样连续无跳变
+    const landscapeStart = computeCobrowserDockLayout({
+      sheetTopY: 356,
+      sheetTopYMax: 356,
+      topInset: 52,
+      hasSheetTopY: true,
+      barHeight: 44,
+      infoOpen: false,
+      addressEditing: true,
+      editTransitionProgress: 0,
+      openKeyboardHeight: 190,
+      followKeyboardWhenEditing: true,
+      keyboardHeight: 0,
+      hostHeight: 390,
+      bottomSafeInset: 21,
+    });
+    const landscapeMid = computeCobrowserDockLayout({
+      sheetTopY: 356,
+      sheetTopYMax: 356,
+      topInset: 52,
+      hasSheetTopY: true,
+      barHeight: 44,
+      infoOpen: false,
+      addressEditing: true,
+      editTransitionProgress: 0.5,
+      openKeyboardHeight: 190,
+      followKeyboardWhenEditing: true,
+      keyboardHeight: 95,
+      hostHeight: 390,
+      bottomSafeInset: 21,
+    });
+    const landscapeEnd = computeCobrowserDockLayout({
+      sheetTopY: 356,
+      sheetTopYMax: 356,
+      topInset: 52,
+      hasSheetTopY: true,
+      barHeight: 44,
+      infoOpen: false,
+      addressEditing: true,
+      editTransitionProgress: 1,
+      openKeyboardHeight: 190,
+      followKeyboardWhenEditing: true,
+      keyboardHeight: 190,
+      hostHeight: 390,
+      bottomSafeInset: 21,
+    });
+    expect(landscapeStart.anchorBottomY).toBe(348);
+    expect(landscapeMid.anchorBottomY).toBe(268);
+    expect(landscapeEnd.anchorBottomY).toBe(188);
   });
 });

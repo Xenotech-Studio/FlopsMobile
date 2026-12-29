@@ -2464,12 +2464,35 @@ export function ChatScreen({
     keyboardVisible: cobrowserKeyboardVisible,
     composerFocused: effectiveComposerFocused,
   });
+  /** 仅由网页内输入框 / 跨域 iframe 触发的隐藏态（走原有 180ms 平滑淡隐）；
+   *  地址栏编辑态则由 `cobrowserEditProgressSV`（useSearchKeyboardTransition）逐帧绑定真实 OS 键盘进度，
+   *  与编辑输入框胶囊和抽屉隐藏/恢复严格同帧，彻底消除固定 180ms 与键盘脱节的跳变。 */
+  const cobrowserWebOnlyHidden = resolveCobrowserShouldHideChat({
+    collabActive,
+    isCobrowserMode: true,
+    addressEditing: false,
+    webInputFocused: Boolean(activeCobrowserInputFocus?.webInputFocused),
+    webInputKeyboardDismissed: Boolean(activeCobrowserInputFocus?.webInputKeyboardDismissed),
+    crossOriginIframeActive: Boolean(activeCobrowserInputFocus?.crossOriginIframe),
+    keyboardVisible: cobrowserKeyboardVisible,
+    composerFocused: effectiveComposerFocused,
+  });
   const cobrowserChatHiddenRef = useRef(cobrowserChatHidden);
   cobrowserChatHiddenRef.current = cobrowserChatHidden;
-  const cobrowserChatHiddenSV = useSharedValue(cobrowserChatHidden ? 1 : 0);
+  const cobrowserWebHideSV = useSharedValue(cobrowserWebOnlyHidden ? 1 : 0);
+  const cobrowserEditProgressSV = useSharedValue(0);
   useEffect(() => {
-    cobrowserChatHiddenSV.value = withTiming(cobrowserChatHidden ? 1 : 0, { duration: 180 });
-  }, [cobrowserChatHidden, cobrowserChatHiddenSV]);
+    cobrowserWebHideSV.value = withTiming(cobrowserWebOnlyHidden ? 1 : 0, { duration: 180 });
+  }, [cobrowserWebOnlyHidden, cobrowserWebHideSV]);
+  useEffect(() => {
+    if (!collabActive) {
+      cobrowserEditProgressSV.value = 0;
+    }
+  }, [collabActive, collabWorkspaceOwnerKey, cobrowserEditProgressSV]);
+  const cobrowserChatHiddenSV = useDerivedValue(() => {
+    if (!collabActive) return 0;
+    return Math.max(cobrowserWebHideSV.value, cobrowserEditProgressSV.value);
+  });
   const cobrowserChatHideStyle = useAnimatedStyle(() => ({
     opacity: 1 - cobrowserChatHiddenSV.value,
     transform: [{ translateY: collabSideBySide ? 0 : cobrowserChatHiddenSV.value * 36 }],
@@ -2487,15 +2510,17 @@ export function ChatScreen({
   /** sheet 平移后的**视觉**顶沿。走马灯指示器 / 工作区底部渐变跟的是看得见的那条边。
    *  档位判定（顶部淡出带、回底热区、过顶溶解）一律仍用未平移的 collabSheetPosition ——
    *  键盘只是把 sheet 整体挪了一下，它停在哪一档没变。
-   *  浏览器输入态隐藏底部抽屉时，网页底部边界延展至键盘顶沿（collabHostHeight + kbAnimHeight）。 */
+   *  浏览器输入态隐藏底部抽屉时，随 cobrowserChatHiddenSV 连续插值至键盘顶沿，消除 0.5 阶跃跳变。 */
   const collabSheetVisualTopY = useDerivedValue(() => {
     if (collabSideBySide) {
       return collabHostHeight + kbAnimHeight.value - bottomInset;
     }
-    if (cobrowserChatHiddenSV.value > 0.5 && collabHostHeight > 0) {
-      return Math.max(headerHeight, collabHostHeight + kbAnimHeight.value);
+    const baseY = collabSheetPosition.value - collabSheetKbShift.value;
+    if (cobrowserChatHiddenSV.value > 0.001 && collabHostHeight > 0) {
+      const kbTopY = Math.max(headerHeight, collabHostHeight + kbAnimHeight.value);
+      return baseY + (kbTopY - baseY) * cobrowserChatHiddenSV.value;
     }
-    return collabSheetPosition.value - collabSheetKbShift.value;
+    return baseY;
   });
   /** sheet 整体跟随键盘的位移。挂在 BottomSheet 外面一层，gorhom 内部坐标系不受影响 ——
    *  拖拽用的是手势位移增量，常量父级 transform 不会让它算错。 */
@@ -8535,6 +8560,7 @@ export function ChatScreen({
               bottomSafeInset={restingNavInset}
               followKeyboardWhenEditing
               cobrowserChatHidden={cobrowserChatHidden}
+              cobrowserEditProgressSV={cobrowserEditProgressSV}
               onTitleChange={collabActive && collabSideBySide ? setWorkspaceTitle : undefined}
               /* 乐观展开、数据还没到：先转圈。见 collabWorkspacePending。 */
               pending={collabWorkspacePending}

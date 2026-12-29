@@ -89,6 +89,10 @@ jest.mock('react-native-gesture-handler', () => {
   };
 });
 
+jest.mock('react-native-keyboard-controller', () => ({
+  useKeyboardHandler: jest.fn(),
+}));
+
 jest.mock('react-native-reanimated', () => {
   const ReactLib = require('react');
   const { View } = require('react-native');
@@ -100,7 +104,10 @@ jest.mock('react-native-reanimated', () => {
       ),
       createAnimatedComponent: (Comp: unknown) => Comp,
     },
+    cancelAnimation: jest.fn(),
     runOnJS: (fn: unknown) => fn,
+    runOnUI: (fn: unknown) => fn,
+    useReducedMotion: () => false,
     useAnimatedReaction: (
       prepare: () => unknown,
       react: (next: unknown, prev: unknown) => void,
@@ -114,6 +121,11 @@ jest.mock('react-native-reanimated', () => {
     },
     useSharedValue: (v: unknown) => ReactLib.useRef({ value: v }).current,
     useAnimatedStyle: (fn: () => Record<string, unknown>) => fn(),
+    withDelay: (_delay: number, next: unknown) => next,
+    withTiming: (v: unknown, _cfg?: unknown, cb?: (finished: boolean) => void) => {
+      if (typeof cb === 'function') cb(true);
+      return v;
+    },
     withSpring: (v: unknown) => v,
   };
 });
@@ -267,8 +279,10 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     });
     expect(onLiveTitleChange).toHaveBeenCalledWith('shared:t1', 'Flops Guide');
 
-    // 底部临时地址栏默认收起；再次点击当前网站标签（toolbarToggleNonce 递增）后展开信息面板
-    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+    // 底部临时地址栏默认常驻预挂但收起禁触摸；再次点击当前网站标签（toolbarToggleNonce 递增）后展开并交互
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('none');
     await act(async () => {
       tree.update(
         <CobrowserWebViewPage
@@ -1402,8 +1416,10 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         );
       });
 
-      // 1) 默认收起，不占顶部也不挡网页
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+      // 1) 默认收起（预挂但 pointerEvents='none'，不占顶部也不挡网页）
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('none');
 
       // 2) 点击当前网站小胶囊（nonce 0 -> 1）唤出底部三浮岛工具栏；长时间无操作（30s）绝不定时自动收起
       await act(async () => {
@@ -1422,17 +1438,23 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           />,
         );
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('box-none');
       await act(async () => {
         jest.advanceTimersByTime(30_000);
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('box-none');
 
-      // 3) 点击右侧向下箭头（cobrowser-collapse-btn）立即收起
+      // 3) 点击右侧向下箭头（cobrowser-collapse-btn）立即收起（预挂禁触摸以播平滑收起弹簧）
       act(() => {
         findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('none');
 
       // 4) 再次唤出后在网页区域触摸（含普通网页与内部容器滚动场景）：捕获回调恒返回 false（绝不抢夺网页触摸），且立即收起工具栏
       await act(async () => {
@@ -1451,14 +1473,18 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           />,
         );
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('box-none');
       const webViewport = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' });
       let captureReturned: unknown;
       act(() => {
         captureReturned = webViewport.props.onStartShouldSetResponderCapture();
       });
       expect(captureReturned).toBe(false);
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('none');
 
       // 5) 再次唤出后根文档滚动：小于 8pt 微抖动不误收起，>= 8pt 位移触发收起
       await act(async () => {
@@ -1482,11 +1508,15 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         (latestWvProps.onScroll as (e: unknown) => void)({ nativeEvent: { contentOffset: { y: 100 } } });
         (latestWvProps.onScroll as (e: unknown) => void)({ nativeEvent: { contentOffset: { y: 105 } } });
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('box-none');
       act(() => {
         (latestWvProps.onScroll as (e: unknown) => void)({ nativeEvent: { contentOffset: { y: 112 } } });
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('none');
 
       // 6) 再次唤出并进入地址编辑态：网页触摸/滚动与长时间停留均不得误收起；点右侧 × 回到三浮岛浏览态
       await act(async () => {
@@ -1519,15 +1549,19 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           nativeEvent: { contentOffset: { y: 200 } },
         });
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' }).length).toBeGreaterThan(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('box-none');
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(true);
 
       // 取消编辑回到三浮岛浏览态（不直接消失），随后可正常展开菜单
       act(() => {
         findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('box-none');
 
       // 7) 展开浏览器菜单浮层：期间网页触摸/滚动同样不得误收起；点击右侧向下箭头立即全部收起
       act(() => {
@@ -1542,12 +1576,16 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         });
       });
       expect(tree.root.findAllByProps({ testID: 'cobrowser-info-panel' }).length).toBeGreaterThan(0);
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('box-none');
 
       act(() => {
         findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('none');
 
       await act(async () => {
         tree.unmount();
@@ -2370,7 +2408,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           />,
         );
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
       expect(onAddressEditingChange).toHaveBeenLastCalledWith('shared:t1', false);
       expect(kbDismissSpy).toHaveBeenCalled();
       expect(announceSpy).toHaveBeenCalled();
@@ -2403,7 +2441,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           />,
         );
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
       expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' }).length).toBeGreaterThan(0);
       expect(collectAllText(tree)).toContain('保留输入草稿');
 
@@ -2494,7 +2532,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       await act(async () => {
         capturedReopenFromBanner();
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-address-input' })).toHaveLength(0);
+      expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(false);
     } finally {
       kbDismissSpy.mockRestore();
       announceSpy.mockRestore();
@@ -4024,11 +4062,13 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     });
     expect(wvInst.reload).toHaveBeenCalledTimes(1);
 
-    // 地址编辑态：隐藏左右浮岛，清空按钮同步清草稿，IME onSubmitEditing 直接提交原生文本
+    // 地址编辑态：隐藏左右浮岛（pointerEvents='none'），清空按钮同步清草稿，IME onSubmitEditing 直接提交原生文本
     act(() => {
       findPressable(tree, 'cobrowser-address-bar').props.onPress();
     });
-    expect(tree.root.findAllByProps({ testID: 'cobrowser-collapse-btn' })).toHaveLength(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-right-island' })[0].props.pointerEvents,
+    ).toBe('none');
     expect(tree.root.findAllByProps({ testID: 'cobrowser-address-clear-btn' }).length).toBeGreaterThan(0);
     act(() => {
       findPressable(tree, 'cobrowser-address-clear-btn').props.onPress();

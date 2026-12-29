@@ -286,6 +286,10 @@ export type CobrowserDockLayoutInput = {
   followKeyboardWhenEditing?: boolean;
   /** 实时键盘高度（非负 pt，来自 Math.max(0, -kbAnimHeight.value)）。 */
   keyboardHeight?: number;
+  /** 地址编辑过渡进度（0 = 浏览态三浮岛，1 = 编辑态键盘上方；由 useSearchKeyboardTransition 随真实键盘帧驱动，缺省按 addressEditing 0/1 处理）。 */
+  editTransitionProgress?: number;
+  /** 本轮软键盘展开目标高度（pt，来自 useKeyboardHandler.onStart 实测，不硬编码键盘高度；0 表示无软键盘/物理键盘）。 */
+  openKeyboardHeight?: number;
   /** 工作区容器总高（pt），用于计算距屏底/键盘顶沿的坐标。 */
   hostHeight?: number;
   /** 底部安全区高度（pt，键盘收起时贴合 home indicator / 导航栏，键盘弹起后平滑收敛至 12pt 净空）。 */
@@ -382,11 +386,26 @@ export function computeCobrowserDockLayout(
   );
   const ceilingY = input.topInset + COBROWSER_DOCK_TOP_MARGIN;
 
+  const browseAnchorBottomY = input.hasSheetTopY
+    ? computeTabIndicatorLayout(input.sheetTopY, input.sheetTopYMax, input.topInset)
+        .effectiveSheetY - COBROWSER_DOCK_SHEET_EDIT_GAP
+    : typeof input.fallbackAnchorBottomY === 'number'
+      ? input.fallbackAnchorBottomY
+      : ceilingY + safeBarHeight + COBROWSER_DOCK_INFO_MAX_HEIGHT;
+
   let anchorBottomY: number;
   let usesSheetSafeAnchor = false;
 
+  const rawEditP =
+    typeof input.editTransitionProgress === 'number' &&
+    Number.isFinite(input.editTransitionProgress)
+      ? Math.max(0, Math.min(1, input.editTransitionProgress))
+      : input.addressEditing
+        ? 1
+        : 0;
+
   if (
-    input.addressEditing &&
+    rawEditP > 0 &&
     input.followKeyboardWhenEditing &&
     typeof input.hostHeight === 'number' &&
     Number.isFinite(input.hostHeight) &&
@@ -394,9 +413,16 @@ export function computeCobrowserDockLayout(
   ) {
     // 复刻 TodayScreen 底部搜索框键盘跟随公式：
     // 键盘收起时保留 restingGap = max(bottomSafeInset, 12) + 4，随键盘高度 0→30pt 平滑收敛至 12pt 紧贴键盘顶沿。
+    // 关键：在 editTransitionProgress ∈ (0, 1) 的展开/退出过渡期，从浏览态基准 browseAnchorBottomY
+    // 连续插值到真实目标键盘顶沿（hostHeight - openKeyboardHeight - 12）并受实时键盘顶沿上钳，
+    // 彻底消除旧版「点击瞬间键盘=0 先瞬移至屏底再弹回键盘上方」的 300pt+ 跳变！
     const kbH =
       typeof input.keyboardHeight === 'number' && Number.isFinite(input.keyboardHeight)
         ? Math.max(0, input.keyboardHeight)
+        : 0;
+    const openKbH =
+      typeof input.openKeyboardHeight === 'number' && Number.isFinite(input.openKeyboardHeight)
+        ? Math.max(0, input.openKeyboardHeight)
         : 0;
     const safeBottom =
       typeof input.bottomSafeInset === 'number' && Number.isFinite(input.bottomSafeInset)
@@ -404,19 +430,26 @@ export function computeCobrowserDockLayout(
         : 0;
     const restingGap = Math.max(safeBottom, 12) + 4;
     const gap = kbH >= 30 ? 12 : restingGap + ((12 - restingGap) * kbH) / 30;
-    anchorBottomY = input.hostHeight - kbH - gap;
+    const liveKbBottomY = input.hostHeight - kbH - gap;
+
+    if (rawEditP >= 0.999) {
+      anchorBottomY = liveKbBottomY;
+    } else if (openKbH > 0) {
+      const targetKbGap = openKbH >= 30 ? 12 : restingGap + ((12 - restingGap) * openKbH) / 30;
+      const targetKbBottomY = input.hostHeight - openKbH - targetKbGap;
+      const blended = browseAnchorBottomY + (targetKbBottomY - browseAnchorBottomY) * rawEditP;
+      anchorBottomY = Math.min(liveKbBottomY, blended);
+    } else {
+      anchorBottomY = browseAnchorBottomY + (liveKbBottomY - browseAnchorBottomY) * rawEditP;
+    }
     usesSheetSafeAnchor = true;
   } else if (input.hasSheetTopY) {
-    const ind = computeTabIndicatorLayout(input.sheetTopY, input.sheetTopYMax, input.topInset);
     // 单层原地过渡：展开后的三岛浏览器工具栏与编辑栏均原地替代底部走马灯胶囊，
     // 直接锚定在实时抽屉顶沿上方安全间距处（不双行堆叠、不改变 WebView 视口与留白）。
-    anchorBottomY = ind.effectiveSheetY - COBROWSER_DOCK_SHEET_EDIT_GAP;
+    anchorBottomY = browseAnchorBottomY;
     usesSheetSafeAnchor = true;
   } else {
-    anchorBottomY =
-      typeof input.fallbackAnchorBottomY === 'number'
-        ? input.fallbackAnchorBottomY
-        : ceilingY + safeBarHeight + COBROWSER_DOCK_INFO_MAX_HEIGHT;
+    anchorBottomY = browseAnchorBottomY;
   }
 
   const rawAvailableHeight = Math.max(0, anchorBottomY - ceilingY);
@@ -488,6 +521,176 @@ export function computeCobrowserBannerVisibility(
     tabStripTopY,
     fadeSolidTopY,
     unoccluded,
+  };
+}
+
+export type CobrowserTabIndicatorTransition = {
+  opacity: number;
+  scale: number;
+  translateY: number;
+};
+
+/**
+ * 底部小胶囊（TabIndicator）与三浮岛工具栏共享同一 `toolbarProgress`（0=小胶囊，1=三浮岛）的连续交接变换：
+ * - 小胶囊中心位于 `effectiveSheetY - 24`，三浮岛中心位于 `effectiveSheetY - 30`（相差 6pt）；
+ * - 展开初期（0 → 0.36）小胶囊微抬并无缝让位给居中扩张的地址胶囊，收起末期（0.36 → 0）反向对称回归；
+ * - iOS 26 Liquid Glass 下可见阶段严格维持 `opacity: 1`（防止 UIKit `allowsGroupOpacity` 导致玻璃闪烁），
+ *   以 `scale → 0.001` 完整收隐后再置 `opacity: 0`。
+ */
+export function computeCobrowserTabIndicatorTransition(
+  toolbarProgress: number,
+  useLiquidGlass: boolean,
+): CobrowserTabIndicatorTransition {
+  'worklet';
+  const p = Math.max(0, Math.min(1, Number.isFinite(toolbarProgress) ? toolbarProgress : 0));
+  const handoffEnd = 0.36;
+  const t = Math.max(0, Math.min(1, p / handoffEnd));
+  const translateY = t === 0 ? 0 : -5 * t;
+  if (useLiquidGlass) {
+    if (p >= handoffEnd) {
+      return { opacity: 0, scale: 0.001, translateY: -5 };
+    }
+    const shrinkT = Math.max(0, Math.min(1, (p - 0.04) / (handoffEnd - 0.04)));
+    return {
+      opacity: 1,
+      scale: 1 - 0.999 * shrinkT,
+      translateY,
+    };
+  }
+  return {
+    opacity: 1 - t,
+    scale: 1 + 0.08 * t,
+    translateY,
+  };
+}
+
+export type CobrowserToolbarMorphTransforms = {
+  browseRowTranslateY: number;
+  leftTranslateX: number;
+  leftScale: number;
+  leftOpacity: number;
+  centerScaleX: number;
+  centerScaleY: number;
+  centerOpacity: number;
+  rightTranslateX: number;
+  rightScale: number;
+  rightOpacity: number;
+  editInputScaleX: number;
+  editInputScaleY: number;
+  editInputOpacity: number;
+  editCancelTranslateX: number;
+  editCancelScale: number;
+  editCancelOpacity: number;
+};
+
+/**
+ * Safari 风格三浮岛展开/收起 + 地址编辑态键盘同步交接的逐帧 GPU 变换纯函数（UI 线程 worklet）：
+ * - 展开/收起（`toolbarProgress: 0 ↔ 1`）：
+ *   - 整行垂直基准由 `translateY: +6 → 0` 对齐小胶囊中心（`effectiveSheetY - 24 → -30`），消除上下跳变；
+ *   - 中间地址胶囊从小胶囊宽度/高度比例（`scaleX: 0.54→1, scaleY: 0.68→1`）原地向两侧舒展；
+ *   - 左右圆形浮岛从中心两侧（`±44pt → 0`）对称滑出并缩放到位，收起时沿原路径平滑收拢回中心；
+ * - 地址编辑（`editProgress: 0 ↔ 1`，由 `useSearchKeyboardTransition` 绑定真实 OS 键盘帧）：
+ *   - 浏览态三浮岛随 `browseP = p * (1 - e)` 向中心收拢，编辑输入框胶囊与右侧 `×` 圆钮在同位置平滑接管并随键盘上行；
+ *   - iOS 26 Liquid Glass 下所有 `UIGlassEffect` 祖先恒保持 `opacity: 1`，隐藏时以非零 `scale: 0.001` 保活
+ *     （同 TodayScreen：避免奇异矩阵阻断 `UITextField.focus()` 同步起键盘，也杜绝离屏玻璃闪烁）。
+ */
+export function computeCobrowserToolbarMorphTransforms(
+  toolbarProgress: number,
+  editProgress: number,
+  useLiquidGlass: boolean,
+): CobrowserToolbarMorphTransforms {
+  'worklet';
+  const p = Math.max(0, Math.min(1, Number.isFinite(toolbarProgress) ? toolbarProgress : 0));
+  const e = Math.max(0, Math.min(1, Number.isFinite(editProgress) ? editProgress : 0));
+  // 浏览态→编辑态采用清晰分拍交接：browse 在 e∈[0, 0.40] 干净收拢，edit 在 e∈[0.28, 1.0] 顺势承接，
+  // 消除中段（e≈0.25~0.50）左右按钮（v 与 ×）及两套地址文案长时间重叠重影。
+  const editBrowseFactor = Math.max(0, Math.min(1, 1 - e / 0.4));
+  const browseP = p * editBrowseFactor;
+  const browseRowTranslateY = (1 - p) * 6;
+
+  const sideSpread = (1 - browseP) * 44;
+
+  let leftScale: number;
+  let leftOpacity: number;
+  let centerScaleX: number;
+  let centerScaleY: number;
+  let centerOpacity: number;
+  let editInputScaleX: number;
+  let editInputScaleY: number;
+  let editInputOpacity: number;
+  let editCancelScale: number;
+  let editCancelOpacity: number;
+
+  if (useLiquidGlass) {
+    leftOpacity = 1;
+    centerOpacity = 1;
+    editInputOpacity = 1;
+    editCancelOpacity = 1;
+
+    leftScale =
+      browseP <= 0.12 ? 0.001 : 0.001 + 0.999 * Math.max(0, Math.min(1, (browseP - 0.12) / 0.88));
+
+    if (browseP <= 0.02) {
+      centerScaleX = 0.001;
+      centerScaleY = 0.001;
+    } else if (browseP < 0.14) {
+      const k = (browseP - 0.02) / 0.12;
+      centerScaleX = 0.001 + 0.539 * k;
+      centerScaleY = 0.001 + 0.679 * k;
+    } else {
+      const k = Math.max(0, Math.min(1, (browseP - 0.14) / 0.86));
+      centerScaleX = 0.54 + 0.46 * k;
+      centerScaleY = 0.68 + 0.32 * k;
+    }
+
+    if (e <= 0.3) {
+      editInputScaleX = 0.001;
+      editInputScaleY = 0.001;
+    } else if (e < 0.48) {
+      const k = (e - 0.3) / 0.18;
+      editInputScaleX = 0.001 + 0.839 * k;
+      editInputScaleY = 0.001 + 0.919 * k;
+    } else {
+      const k = Math.max(0, Math.min(1, (e - 0.48) / 0.52));
+      editInputScaleX = 0.84 + 0.16 * k;
+      editInputScaleY = 0.92 + 0.08 * k;
+    }
+
+    editCancelScale =
+      e <= 0.36 ? 0.001 : 0.001 + 0.999 * Math.max(0, Math.min(1, (e - 0.36) / 0.64));
+  } else {
+    leftOpacity = Math.max(0, Math.min(1, (browseP - 0.06) / 0.44));
+    leftScale = 0.65 + 0.35 * browseP;
+
+    centerOpacity = Math.max(0, Math.min(1, browseP / 0.35));
+    centerScaleX = 0.54 + 0.46 * browseP;
+    centerScaleY = 0.68 + 0.32 * browseP;
+
+    editInputOpacity = Math.max(0, Math.min(1, (e - 0.28) / 0.32));
+    editInputScaleX = 0.84 + 0.16 * e;
+    editInputScaleY = 0.92 + 0.08 * e;
+
+    editCancelOpacity = Math.max(0, Math.min(1, (e - 0.34) / 0.32));
+    editCancelScale = 0.72 + 0.28 * e;
+  }
+
+  return {
+    browseRowTranslateY,
+    leftTranslateX: sideSpread,
+    leftScale,
+    leftOpacity,
+    centerScaleX,
+    centerScaleY,
+    centerOpacity,
+    rightTranslateX: sideSpread === 0 ? 0 : -sideSpread,
+    rightScale: leftScale,
+    rightOpacity: leftOpacity,
+    editInputScaleX,
+    editInputScaleY,
+    editInputOpacity,
+    editCancelTranslateX: e >= 1 ? 0 : -(1 - e) * 28,
+    editCancelScale,
+    editCancelOpacity,
   };
 }
 

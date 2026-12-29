@@ -8,6 +8,7 @@ import {
   useSharedValue,
   withDelay,
   withTiming,
+  type SharedValue,
 } from 'react-native-reanimated';
 
 const NO_KEYBOARD_EVENT_MS = 350;
@@ -22,6 +23,9 @@ type SearchKeyboardTransitionOptions = {
   onAutoOpen?: () => void;
   /** Called on JS when an opening transition actually begins (kb:onStart, fallback, or Reduce Motion). */
   onOpenStart?: () => void;
+  /** Optional externally owned progress SharedValue (0..1) so parent chrome (e.g. chat drawer)
+   *  moves in exact same-frame UI-thread lockstep with the input bar and OS keyboard. */
+  externalProgress?: SharedValue<number>;
 };
 
 export function useSearchKeyboardTransition(
@@ -33,7 +37,8 @@ export function useSearchKeyboardTransition(
   const onAutoOpen = options?.onAutoOpen;
   const onOpenStart = options?.onOpenStart;
   const reduceMotion = useReducedMotion();
-  const progress = useSharedValue(0);
+  const internalProgress = useSharedValue(0);
+  const progress = options?.externalProgress ?? internalProgress;
   const keyboardProgress = useSharedValue(0);
   const keyboardDirection = useSharedValue(0);
   const keyboardDuration = useSharedValue(0);
@@ -230,5 +235,17 @@ export function useSearchKeyboardTransition(
     keyboardDuration, keyboardProgress, notifyOpenStart, onOpenStart, openKeyboardStart, openOpacity, progress,
     reduceMotion, sawIntermediateFrame, settle, transition, watchdog]);
 
-  return { progress, keyboardProgress, request };
+  const reset = useCallback(() => {
+    runOnUI(() => {
+      'worklet';
+      cancelAnimation(progress);
+      cancelAnimation(watchdog);
+      transition.value = 0;
+      notifyOpenStart.value = false;
+      sawIntermediateFrame.value = false;
+      progress.value = 0;
+    })();
+  }, [notifyOpenStart, progress, sawIntermediateFrame, transition, watchdog]);
+
+  return { progress, keyboardProgress, openKeyboardHeight, request, reset };
 }
