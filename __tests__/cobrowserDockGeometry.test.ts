@@ -14,7 +14,9 @@ import {
   computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
   computeCobrowserObscuredBottomInset,
+  computeCobrowserSideIslandStartOffsets,
   computeCobrowserTabIndicatorTransition,
+  computeCobrowserTabPillOffsetX,
   computeCobrowserToolbarMorphTransforms,
   computeCobrowserWebViewScrollBottomInset,
   computeCobrowserWebViewViewportLayout,
@@ -724,5 +726,61 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
     expect(landscapeStart.anchorBottomY).toBe(348);
     expect(landscapeMid.anchorBottomY).toBe(268);
     expect(landscapeEnd.anchorBottomY).toBe(188);
+  });
+
+  test('静态（<=8项）与横滚（>8项）小胶囊水平偏置及左右浮岛藏后偏移计算精确', () => {
+    // 1) 静态非对称簇（<=8项）：pill 在偏右位置（x=48, w=136, clusterW=200）-> 相对居中偏置 +16pt
+    expect(
+      computeCobrowserTabPillOffsetX({
+        scrollable: false,
+        pillX: 48,
+        pillWidth: 136,
+        viewportWidth: 200,
+      }),
+    ).toBeCloseTo(16, 5);
+
+    // 2) 横滚（>8项）scrollOffsetX=0，第 1 个标签靠最左（rowX=12, pillX=0, pillW=140, viewportW=393）
+    //    pillViewportCenter = 12 + 0 + 70 - 0 = 82, viewportCenter = 196.5 => offset = -114.5pt
+    const farLeftOffset = computeCobrowserTabPillOffsetX({
+      scrollable: true,
+      pillX: 0,
+      pillWidth: 140,
+      viewportWidth: 393,
+      rowX: 12,
+      scrollOffsetX: 0,
+    });
+    expect(farLeftOffset).toBeCloseTo(-114.5, 5);
+
+    // 3) 横滚（>8项）滚到第 9 个标签（rowX=12, pillX=340, pillW=140, scrollOffsetX=127, viewportW=393）
+    //    pillViewportCenter = 12 + 340 + 70 - 127 = 295, viewportCenter = 196.5 => offset = +98.5pt
+    const scrolledRightOffset = computeCobrowserTabPillOffsetX({
+      scrollable: true,
+      pillX: 340,
+      pillWidth: 140,
+      viewportWidth: 393,
+      rowX: 12,
+      scrollOffsetX: 127,
+    });
+    expect(scrolledRightOffset).toBeCloseTo(98.5, 5);
+
+    // 4) 极端越界/弹性回弹钳制在 [-viewportW/2, +viewportW/2] 内
+    expect(
+      computeCobrowserTabPillOffsetX({
+        scrollable: true,
+        pillX: 900,
+        pillWidth: 140,
+        viewportWidth: 393,
+        rowX: 12,
+        scrollOffsetX: 0,
+      }),
+    ).toBeCloseTo(196.5, 5);
+
+    // 5) 左右浮岛藏后偏置：即使胶囊在最左（-114.5pt）或最右（+98.5pt），左右按钮展开前起点也始终藏在小胶囊实际范围内
+    const leftEdgeSides = computeCobrowserSideIslandStartOffsets(260, 140, farLeftOffset);
+    expect(leftEdgeSides.leftStartOffset).toBeGreaterThanOrEqual(12);
+    expect(leftEdgeSides.rightStartOffset).toBeGreaterThan(leftEdgeSides.leftStartOffset);
+    const rightEdgeSides = computeCobrowserSideIslandStartOffsets(260, 140, scrolledRightOffset);
+    expect(rightEdgeSides.leftStartOffset).toBeGreaterThan(rightEdgeSides.rightStartOffset);
+    expect(rightEdgeSides.rightStartOffset).toBeGreaterThanOrEqual(12);
   });
 });

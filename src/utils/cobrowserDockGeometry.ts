@@ -573,6 +573,66 @@ export function computeCobrowserTabIndicatorTransition(
   };
 }
 
+export type CobrowserTabPillOffsetInput = {
+  scrollable: boolean;
+  pillX: number;
+  pillWidth: number;
+  /** 静态态（<=8 项）下为居中簇宽度；横滚态（>8 项）下为 ScrollView 可视视口宽度。 */
+  viewportWidth: number;
+  /** 横滚态下内部 tabStripRow 在 contentContainer 内的 x 起点（含 paddingHorizontal）。 */
+  rowX?: number;
+  /** 横滚态下 ScrollView 当前横向滚动偏移量（contentOffset.x）。 */
+  scrollOffsetX?: number;
+};
+
+/**
+ * 计算当前激活小胶囊相对屏幕水平中心的真实位移（pt）：
+ * - 静态态（<=8 项）：直接以居中簇中心为参考点（`pillCenter - clusterWidth / 2`）；
+ * - 横滚态（>8 项）：将胶囊在内容轨道里的中心减去实时 `scrollOffsetX`，再与居中 ScrollView 视口中心对齐，
+ *   并在可视视口边界内安全钳制，避免滚动条边缘或弹性回弹瞬间把展开起点拉到屏幕外。
+ */
+export function computeCobrowserTabPillOffsetX(input: CobrowserTabPillOffsetInput): number {
+  const pillW = Number.isFinite(input.pillWidth) ? Math.max(0, input.pillWidth) : 0;
+  const pillX = Number.isFinite(input.pillX) ? input.pillX : 0;
+  const viewportW = Number.isFinite(input.viewportWidth) ? Math.max(0, input.viewportWidth) : 0;
+  if (pillW <= 0 || viewportW <= 0) return 0;
+
+  if (!input.scrollable) {
+    const pillCenter = pillX + pillW / 2;
+    return pillCenter - viewportW / 2;
+  }
+
+  const rowX = Number.isFinite(input.rowX) ? (input.rowX as number) : 0;
+  const scrollOffsetX = Number.isFinite(input.scrollOffsetX) ? (input.scrollOffsetX as number) : 0;
+  const pillViewportCenter = rowX + pillX + pillW / 2 - scrollOffsetX;
+  const rawOffset = pillViewportCenter - viewportW / 2;
+  const maxAbsOffset = Math.max(0, viewportW / 2);
+  return Math.max(-maxAbsOffset, Math.min(maxAbsOffset, rawOffset));
+}
+
+/**
+ * 计算左右圆形浮岛（`<` 与 `∨`）展开前藏在当前激活小胶囊背后的水平起始偏移量（pt）：
+ * 即使在 >8 项横滚栏里激活胶囊靠最左或最右，两侧圆钮也始终从胶囊实际所在位置的后方滑出，不会在空中突现。
+ */
+export function computeCobrowserSideIslandStartOffsets(
+  fullCenterWidth: number,
+  pillWidth: number,
+  pillOffsetX: number,
+): { leftStartOffset: number; rightStartOffset: number } {
+  'worklet';
+  if (!Number.isFinite(fullCenterWidth) || fullCenterWidth <= 0) {
+    return { leftStartOffset: 108, rightStartOffset: 108 };
+  }
+  const safePillW =
+    Number.isFinite(pillWidth) && pillWidth > 0 ? pillWidth : fullCenterWidth * 0.52;
+  const safeOffsetX = Number.isFinite(pillOffsetX) ? pillOffsetX : 0;
+  const baseOffset = Math.max(48, (fullCenterWidth - safePillW) / 2 + 44);
+  return {
+    leftStartOffset: Math.max(12, baseOffset + safeOffsetX),
+    rightStartOffset: Math.max(12, baseOffset - safeOffsetX),
+  };
+}
+
 export type CobrowserToolbarMorphTransforms = {
   browseRowTranslateY: number;
   leftTranslateX: number;

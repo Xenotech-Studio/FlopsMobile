@@ -102,6 +102,7 @@ import {
   COBROWSER_WORKSPACE_FADE_HEIGHT,
   computeCobrowserBannerVisibility,
   computeCobrowserDockLayout,
+  computeCobrowserSideIslandStartOffsets,
   computeCobrowserToolbarMorphTransforms,
   computeCobrowserWebViewScrollBottomInset,
   computeCobrowserWebViewViewportLayout,
@@ -269,7 +270,9 @@ export type CobrowserBottomDockHandlers = {
   onGoBack: () => void;
   onGoForward: () => void;
   onCollapseToolbar: () => void;
+  onReexpandToolbar: () => void;
   onResetToCanonical: () => void;
+  onReload: () => void;
   onReloadOrStop: () => void;
   onToggleInfo: () => void;
   onCloseInfo: () => void;
@@ -516,13 +519,16 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
 
   const leftIslandMorphStyle = useAnimatedStyle(() => {
     const fullW = centerSlotWidthSV.value;
-    const pillW = activePillWidthSV.value > 0 ? activePillWidthSV.value : fullW * 0.52;
-    const sideOffset = fullW > 0 ? Math.max(48, (fullW - pillW) / 2 + 44) : 108;
+    const { leftStartOffset } = computeCobrowserSideIslandStartOffsets(
+      fullW,
+      activePillWidthSV.value,
+      activePillOffsetXSV.value,
+    );
     const m = computeCobrowserToolbarMorphTransforms(
       toolbarProgressSV.value,
       editProgressSV.value,
       useLiquidGlass,
-      sideOffset,
+      leftStartOffset,
     );
     return {
       width: navWidthSV.value,
@@ -614,13 +620,16 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
 
   const rightIslandMorphStyle = useAnimatedStyle(() => {
     const fullW = centerSlotWidthSV.value;
-    const pillW = activePillWidthSV.value > 0 ? activePillWidthSV.value : fullW * 0.52;
-    const sideOffset = fullW > 0 ? Math.max(48, (fullW - pillW) / 2 + 44) : 108;
+    const { rightStartOffset } = computeCobrowserSideIslandStartOffsets(
+      fullW,
+      activePillWidthSV.value,
+      activePillOffsetXSV.value,
+    );
     const m = computeCobrowserToolbarMorphTransforms(
       toolbarProgressSV.value,
       editProgressSV.value,
       useLiquidGlass,
-      sideOffset,
+      rightStartOffset,
     );
     return {
       opacity: m.rightOpacity,
@@ -943,8 +952,54 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     );
   };
 
+  const [collapseCatchActive, setCollapseCatchActive] = useState(false);
+  const prevToolbarOpenForCatchRef = useRef(toolbarOpen);
+  const justStartedCollapse =
+    prevToolbarOpenForCatchRef.current &&
+    !toolbarOpen &&
+    !addressEditing &&
+    !addressEditClosing &&
+    toolbarProgressSV.value >= 0.05;
+  prevToolbarOpenForCatchRef.current = toolbarOpen;
+  if (justStartedCollapse && !collapseCatchActive) {
+    setCollapseCatchActive(true);
+  }
+  const updateCollapseCatchActive = useCallback((next: boolean) => {
+    setCollapseCatchActive((prev) => (prev === next ? prev : next));
+  }, []);
+  useAnimatedReaction(
+    () =>
+      !toolbarOpen &&
+      !addressEditing &&
+      !addressEditClosing &&
+      toolbarProgressSV.value >= 0.05,
+    (active, prev) => {
+      if (active !== prev) {
+        runOnJS(updateCollapseCatchActive)(active);
+      }
+    },
+    [toolbarOpen, addressEditing, addressEditClosing, toolbarProgressSV, updateCollapseCatchActive],
+  );
+  useEffect(() => {
+    if (
+      toolbarOpen ||
+      addressEditing ||
+      addressEditClosing ||
+      toolbarProgressSV.value < 0.05
+    ) {
+      setCollapseCatchActive(false);
+    }
+  }, [toolbarOpen, addressEditing, addressEditClosing, toolbarProgressSV]);
+
   const browseRowInteractive = dockVisible && toolbarOpen && !addressEditing && !addressEditClosing;
   const editRowInteractive = dockVisible && addressEditing && !addressEditClosing;
+  const collapseReexpandCatchable =
+    dockVisible &&
+    (collapseCatchActive || justStartedCollapse) &&
+    !toolbarOpen &&
+    !addressEditing &&
+    !addressEditClosing &&
+    toolbarProgressSV.value >= 0.05;
 
   return (
     <>
@@ -1114,7 +1169,11 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
 
       <Reanimated.View
         style={[styles.floatingBottomDock, addressBarAnimStyle]}
-        pointerEvents={browseRowInteractive || editRowInteractive ? 'box-none' : 'none'}
+        pointerEvents={
+          browseRowInteractive || editRowInteractive || collapseReexpandCatchable
+            ? 'box-none'
+            : 'none'
+        }
         accessibilityElementsHidden={!browseRowInteractive && !editRowInteractive}
         importantForAccessibility={
           browseRowInteractive || editRowInteractive ? 'auto' : 'no-hide-descendants'
@@ -1264,7 +1323,9 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
           {/* 浏览态三浮岛（常驻预挂、固定 zIndex:2 不随状态翻转，彻底避免 Fabric 重排导致玻璃材质闪烁/消失） */}
           <Reanimated.View
             style={[styles.islandsRow, browseRowAnimStyle, styles.browseRowLayer]}
-            pointerEvents={browseRowInteractive ? 'box-none' : 'none'}
+            pointerEvents={
+              browseRowInteractive || collapseReexpandCatchable ? 'box-none' : 'none'
+            }
             accessibilityElementsHidden={!browseRowInteractive}
             importantForAccessibility={browseRowInteractive ? 'auto' : 'no-hide-descendants'}
           >
@@ -1389,7 +1450,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                       if (props.canGoBack) {
                         props.handlersRef.current.onGoBack();
                       } else {
-                        props.handlersRef.current.onReloadOrStop();
+                        props.handlersRef.current.onReload();
                       }
                     }}
                     iosSfSymbol={{
@@ -1399,9 +1460,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                     }}
                     accessible={browseRowInteractive}
                     accessibilityRole="button"
-                    accessibilityLabel={
-                      props.canGoBack ? '后退' : props.loading ? '停止加载' : '刷新网页'
-                    }
+                    accessibilityLabel={props.canGoBack ? '后退' : '刷新网页'}
                     testID="cobrowser-back-btn"
                   >
                     <Ionicons
@@ -1424,7 +1483,9 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                 centerIslandMorphStyle,
               ]}
               onLayout={handleCenterSlotLayout}
-              pointerEvents={browseRowInteractive ? 'box-none' : 'none'}
+              pointerEvents={
+                browseRowInteractive || collapseReexpandCatchable ? 'box-none' : 'none'
+              }
             >
               <CrossPlatformGlassCapsule
                 glassStyle={styles.centerAddressIslandGlass}
@@ -1436,6 +1497,16 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                 testID="cobrowser-center-island"
               >
                 <View style={styles.centerAddressStage}>
+                  {collapseReexpandCatchable ? (
+                    <Pressable
+                      style={StyleSheet.absoluteFill}
+                      hitSlop={{ top: 8, bottom: 8, left: 10, right: 10 }}
+                      onPress={() => {
+                        if (isDockActionCurrent()) props.handlersRef.current.onReexpandToolbar();
+                      }}
+                      testID="cobrowser-collapse-reexpand-catch"
+                    />
+                  ) : null}
                   {/* 折叠态标题交叉淡出层：展开首帧像素级承接 TabIndicator 小胶囊文字，平滑溶出 */}
                   {collapsedPillLabel ? (
                     <Reanimated.View
@@ -1983,6 +2054,13 @@ export function CobrowserWebViewPage({
   ownerIdentityRef.current = ownerIdentity;
   const instanceIdentityRef = useRef(instanceIdentity);
   instanceIdentityRef.current = instanceIdentity;
+  const hasCommittedDocumentRef = useRef<{ instanceIdentity: string; committed: boolean }>({
+    instanceIdentity,
+    committed: false,
+  });
+  if (hasCommittedDocumentRef.current.instanceIdentity !== instanceIdentity) {
+    hasCommittedDocumentRef.current = { instanceIdentity, committed: false };
+  }
   const activeLoadUrlRef = useRef(activeLoadUrl);
   activeLoadUrlRef.current = activeLoadUrl;
   const currentUrlRef = useRef(currentUrl);
@@ -2117,7 +2195,9 @@ export function CobrowserWebViewPage({
         addressEditing: false,
       });
       if (!dockNow.visible) {
-        // 极端压缩（连单行 44pt 工具栏都放不下）时保持小胶囊可见，绝不隐藏点点进入不可见空洞
+        // 极端压缩（连单行 44pt 工具栏都放不下）时保持小胶囊可见并即时回弹共享进度，绝不隐藏点点进入不可见空洞
+        activeToolbarTargetSV.value = 0;
+        activeToolbarProgressSV.value = withSpring(0, COBROWSER_TOOLBAR_SPRING);
         return;
       }
     }
@@ -2136,6 +2216,8 @@ export function CobrowserWebViewPage({
     sheetTopYMax,
     topInset,
     barHeightSV,
+    activeToolbarTargetSV,
+    activeToolbarProgressSV,
   ]);
 
   // 驱动与 TabIndicator 共享的 UI 线程 toolbarProgressSV（0 ↔ 1 弹簧对称过渡；失焦/切会话/失权立即复位 0，绝不播放旧页动画；
@@ -3496,6 +3578,45 @@ export function CobrowserWebViewPage({
     activeToolbarTargetSV,
   ]);
 
+  const handleReexpandToolbar = useCallback(() => {
+    if (!isUserActionCurrent({ requireLiveProcess: true })) return;
+    if (addressEditingRef.current) return;
+    if (hasSheetTopY) {
+      const dockNow = computeCobrowserDockLayout({
+        sheetTopY: activeSheetTopY.value,
+        sheetTopYMax,
+        topInset,
+        hasSheetTopY: true,
+        barHeight: barHeightSV.value,
+        infoOpen: false,
+        addressEditing: false,
+      });
+      if (!dockNow.visible) {
+        activeToolbarTargetSV.value = 0;
+        activeToolbarProgressSV.value = withSpring(0, COBROWSER_TOOLBAR_SPRING);
+        return;
+      }
+    }
+    toolbarOpenRef.current = true;
+    toolbarOpenSV.value = true;
+    activeToolbarTargetSV.value = 1;
+    activeToolbarProgressSV.value = withSpring(1, COBROWSER_TOOLBAR_SPRING);
+    navExpandedRef.current = false;
+    webScrollBaselineYRef.current = null;
+    setNavExpanded(false);
+    setToolbarOpen(true);
+  }, [
+    isUserActionCurrent,
+    hasSheetTopY,
+    activeSheetTopY,
+    sheetTopYMax,
+    topInset,
+    barHeightSV,
+    toolbarOpenSV,
+    activeToolbarTargetSV,
+    activeToolbarProgressSV,
+  ]);
+
   const handleExpandNavArrows = useCallback(() => {
     if (!isUserActionCurrent({ requireLiveProcess: true })) return;
     if (!canGoForwardRef.current) return;
@@ -3825,7 +3946,7 @@ export function CobrowserWebViewPage({
     addressEditingSV,
   ]);
 
-  const handleReloadOrStop = useCallback(() => {
+  const handleReload = useCallback(() => {
     if (!isUserActionCurrent()) return;
     const liveTerminated = processTerminatedRef.current;
     if (liveTerminated) {
@@ -3858,14 +3979,11 @@ export function CobrowserWebViewPage({
       setReloadNonce((n) => n + 1);
       return;
     }
-    if (loading) {
-      webViewRef.current?.stopLoading();
-      setLoading(false);
-      return;
-    }
     webErrorRef.current = null;
     setWebError(null);
     setEphemeralNotice(null);
+    setLoading(true);
+    setProgress(0.12);
     // 同 URL 重载也同步推进文档世代，阻断重载前旧文档残留定时器覆盖新文档
     const reloadBinding = createDocumentBinding(
       currentUrlRef.current || activeLoadUrlRef.current || canonicalLoadUrl || '',
@@ -3878,12 +3996,27 @@ export function CobrowserWebViewPage({
       docEpoch: reloadBinding.docEpoch,
       surface: null,
     });
-    if (webViewRef.current) {
+    const hasCommitted =
+      hasCommittedDocumentRef.current.instanceIdentity === instanceIdentity &&
+      hasCommittedDocumentRef.current.committed;
+    if (webViewRef.current && hasCommitted) {
       webViewRef.current.reload();
     } else {
+      // iOS WKWebView 在首次主文档提交前（currentItem == nil）调用 reload() 为静默空操作且易导致 loading 卡死，
+      // 直接递增 reloadNonce 重建未提交实例以发起真实新请求并完整走完加载生命周期。
       setReloadNonce((n) => n + 1);
     }
-  }, [isUserActionCurrent, ownerIdentity, instanceIdentity, loading, canonicalLoadUrl, createDocumentBinding]);
+  }, [isUserActionCurrent, ownerIdentity, instanceIdentity, canonicalLoadUrl, createDocumentBinding]);
+
+  const handleReloadOrStop = useCallback(() => {
+    if (!isUserActionCurrent()) return;
+    if (!processTerminatedRef.current && loading) {
+      webViewRef.current?.stopLoading();
+      setLoading(false);
+      return;
+    }
+    handleReload();
+  }, [isUserActionCurrent, loading, handleReload]);
 
   const handleRecoverTerminatedProcess = useCallback(() => {
     if (!isUserActionCurrent({ requireTerminatedProcess: true })) return;
@@ -4121,6 +4254,9 @@ export function CobrowserWebViewPage({
       setCanGoForward(Boolean(navState.canGoForward));
       setLoading(Boolean(navState.loading));
       const nextUrl = typeof navState.url === 'string' ? navState.url.trim() : '';
+      if (!navState.loading && nextUrl && extractHttpOriginAndPath(nextUrl)) {
+        hasCommittedDocumentRef.current = { instanceIdentity, committed: true };
+      }
       if (nextUrl) {
         setCurrentUrl(nextUrl);
         if (canonicalLoadUrl && nextUrl !== canonicalLoadUrl) {
@@ -4296,6 +4432,7 @@ export function CobrowserWebViewPage({
       }
       setLoading(false);
       setProgress(1);
+      hasCommittedDocumentRef.current = { instanceIdentity, committed: true };
       // 文档加载完毕：按本机完整 URL（含 query/hash）核对最终落地地址（覆盖 302 重定向与 iOS HistoryShim SPA 路由），
       // 关闭 pending 并在主帧注入绑定本世代 token 的只读探针
       const loadedUrl =
@@ -4756,7 +4893,9 @@ export function CobrowserWebViewPage({
     onGoBack: handleGoBack,
     onGoForward: handleGoForward,
     onCollapseToolbar: handleCollapseToolbar,
+    onReexpandToolbar: handleReexpandToolbar,
     onResetToCanonical: handleResetToCanonical,
+    onReload: handleReload,
     onReloadOrStop: handleReloadOrStop,
     onToggleInfo: handleToggleInfo,
     onCloseInfo: handleCloseInfo,
@@ -4779,7 +4918,9 @@ export function CobrowserWebViewPage({
     onGoBack: handleGoBack,
     onGoForward: handleGoForward,
     onCollapseToolbar: handleCollapseToolbar,
+    onReexpandToolbar: handleReexpandToolbar,
     onResetToCanonical: handleResetToCanonical,
+    onReload: handleReload,
     onReloadOrStop: handleReloadOrStop,
     onToggleInfo: handleToggleInfo,
     onCloseInfo: handleCloseInfo,

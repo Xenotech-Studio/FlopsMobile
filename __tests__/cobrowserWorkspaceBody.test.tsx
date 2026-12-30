@@ -124,6 +124,7 @@ import {
   type CobrowserTabItem,
 } from '../src/utils/cobrowserTabs';
 import type { UseCobrowserTabsResult } from '../src/hooks/useCobrowserTabs';
+import { CobrowserBottomDock } from '../src/screens/chat/CobrowserWebViewPage';
 import type { SharedValue } from 'react-native-reanimated';
 
 const mockUseCobrowserTabs = jest.fn<
@@ -3148,6 +3149,82 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       );
     });
     expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('超过 8 个标签（横滚指示器）：ScrollView 滚动偏移实时同步至小胶囊展开起点偏置 collapsedPillOffsetXSV', async () => {
+    const manyTabs = Array.from({ length: 10 }, (_, idx) => ({
+      id: `t${idx + 1}`,
+      url: `https://site${idx + 1}.example.com/page`,
+      title: `Site ${idx + 1}`,
+    }));
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(manyTabs, { conversationId: 'conv-10tabs', remoteSelectedKey: 'shared:t9' }),
+    );
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 1,
+      layout: {
+        active_mode: 'cobrowser',
+        cobrowser: { open: true },
+      },
+    })!;
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={layout}
+          conversationId="conv-10tabs"
+          topInset={84}
+          bottomInset={180}
+          viewportBottomInset={220}
+          sheetTopY={{ value: 460 } as never}
+          sheetTopYMax={660}
+          settledSheetTopY={460}
+        />,
+      );
+    });
+
+    // 10 个标签（> MAX_STATIC_TABS=8）启用横向 ScrollView 指示器
+    const scrollCluster = tree.root.find(
+      (n) =>
+        n.props?.testID === 'collab-tab-indicator-cluster' &&
+        typeof n.props?.onScroll === 'function',
+    );
+    const rowWithLayout = tree.root.find(
+      (n) =>
+        n.props?.testID === 'collab-tab-indicator-scroll-row' &&
+        typeof n.props?.onLayout === 'function',
+    );
+    // 找到直接包裹活跃胶囊且挂载 handleActivePillLayout 的 Reanimated.View
+    const activePill = tree.root.findByProps({ testID: 'collab-tab-pill-cobrowser:shared:t9' });
+    let pillLayoutHost = activePill.parent;
+    while (pillLayoutHost && typeof pillLayoutHost.props?.onLayout !== 'function') {
+      pillLayoutHost = pillLayoutHost.parent;
+    }
+    expect(pillLayoutHost).toBeTruthy();
+
+    // 触发 ScrollView 视口宽（393）、内部行起点（rowX=12）、第 9 个胶囊布局（x=340, width=140）与横滚偏移（scrollX=127）
+    await act(async () => {
+      scrollCluster.props.onLayout({ nativeEvent: { layout: { width: 393, height: 40 } } });
+      rowWithLayout.props.onLayout({ nativeEvent: { layout: { x: 12, y: 0, width: 520, height: 28 } } });
+      pillLayoutHost!.props.onLayout({ nativeEvent: { layout: { x: 340, y: 0, width: 140, height: 28 } } });
+      scrollCluster.props.onScroll({ nativeEvent: { contentOffset: { x: 127, y: 0 } } });
+    });
+
+    // 验证 CobrowserBottomDock 收到的共享 collapsedPillOffsetXSV 与 collapsedPillWidthSV 精确匹配：
+    // pillViewportCenter = 12 + 340 + 70 - 127 = 295, viewportCenter = 196.5 => +98.5pt
+    const dockNode = tree.root.findByType(CobrowserBottomDock);
+    expect(dockNode.props.collapsedPillWidthSV.value).toBe(140);
+    expect(dockNode.props.collapsedPillOffsetXSV.value).toBeCloseTo(98.5, 5);
+
+    // 继续横滚到 scrollX=220，偏置实时更新为 295 - 93 - 196.5 = +5.5pt
+    await act(async () => {
+      scrollCluster.props.onScroll({ nativeEvent: { contentOffset: { x: 220, y: 0 } } });
+    });
+    expect(dockNode.props.collapsedPillOffsetXSV.value).toBeCloseTo(5.5, 5);
 
     await act(async () => {
       tree.unmount();

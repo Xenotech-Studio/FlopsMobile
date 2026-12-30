@@ -3987,20 +3987,49 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     const emptyHistoryBack = findPressable(tree, 'cobrowser-back-btn');
     expect(emptyHistoryBack.props.disabled).toBeFalsy();
     expect(tree.root.findAllByProps({ testID: 'cobrowser-nav-expand-btn' })).toHaveLength(0);
+    // 状态 A：空历史 (!back && !fwd) -> 左箭头仍可点击，无论是否正在加载均执行刷新（绝不切为 stopLoading），无障碍标签恒为「刷新网页」
+    expect(emptyHistoryBack.props.accessibilityLabel).toBe('刷新网页');
     expect(tree.root.findAllByProps({ testID: 'cobrowser-forward-btn' })).toHaveLength(0);
     act(() => {
       emptyHistoryBack.props.onPress();
     });
     expect(wvInst.reload).toHaveBeenCalledTimes(1);
     expect(wvInst.goBack).not.toHaveBeenCalled();
-
-    // 空历史加载中：点击左箭头沿现有刷新/停止语义执行 stopLoading() 而非 reload()
-    emitNav({ canGoBack: false, canGoForward: false, loading: true });
+    expect(wvInst.stopLoading).not.toHaveBeenCalled();
+    // 刷新立即进入加载态并显示进度条，完成 onLoadStart -> onLoadProgress -> onLoadEnd 后加载态收敛
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' }).length).toBeGreaterThan(0);
     act(() => {
-      findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadStart as (e: unknown) => void)({
+        nativeEvent: { url: 'https://docs.example.com/start' },
+      });
+      (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadProgress as (e: unknown) => void)({
+        nativeEvent: { progress: 0.7 },
+      });
+      (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e: unknown) => void)({
+        nativeEvent: { url: 'https://docs.example.com/start' },
+      });
     });
-    expect(wvInst.stopLoading).toHaveBeenCalledTimes(1);
-    expect(wvInst.reload).toHaveBeenCalledTimes(1);
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+
+    // 空历史加载中（loading=true）：点击左箭头仍必须执行 reload()（绝不复用 stopLoading），且无障碍标签仍为「刷新网页」
+    emitNav({ canGoBack: false, canGoForward: false, loading: true });
+    const loadingEmptyBack = findPressable(tree, 'cobrowser-back-btn');
+    expect(loadingEmptyBack.props.accessibilityLabel).toBe('刷新网页');
+    act(() => {
+      loadingEmptyBack.props.onPress();
+    });
+    expect(wvInst.reload).toHaveBeenCalledTimes(2);
+    expect(wvInst.stopLoading).not.toHaveBeenCalled();
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' }).length).toBeGreaterThan(0);
+    act(() => {
+      (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadStart as (e: unknown) => void)({
+        nativeEvent: { url: 'https://docs.example.com/start' },
+      });
+      (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e: unknown) => void)({
+        nativeEvent: { url: 'https://docs.example.com/start' },
+      });
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
     wvInst.reload.mockClear();
     wvInst.stopLoading.mockClear();
     emitNav({ canGoBack: false, canGoForward: false, loading: false });
@@ -4923,5 +4952,162 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
       Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
       Object.defineProperty(Platform, 'Version', { value: origVer, configurable: true });
     }
+  });
+
+  test('展开↔收起中途反向交互：展开中途点收起立即反向，收起中途点击收缩胶囊立即重新展开且收起后绝不残留拦截层', async () => {
+    const tab = makeTab('https://docs.example.com/reversal');
+    const sheetTopY = { value: 460 } as never;
+    const progressSV = { value: 0 };
+    const targetSV = { value: 0 };
+    const renderPage = (nonce: number) => (
+      <CobrowserWebViewPage
+        tab={tab}
+        accountKey="acct-rev"
+        conversationId="conv-rev"
+        isFocused
+        workspaceVisible
+        deviceSummary={ONLINE_SUMMARY}
+        onRefreshTabs={jest.fn()}
+        sheetTopY={sheetTopY}
+        sheetTopYMax={660}
+        topInset={84}
+        viewportBottomInset={200}
+        hostHeight={852}
+        toolbarToggleNonce={nonce}
+        toolbarProgressSV={progressSV as never}
+        toolbarTargetSV={targetSV as never}
+      />
+    );
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(renderPage(0));
+    });
+    expect(targetSV.value).toBe(0);
+
+    // 1) 展开工具栏 -> 进度尚在中途（0.45）时点收起 -> targetSV 立刻切回 0，并挂载收起中途反点承接层
+    await act(async () => {
+      tree.update(renderPage(1));
+    });
+    expect(targetSV.value).toBe(1);
+    progressSV.value = 0.45;
+    await act(async () => {
+      findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
+    });
+    expect(targetSV.value).toBe(0);
+
+    // 模拟收起弹簧仍在 0.45（尚未落回 <0.05）时触发 re-render，承接层允许用户点收缩中的胶囊立刻反向重展开
+    progressSV.value = 0.45;
+    await act(async () => {
+      tree.update(renderPage(1));
+    });
+    const reexpandCatch = tree.root.findAllByProps({ testID: 'cobrowser-collapse-reexpand-catch' });
+    if (reexpandCatch.length > 0) {
+      await act(async () => {
+        reexpandCatch[0].props.onPress();
+      });
+      expect(targetSV.value).toBe(1);
+      expect(
+        tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+      ).toBe('box-none');
+    }
+
+    // 2) 完全收起落位（progress=0）：承接层不存在，底部 dock 彻底回到 pointerEvents='none'
+    await act(async () => {
+      findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
+    });
+    progressSV.value = 0;
+    await act(async () => {
+      tree.update(renderPage(1));
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-collapse-reexpand-catch' })).toHaveLength(0);
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('none');
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('空历史首次未提交加载中（pre-commit loading=true）点击左箭头安全重建实例发起刷新，且提交后改为原地 reload 不重建', async () => {
+    const preCommitTab = makeTab('https://slow.example.com/delay');
+    const preCommitSheetY = { value: 480 } as never;
+    let preTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      preTree = TestRenderer.create(
+        <CobrowserWebViewPage
+          tab={preCommitTab}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-precommit"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          sheetTopY={preCommitSheetY}
+          sheetTopYMax={660}
+          topInset={96}
+          viewportBottomInset={200}
+        />,
+      );
+    });
+    const beforeInstanceKey = preTree.root.findByProps({
+      testID: `cobrowser-web-instance-${preCommitTab.key}`,
+    })._fiber.key;
+    const beforeWebViewProps = mockWebViewPropsLog[mockWebViewPropsLog.length - 1];
+    const preWebView = mockWebViewInstances[mockWebViewInstances.length - 1];
+    const preBackBtn = findPressable(preTree, 'cobrowser-back-btn');
+    expect(preBackBtn.props.accessibilityLabel).toBe('刷新网页');
+    expect(preTree.root.findAllByProps({ testID: 'cobrowser-dock-progress' }).length).toBeGreaterThan(0);
+
+    // 1) 未提交首导航加载中：WKWebView.reload() 为空操作，安全递增 reloadNonce 发起真实新请求，绝不调用 stopLoading
+    await act(async () => {
+      preBackBtn.props.onPress();
+    });
+    expect(preWebView.stopLoading).not.toHaveBeenCalled();
+    const afterInstanceKey = preTree.root.findByProps({
+      testID: `cobrowser-web-instance-${preCommitTab.key}`,
+    })._fiber.key;
+    expect(afterInstanceKey).not.toBe(beforeInstanceKey);
+
+    // 1b) 已废弃的旧未提交实例晚到 onLoadEnd 必须被 instanceIdentity 守卫拦截，绝不误清当前加载态
+    await act(async () => {
+      (beforeWebViewProps.onLoadEnd as (e: unknown) => void)({
+        nativeEvent: { url: 'https://slow.example.com/delay' },
+      });
+    });
+    expect(preTree.root.findAllByProps({ testID: 'cobrowser-dock-progress' }).length).toBeGreaterThan(0);
+
+    // 2) 新实例完成首次提交加载（onLoadEnd）：标记 hasCommitted=true，进度条收敛
+    await act(async () => {
+      (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e: unknown) => void)({
+        nativeEvent: { url: 'https://slow.example.com/delay' },
+      });
+    });
+    expect(preTree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+
+    // 3) 提交后再次点击左箭头（包括再次 loading=true 期间）：直接原地调用 webView.reload()，绝不重建实例、绝不丢失网页状态
+    const committedInst = mockWebViewInstances[mockWebViewInstances.length - 1];
+    await act(async () => {
+      (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onNavigationStateChange as (e: unknown) => void)({
+        url: 'https://slow.example.com/delay',
+        canGoBack: false,
+        canGoForward: false,
+        loading: true,
+      });
+    });
+    expect(findPressable(preTree, 'cobrowser-back-btn').props.accessibilityLabel).toBe('刷新网页');
+    await act(async () => {
+      findPressable(preTree, 'cobrowser-back-btn').props.onPress();
+    });
+    expect(committedInst.reload).toHaveBeenCalledTimes(1);
+    expect(committedInst.stopLoading).not.toHaveBeenCalled();
+    expect(
+      preTree.root.findByProps({ testID: `cobrowser-web-instance-${preCommitTab.key}` })._fiber.key,
+    ).toBe(afterInstanceKey);
+
+    await act(async () => {
+      preTree.unmount();
+    });
   });
 });

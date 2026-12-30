@@ -82,6 +82,7 @@ import {
   COBROWSER_TAB_PILL_HEIGHT,
   COBROWSER_WORKSPACE_FADE_HEIGHT,
   computeCobrowserTabIndicatorTransition,
+  computeCobrowserTabPillOffsetX,
   computeTabIndicatorLayout,
 } from '../../utils/cobrowserDockGeometry';
 import {
@@ -1433,6 +1434,9 @@ function TabIndicator({
   const activeToolbarProgressSV = toolbarProgressSV ?? fallbackToolbarProgressSV;
   const interactive = !hidden && !toolbarOpen;
   const clusterWidthRef = useRef(0);
+  const scrollViewportWidthRef = useRef(0);
+  const scrollRowXRef = useRef(0);
+  const scrollOffsetXRef = useRef(0);
   const activePillLayoutRef = useRef<{ x: number; width: number } | null>(null);
   const syncPillGeometry = useCallback(() => {
     const pillRect = activePillLayoutRef.current;
@@ -1441,19 +1445,51 @@ function TabIndicator({
       pillWidthSV.value = pillRect.width;
     }
     if (pillOffsetXSV) {
-      if (clusterWidthRef.current > 0 && !scrollable) {
-        const pillCenter = pillRect.x + pillRect.width / 2;
-        const clusterCenter = clusterWidthRef.current / 2;
-        pillOffsetXSV.value = pillCenter - clusterCenter;
-      } else {
-        pillOffsetXSV.value = 0;
-      }
+      pillOffsetXSV.value = computeCobrowserTabPillOffsetX({
+        scrollable,
+        pillX: pillRect.x,
+        pillWidth: pillRect.width,
+        viewportWidth: scrollable ? scrollViewportWidthRef.current : clusterWidthRef.current,
+        rowX: scrollable ? scrollRowXRef.current : 0,
+        scrollOffsetX: scrollable ? scrollOffsetXRef.current : 0,
+      });
     }
   }, [pillWidthSV, pillOffsetXSV, scrollable]);
+  useEffect(() => {
+    if (!scrollable) {
+      scrollOffsetXRef.current = 0;
+      scrollRowXRef.current = 0;
+    }
+    syncPillGeometry();
+  }, [scrollable, selectedKey, syncPillGeometry]);
   const handleClusterLayout = useCallback(
     (e: { nativeEvent: { layout: { width: number } } }) => {
       clusterWidthRef.current = e.nativeEvent.layout.width;
       syncPillGeometry();
+    },
+    [syncPillGeometry],
+  );
+  const handleScrollViewportLayout = useCallback(
+    (e: { nativeEvent: { layout: { width: number } } }) => {
+      scrollViewportWidthRef.current = e.nativeEvent.layout.width;
+      syncPillGeometry();
+    },
+    [syncPillGeometry],
+  );
+  const handleScrollRowLayout = useCallback(
+    (e: { nativeEvent: { layout: { x: number } } }) => {
+      scrollRowXRef.current = e.nativeEvent.layout.x;
+      syncPillGeometry();
+    },
+    [syncPillGeometry],
+  );
+  const handleScrollOffsetChange = useCallback(
+    (e: { nativeEvent: { contentOffset: { x: number } } }) => {
+      const nextX = e?.nativeEvent?.contentOffset?.x;
+      if (typeof nextX === 'number' && Number.isFinite(nextX)) {
+        scrollOffsetXRef.current = nextX;
+        syncPillGeometry();
+      }
     },
     [syncPillGeometry],
   );
@@ -1575,11 +1611,22 @@ function TabIndicator({
             scrollEnabled={interactive}
             pointerEvents={interactive ? 'auto' : 'none'}
             showsHorizontalScrollIndicator={false}
+            onLayout={handleScrollViewportLayout}
+            onScroll={handleScrollOffsetChange}
+            onScrollEndDrag={handleScrollOffsetChange}
+            onMomentumScrollEnd={handleScrollOffsetChange}
+            scrollEventThrottle={16}
             style={styles.tabStripCompactScroll}
             contentContainerStyle={styles.tabStripCompactScrollContent}
             testID="collab-tab-indicator-cluster"
           >
-            <Reanimated.View style={[styles.tabStripRow, dragStyle]}>{tabItems}</Reanimated.View>
+            <Reanimated.View
+              style={[styles.tabStripRow, dragStyle]}
+              onLayout={handleScrollRowLayout}
+              testID="collab-tab-indicator-scroll-row"
+            >
+              {tabItems}
+            </Reanimated.View>
           </ScrollView>
         ) : (
           <GestureDetector gesture={pan}>
