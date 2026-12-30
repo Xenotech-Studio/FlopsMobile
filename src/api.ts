@@ -2321,6 +2321,7 @@ export async function getLocalExecutorBgTaskDetail(
 export type CobrowserApiErrorCode =
   | 'unauthorized'
   | 'forbidden'
+  | 'conversation_not_found'
   | 'route_not_found'
   | 'bad_request'
   | 'http_error';
@@ -2370,6 +2371,13 @@ async function parseCobrowserApiError(
     });
   }
   if (status === 404) {
+    if (detail.toLowerCase() === 'conversation not found') {
+      return new CobrowserApiError('当前对话不存在或已被删除', {
+        status,
+        code: 'conversation_not_found',
+        detail,
+      });
+    }
     return new CobrowserApiError('当前服务端暂不支持该 CoBrowser 接口', {
       status,
       code: 'route_not_found',

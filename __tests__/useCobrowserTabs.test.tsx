@@ -649,4 +649,94 @@ describe('useCobrowserTabs: 独立并发结算、fail-closed 与协议回退', (
       tree.unmount();
     });
   });
+
+  test('真实后端 token 失效（设备目录先返回 403 Invalid access token 而 v2 挂起）立即清空并标记 authExpired；对话已删（v2 返回 404 Conversation not found）立即清态且不误回退 v1', async () => {
+    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+    mockGetSharedTabs.mockResolvedValueOnce({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://docs.example.com/live',
+          title: 'Live',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't1', revision: 1 },
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(<Harness conversationId="conv-1" />);
+    });
+    await flushMicrotasks();
+    expect(latest.tabKeys).toEqual(['shared:t1']);
+
+    // 1) 对话被删除后 v2 返回 404 Conversation not found：立即清空旧缓存、不误回退 v1
+    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+    mockGetSharedTabs.mockRejectedValueOnce(
+      new CobrowserApiError('当前对话不存在或已被删除', {
+        status: 404,
+        code: 'conversation_not_found',
+        detail: 'Conversation not found',
+      }),
+    );
+    act(() => {
+      latest.refresh({ silent: true });
+    });
+    await flushMicrotasks();
+    expect(latest.tabs).toEqual([]);
+    expect(latest.tabKeys).toEqual([]);
+    expect(latest.error).toContain('不存在或已被删除');
+    expect(mockGetWindows).not.toHaveBeenCalled();
+
+    // 恢复会话标签
+    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+    mockGetSharedTabs.mockResolvedValueOnce({
+      shared_tabs: [
+        {
+          shared_tab_id: 't1',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://docs.example.com/live2',
+          title: 'Live 2',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't1', revision: 2 },
+    });
+    act(() => {
+      latest.refresh({ silent: true });
+    });
+    await flushMicrotasks();
+    expect(latest.tabKeys).toEqual(['shared:t1']);
+
+    // 2) 真实后端 get_current_user_id 在 token 撤销后返回 403 {"detail":"Invalid access token"}：
+    //    即使先由 /api/local_executor/devices 返回而 v2 挂起，也必须立即清空并 abort v2
+    const devInvalidTok = createDeferred<unknown>();
+    const v2Hung = createDeferred<unknown>();
+    let capturedV2Signal: AbortSignal | undefined;
+    mockGetDevices.mockImplementationOnce(() => devInvalidTok.promise);
+    mockGetSharedTabs.mockImplementationOnce((_s: unknown, _cid: unknown, opts?: { signal?: AbortSignal }) => {
+      capturedV2Signal = opts?.signal;
+      return v2Hung.promise;
+    });
+    act(() => {
+      latest.refresh({ silent: true });
+    });
+    devInvalidTok.reject(
+      new CobrowserApiError('无权访问该执行端 (403)', {
+        status: 403,
+        code: 'forbidden',
+        detail: 'Invalid access token',
+      }),
+    );
+    await flushMicrotasks();
+    expect(latest.tabs).toEqual([]);
+    expect(latest.authExpired).toBe(true);
+    expect(capturedV2Signal?.aborted).toBe(true);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
 });

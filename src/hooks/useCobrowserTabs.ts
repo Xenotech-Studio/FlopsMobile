@@ -59,7 +59,32 @@ function httpStatusOf(err: unknown): number {
   return 0;
 }
 
+function errorDetailLowerOf(err: unknown): string {
+  if (err && typeof err === 'object' && typeof (err as { detail?: unknown }).detail === 'string') {
+    return (err as { detail: string }).detail.trim().toLowerCase();
+  }
+  return '';
+}
+
+/**
+ * 对齐服务端 `backend/subsystems/auth_system/current_user.py`:
+ *  - 缺/畸形 Authorization 头返回 401；
+ *  - access_token 失效/被撤销返回 403 且 detail="Invalid access token"。
+ */
+function isInvalidAccessTokenError(err: unknown): boolean {
+  const status = httpStatusOf(err);
+  if (status === 401) return true;
+  if (status === 403 && errorDetailLowerOf(err) === 'invalid access token') return true;
+  return false;
+}
+
+function isConversationNotFoundError(err: unknown): boolean {
+  if (err instanceof CobrowserApiError && err.code === 'conversation_not_found') return true;
+  return httpStatusOf(err) === 404 && errorDetailLowerOf(err) === 'conversation not found';
+}
+
 function isRouteNotFound(err: unknown): boolean {
+  if (isConversationNotFoundError(err)) return false;
   return (
     (err instanceof CobrowserApiError && err.code === 'route_not_found') ||
     httpStatusOf(err) === 404
@@ -283,6 +308,18 @@ export function useCobrowserTabs(params: {
         controller.abort();
       };
 
+      const terminateForConversationNotFound = (err: unknown) => {
+        if (!isStillCurrent()) return;
+        terminated = true;
+        clearTabs();
+        setAuthExpired(false);
+        setForbiddenError(null);
+        setError(errorMessageOf(err, '当前对话不存在或已被删除'));
+        setHasLoaded(true);
+        finishRoundFlags();
+        controller.abort();
+      };
+
       const applyTabsResult = (
         legacyWindows: RawCobrowserLegacyWindow[],
         legacyOk: boolean,
@@ -347,13 +384,16 @@ export function useCobrowserTabs(params: {
           },
           (e) => {
             if (!isStillCurrent() || isAbortError(e)) return;
-            const status = httpStatusOf(e);
-            if (status === 401) {
+            if (isInvalidAccessTokenError(e)) {
               terminateForUnauthorized(e);
               return;
             }
-            if (status === 403) {
+            if (httpStatusOf(e) === 403) {
               terminateForForbidden(e);
+              return;
+            }
+            if (isConversationNotFoundError(e)) {
+              terminateForConversationNotFound(e);
               return;
             }
             applyTabsResult([], false, e);
@@ -393,13 +433,16 @@ export function useCobrowserTabs(params: {
         },
         (err) => {
           if (!isStillCurrent() || isAbortError(err)) return;
-          const status = httpStatusOf(err);
-          if (status === 401) {
+          if (isInvalidAccessTokenError(err)) {
             terminateForUnauthorized(err);
             return;
           }
-          if (status === 403) {
+          if (httpStatusOf(err) === 403) {
             terminateForForbidden(err);
+            return;
+          }
+          if (isConversationNotFoundError(err)) {
+            terminateForConversationNotFound(err);
             return;
           }
           sharedDone = true;
@@ -453,10 +496,10 @@ export function useCobrowserTabs(params: {
         },
         (err) => {
           if (!isStillCurrent() || isAbortError(err)) return;
-          if (httpStatusOf(err) === 401) {
+          if (isInvalidAccessTokenError(err)) {
             terminateForUnauthorized(err);
           }
-          // 设备目录 403/5xx/断网不影响手机本地打开当前会话已有共享标签
+          // 设备目录非 token 失效类 403/5xx/断网不影响手机本地打开当前会话已有共享标签
         },
       );
     },
