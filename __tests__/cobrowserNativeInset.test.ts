@@ -3,11 +3,15 @@ import {
   COBROWSER_NATIVE_INSET_TIMEOUT_MS,
   applyCobrowserObscuredBottomInset,
   cancelCobrowserObscuredBottomInset,
+  cancelCobrowserReloadNative,
   clearCobrowserObscuredBottomInset,
+  cobrowserUrlsMatchIgnoringFragment,
   createOpaqueCobrowserNativeRequestToken,
   createOpaqueCobrowserNativeTargetId,
   isCobrowserNativeReloadSupported,
   isCobrowserObscuredInsetsSupported,
+  isPlainGetWebViewSource,
+  mayHaveDispatchedNativeReload,
   mayHaveMutatedNativeObscuredInset,
   reloadCobrowserWebViewNative,
 } from '../src/utils/cobrowserNativeInset';
@@ -245,9 +249,44 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
     expect(setObscuredBottomInset).not.toHaveBeenCalled();
   });
 
-  test('reloadCobrowserWebViewNative（iOS / Android 权威零重建刷新桥）：回执校验、失败闭环与超时隔离', async () => {
-    // 1) iOS：支持已提交原地 wkwebview_reload 与未提交/失败原地 wkwebview_load_request
+  test('reloadCobrowserWebViewNative（iOS / Android 权威零重建刷新桥）：回执校验、语义开关、超时精确取消与至多一次分类', async () => {
+    // 0) URL 忽略 fragment 比较与纯 GET source 判定
+    expect(
+      cobrowserUrlsMatchIgnoringFragment(
+        'https://EXAMPLE.com:443#top',
+        'https://example.com/',
+      ),
+    ).toBe(true);
+    expect(
+      cobrowserUrlsMatchIgnoringFragment(
+        'https://example.com/a?x=1',
+        'https://example.com/a?x=2',
+      ),
+    ).toBe(false);
+    expect(isPlainGetWebViewSource({ uri: 'https://example.com/p' })).toBe(true);
+    expect(isPlainGetWebViewSource({ uri: 'https://example.com/p', method: 'GET' })).toBe(true);
+    expect(isPlainGetWebViewSource({ uri: 'https://example.com/p', method: 'POST' })).toBe(false);
+    expect(isPlainGetWebViewSource({ uri: 'https://example.com/p', body: 'k=v' })).toBe(false);
+    expect(
+      isPlainGetWebViewSource({ uri: 'https://example.com/p', headers: { Authorization: 'x' } }),
+    ).toBe(false);
+    expect(isPlainGetWebViewSource({ html: '<p>hi</p>', uri: 'https://example.com/p' })).toBe(
+      false,
+    );
+
+    // 派发未知态（严禁重投）vs 明确未派发态
+    expect(mayHaveDispatchedNativeReload('timeout')).toBe(true);
+    expect(mayHaveDispatchedNativeReload('error')).toBe(true);
+    expect(mayHaveDispatchedNativeReload('unsafe_request_semantics')).toBe(false);
+    expect(mayHaveDispatchedNativeReload('cancelled')).toBe(false);
+    expect(mayHaveDispatchedNativeReload('not_visible')).toBe(false);
+    expect(mayHaveDispatchedNativeReload('not_found')).toBe(false);
+    expect(mayHaveDispatchedNativeReload('module_missing')).toBe(false);
+    expect(mayHaveDispatchedNativeReload('reload_unavailable')).toBe(false);
+
+    // 1) iOS：支持已提交原地 wkwebview_reload、未提交/失败纯 GET wkwebview_load_request、语义不安全拒绝与超时精确取消
     Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+    const iosCancel = jest.fn();
     const iosReload = jest
       .fn()
       .mockResolvedValueOnce({
@@ -265,16 +304,19 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
       .mockResolvedValueOnce({
         reloaded: false,
         method: 'none',
-        reason: 'not_found',
+        reason: 'unsafe_request_semantics',
         requestToken: 'cbreq_r3',
-      });
+      })
+      .mockImplementationOnce(() => new Promise(() => {}));
     NativeModules.FlopsWebViewInsetModule = {
       isNativeReloadSupported: true,
       reloadWebView: iosReload,
+      cancelReloadWebView: iosCancel,
     };
     expect(isCobrowserNativeReloadSupported()).toBe(true);
     await expect(
       reloadCobrowserWebViewNative('cbwv_10_ios', 'http://localtest.me:18932/probe/uncommitted', {
+        allowInitialGetReplay: true,
         requestToken: 'cbreq_r1',
       }),
     ).resolves.toEqual({
@@ -283,8 +325,16 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
       reason: 'ok',
       requestToken: 'cbreq_r1',
     });
+    expect(iosReload).toHaveBeenNthCalledWith(
+      1,
+      'cbwv_10_ios',
+      'http://localtest.me:18932/probe/uncommitted',
+      true,
+      'cbreq_r1',
+    );
     await expect(
       reloadCobrowserWebViewNative('cbwv_10_ios', 'http://localtest.me:18932/probe/committed', {
+        allowInitialGetReplay: false,
         requestToken: 'cbreq_r2',
       }),
     ).resolves.toEqual({
@@ -294,17 +344,37 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
       requestToken: 'cbreq_r2',
     });
     await expect(
-      reloadCobrowserWebViewNative('cbwv_10_stale', 'http://localtest.me:18932/probe/idle', {
+      reloadCobrowserWebViewNative('cbwv_10_ios', 'http://localtest.me:18932/probe/redirect-start', {
+        allowInitialGetReplay: false,
         requestToken: 'cbreq_r3',
       }),
     ).resolves.toEqual({
       reloaded: false,
       method: 'none',
-      reason: 'not_found',
+      reason: 'unsafe_request_semantics',
       requestToken: 'cbreq_r3',
     });
 
-    // 2) Android：路由至 FlopsWebViewControlModule.reloadWebView
+    // 超时场景：精确取消本次 token 并返回 timeout
+    await expect(
+      reloadCobrowserWebViewNative('cbwv_10_ios', 'http://localtest.me:18932/probe/hang', {
+        allowInitialGetReplay: true,
+        requestToken: 'cbreq_r_timeout',
+        timeoutMs: 15,
+      }),
+    ).resolves.toEqual({
+      reloaded: false,
+      method: 'none',
+      reason: 'timeout',
+      requestToken: 'cbreq_r_timeout',
+    });
+    expect(iosCancel).toHaveBeenCalledWith('cbwv_10_ios', 'cbreq_r_timeout');
+
+    // 实例级失效取消（空 token）
+    cancelCobrowserReloadNative('cbwv_10_ios', '');
+    expect(iosCancel).toHaveBeenCalledWith('cbwv_10_ios', '');
+
+    // 2) Android：路由至 FlopsWebViewControlModule.reloadWebView / cancelReloadWebView
     Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
     const androidReload = jest.fn().mockResolvedValue({
       reloaded: true,
@@ -312,13 +382,16 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
       reason: 'ok',
       requestToken: 'cbreq_a1',
     });
+    const androidCancel = jest.fn();
     NativeModules.FlopsWebViewControlModule = {
       isNativeReloadSupported: true,
       reloadWebView: androidReload,
+      cancelReloadWebView: androidCancel,
     };
     expect(isCobrowserNativeReloadSupported()).toBe(true);
     await expect(
       reloadCobrowserWebViewNative('cbwv_11_and', 'https://docs.example.com/slow', {
+        allowInitialGetReplay: true,
         requestToken: 'cbreq_a1',
       }),
     ).resolves.toEqual({
@@ -330,14 +403,18 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
     expect(androidReload).toHaveBeenCalledWith(
       'cbwv_11_and',
       'https://docs.example.com/slow',
+      true,
       'cbreq_a1',
     );
+    cancelCobrowserReloadNative('cbwv_11_and', 'cbreq_a1');
+    expect(androidCancel).toHaveBeenCalledWith('cbwv_11_and', 'cbreq_a1');
 
     // 3) 模块缺失（未重编旧二进制）明确返回 module_missing
     NativeModules.FlopsWebViewControlModule = undefined;
     expect(isCobrowserNativeReloadSupported()).toBe(false);
     await expect(
       reloadCobrowserWebViewNative('cbwv_11_and', 'https://docs.example.com/slow', {
+        allowInitialGetReplay: true,
         requestToken: 'cbreq_a2',
       }),
     ).resolves.toEqual({

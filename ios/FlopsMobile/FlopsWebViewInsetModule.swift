@@ -29,7 +29,23 @@ final class FlopsWebViewInsetModule: NSObject {
   /// Accessed exclusively on the main queue.
   private var pendingById: [String: PendingRequest] = [:]
 
+  /// Thread-safe cancellation & lifecycle invalidation state for `reloadWebView` / `cancelReloadWebView`.
+  /// Checked synchronously on the bridge thread upon enqueue AND re-checked on the main queue
+  /// immediately before mutating `WKWebView`.
+  ///
+  /// Honest async boundary: if a JS teardown/revocation arrives AFTER the main-queue block has
+  /// already called `webView.reload()` or `webView.load(_:)`, that already-dispatched native
+  /// navigation cannot be retroactively un-sent across the thread boundary (JS unmounts/destroys
+  /// the WebView and ignores stale events). Anything still queued before execution IS dropped.
+  private let reloadStateLock = NSLock()
+  private var nextReloadSeq: UInt64 = 1
+  private var cancelledReloadTokens: Set<String> = []
+  private var cancelledReloadTokenOrder: [String] = []
+  private var invalidatedBeforeSeqById: [String: UInt64] = [:]
+  private static let maxTrackedCancelledTokens = 512
+
   private static let nativeIdSelector = NSSelectorFromString("nativeId")
+  private static let sourceSelector = NSSelectorFromString("source")
 
   @objc static func requiresMainQueueSetup() -> Bool {
     return false
@@ -130,19 +146,53 @@ final class FlopsWebViewInsetModule: NSObject {
     }
   }
 
-  /// Authoritative, zero-remount native reload for a strictly matched attached `WKWebView`.
+  /// Cancels queued `reloadWebView` commands prior to main-queue execution:
+  /// - Non-empty `requestToken`: cancels ONLY that exact request token (e.g. JS timeout / supersede);
+  /// - Empty `requestToken`: invalidates ALL reload commands enqueued on `nativeId` prior to this
+  ///   call (used on hide/background/revocation/session switch/unmount/stop), while allowing future
+  ///   reloads on the same retained tab if the user later returns to it.
+  @objc(cancelReloadWebView:requestToken:)
+  func cancelReloadWebView(_ nativeId: String, requestToken: String) {
+    let trimmedId = nativeId.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedToken = requestToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    reloadStateLock.lock()
+    defer { reloadStateLock.unlock() }
+    if !trimmedToken.isEmpty {
+      if cancelledReloadTokens.insert(trimmedToken).inserted {
+        cancelledReloadTokenOrder.append(trimmedToken)
+        if cancelledReloadTokenOrder.count > Self.maxTrackedCancelledTokens {
+          let evicted = cancelledReloadTokenOrder.removeFirst()
+          cancelledReloadTokens.remove(evicted)
+        }
+      }
+    } else if !trimmedId.isEmpty {
+      invalidatedBeforeSeqById[trimmedId] = nextReloadSeq
+    }
+  }
+
+  /// Authoritative, at-most-once, zero-remount native reload for a strictly matched visible `WKWebView`.
   ///
-  /// Uses WebKit's real `backForwardList.currentItem` and `WKWebView.reload()` return value
-  /// instead of guessing commit state from JS `onLoadEnd`:
-  /// - If a document has actually committed (`currentItem != nil`), calls `[webView reload]`
-  ///   in-place (preserving instance identity, cookies, history, and subresource state);
-  /// - Only when NO document has ever committed (`currentItem == nil`, e.g. initial uncommitted
-  ///   provisional load or failed initial load) or `reload()` returns `nil`, falls back to
-  ///   `[webView loadRequest:]` with the validated http(s) `fallbackUrl` on the SAME `WKWebView`.
-  @objc(reloadWebView:fallbackUrl:requestToken:resolver:rejecter:)
+  /// Uses WebKit's real `backForwardList.currentItem` and `WKWebView.reload()` return value:
+  /// - Before executing on main queue, re-verifies token/lifecycle cancellation, foreground window
+  ///   attachment, unambiguous single host/WKWebView, and ancestor view visibility;
+  /// - If a document has committed (`currentItem != nil`), delegates directly to `webView.reload()`
+  ///   (preserving WebKit's own method/headers/body/redirect semantics); never fabricates a GET over
+  ///   a committed entry if `reload()` returns `nil`;
+  /// - When NO document has committed (`currentItem == nil`), ONLY replays a plain GET to
+  ///   `expectedInitialUrl` if ALL fail-closed semantics checks pass:
+  ///     1) `allowInitialGetReplay == true` (JS confirmed plain GET source and zero provisional
+  ///        redirect / form-submit divergence);
+  ///     2) Valid http(s) `expectedInitialUrl` with non-empty host and no credentials;
+  ///     3) Enclosing `RNCWebViewImpl.source` (when present) confirms no `html`, no non-GET `method`,
+  ///        no `body`, no `headers`, and `uri` matching `expectedInitialUrl`;
+  ///     4) Live `webView.url` (when non-nil and not `about:blank`) matches `expectedInitialUrl`
+  ///        ignoring `#fragment` (rejects uncommitted 302/307/308 redirect divergence).
+  ///   Otherwise fails closed with `reason: "unsafe_request_semantics"` without issuing any request.
+  @objc(reloadWebView:expectedInitialUrl:allowInitialGetReplay:requestToken:resolver:rejecter:)
   func reloadWebView(
     _ nativeId: String,
-    fallbackUrl: String,
+    expectedInitialUrl: String,
+    allowInitialGetReplay: Bool,
     requestToken: String,
     resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter _reject: @escaping RCTPromiseRejectBlock
@@ -159,38 +209,122 @@ final class FlopsWebViewInsetModule: NSObject {
       ])
       return
     }
-    let trimmedFallback = fallbackUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedExpected = expectedInitialUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    reloadStateLock.lock()
+    let preCancelled = cancelledReloadTokens.contains(safeToken)
+    let enqueueSeq = nextReloadSeq
+    nextReloadSeq += 1
+    reloadStateLock.unlock()
+
+    if preCancelled {
+      resolve([
+        "reloaded": false,
+        "method": "none",
+        "reason": "cancelled",
+        "requestToken": safeToken,
+      ])
+      return
+    }
 
     DispatchQueue.main.async {
-      switch Self.locateUniqueAttachedWebView(forNativeId: trimmedId) {
-      case .found(let webView):
-        if webView.backForwardList.currentItem != nil, webView.reload() != nil {
+      self.reloadStateLock.lock()
+      let isCancelled =
+        self.cancelledReloadTokens.contains(safeToken)
+        || enqueueSeq < (self.invalidatedBeforeSeqById[trimmedId] ?? 0)
+      self.reloadStateLock.unlock()
+
+      if isCancelled {
+        resolve([
+          "reloaded": false,
+          "method": "none",
+          "reason": "cancelled",
+          "requestToken": safeToken,
+        ])
+        return
+      }
+
+      switch Self.locateUniqueAttachedHostAndWebView(forNativeId: trimmedId) {
+      case .found(let host, let webView):
+        guard Self.isViewChainVisible(webView) else {
           resolve([
-            "reloaded": true,
-            "method": "wkwebview_reload",
-            "reason": "ok",
+            "reloaded": false,
+            "method": "none",
+            "reason": "not_visible",
             "requestToken": safeToken,
           ])
           return
         }
-        guard let validUrl = Self.validatedHttpUrl(from: trimmedFallback) else {
-          if webView.reload() != nil {
-            resolve([
-              "reloaded": true,
-              "method": "wkwebview_reload",
-              "reason": "ok",
-              "requestToken": safeToken,
-            ])
-          } else {
+
+        if let currentItem = webView.backForwardList.currentItem {
+          let committedUrl = currentItem.url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !committedUrl.isEmpty && committedUrl.lowercased() != "about:blank" {
+            if webView.reload() != nil {
+              resolve([
+                "reloaded": true,
+                "method": "wkwebview_reload",
+                "reason": "ok",
+                "requestToken": safeToken,
+              ])
+            } else {
+              resolve([
+                "reloaded": false,
+                "method": "none",
+                "reason": "reload_unavailable",
+                "requestToken": safeToken,
+              ])
+            }
+            return
+          }
+        }
+
+        // Branch B: currentItem == nil (uncommitted provisional load or failed initial load).
+        // Never fabricate a GET when request semantics cannot be proven identical to the original
+        // plain-GET initial load (e.g. POST/body/headers/html source or provisional redirect).
+        guard allowInitialGetReplay else {
+          resolve([
+            "reloaded": false,
+            "method": "none",
+            "reason": "unsafe_request_semantics",
+            "requestToken": safeToken,
+          ])
+          return
+        }
+        guard let validUrl = Self.validatedHttpUrl(from: trimmedExpected) else {
+          resolve([
+            "reloaded": false,
+            "method": "none",
+            "reason": "invalid_url",
+            "requestToken": safeToken,
+          ])
+          return
+        }
+        if let nativeSource = Self.findEnclosingSourceDictionary(from: webView, upTo: host) {
+          guard Self.isPlainGetSource(nativeSource, matching: validUrl) else {
             resolve([
               "reloaded": false,
               "method": "none",
-              "reason": "invalid_url",
+              "reason": "unsafe_request_semantics",
               "requestToken": safeToken,
             ])
+            return
           }
-          return
         }
+        if let liveUrl = webView.url {
+          let liveAbs = liveUrl.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !liveAbs.isEmpty && liveAbs.lowercased() != "about:blank" {
+            guard Self.urlsMatchIgnoringFragment(liveUrl, validUrl) else {
+              resolve([
+                "reloaded": false,
+                "method": "none",
+                "reason": "unsafe_request_semantics",
+                "requestToken": safeToken,
+              ])
+              return
+            }
+          }
+        }
+
         let req = URLRequest(url: validUrl, cachePolicy: .reloadIgnoringLocalCacheData)
         webView.load(req)
         resolve([
@@ -245,6 +379,114 @@ final class FlopsWebViewInsetModule: NSObject {
     return comps.url
   }
 
+  private static func normalizedComparableUrlKey(from url: URL) -> String? {
+    guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: true),
+          let scheme = comps.scheme?.lowercased(),
+          scheme == "http" || scheme == "https",
+          let host = comps.host?.lowercased(),
+          !host.isEmpty,
+          comps.user == nil,
+          comps.password == nil
+    else {
+      return nil
+    }
+    let defaultPort = scheme == "https" ? 443 : 80
+    let portPart: String
+    if let port = comps.port, port != defaultPort {
+      portPart = ":\(port)"
+    } else {
+      portPart = ""
+    }
+    let pathPart = comps.percentEncodedPath.isEmpty ? "/" : comps.percentEncodedPath
+    let queryPart = comps.percentEncodedQuery.map { "?\($0)" } ?? ""
+    return "\(scheme)://\(host)\(portPart)\(pathPart)\(queryPart)"
+  }
+
+  private static func urlsMatchIgnoringFragment(_ lhs: URL, _ rhs: URL) -> Bool {
+    guard let a = normalizedComparableUrlKey(from: lhs),
+          let b = normalizedComparableUrlKey(from: rhs)
+    else {
+      return false
+    }
+    return a == b
+  }
+
+  private static func readSourceDictionary(of view: UIView) -> NSDictionary? {
+    guard view.responds(to: sourceSelector),
+          let method = class_getInstanceMethod(type(of: view), sourceSelector)
+    else {
+      return nil
+    }
+    let retType = method_copyReturnType(method)
+    defer { free(retType) }
+    guard retType.pointee == CChar(UInt8(ascii: "@")) else { return nil }
+    guard let unmanaged = view.perform(sourceSelector) else { return nil }
+    return unmanaged.takeUnretainedValue() as? NSDictionary
+  }
+
+  private static func findEnclosingSourceDictionary(
+    from webView: WKWebView,
+    upTo host: UIView
+  ) -> NSDictionary? {
+    var cur: UIView? = webView.superview
+    while let view = cur {
+      if let dict = readSourceDictionary(of: view) {
+        return dict
+      }
+      if view === host {
+        break
+      }
+      cur = view.superview
+    }
+    return nil
+  }
+
+  private static func isPlainGetSource(_ dict: NSDictionary, matching expectedUrl: URL) -> Bool {
+    if let html = dict["html"] as? String,
+       !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      return false
+    }
+    if let method = dict["method"] as? String {
+      let trimmed = method.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty && trimmed.uppercased() != "GET" {
+        return false
+      }
+    }
+    if let bodyStr = dict["body"] as? String, !bodyStr.isEmpty {
+      return false
+    }
+    if let bodyData = dict["body"] as? Data, !bodyData.isEmpty {
+      return false
+    }
+    if let headersDict = dict["headers"] as? NSDictionary, headersDict.count > 0 {
+      return false
+    }
+    if let headersArr = dict["headers"] as? NSArray, headersArr.count > 0 {
+      return false
+    }
+    guard let rawUri = dict["uri"] as? String,
+          let sourceUrl = validatedHttpUrl(from: rawUri.trimmingCharacters(in: .whitespacesAndNewlines))
+    else {
+      return false
+    }
+    return urlsMatchIgnoringFragment(sourceUrl, expectedUrl)
+  }
+
+  private static func isViewChainVisible(_ leaf: UIView) -> Bool {
+    var cur: UIView? = leaf
+    while let view = cur {
+      if view.isHidden || view.alpha <= 0.01 {
+        return false
+      }
+      if view is UIWindow {
+        return true
+      }
+      cur = view.superview
+    }
+    return false
+  }
+
   private func settlePendingOnMain(
     nativeId: String,
     expectedToken: String,
@@ -267,7 +509,7 @@ final class FlopsWebViewInsetModule: NSObject {
     }
 
     switch Self.locateUniqueAttachedWebView(forNativeId: nativeId) {
-    case .found(let webView):
+    case .found(_, let webView):
       var next = webView.obscuredContentInsets
       if abs(next.bottom - bottom) > 0.5 {
         next.bottom = bottom
@@ -364,7 +606,7 @@ final class FlopsWebViewInsetModule: NSObject {
   }
 
   private enum TargetLookupResult {
-    case found(WKWebView)
+    case found(UIView, WKWebView)
     case hostNotFound
     case webViewNotFound
     case ambiguousTarget
@@ -391,7 +633,9 @@ final class FlopsWebViewInsetModule: NSObject {
     return windows
   }
 
-  private static func locateUniqueAttachedWebView(forNativeId target: String) -> TargetLookupResult {
+  private static func locateUniqueAttachedHostAndWebView(
+    forNativeId target: String
+  ) -> TargetLookupResult {
     let windows = candidateForegroundWindows()
     guard !windows.isEmpty else { return .hostNotFound }
 
@@ -415,7 +659,11 @@ final class FlopsWebViewInsetModule: NSObject {
     guard let webView = webViews.first else {
       return .webViewNotFound
     }
-    return .found(webView)
+    return .found(host, webView)
+  }
+
+  private static func locateUniqueAttachedWebView(forNativeId target: String) -> TargetLookupResult {
+    return locateUniqueAttachedHostAndWebView(forNativeId: target)
   }
 
   private static func readNativeId(of view: UIView) -> String? {

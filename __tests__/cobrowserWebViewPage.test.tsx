@@ -5032,9 +5032,15 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
   test('权威原生零重建刷新桥：首次未提交、已提交未结束、加载失败后、普通空闲均零重建，且旧账号/旧实例回调与晚到失败回执严禁污染新会话', async () => {
     const origNativeMod = NativeModules.FlopsWebViewInsetModule;
     let deferredResolve: ((v: unknown) => void) | null = null;
+    const nativeCancelReloadSpy = jest.fn();
     const nativeReloadSpy = jest.fn(
-      (nativeId: string, fallbackUrl: string, requestToken: string) => {
-        if (fallbackUrl.includes('deferred-stale')) {
+      (
+        nativeId: string,
+        expectedInitialUrl: string,
+        _allowInitialGetReplay: boolean,
+        requestToken: string,
+      ) => {
+        if (expectedInitialUrl.includes('deferred-stale')) {
           return new Promise((resolve) => {
             deferredResolve = resolve;
           });
@@ -5051,6 +5057,7 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
       isObscuredContentInsetsSupported: false,
       isNativeReloadSupported: true,
       reloadWebView: nativeReloadSpy,
+      cancelReloadWebView: nativeCancelReloadSpy,
     };
 
     try {
@@ -5085,7 +5092,7 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
       expect(typeof initialNativeId).toBe('string');
       const wvInst = mockWebViewInstances[mockWebViewInstances.length - 1];
 
-      // 1) 首次未提交加载中（onLoadEnd 未到）：走原生 reloadWebView，零重建（key & nativeID 均不变），绝不调用 stopLoading
+      // 1) 首次未提交加载中（onLoadEnd 未到）：走原生 reloadWebView（allowInitialGetReplay=true），零重建，绝不调用 stopLoading
       expect(findPressable(preTree, 'cobrowser-back-btn').props.accessibilityLabel).toBe('刷新网页');
       await act(async () => {
         findPressable(preTree, 'cobrowser-back-btn').props.onPress();
@@ -5093,7 +5100,9 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
       expect(nativeReloadSpy).toHaveBeenCalledTimes(1);
       expect(nativeReloadSpy.mock.calls[0][0]).toBe(initialNativeId);
       expect(nativeReloadSpy.mock.calls[0][1]).toBe('https://slow.example.com/probe');
+      expect(nativeReloadSpy.mock.calls[0][2]).toBe(true);
       expect(wvInst.stopLoading).not.toHaveBeenCalled();
+      expect(wvInst.reload).not.toHaveBeenCalled();
       expect(
         preTree.root.findByProps({ testID: `cobrowser-web-instance-${slowTab.key}` })._fiber.key,
       ).toBe(initialKey);
@@ -5131,22 +5140,27 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
         preTree.root.findByProps({ testID: `cobrowser-web-instance-${slowTab.key}` })._fiber.key,
       ).toBe(initialKey);
 
-      // 4) 切账号/会话后：保留的旧按钮闭包与晚到失败原生回执严禁触发新账号 WebView 的 reload()
+      // 4) 切账号/会话后：立刻取消旧实例排队刷新，保留的旧按钮闭包与晚到失败原生回执严禁触发新账号 WebView 的 reload()
       const deferredTab = makeTab('https://slow.example.com/deferred-stale');
       await act(async () => {
         preTree.update(renderFor('u1|https://flops.test', 'conv-old', deferredTab));
       });
+      const oldTargetId = preTree.root.findByProps({
+        testID: `cobrowser-web-instance-${deferredTab.key}`,
+      }).props.nativeID;
       const staleBackOnPress = findPressable(preTree, 'cobrowser-back-btn').props.onPress;
       await act(async () => {
         staleBackOnPress();
       });
       expect(deferredResolve).not.toBeNull();
 
-      // 切换到新账号 u2
+      // 切换到新账号 u2 -> 立即向原生取消旧实例所有排队中的刷新命令
+      nativeCancelReloadSpy.mockClear();
       const newTab = makeTab('https://fresh.example.com/account-b');
       await act(async () => {
         preTree.update(renderFor('u2|https://flops.test', 'conv-new', newTab));
       });
+      expect(nativeCancelReloadSpy).toHaveBeenCalledWith(oldTargetId, '');
       const newWvInst = mockWebViewInstances[mockWebViewInstances.length - 1];
       const callsBeforeStale = nativeReloadSpy.mock.calls.length;
 
@@ -5172,6 +5186,224 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
         preTree.unmount();
       });
     } finally {
+      NativeModules.FlopsWebViewInsetModule = origNativeMod;
+    }
+  });
+
+  test('单次操作至多一次派发（超时/丢回执/异常不重投）+ 未提交重定向/表单语义拒绝 + 原生桥缺失同步回退', async () => {
+    const origNativeMod = NativeModules.FlopsWebViewInsetModule;
+    const nativeCancelReloadSpy = jest.fn();
+    let mode: 'hang' | 'reject' | 'unsafe' = 'hang';
+    let lastToken = '';
+    const nativeReloadSpy = jest.fn(
+      (
+        _nativeId: string,
+        _expectedInitialUrl: string,
+        _allowInitialGetReplay: boolean,
+        requestToken: string,
+      ) => {
+        lastToken = requestToken;
+        if (mode === 'hang') {
+          // 模拟原生已执行但回执丢失/永久挂起
+          return new Promise(() => {});
+        }
+        if (mode === 'reject') {
+          return Promise.reject(new Error('bridge fault'));
+        }
+        return Promise.resolve({
+          reloaded: false,
+          method: 'none',
+          reason: 'unsafe_request_semantics',
+          requestToken,
+        });
+      },
+    );
+    NativeModules.FlopsWebViewInsetModule = {
+      isObscuredContentInsetsSupported: false,
+      isNativeReloadSupported: true,
+      reloadWebView: nativeReloadSpy,
+      cancelReloadWebView: nativeCancelReloadSpy,
+    };
+
+    jest.useFakeTimers();
+    try {
+      const tabItem = makeTab('https://redirect.example.com/start');
+      const sheetY = { value: 480 } as never;
+      const renderTree = (opts?: { workspaceVisible?: boolean }) => (
+        <CobrowserWebViewPage
+          tab={tabItem}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-at-most-once"
+          isFocused
+          workspaceVisible={opts?.workspaceVisible ?? true}
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          sheetTopY={sheetY}
+          sheetTopYMax={660}
+          topInset={96}
+          viewportBottomInset={200}
+        />
+      );
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(renderTree());
+      });
+      const targetId = tree.root.findByProps({
+        testID: `cobrowser-web-instance-${tabItem.key}`,
+      }).props.nativeID;
+      const wvInst = mockWebViewInstances[mockWebViewInstances.length - 1];
+
+      // 1) 原生回执挂起/超时：精确取消本次 token，绝不重投 webView.reload()（保证单次点击至多一次派发）
+      mode = 'hang';
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      expect(nativeReloadSpy).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        jest.advanceTimersByTime(1600);
+        await Promise.resolve();
+      });
+      expect(nativeCancelReloadSpy).toHaveBeenCalledWith(targetId, lastToken);
+      expect(wvInst.reload).not.toHaveBeenCalled();
+
+      // 2) 原生调用抛错（结果未知）：同样精确取消并严禁二次重投 webView.reload()
+      mode = 'reject';
+      nativeCancelReloadSpy.mockClear();
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+        await Promise.resolve();
+      });
+      expect(nativeReloadSpy).toHaveBeenCalledTimes(2);
+      expect(nativeCancelReloadSpy).toHaveBeenCalledWith(targetId, lastToken);
+      expect(wvInst.reload).not.toHaveBeenCalled();
+
+      // 3) 未提交前发生 302 重定向并加载失败：allowInitialGetReplay 降为 false；原生返回 unsafe_request_semantics 时不重投、不吞掉错误页并展示明确提示
+      mode = 'unsafe';
+      await act(async () => {
+        const wvProps = mockWebViewPropsLog[mockWebViewPropsLog.length - 1];
+        (wvProps.onShouldStartLoadWithRequest as (r: unknown) => boolean)({
+          url: 'https://redirect.example.com/step2',
+          isTopFrame: true,
+          navigationType: 'other',
+        });
+        (wvProps.onError as (e: unknown) => void)({
+          nativeEvent: {
+            code: -1005,
+            description: 'network lost after redirect',
+            url: 'https://redirect.example.com/step2',
+          },
+        });
+        (wvProps.onLoadEnd as (e: unknown) => void)({
+          nativeEvent: { url: 'https://redirect.example.com/step2' },
+        });
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-webview-error-overlay' }).length).toBeGreaterThan(0);
+
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+        await Promise.resolve();
+      });
+      expect(nativeReloadSpy).toHaveBeenCalledTimes(3);
+      // 明确向原生传递 allowInitialGetReplay=false
+      expect(nativeReloadSpy.mock.calls[2][2]).toBe(false);
+      // 绝不回退重投 webView.reload()，且保留错误页并给出明确不可安全刷新提示
+      expect(wvInst.reload).not.toHaveBeenCalled();
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-webview-error-overlay' }).length).toBeGreaterThan(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' }).length).toBeGreaterThan(0);
+
+      // 4) 表单提交（formsubmit）同样标记 allowInitialGetReplay=false
+      const formTab = makeTab('https://form.example.com/checkout');
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={formTab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-form-guard"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={1}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetY}
+            sheetTopYMax={660}
+            topInset={96}
+            viewportBottomInset={200}
+          />,
+        );
+      });
+      await act(async () => {
+        const wvProps = mockWebViewPropsLog[mockWebViewPropsLog.length - 1];
+        (wvProps.onShouldStartLoadWithRequest as (r: unknown) => boolean)({
+          url: 'https://form.example.com/checkout',
+          isTopFrame: true,
+          navigationType: 'formsubmit',
+        });
+      });
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+        await Promise.resolve();
+      });
+      expect(nativeReloadSpy.mock.calls[nativeReloadSpy.mock.calls.length - 1][2]).toBe(false);
+
+      // 5) 收起工作区（!isPageActive）立即按实例级空 token 取消排队原生刷新
+      const formTargetId = tree.root.findByProps({
+        testID: `cobrowser-web-instance-${formTab.key}`,
+      }).props.nativeID;
+      nativeCancelReloadSpy.mockClear();
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={formTab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-form-guard"
+            isFocused
+            workspaceVisible={false}
+            toolbarToggleNonce={1}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetY}
+            sheetTopYMax={660}
+            topInset={96}
+            viewportBottomInset={200}
+          />,
+        );
+      });
+      expect(nativeCancelReloadSpy).toHaveBeenCalledWith(formTargetId, '');
+
+      // 6) 原生桥确定不可用（module_missing）时才同步回退调用 webView.reload() 恰好一次
+      NativeModules.FlopsWebViewInsetModule = undefined;
+      await act(async () => {
+        tree.update(
+          <CobrowserWebViewPage
+            tab={formTab}
+            accountKey="u1|https://flops.test"
+            conversationId="conv-form-guard"
+            isFocused
+            workspaceVisible
+            toolbarToggleNonce={2}
+            deviceSummary={ONLINE_SUMMARY}
+            onRefreshTabs={jest.fn()}
+            sheetTopY={sheetY}
+            sheetTopYMax={660}
+            topInset={96}
+            viewportBottomInset={200}
+          />,
+        );
+      });
+      const formWvInst = mockWebViewInstances[mockWebViewInstances.length - 1];
+      formWvInst.reload.mockClear();
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      expect(formWvInst.reload).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      jest.useRealTimers();
       NativeModules.FlopsWebViewInsetModule = origNativeMod;
     }
   });

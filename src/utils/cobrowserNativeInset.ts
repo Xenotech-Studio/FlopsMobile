@@ -41,18 +41,22 @@ type FlopsWebViewInsetNativeModule = {
   cancelObscuredBottomInset?: (nativeId: string, requestToken: string) => void;
   reloadWebView?: (
     nativeId: string,
-    fallbackUrl: string,
+    expectedInitialUrl: string,
+    allowInitialGetReplay: boolean,
     requestToken: string,
   ) => Promise<RawNativeReloadReceipt> | RawNativeReloadReceipt | void;
+  cancelReloadWebView?: (nativeId: string, requestToken: string) => void;
 };
 
 type FlopsWebViewControlNativeModule = {
   isNativeReloadSupported?: boolean;
   reloadWebView?: (
     nativeId: string,
-    fallbackUrl: string,
+    expectedInitialUrl: string,
+    allowInitialGetReplay: boolean,
     requestToken: string,
   ) => Promise<RawNativeReloadReceipt> | RawNativeReloadReceipt | void;
+  cancelReloadWebView?: (nativeId: string, requestToken: string) => void;
 };
 
 export type CobrowserNativeReloadMethod =
@@ -70,8 +74,12 @@ export type CobrowserNativeReloadReason =
   | 'invalid_url'
   | 'not_found'
   | 'webview_not_found'
+  | 'not_visible'
   | 'ambiguous_target'
   | 'ambiguous_webview'
+  | 'cancelled'
+  | 'unsafe_request_semantics'
+  | 'reload_unavailable'
   | 'timeout'
   | 'error';
 
@@ -318,25 +326,119 @@ const VALID_RELOAD_REASONS = new Set<CobrowserNativeReloadReason>([
   'invalid_url',
   'not_found',
   'webview_not_found',
+  'not_visible',
   'ambiguous_target',
   'ambiguous_webview',
+  'cancelled',
+  'unsafe_request_semantics',
+  'reload_unavailable',
   'timeout',
   'error',
 ]);
+
+/**
+ * 明确证明原生在派发 `WKWebView.reload()` / `WKWebView.load(...)` / Android `WebView.reload()` / `loadUrl()`
+ * 之前即已终止的 reason 集合。
+ * 除该集合外（尤其是 `timeout` 与 `error`），原生命令可能已在主线程执行（仅回执延迟/丢失）或仍在排队，
+ * 调用方严禁再补发 `webView.reload()`，以严格保证单次用户操作至多一次派发。
+ */
+const PROVABLY_NOT_DISPATCHED_RELOAD_REASONS = new Set<CobrowserNativeReloadReason>([
+  'unsupported',
+  'module_missing',
+  'empty_id',
+  'invalid_url',
+  'not_found',
+  'webview_not_found',
+  'not_visible',
+  'ambiguous_target',
+  'ambiguous_webview',
+  'cancelled',
+  'unsafe_request_semantics',
+  'reload_unavailable',
+]);
+
+export function mayHaveDispatchedNativeReload(reason: CobrowserNativeReloadReason): boolean {
+  return !PROVABLY_NOT_DISPATCHED_RELOAD_REASONS.has(reason);
+}
+
+function normalizedHttpComparableKey(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const scheme = parsed.protocol.toLowerCase();
+    if (scheme !== 'http:' && scheme !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || parsed.username || parsed.password) return null;
+    const defaultPort = scheme === 'https:' ? '443' : '80';
+    const portPart = parsed.port && parsed.port !== defaultPort ? `:${parsed.port}` : '';
+    const pathPart = parsed.pathname || '/';
+    const queryPart = parsed.search || '';
+    return `${scheme}//${host}${portPart}${pathPart}${queryPart}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 忽略 `#fragment` 比较两个 http(s) URL 是否指向同一 HTTP 请求目标（区分 query、path、port、host、scheme）。
+ */
+export function cobrowserUrlsMatchIgnoringFragment(a: string, b: string): boolean {
+  const ka = normalizedHttpComparableKey(a);
+  const kb = normalizedHttpComparableKey(b);
+  return ka !== null && kb !== null && ka === kb;
+}
+
+/**
+ * 严格校验 React Native WebView `source` 是否为纯无头无体 GET URI 请求（不含 html / method!=GET / body / headers）。
+ * 只有满足该条件且未发生未提交重定向或表单提交时，原生在 `currentItem == nil` 下才允许原位重放初始 GET。
+ */
+export function isPlainGetWebViewSource(source: unknown): boolean {
+  if (!source || typeof source !== 'object') return false;
+  const rec = source as Record<string, unknown>;
+  if (typeof rec.html === 'string' && rec.html.trim().length > 0) return false;
+  if (typeof rec.uri !== 'string' || normalizedHttpComparableKey(rec.uri) === null) return false;
+  if (typeof rec.method === 'string') {
+    const m = rec.method.trim().toUpperCase();
+    if (m.length > 0 && m !== 'GET') return false;
+  } else if (rec.method !== undefined && rec.method !== null) {
+    return false;
+  }
+  if (typeof rec.body === 'string' && rec.body.length > 0) return false;
+  if (rec.body !== undefined && rec.body !== null && typeof rec.body !== 'string') return false;
+  if (rec.headers !== undefined && rec.headers !== null) {
+    if (Array.isArray(rec.headers)) {
+      if (rec.headers.length > 0) return false;
+    } else if (typeof rec.headers === 'object') {
+      if (Object.keys(rec.headers as Record<string, unknown>).length > 0) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
 
 function getNativeReloadModule():
   | {
       reloadWebView: (
         nativeId: string,
-        fallbackUrl: string,
+        expectedInitialUrl: string,
+        allowInitialGetReplay: boolean,
         requestToken: string,
       ) => Promise<RawNativeReloadReceipt> | RawNativeReloadReceipt | void;
+      cancelReloadWebView?: (nativeId: string, requestToken: string) => void;
     }
   | null {
   if (Platform.OS === 'ios') {
     const mod = NativeModules?.FlopsWebViewInsetModule as FlopsWebViewInsetNativeModule | undefined;
     return mod && typeof mod.reloadWebView === 'function'
-      ? { reloadWebView: mod.reloadWebView.bind(mod) }
+      ? {
+          reloadWebView: mod.reloadWebView.bind(mod),
+          cancelReloadWebView:
+            typeof mod.cancelReloadWebView === 'function'
+              ? mod.cancelReloadWebView.bind(mod)
+              : undefined,
+        }
       : null;
   }
   if (Platform.OS === 'android') {
@@ -344,18 +446,43 @@ function getNativeReloadModule():
       | FlopsWebViewControlNativeModule
       | undefined;
     return mod && typeof mod.reloadWebView === 'function'
-      ? { reloadWebView: mod.reloadWebView.bind(mod) }
+      ? {
+          reloadWebView: mod.reloadWebView.bind(mod),
+          cancelReloadWebView:
+            typeof mod.cancelReloadWebView === 'function'
+              ? mod.cancelReloadWebView.bind(mod)
+              : undefined,
+        }
       : null;
   }
   return null;
 }
 
 /**
+ * 取消原生主线程上尚未执行的刷新命令：
+ * - 传入非空 `requestToken`：仅精确取消该次刷新命令（如超时或被新刷新取代）；
+ * - 传入空串：使该 `nativeTargetId` 上此前已入队的全部刷新命令失效（用于隐藏/退后台/撤权/切会话/卸载/停止加载）。
+ * 诚实异步边界：若原生主线程在取消到达前已调用 `reload()`/`load(...)`，无法跨线程撤回已发出的导航。
+ */
+export function cancelCobrowserReloadNative(nativeTargetId: string, requestToken = ''): void {
+  const mod = getNativeReloadModule();
+  if (!mod || typeof mod.cancelReloadWebView !== 'function') return;
+  const safeId = nativeTargetId.trim();
+  const safeToken = requestToken.trim();
+  if (!safeId && !safeToken) return;
+  try {
+    mod.cancelReloadWebView(safeId, safeToken);
+  } catch {
+    // best-effort cancel
+  }
+}
+
+/**
  * 当前宿主二进制是否提供权威原生零重建刷新能力：
  * - iOS：`FlopsWebViewInsetModule.reloadWebView`（按 `WKWebView.backForwardList.currentItem` 权威决策
- *   `reload()` vs `loadRequest:`，无需猜测 `onLoadEnd`、绝不重建已提交页面）；
+ *   `reload()` vs 经严格语义校验的初始纯 GET `loadRequest:`，无需猜测 `onLoadEnd`、绝不重建已提交页面）；
  * - Android：`FlopsWebViewControlModule.reloadWebView`（按 `WebView.copyBackForwardList().currentItem`
- *   权威决策 `reload()` vs `loadUrl()`）。
+ *   权威决策 `reload()` vs 经严格语义校验的初始纯 GET `loadUrl()`）。
  */
 export function isCobrowserNativeReloadSupported(): boolean {
   return getNativeReloadModule() !== null;
@@ -363,8 +490,8 @@ export function isCobrowserNativeReloadSupported(): boolean {
 
 export async function reloadCobrowserWebViewNative(
   nativeTargetId: string,
-  fallbackUrl: string,
-  opts?: { timeoutMs?: number; requestToken?: string },
+  expectedInitialUrl: string,
+  opts?: { allowInitialGetReplay?: boolean; timeoutMs?: number; requestToken?: string },
 ): Promise<CobrowserNativeReloadReceipt> {
   const requestToken =
     typeof opts?.requestToken === 'string' && opts.requestToken.trim()
@@ -382,7 +509,8 @@ export async function reloadCobrowserWebViewNative(
   if (!safeId) {
     return { reloaded: false, method: 'none', reason: 'empty_id', requestToken };
   }
-  const safeFallbackUrl = typeof fallbackUrl === 'string' ? fallbackUrl.trim() : '';
+  const safeExpectedUrl = typeof expectedInitialUrl === 'string' ? expectedInitialUrl.trim() : '';
+  const allowInitialGetReplay = opts?.allowInitialGetReplay === true;
   const timeoutMs =
     typeof opts?.timeoutMs === 'number' && opts.timeoutMs > 0
       ? opts.timeoutMs
@@ -390,11 +518,13 @@ export async function reloadCobrowserWebViewNative(
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    const rawCall = mod.reloadWebView(safeId, safeFallbackUrl, requestToken);
+    const rawCall = mod.reloadWebView(safeId, safeExpectedUrl, allowInitialGetReplay, requestToken);
     const nativePromise = Promise.resolve(rawCall);
     const timeoutPromise = new Promise<RawNativeReloadReceipt>((resolve) => {
       timer = setTimeout(() => {
         timer = null;
+        // 精确取消该次 requestToken（若原生主线程尚未执行将直接丢弃；若已执行则调用方严禁重投）
+        cancelCobrowserReloadNative(safeId, requestToken);
         resolve({ reloaded: false, method: 'none', reason: 'timeout', requestToken });
       }, timeoutMs);
     });
@@ -407,7 +537,7 @@ export async function reloadCobrowserWebViewNative(
       raw.requestToken.trim() &&
       raw.requestToken.trim() !== requestToken
     ) {
-      return { reloaded: false, method: 'none', reason: 'error', requestToken };
+      return { reloaded: false, method: 'none', reason: 'cancelled', requestToken };
     }
     const reloaded = raw.reloaded === true;
     const method: CobrowserNativeReloadMethod =
@@ -424,6 +554,7 @@ export async function reloadCobrowserWebViewNative(
           : 'error';
     return { reloaded, method, reason, requestToken };
   } catch {
+    cancelCobrowserReloadNative(safeId, requestToken);
     return { reloaded: false, method: 'none', reason: 'error', requestToken };
   } finally {
     if (timer !== null) {

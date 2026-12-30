@@ -11,23 +11,38 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.UiThreadUtil
+import java.util.ArrayDeque
 import java.util.UUID
 
 /**
- * Authoritative, zero-remount native reload bridge for CoBrowser Android WebView.
+ * Authoritative, at-most-once, zero-remount native reload bridge for CoBrowser Android WebView.
  *
- * Mirrors iOS `FlopsWebViewInsetModule.reloadWebView`:
- * - Strictly targets a unique attached host view matching the opaque `nativeID`
- *   (`R.id.view_tag_native_id`) and fails closed on ambiguity or detachment;
- * - Uses `WebView.copyBackForwardList().currentItem` instead of guessing from JS `onLoadEnd`:
+ * Mirrors iOS `FlopsWebViewInsetModule.reloadWebView` / `cancelReloadWebView`:
+ * - Synchronously tracks per-token cancellation and per-instance lifecycle invalidation sequence
+ *   under `reloadStateLock`, re-checked on the UI thread immediately before touching `WebView`;
+ * - Strictly targets a unique, attached, visible host view matching opaque `nativeID`
+ *   (`R.id.view_tag_native_id`) and fails closed on ambiguity, detachment, or hidden ancestors;
+ * - Uses `WebView.copyBackForwardList().currentItem`:
  *   - If a main document has committed (`currentItem != null` with non-blank URL), calls
  *     `webView.reload()` in-place;
- *   - Only when no document has ever committed (`currentItem == null`, e.g. uncommitted initial
- *     provisional load or failed initial load), validates the http(s) `fallbackUrl` and calls
- *     `webView.loadUrl(safeUrl)` on the SAME WebView instance (zero remount).
+ *   - When no document has committed (`currentItem == null`), ONLY replays a plain GET to
+ *     `expectedInitialUrl` when `allowInitialGetReplay == true`, `expectedInitialUrl` is a valid
+ *     http(s) URL without credentials, AND neither `webView.url` nor `webView.originalUrl` has
+ *     diverged from `expectedInitialUrl` (ignoring `#fragment`). Otherwise fails closed with
+ *     `reason = "unsafe_request_semantics"` without fabricating a GET request.
+ *
+ * Honest platform boundary: Android `android.webkit.WebView` does not expose RNCWebViewManager's
+ * private source map on the WebView instance, so initial non-GET/header detection relies on JS
+ * `allowInitialGetReplay` combined with native `webView.url` / `webView.originalUrl` checks.
  */
 class FlopsWebViewControlModule(private val reactContext: ReactApplicationContext) :
   ReactContextBaseJavaModule(reactContext) {
+
+  private val reloadStateLock = Any()
+  private var nextReloadSeq: Long = 1L
+  private val cancelledReloadTokens = HashSet<String>()
+  private val cancelledReloadTokenOrder = ArrayDeque<String>()
+  private val invalidatedBeforeSeqById = HashMap<String, Long>()
 
   override fun getName(): String = "FlopsWebViewControlModule"
 
@@ -35,9 +50,29 @@ class FlopsWebViewControlModule(private val reactContext: ReactApplicationContex
     hashMapOf("isNativeReloadSupported" to true)
 
   @ReactMethod
+  fun cancelReloadWebView(nativeId: String, requestToken: String) {
+    val trimmedId = nativeId.trim()
+    val trimmedToken = requestToken.trim()
+    synchronized(reloadStateLock) {
+      if (trimmedToken.isNotEmpty()) {
+        if (cancelledReloadTokens.add(trimmedToken)) {
+          cancelledReloadTokenOrder.addLast(trimmedToken)
+          while (cancelledReloadTokenOrder.size > MAX_TRACKED_CANCELLED_TOKENS) {
+            val evicted = cancelledReloadTokenOrder.removeFirst()
+            cancelledReloadTokens.remove(evicted)
+          }
+        }
+      } else if (trimmedId.isNotEmpty()) {
+        invalidatedBeforeSeqById[trimmedId] = nextReloadSeq
+      }
+    }
+  }
+
+  @ReactMethod
   fun reloadWebView(
     nativeId: String,
-    fallbackUrl: String,
+    expectedInitialUrl: String,
+    allowInitialGetReplay: Boolean,
     requestToken: String,
     promise: Promise,
   ) {
@@ -47,10 +82,37 @@ class FlopsWebViewControlModule(private val reactContext: ReactApplicationContex
       promise.resolve(makeReceipt(false, "none", "empty_id", safeToken))
       return
     }
-    val trimmedFallback = fallbackUrl.trim()
+    val trimmedExpected = expectedInitialUrl.trim()
+
+    val preCancelled: Boolean
+    val enqueueSeq: Long
+    synchronized(reloadStateLock) {
+      preCancelled = cancelledReloadTokens.contains(safeToken)
+      enqueueSeq = nextReloadSeq
+      nextReloadSeq += 1L
+    }
+
+    if (preCancelled) {
+      promise.resolve(makeReceipt(false, "none", "cancelled", safeToken))
+      return
+    }
 
     UiThreadUtil.runOnUiThread {
-      val decorView = reactContext.currentActivity?.window?.decorView
+      val isCancelled = synchronized(reloadStateLock) {
+        cancelledReloadTokens.contains(safeToken) ||
+          enqueueSeq < (invalidatedBeforeSeqById[trimmedId] ?: 0L)
+      }
+      if (isCancelled) {
+        promise.resolve(makeReceipt(false, "none", "cancelled", safeToken))
+        return@runOnUiThread
+      }
+
+      val activity = reactContext.currentActivity
+      if (activity == null || activity.isFinishing || activity.isDestroyed) {
+        promise.resolve(makeReceipt(false, "none", "not_found", safeToken))
+        return@runOnUiThread
+      }
+      val decorView = activity.window?.decorView
       if (decorView == null || !decorView.isAttachedToWindow) {
         promise.resolve(makeReceipt(false, "none", "not_found", safeToken))
         return@runOnUiThread
@@ -80,23 +142,48 @@ class FlopsWebViewControlModule(private val reactContext: ReactApplicationContex
         return@runOnUiThread
       }
 
+      if (!isViewChainVisible(webView, decorView)) {
+        promise.resolve(makeReceipt(false, "none", "not_visible", safeToken))
+        return@runOnUiThread
+      }
+
       val currentItem = try {
         webView.copyBackForwardList()?.currentItem
       } catch (_: Throwable) {
         null
       }
       val committedUrl = currentItem?.url?.trim().orEmpty()
-      if (committedUrl.isNotEmpty()) {
+      if (committedUrl.isNotEmpty() && !committedUrl.equals("about:blank", ignoreCase = true)) {
         webView.reload()
         promise.resolve(makeReceipt(true, "android_webview_reload", "ok", safeToken))
         return@runOnUiThread
       }
 
-      val safeUrl = validateHttpUrl(trimmedFallback)
+      if (!allowInitialGetReplay) {
+        promise.resolve(makeReceipt(false, "none", "unsafe_request_semantics", safeToken))
+        return@runOnUiThread
+      }
+      val safeUrl = validateHttpUrl(trimmedExpected)
       if (safeUrl == null) {
         promise.resolve(makeReceipt(false, "none", "invalid_url", safeToken))
         return@runOnUiThread
       }
+      val expectedKey = normalizedComparableUrlKey(safeUrl)
+      if (expectedKey == null) {
+        promise.resolve(makeReceipt(false, "none", "invalid_url", safeToken))
+        return@runOnUiThread
+      }
+      val liveUrls = listOfNotNull(webView.url, webView.originalUrl)
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && !it.equals("about:blank", ignoreCase = true) }
+      for (liveUrl in liveUrls) {
+        val liveKey = normalizedComparableUrlKey(liveUrl)
+        if (liveKey == null || liveKey != expectedKey) {
+          promise.resolve(makeReceipt(false, "none", "unsafe_request_semantics", safeToken))
+          return@runOnUiThread
+        }
+      }
+
       webView.loadUrl(safeUrl)
       promise.resolve(makeReceipt(true, "android_webview_load_url", "ok", safeToken))
     }
@@ -112,6 +199,21 @@ class FlopsWebViewControlModule(private val reactContext: ReactApplicationContex
     putString("method", method)
     putString("reason", reason)
     putString("requestToken", requestToken)
+  }
+
+  private fun isViewChainVisible(leaf: View, root: View): Boolean {
+    var cur: View? = leaf
+    while (cur != null) {
+      if (cur.visibility != View.VISIBLE || cur.alpha <= 0.01f) {
+        return false
+      }
+      if (cur === root) {
+        return true
+      }
+      val parent = cur.parent
+      cur = parent as? View
+    }
+    return false
   }
 
   private fun collectViewsWithNativeId(view: View, target: String, out: MutableList<View>) {
@@ -156,5 +258,26 @@ class FlopsWebViewControlModule(private val reactContext: ReactApplicationContex
     if (host.isBlank()) return null
     if (!uri.userInfo.isNullOrEmpty()) return null
     return raw
+  }
+
+  private fun normalizedComparableUrlKey(raw: String): String? {
+    val uri = try {
+      Uri.parse(raw)
+    } catch (_: Throwable) {
+      return null
+    }
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    val host = uri.host?.lowercase() ?: return null
+    if (host.isBlank() || !uri.userInfo.isNullOrEmpty()) return null
+    val defaultPort = if (scheme == "https") 443 else 80
+    val portPart = if (uri.port != -1 && uri.port != defaultPort) ":${uri.port}" else ""
+    val pathPart = uri.encodedPath?.takeIf { it.isNotEmpty() } ?: "/"
+    val queryPart = uri.encodedQuery?.let { "?$it" } ?: ""
+    return "$scheme://$host$portPart$pathPart$queryPart"
+  }
+
+  companion object {
+    private const val MAX_TRACKED_CANCELLED_TOKENS = 512
   }
 }
