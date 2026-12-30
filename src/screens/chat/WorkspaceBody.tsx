@@ -967,17 +967,24 @@ export function WorkspaceBody({
 
   /* 指示器不再占正文顶部那一条（它浮到 sheet 上沿去了），正文直接从 header 下沿开始。 */
   const contentTopInset = topInset;
+  const useLiquidGlass = isIosLiquidGlassRuntime();
   /** 指示器位移：贴在 sheet 顶沿上方 INDICATOR_SHEET_GAP 处，两端钳住 ——
    *  下不跟着「位置还没报上来」的哨兵飘出屏幕；上不钻进 header。
-   *  顶到 header 还放不下（最高档 + 键盘把 sheet 顶过头）就顺势淡出：那会儿工作区已经被
-   *  sheet 吃掉，硬钉在 header 下沿只会被 sheet 盖住半截。 */
+   *  顶到 header 还放不下（最高档 + 键盘把 sheet 顶过头）就顺势让开：
+   *  CoBrowser iOS 26+ Liquid Glass 下严禁对玻璃祖先置 opacity < 1（否则重现后丢失材质），改以离屏位移收隐。 */
   const indicatorAnimStyle = useAnimatedStyle(() => {
     const ind = computeTabIndicatorLayout(sheetTopY.value, sheetTopYMax, topInset);
+    if (useLiquidGlass && isCobrowserMode) {
+      return {
+        opacity: 1,
+        transform: [{ translateY: ind.opacity <= 0.01 ? -10000 : ind.stripTop }],
+      };
+    }
     return {
       opacity: ind.opacity,
       transform: [{ translateY: ind.stripTop }],
     };
-  });
+  }, [useLiquidGlass, isCobrowserMode, sheetTopYMax, topInset]);
   /** 底部渐变遮罩：下沿**正好停在** sheet 顶沿（不能越过，见 WORKSPACE_FADE_HEIGHT 的注释），
    *  同一个位置信号驱动，任何档位都对得上。不做钳制 —— 它只是一层洗白，跟着 sheet 滑出画面
    *  （或滑到 header 后面）都无所谓。 */
@@ -1314,10 +1321,12 @@ export function WorkspaceBody({
       />
       {/* Safari 风格三浮岛浏览器工具栏与菜单/信息浮层：原地接管底部小点+小胶囊位置，
           作为 WorkspaceBody 最顶层兄弟节点（zIndex 6）渲染在 bottomFade（zIndex 4）与 TabIndicator（zIndex 5）之上，
-          绝不被渐变色遮挡，同时绝不改变 WebView 视口高度与原生留白。 */}
+          绝不被渐变色遮挡，同时绝不改变 WebView 视口高度与原生留白。
+          key 绑定到账号+会话（titleOwnerKey）而非单个 tabId：切账号/会话彻底重建保隔离，
+          同会话切标签页复用已预热的原生 Liquid Glass 宿主避免重复冷挂/回收竞态。 */}
       {activeCobrowserDockSlot ? (
         <CobrowserBottomDock
-          key={activeCobrowserDockSlot.props.ownerIdentity}
+          key={titleOwnerKey}
           {...activeCobrowserDockSlot.props}
         />
       ) : null}
@@ -1406,11 +1415,23 @@ function TabIndicator({
   const fallbackToolbarProgressSV = useSharedValue(toolbarOpen ? 1 : 0);
   const activeToolbarProgressSV = toolbarProgressSV ?? fallbackToolbarProgressSV;
   const interactive = !hidden && !toolbarOpen;
-  /** 与 CobrowserBottomDock 共享同一 UI 线程 toolbarProgressSV：小胶囊与三浮岛中心同帧交接，零瞬灭跳变。 */
+  /** 与 CobrowserBottomDock 共享同一 UI 线程 toolbarProgressSV：小胶囊与三浮岛中心同帧交接，零瞬灭跳变。
+   *  iOS 26+ Liquid Glass 下严禁对玻璃祖先置 opacity: 0，隐藏统一走非奇异 scale: 0.001。 */
   const revealAnimStyle = useAnimatedStyle(() => {
+    if (hidden) {
+      return useLiquidGlass
+        ? {
+            opacity: 1,
+            transform: [{ translateY: -3 }, { scale: 0.001 }],
+          }
+        : {
+            opacity: 0,
+            transform: [{ translateY: -3 }, { scale: 0.001 }],
+          };
+    }
     const t = computeCobrowserTabIndicatorTransition(activeToolbarProgressSV.value, useLiquidGlass);
     return {
-      opacity: hidden ? 0 : t.opacity,
+      opacity: t.opacity,
       transform: [{ translateY: t.translateY }, { scale: t.scale }],
     };
   }, [useLiquidGlass, hidden]);
@@ -1465,7 +1486,12 @@ function TabIndicator({
   if (compactTouchTarget) {
     return (
       <Reanimated.View
-        style={[styles.tabStripWrap, styles.tabStripWrapCompact, animStyle, hidden && styles.tabStripHidden]}
+        style={[
+          styles.tabStripWrap,
+          styles.tabStripWrapCompact,
+          animStyle,
+          !useLiquidGlass && hidden && styles.tabStripHidden,
+        ]}
         pointerEvents={interactive ? 'box-none' : 'none'}
         accessibilityElementsHidden={!interactive}
         importantForAccessibility={interactive ? 'auto' : 'no-hide-descendants'}

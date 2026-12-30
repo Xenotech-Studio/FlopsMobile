@@ -180,6 +180,8 @@ function createChatStyleSheet(c: AppColors, wideChat: boolean) {
   },
   /** 工作区层里再套一层：溶解过渡拿它做淡出 + 微缩，底色留在外层（外层要插值成聊天页画布色）。 */
   collabWorkspaceInner: { flex: 1 },
+  /** iOS 26+ 工作区溶解幕布：替代父级 opacity 淡出，避免祖先 alpha 动画破坏子树 Liquid Glass 材质。 */
+  collabWorkspaceDissolveCurtain: { zIndex: 15 },
   /** 同会话收起工作区但保活 CoBrowser WebView 时的隐藏态（配合 pointerEvents='none'）。 */
   collabWorkspaceHidden: { opacity: 0 },
   collabColumnBackground: {

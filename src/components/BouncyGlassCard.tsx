@@ -120,6 +120,8 @@ export type CrossPlatformGlassCapsuleProps = {
   children?: React.ReactNode;
   /** iOS 26+ BouncyGlassCard 宿主布局与阴影（严禁传 overflow:'hidden' / borderRadius / backgroundColor）。 */
   glassStyle?: StyleProp<ViewStyle>;
+  /** 可选：UI 线程 Reanimated 动画样式（例如宽度连续伸缩），直接作用于 AnimatedBouncyGlassCard / Android 兜底容器。 */
+  animatedGlassStyle?: StyleProp<ViewStyle>;
   /** Android / iOS < 26 视觉等效样式（surface 底色、细边框、圆角与阴影/elevation）。 */
   fallbackStyle?: StyleProp<ViewStyle>;
   /** 胶囊圆角（pt），默认 height / 2。 */
@@ -155,6 +157,7 @@ export type CrossPlatformGlassCapsuleProps = {
 export function CrossPlatformGlassCapsule({
   children,
   glassStyle,
+  animatedGlassStyle,
   fallbackStyle,
   cornerRadius = 22,
   interactive = true,
@@ -205,6 +208,26 @@ export function CrossPlatformGlassCapsule({
       : undefined;
 
   if (isGlass) {
+    if (animatedGlassStyle) {
+      return (
+        <AnimatedBouncyGlassCard
+          testID={testID}
+          accessible={accessible}
+          accessibilityRole={accessibilityRole}
+          accessibilityLabel={accessibilityLabel}
+          accessibilityHint={accessibilityHint}
+          accessibilityState={mergedA11yState}
+          style={[glassStyle, animatedGlassStyle]}
+          cornerRadius={cornerRadius}
+          interactive={interactive && !disabled}
+          tintColor={tintColor}
+          glassStyle={glassStyleVariant}
+          onPress={disabled ? undefined : onPress}
+        >
+          {children}
+        </AnimatedBouncyGlassCard>
+      );
+    }
     return (
       <BouncyGlassCard
         testID={testID}
@@ -227,7 +250,7 @@ export function CrossPlatformGlassCapsule({
 
   if (fallbackTouchMode === 'pressable') {
     return (
-      <Reanimated.View style={pressAnimStyle} collapsable={false}>
+      <Reanimated.View style={[pressAnimStyle, animatedGlassStyle]} collapsable={false}>
         <Pressable
           testID={testID}
           accessible={accessible}
@@ -257,7 +280,7 @@ export function CrossPlatformGlassCapsule({
       accessibilityLabel={accessibilityLabel}
       accessibilityHint={accessibilityHint}
       accessibilityState={mergedA11yState}
-      style={[fallbackStyle, pressAnimStyle]}
+      style={[fallbackStyle, animatedGlassStyle, pressAnimStyle]}
       onTouchStart={handlePressIn}
       onTouchEnd={handleRawTouchEnd}
       onTouchCancel={handlePressOut}

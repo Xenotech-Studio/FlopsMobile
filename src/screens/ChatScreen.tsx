@@ -2892,10 +2892,21 @@ export function ChatScreen({
   const collabHeaderBaseStyle = useAnimatedStyle(() => ({
     opacity: 1 - collabDismissProgress.value,
   }));
-  /** 工作区内容：淡出 + 轻微后退，像是被让开而不是被抹掉。 */
-  const collabWorkspaceContentStyle = useAnimatedStyle(() => ({
-    opacity: 1 - collabDismissProgress.value,
-    transform: [{ scale: 1 - collabDismissProgress.value * 0.02 }],
+  /** 工作区内容：淡出 + 轻微后退，像是被让开而不是被抹掉。
+   *  iOS 26+ Liquid Glass 下严禁对工作区玻璃祖先施加动画 opacity（实测 0→1 动画会永久关闭
+   *  子树内全部 UIGlassEffect / UIButton.glass 材质），改由上方同色溶解幕布实现视觉完全等价的淡出。 */
+  const collabWorkspaceContentStyle = useAnimatedStyle(() =>
+    IS_IOS_LIQUID_GLASS
+      ? {
+          transform: [{ scale: 1 - collabDismissProgress.value * 0.02 }],
+        }
+      : {
+          opacity: 1 - collabDismissProgress.value,
+          transform: [{ scale: 1 - collabDismissProgress.value * 0.02 }],
+        },
+  );
+  const collabWorkspaceDissolveCurtainStyle = useAnimatedStyle(() => ({
+    opacity: collabDismissProgress.value,
   }));
   /** sheet 的「壳」（面 + 把手 + 顶部淡出带）一起淡出；**消息本身不淡** ——
    *  它要原地留到状态切换之后，这样交接时人眼盯着的那块内容是连续的。 */
@@ -8498,7 +8509,7 @@ export function ChatScreen({
             collabWorkspaceKeyboardStyle,
             collabLeftShellStyle,
             collabSideBySide ? styles.collabClip : styles.collabFullWidth,
-            !collabActive && styles.collabWorkspaceHidden,
+            !collabActive && !IS_IOS_LIQUID_GLASS && styles.collabWorkspaceHidden,
           ]}
         >
           <DeferredWidthView controlledWidth={collabSideBySide ? 0 : undefined} contentStyle={collabLeftContentStyle}
@@ -8550,6 +8561,17 @@ export function ChatScreen({
               }
               settledSheetTopY={cobrowserSettledSheetTopY}
             />
+            {IS_IOS_LIQUID_GLASS ? (
+              <Reanimated.View
+                pointerEvents="none"
+                style={[
+                  StyleSheet.absoluteFill,
+                  styles.collabWorkspaceDissolveCurtain,
+                  { backgroundColor: colors.chatScreenBackground },
+                  collabWorkspaceDissolveCurtainStyle,
+                ]}
+              />
+            ) : null}
           </Reanimated.View>
           </DeferredWidthView>
         </Reanimated.View>

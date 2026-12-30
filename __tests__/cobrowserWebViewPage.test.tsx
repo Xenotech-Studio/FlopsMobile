@@ -4813,4 +4813,95 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
       Object.defineProperty(Platform, 'Version', { value: origVer, configurable: true });
     }
   });
+
+  test('iOS 26 Liquid Glass 防消失回归：浏览态与编辑态固定 zIndex 不反转、玻璃祖先恒 opacity=1、禁用左钮不降 host opacity', async () => {
+    const flattenStyle = (styleProp: unknown): Record<string, unknown> => {
+      if (!styleProp) return {};
+      if (Array.isArray(styleProp)) {
+        return Object.assign({}, ...styleProp.map(flattenStyle));
+      }
+      return typeof styleProp === 'object' ? (styleProp as Record<string, unknown>) : {};
+    };
+    const origOs = Platform.OS;
+    const origVer = Platform.Version;
+    try {
+      Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+      Object.defineProperty(Platform, 'Version', { value: '26.0', configurable: true });
+
+      const tab = makeTab('https://idmsa.apple.com/IDMSWebAuth/signin');
+      const sheetTopY = { value: 440 } as never;
+      const renderGlassDock = (nonce: number) => (
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="acct-glass"
+          conversationId="conv-glass"
+          isFocused
+          workspaceVisible
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          sheetTopY={sheetTopY}
+          sheetTopYMax={660}
+          topInset={84}
+          viewportBottomInset={220}
+          hostHeight={852}
+          followKeyboardWhenEditing
+          toolbarToggleNonce={nonce}
+        />
+      );
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(renderGlassDock(0));
+      });
+
+      const readLayerZIndices = () => {
+        const card = tree.root.find(
+          (n) => typeof n.type === 'string' && n.props?.testID === 'cobrowser-bottom-toolbar-card',
+        );
+        const rows = (card.children as TestRenderer.ReactTestInstance[]).filter(
+          (c) => typeof c === 'object' && c !== null,
+        );
+        return rows.map((r) => flattenStyle(r.props.style).zIndex);
+      };
+
+      // 1) 初始收起态：editOverlayRow(zIndex:1) 在前，islandsRow(zIndex:2) 在后
+      expect(readLayerZIndices()).toEqual([1, 2]);
+      const dockInitial = tree.root.findByProps({ testID: 'cobrowser-bottom-toolbar' });
+      expect(flattenStyle(dockInitial.props.style).opacity).toBe(1);
+
+      // 2) 展开三浮岛：zIndex 严禁反转，禁用返回圆钮宿主不得置 opacity: 0.4
+      await act(async () => {
+        tree.update(renderGlassDock(1));
+      });
+      expect(readLayerZIndices()).toEqual([1, 2]);
+      const backBtn = findPressable(tree, 'cobrowser-back-btn');
+      expect(flattenStyle(backBtn.props.style).opacity).toBeUndefined();
+
+      // 3) 进入地址编辑态 -> 取消返回浏览态 -> 收起：全程固定 [1, 2]，绝不触发 Fabric 重排 remount
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      expect(readLayerZIndices()).toEqual([1, 2]);
+      expect(
+        flattenStyle(tree.root.findByProps({ testID: 'cobrowser-bottom-toolbar' }).props.style)
+          .opacity,
+      ).toBe(1);
+
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+      });
+      expect(readLayerZIndices()).toEqual([1, 2]);
+
+      await act(async () => {
+        findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
+      });
+      expect(readLayerZIndices()).toEqual([1, 2]);
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: origOs, configurable: true });
+      Object.defineProperty(Platform, 'Version', { value: origVer, configurable: true });
+    }
+  });
 });

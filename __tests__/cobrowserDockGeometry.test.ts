@@ -524,7 +524,7 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
     expect(resolveCobrowserNavControlMode(true, true, true)).toBe('dual_arrows');
   });
 
-  test('小胶囊↔三浮岛中心外扩/内收连续形变（iOS 26 Liquid Glass 与 Android/回退）：严守分拍无重叠、等比不挤压、玻璃祖先恒 opacity=1 且 scale>=0.001', () => {
+  test('小胶囊↔三浮岛中心外扩/内收连续形变（iOS 26 Liquid Glass 与 Android/回退）：严守分拍无重叠、居中真实宽度连续舒展、玻璃祖先恒 opacity=1 且 scale>=0.001', () => {
     // 1) 垂直基线对齐：p=0 时 browseRowTranslateY === +6（抵消小胶囊中心 effectiveSheetY-24 与三浮岛中心 effectiveSheetY-30 的 6pt 差）
     for (const useGlass of [true, false]) {
       const m0 = computeCobrowserToolbarMorphTransforms(0, 0, useGlass);
@@ -534,14 +534,18 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
       expect(mHalf.browseRowTranslateY).toBe(3);
       expect(m1.browseRowTranslateY).toBe(0);
 
-      // 左右浮岛严格对称：从中心胶囊后缘 ±34pt 向两侧舒展至 0pt
-      expect(m0.leftTranslateX).toBe(34);
-      expect(m0.rightTranslateX).toBe(-34);
+      // 左右浮岛严格对称：从中心胶囊后缘 ±52pt 向两侧舒展至 0pt
+      expect(m0.leftTranslateX).toBe(52);
+      expect(m0.rightTranslateX).toBe(-52);
       expect(mHalf.leftTranslateX).toBe(-mHalf.rightTranslateX);
       expect(m1.leftTranslateX).toBe(0);
       expect(m1.rightTranslateX).toBe(0);
 
-      // 中间地址胶囊等比舒展（centerScaleX === centerScaleY，消除旧版非等比挤压文字/圆角），展开终点全部精确归位 1.0
+      // 中间地址胶囊 Safari 式真实宽度连续舒展（0.56 -> 1.0）+ 轻度等比高度衔接，展开终点全部精确归位 1.0
+      expect(m0.centerWidthFactor).toBeCloseTo(0.56, 5);
+      expect(mHalf.centerWidthFactor).toBeGreaterThan(0.56);
+      expect(mHalf.centerWidthFactor).toBeLessThan(1);
+      expect(m1.centerWidthFactor).toBe(1);
       expect(mHalf.centerScaleX).toBe(mHalf.centerScaleY);
       expect(m1.centerScaleX).toBe(1);
       expect(m1.centerScaleY).toBe(1);
@@ -554,9 +558,9 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
       if (useGlass) {
         // iOS 26 Liquid Glass 硬红线：
         // - 所有 UIGlassEffect 祖先恒保持 opacity === 1，且隐藏时 scale >= 0.001（非奇异矩阵）；
-        // - 小胶囊与中间地址胶囊严格分拍交接（p=0.24），绝不出现双行文字同帧撞车；
+        // - 小胶囊与中间地址胶囊严格分拍交接（p=0.14），绝不出现双行文字同帧撞车；
         // - 浏览三浮岛与编辑态输入栏严格分拍交接（e=0.22），绝不重叠重影。
-        for (const p of [0, 0.1, 0.23, 0.24, 0.5, 0.8, 1]) {
+        for (const p of [0, 0.07, 0.13, 0.14, 0.16, 0.5, 0.8, 1]) {
           for (const e of [0, 0.1, 0.21, 0.22, 0.5, 1]) {
             const m = computeCobrowserToolbarMorphTransforms(p, e, true);
             expect(m.leftOpacity).toBe(1);
@@ -571,8 +575,8 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
             expect(m.editInputScaleX).toBe(m.editInputScaleY);
             expect(m.editCancelScale).toBeGreaterThanOrEqual(0.001);
 
-            // 小胶囊可见期（p < 0.24）：三浮岛必须全部隐藏在 0.001，零文字重影
-            if (p < 0.24) {
+            // 小胶囊可见期（p < 0.14）：三浮岛必须全部隐藏在 0.001，零文字重影
+            if (p < 0.14) {
               expect(m.centerScaleX).toBe(0.001);
               expect(m.leftScale).toBe(0.001);
             }
@@ -585,17 +589,18 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
       }
     }
 
-    // 2) TabIndicator 连续交接：p ∈ [0, 0.24) 轻扩上抬（绝不缩成针尖点），p >= 0.24 干净交接给中间胶囊
+    // 2) TabIndicator 连续交接：iOS 26 Liquid Glass 全程维持 opacity === 1（杜绝 0<->1 杀玻璃），
+    //    p ∈ [0, 0.14) 轻抬预备，p >= 0.14 以非奇异 scale=0.001 干净交接给居中宽扩地址胶囊
     const indGlass0 = computeCobrowserTabIndicatorTransition(0, true);
-    const indGlassMid = computeCobrowserTabIndicatorTransition(0.12, true);
-    const indGlassHandoff = computeCobrowserTabIndicatorTransition(0.24, true);
+    const indGlassMid = computeCobrowserTabIndicatorTransition(0.07, true);
+    const indGlassHandoff = computeCobrowserTabIndicatorTransition(0.14, true);
     expect(indGlass0).toEqual({ opacity: 1, scale: 1, translateY: 0 });
     expect(indGlassMid.opacity).toBe(1);
     expect(indGlassMid.scale).toBeGreaterThan(1);
     expect(indGlassMid.translateY).toBeLessThan(0);
-    expect(indGlassHandoff).toEqual({ opacity: 0, scale: 0.001, translateY: -5 });
+    expect(indGlassHandoff).toEqual({ opacity: 1, scale: 0.001, translateY: -3 });
 
-    const indAndroidMid = computeCobrowserTabIndicatorTransition(0.15, false);
+    const indAndroidMid = computeCobrowserTabIndicatorTransition(0.12, false);
     expect(indAndroidMid.opacity).toBeCloseTo(0.5, 5);
     expect(indAndroidMid.scale).toBeGreaterThan(1);
     expect(computeCobrowserTabIndicatorTransition(1, false).opacity).toBe(0);
