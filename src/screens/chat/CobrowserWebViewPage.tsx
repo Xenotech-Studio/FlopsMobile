@@ -66,6 +66,7 @@ import { HEADER_CAPSULE_ICON_PRESS_OPACITY } from '../../theme/layout';
 import { shadowCircleButtonThemed, shadowMenu, shadowSoft } from '../../theme/shadows';
 import {
   buildCobrowserInputFocusProbeJs,
+  buildCobrowserInputFocusRecheckJs,
   COBROWSER_KEYBOARD_HIDE_RECOVERY_MS,
   parseCobrowserInputFocusMessage,
 } from '../../utils/cobrowserInputFocus';
@@ -2187,6 +2188,7 @@ export function CobrowserWebViewPage({
     crossOriginIframe: boolean;
     keyboardDismissed: boolean;
   }>({ ownerIdentity, focused: false, crossOriginIframe: false, keyboardDismissed: false });
+  const keyboardVisibleRef = useRef(false);
   const keyboardHideRecoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clearKeyboardHideRecoveryTimer = useCallback(() => {
     if (keyboardHideRecoveryTimerRef.current !== null) {
@@ -2982,6 +2984,7 @@ export function CobrowserWebViewPage({
       return;
     }
     const onShow = () => {
+      keyboardVisibleRef.current = true;
       clearKeyboardHideRecoveryTimer();
       if (
         !composerFocusedRef.current &&
@@ -2993,9 +2996,23 @@ export function CobrowserWebViewPage({
           crossOriginIframe: webInputFocusRef.current.crossOriginIframe,
           keyboardDismissed: false,
         });
+      } else if (
+        !composerFocusedRef.current &&
+        !addressEditingRef.current &&
+        !webInputFocusRef.current.focused
+      ) {
+        const token = docThemeBindingRef.current?.token;
+        if (token) {
+          try {
+            webViewRef.current?.injectJavaScript(buildCobrowserInputFocusRecheckJs(token));
+          } catch {
+            // ignore native race
+          }
+        }
       }
     };
     const onHide = () => {
+      keyboardVisibleRef.current = false;
       const shouldSuspendWeb = webInputFocusRef.current.focused;
       const shouldExitAddr = addressEditingRef.current;
       if (!shouldSuspendWeb && !shouldExitAddr) return;
@@ -3423,7 +3440,7 @@ export function CobrowserWebViewPage({
     addressDraftRef.current = nextDraft;
     setAddressDraft(nextDraft);
     setAddressError(null);
-    setEphemeralNotice(null);
+    setEphemeralNotice((prev) => (prev?.actionKind === 'reopen_address_editor' ? null : prev));
     setInfoOpen(false);
     navExpandedRef.current = false;
     setNavExpanded(false);
@@ -4255,10 +4272,15 @@ export function CobrowserWebViewPage({
           !binding.expectedOrigin ||
           nativeUrlInfo.origin === binding.expectedOrigin
         ) {
+          const isProgrammaticWithoutKeyboard =
+            focusMsg.focused &&
+            !focusMsg.reengage &&
+            focusMsg.programmatic === true &&
+            !keyboardVisibleRef.current;
           updateWebInputFocusState({
             focused: focusMsg.focused,
             crossOriginIframe: focusMsg.crossOriginIframe,
-            keyboardDismissed: false,
+            keyboardDismissed: isProgrammaticWithoutKeyboard,
           });
         }
         return;

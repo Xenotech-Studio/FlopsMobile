@@ -145,6 +145,8 @@ export type WorkspaceBodyProps = {
   followKeyboardWhenEditing?: boolean;
   /** 聊天区当前是否因浏览器输入态而隐藏（为 true 时同步隐藏底部渐变、堵头与走马灯胶囊，避免悬空残留）。 */
   cobrowserChatHidden?: boolean;
+  /** 聊天区隐藏连续进度（0..1，含地址栏编辑与网页输入平滑淡隐），用于底部渐变遮罩同步淡出避免首帧硬切闪烁。 */
+  cobrowserChatHiddenSV?: SharedValue<number>;
   /** 与 ChatScreen 共享的地址栏编辑键盘同步进度（0..1），用于抽屉/渐变/地址栏三端同帧联动。 */
   cobrowserEditProgressSV?: SharedValue<number>;
   /**
@@ -245,6 +247,7 @@ export function WorkspaceBody({
   bottomSafeInset,
   followKeyboardWhenEditing = false,
   cobrowserChatHidden = false,
+  cobrowserChatHiddenSV,
   cobrowserEditProgressSV,
   onUserTouch,
   onSelectTab,
@@ -980,8 +983,15 @@ export function WorkspaceBody({
    *  （或滑到 header 后面）都无所谓。 */
   const fadeAnimStyle = useAnimatedStyle(() => {
     const sheetY = Math.min(sheetTopY.value, sheetTopYMax);
-    return { transform: [{ translateY: sheetY - WORKSPACE_FADE_HEIGHT }] };
-  });
+    const fadeOpacity =
+      isCobrowserMode && cobrowserChatHiddenSV
+        ? Math.max(0, Math.min(1, 1 - cobrowserChatHiddenSV.value))
+        : 1;
+    return {
+      opacity: fadeOpacity,
+      transform: [{ translateY: sheetY - WORKSPACE_FADE_HEIGHT }],
+    };
+  }, [sheetTopYMax, isCobrowserMode, cobrowserChatHiddenSV]);
 
   /** 捕获阶段搭便车：看一眼有触摸开始（调用方拿去收键盘），**恒返回 false 不认领 responder**，
    *  事件照常往下传给真正的目标。 */
@@ -1250,7 +1260,7 @@ export function WorkspaceBody({
       {(() => {
         const activeFadeColors = isCobrowserMode ? cobrowserFadeColors : fadeColors;
         const bottomFadeOverhangBg = activeFadeColors[activeFadeColors.length - 1];
-        const hideBottomFade = isCobrowserMode && cobrowserChatHidden;
+        const hideBottomFade = isCobrowserMode && cobrowserChatHidden && !cobrowserChatHiddenSV;
         return (
           <>
             <Reanimated.View

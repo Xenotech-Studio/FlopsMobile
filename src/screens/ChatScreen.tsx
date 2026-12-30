@@ -736,9 +736,7 @@ export function ChatScreen({
    *
    * useReanimatedKeyboardAnimation: keyboard frame SharedValue（height **负数** offset 语义,
    * -300 = 键盘 300pt 高）。 */
-  const { height: kbAnimHeight, progress: kbAnimProgress } = useReanimatedKeyboardAnimation();
-  const fallbackKbProgress = useSharedValue(0);
-  const activeKbProgress = kbAnimProgress ?? fallbackKbProgress;
+  const { height: kbAnimHeight } = useReanimatedKeyboardAnimation();
   /* 键盘开/关不再走 React state：唯一的消费点（meta row 淡出 + pointerEvents）已改由 kbAnimHeight
    * SharedValue 在 UI 线程驱动（见 kbMetaRowStyle）。去掉 keyboardOpen state + Keyboard 监听后，
    * 键盘每次开合不再触发 composer 重渲染 —— 这正是「+」菜单弹出/关闭时 glass card 圆角闪烁的根因
@@ -2477,8 +2475,6 @@ export function ChatScreen({
     keyboardVisible: cobrowserKeyboardVisible,
     composerFocused: effectiveComposerFocused,
   });
-  const cobrowserChatHiddenRef = useRef(cobrowserChatHidden);
-  cobrowserChatHiddenRef.current = cobrowserChatHidden;
   const cobrowserWebHideSV = useSharedValue(cobrowserWebOnlyHidden ? 1 : 0);
   const cobrowserEditProgressSV = useSharedValue(0);
   useEffect(() => {
@@ -2502,7 +2498,7 @@ export function ChatScreen({
   }));
 
   const collabSheetKbShift = useDerivedValue(() => {
-    if (collabSideBySide || cobrowserChatHiddenSV.value > 0.01) return 0;
+    if (collabSideBySide || cobrowserChatHidden || cobrowserChatHiddenSV.value > 0.01) return 0;
     const kb = Math.max(0, -kbAnimHeight.value); // kbAnimHeight 是负数偏移语义
     const room = Math.max(0, collabSheetPosition.value - headerHeight);
     return Math.min(kb, room);
@@ -2535,9 +2531,18 @@ export function ChatScreen({
     borderTopLeftRadius: collabSideBySide ? 0 : 32,
     borderTopRightRadius: collabSideBySide ? 0 : 32,
   }));
+  const cobrowserActiveForKeyboardLayout =
+    effectiveCollabLayout.activeMode === 'cobrowser' ||
+    cobrowserChatHidden ||
+    (Boolean(collabWorkspaceOwnerKey) &&
+      cobrowserChromeState.ownerKey === collabWorkspaceOwnerKey &&
+      Boolean(cobrowserChromeState.chrome));
   const collabWorkspaceKeyboardStyle = useAnimatedStyle(() => ({
-    bottom: collabSideBySide ? Math.max(0, -kbAnimHeight.value) : 0,
-  }));
+    bottom:
+      collabSideBySide && !cobrowserActiveForKeyboardLayout
+        ? Math.max(0, -kbAnimHeight.value)
+        : 0,
+  }), [collabSideBySide, cobrowserActiveForKeyboardLayout]);
   /** 协同模式下装聊天消息区的 sheet，留在这里供程序化展开 / 折叠。 */
   const collabSheetRef = useRef<BottomSheet>(null);
   /** 仅用于浏览器地址编辑降 sheet 的幂等在途保护：同一过渡中连续点击不重复 snap，落位/中断/切会话/卸载即恢复，不影响其他调用方。 */
@@ -2571,7 +2576,7 @@ export function ChatScreen({
             bottomInset,
             snapHeights: collabSheetSnapHeights,
             detentIndex: collabSideBySide ? COLLAB_SHEET_MAX_INDEX : collabOpenIndex,
-            kbAnimHeight: kbAnimHeight.value,
+            kbAnimHeight: 0,
           })
         : undefined,
   );
@@ -2600,11 +2605,14 @@ export function ChatScreen({
         collabSheetRestWatchingSV.value = watching;
       },
       readLiveVisualTopY: () => {
-        const live = collabSheetVisualTopY.value;
-        if (Number.isFinite(live) && live < COLLAB_SHEET_POSITION_UNSET / 2) {
-          return live;
-        }
         const g = collabSheetGeometryRef.current;
+        if (!g.collabSideBySide) {
+          const rawPos = collabSheetPosition.value;
+          if (Number.isFinite(rawPos) && rawPos < COLLAB_SHEET_POSITION_UNSET / 2) {
+            const safeHeader = Number.isFinite(g.headerHeight) ? Math.max(0, g.headerHeight) : 0;
+            return Math.max(safeHeader, rawPos);
+          }
+        }
         return computeExpectedSheetVisualTopY({
           collabSideBySide: g.collabSideBySide,
           collabHostHeight: g.collabHostHeight,
@@ -2612,7 +2620,7 @@ export function ChatScreen({
           bottomInset: g.bottomInset,
           snapHeights: g.collabSheetSnapHeights,
           detentIndex: collabSettledDetentIndexRef.current,
-          kbAnimHeight: kbAnimHeight.value,
+          kbAnimHeight: 0,
         });
       },
     });
@@ -2670,7 +2678,7 @@ export function ChatScreen({
         bottomInset,
         snapHeights: collabSheetSnapHeights,
         detentIndex: collabSettledDetentIndexRef.current,
-        kbAnimHeight: kbAnimHeight.value,
+        kbAnimHeight: 0,
       });
       controller.onReset(nextTopY);
       return;
@@ -2692,7 +2700,7 @@ export function ChatScreen({
       bottomInset,
       snapHeights: collabSheetSnapHeights,
       detentIndex: collabSettledDetentIndexRef.current,
-      kbAnimHeight: kbAnimHeight.value,
+      kbAnimHeight: 0,
     });
     controller.syncInitialOrLayout(nextTopY, { force: layoutChanged });
   }, [
@@ -2704,7 +2712,6 @@ export function ChatScreen({
     bottomInset,
     collabSheetSnapHeights,
     collabOpenIndex,
-    kbAnimHeight,
   ]);
 
   const handleCobrowserSheetDragStart = useCallback(() => {
@@ -2719,80 +2726,23 @@ export function ChatScreen({
   const handleCobrowserSheetLiveSample = useCallback((liveTopY: number) => {
     cobrowserSheetSettleRef.current?.onLivePositionSample(liveTopY);
   }, []);
-  const handleCobrowserKeyboardMotion = useCallback((animating: boolean, kbH: number) => {
-    const controller = cobrowserSheetSettleRef.current;
-    if (!controller) return;
-    if (animating) {
-      controller.onKeyboardMotion(true);
-      return;
-    }
-    const g = collabSheetGeometryRef.current;
-    const rawPos = collabSheetPosition.value;
-    const hasLivePos = Number.isFinite(rawPos) && rawPos < COLLAB_SHEET_POSITION_UNSET / 2;
-    const expectedTopY =
-      cobrowserChatHiddenRef.current && !g.collabSideBySide && g.collabHostHeight > 0
-        ? Math.max(Number.isFinite(g.headerHeight) ? Math.max(0, g.headerHeight) : 0, g.collabHostHeight + kbH)
-        : !g.collabSideBySide && hasLivePos
-        ? (() => {
-            const safeHeader = Number.isFinite(g.headerHeight) ? Math.max(0, g.headerHeight) : 0;
-            const pos = Math.max(safeHeader, rawPos);
-            const kb = Math.max(0, -kbH);
-            return pos - Math.min(kb, Math.max(0, pos - safeHeader));
-          })()
-        : computeExpectedSheetVisualTopY({
-            collabSideBySide: g.collabSideBySide,
-            collabHostHeight: g.collabHostHeight,
-            headerHeight: g.headerHeight,
-            bottomInset: g.bottomInset,
-            snapHeights: g.collabSheetSnapHeights,
-            detentIndex: collabSettledDetentIndexRef.current,
-            kbAnimHeight: kbH,
-          });
-    controller.onKeyboardMotion(false, expectedTopY);
-  }, [collabSheetPosition]);
-
-  // 仅在松手后无 onAnimate（回弹同档或停死某档像素）期间短暂观察是否已静止，其余全程零 JS 桥接
+  // 仅在松手后无 onAnimate（回弹同档或停死某档像素）期间短暂观察未受键盘偏移的抽屉顶沿是否已静止，其余全程零 JS 桥接。
+  // 注意：软键盘升降（地址栏编辑 / 网页输入框 / 聊天输入框）不改变 CoBrowser WebView 停稳视口高度，
+  // 避免弹/收键盘引起网页 resize / 3D Canvas / Flex 居中重排闪烁。
   useAnimatedReaction(
-    () => (collabSheetRestWatchingSV.value ? collabSheetVisualTopY.value : -1),
+    () => {
+      if (!collabSheetRestWatchingSV.value) return -1;
+      const rawPos = collabSheetPosition.value;
+      if (!Number.isFinite(rawPos) || rawPos >= COLLAB_SHEET_POSITION_UNSET / 2) return -1;
+      return Math.max(headerHeight, rawPos);
+    },
     (y, prevY) => {
       if (collabSheetRestWatchingSV.value && y >= 0 && y !== prevY) {
         runOnJS(handleCobrowserSheetLiveSample)(y);
       }
     },
-    [handleCobrowserSheetLiveSample],
+    [handleCobrowserSheetLiveSample, headerHeight],
   );
-
-  // 键盘升降动画期间冻结 WebView 视口，待键盘动画停稳（或开启态切换输入法候选栏高度）时一次同步
-  useAnimatedReaction(
-    () => {
-      const p = activeKbProgress.value;
-      const animating = p > 0.001 && p < 0.999;
-      return animating ? 'anim' : `rest:${Math.round(kbAnimHeight.value * 2) / 2}`;
-    },
-    (next, prev) => {
-      if (prev === null || next === prev) return;
-      if (next === 'anim') {
-        runOnJS(handleCobrowserKeyboardMotion)(true, kbAnimHeight.value);
-      } else {
-        runOnJS(handleCobrowserKeyboardMotion)(false, kbAnimHeight.value);
-      }
-    },
-    [handleCobrowserKeyboardMotion],
-  );
-  const effectiveCobrowserSettledSheetTopY = useMemo(() => {
-    if (cobrowserChatHidden && !collabSideBySide && collabHostHeight > 0) {
-      return Math.max(headerHeight, collabHostHeight + kbAnimHeight.value);
-    }
-    return cobrowserSettledSheetTopY;
-  }, [
-    cobrowserChatHidden,
-    collabSideBySide,
-    collabHostHeight,
-    headerHeight,
-    kbAnimHeight,
-    cobrowserSettledSheetTopY,
-    cobrowserKeyboardVisible,
-  ]);
 
   useEffect(() => {
     const guard = cobrowserEditingSnapGuardRef.current;
@@ -2900,12 +2850,22 @@ export function ChatScreen({
           }
           /* 不够 COMMIT：交回默认 —— 它会把 sheet 弹回档位，进度随位置连续退回 0。 */
           defaults.handleOnEnd(source, payload);
-          runOnJS(handleCobrowserSheetDragEnd)(collabSheetVisualTopY.value);
+          const endPos = collabSheetPosition.value;
+          const releaseTopY =
+            Number.isFinite(endPos) && endPos < COLLAB_SHEET_POSITION_UNSET / 2
+              ? Math.max(headerHeight, endPos)
+              : collabSheetVisualTopY.value;
+          runOnJS(handleCobrowserSheetDragEnd)(releaseTopY);
         },
         handleOnFinalize: (source, payload) => {
           'worklet';
           defaults.handleOnFinalize(source, payload);
-          runOnJS(handleCobrowserSheetDragEnd)(collabSheetVisualTopY.value);
+          const finPos = collabSheetPosition.value;
+          const releaseTopY =
+            Number.isFinite(finPos) && finPos < COLLAB_SHEET_POSITION_UNSET / 2
+              ? Math.max(headerHeight, finPos)
+              : collabSheetVisualTopY.value;
+          runOnJS(handleCobrowserSheetDragEnd)(releaseTopY);
         },
       }),
       /* setCollabDismissedSettled 是 useCallback([])，恒定；linter 认不出 worklet 闭包里的
@@ -8560,6 +8520,7 @@ export function ChatScreen({
               bottomSafeInset={restingNavInset}
               followKeyboardWhenEditing
               cobrowserChatHidden={cobrowserChatHidden}
+              cobrowserChatHiddenSV={cobrowserChatHiddenSV}
               cobrowserEditProgressSV={cobrowserEditProgressSV}
               onTitleChange={collabActive && collabSideBySide ? setWorkspaceTitle : undefined}
               /* 乐观展开、数据还没到：先转圈。见 collabWorkspacePending。 */
@@ -8587,7 +8548,7 @@ export function ChatScreen({
               sheetTopYMax={
                 collabSideBySide || cobrowserChatHidden ? collabHostHeight : collabSheetLowestTopY
               }
-              settledSheetTopY={effectiveCobrowserSettledSheetTopY}
+              settledSheetTopY={cobrowserSettledSheetTopY}
             />
           </Reanimated.View>
           </DeferredWidthView>
@@ -8672,7 +8633,7 @@ export function ChatScreen({
                 bottomInset,
                 snapHeights: collabSheetSnapHeights,
                 detentIndex: index,
-                kbAnimHeight: kbAnimHeight.value,
+                kbAnimHeight: 0,
               });
               cobrowserSheetSettleRef.current?.onChangeSettled(index, exactSettledTopY);
             }

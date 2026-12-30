@@ -234,6 +234,7 @@ jest.mock('../src/flowdoc-native-input/spec/FlowDocInputViewNativeComponent', ()
 
 import {
   buildCobrowserInputFocusProbeJs,
+  buildCobrowserInputFocusRecheckJs,
   COBROWSER_INPUT_FOCUS_MESSAGE_TYPE,
   COBROWSER_KEYBOARD_HIDE_RECOVERY_MS,
   COBROWSER_WEB_INPUT_BLUR_DEBOUNCE_MS,
@@ -465,7 +466,67 @@ describe('cobrowserInputFocus: 网页可编辑焦点探针、跨域边界与横�
     jest.advanceTimersByTime(COBROWSER_WEB_INPUT_BLUR_DEBOUNCE_MS + 10);
     expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: true, reengage: false });
 
-    // 8) pagehide 立即清零，无需等防抖
+    // 8) SPA 同源 URL 变化（如 history.replaceState 改 query/hash）绝不静默丢弃焦点上报；
+    //    且键盘弹出触发 buildCobrowserInputFocusRecheckJs 时可立即识别动态同源/跨域 iframe 焦点
+    (dom.windowObj.location as { href: string }).href = 'https://app.example.com/login?step=2#auth';
+    dom.documentObj.activeElement = {
+      nodeType: 1,
+      tagName: 'IFRAME',
+      contentDocument: sameOriginDoc,
+    };
+    const countBeforeRecheck = dom.posted.length;
+    dom.run(buildCobrowserInputFocusRecheckJs('tok_focus_1'));
+    expect(dom.posted.length).toBeGreaterThan(countBeforeRecheck);
+    expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false, reengage: false });
+
+    // 8b) 登录页程序化 autofocus（无用户手势，navigator.userActivation.isActive === false）：
+    //     必须标记 programmatic=true 避免 iOS WKWebView 无键盘时凭空藏掉底部聊天区与标签胶囊；
+    //     一旦用户真实点击同一输入框（pointerdown -> reengage），立即清除 programmatic 正常隐藏聊天区！
+    const autoDom = makeFakeDomSandbox();
+    const autoInput = { nodeType: 1, tagName: 'INPUT', type: 'email', value: '' };
+    autoDom.documentObj.activeElement = autoInput;
+    (autoDom.windowObj as Record<string, unknown>).navigator = {
+      userActivation: { isActive: false },
+    };
+    vm.runInNewContext(buildCobrowserInputFocusProbeJs('tok_auto_1'), {
+      window: autoDom.windowObj,
+      document: autoDom.documentObj,
+      navigator: { userActivation: { isActive: false } },
+      setTimeout,
+      clearTimeout,
+      Date,
+      Symbol,
+      WeakSet,
+    });
+    expect(
+      parseCobrowserInputFocusMessage(autoDom.posted[autoDom.posted.length - 1], {
+        expectedToken: 'tok_auto_1',
+        expectedUrl: 'https://app.example.com/login',
+      }),
+    ).toEqual({
+      focused: true,
+      crossOriginIframe: false,
+      reengage: false,
+      programmatic: true,
+    });
+    autoDom.fireDoc('pointerdown', { target: autoInput });
+    expect(
+      parseCobrowserInputFocusMessage(autoDom.posted[autoDom.posted.length - 1], {
+        expectedToken: 'tok_auto_1',
+        expectedUrl: 'https://app.example.com/login',
+      }),
+    ).toEqual({
+      focused: true,
+      crossOriginIframe: false,
+      reengage: true,
+    });
+
+    // 过期 token 的 recheck 不得触发上报
+    const countBeforeStaleRecheck = dom.posted.length;
+    dom.run(buildCobrowserInputFocusRecheckJs('tok_stale_999'));
+    expect(dom.posted.length).toBe(countBeforeStaleRecheck);
+
+    // 9) pagehide 立即清零，无需等防抖
     dom.fireWin('pagehide');
     expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: false, reengage: false });
   });
@@ -1663,6 +1724,155 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       latestKbHandler.onEnd?.({ height: 280, progress: 1 });
     });
     expect(sharedEditProgressSV.value).toBe(1);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('弹/收键盘（地址栏编辑 / 网页输入框 / 聊天输入）全程保持 WebView 视口高度、mount 实例与无关提示条不变，且底部渐变随 cobrowserChatHiddenSV 平滑淡隐', async () => {
+    mockKeyboardHandlers.length = 0;
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 1,
+      layout: { active_mode: 'cobrowser', cobrowser: { open: true } },
+    })!;
+    mockUseCobrowserTabs.mockReturnValue(makeSingleTabState('conv-kb-layout-stable'));
+    const sheetTopY = { value: 442 } as SharedValue<number>;
+    const kbAnimHeight = { value: 0 } as SharedValue<number>;
+    const sharedEditProgressSV = { value: 0 } as SharedValue<number>;
+    const chatHiddenSV = { value: 0 } as SharedValue<number>;
+    let hostChatHidden = false;
+    let hostComposerFocused = false;
+
+    const renderWith = () => (
+      <WorkspaceBody
+        layout={layout}
+        conversationId="conv-kb-layout-stable"
+        workspaceVisible
+        onSelectTab={jest.fn()}
+        topInset={130}
+        bottomInset={220}
+        viewportBottomInset={220}
+        sheetTopY={sheetTopY}
+        sheetTopYMax={hostChatHidden ? 874 : 682}
+        settledSheetTopY={442}
+        kbAnimHeight={kbAnimHeight}
+        hostHeight={874}
+        bottomSafeInset={34}
+        followKeyboardWhenEditing
+        cobrowserChatHidden={hostChatHidden}
+        cobrowserChatHiddenSV={chatHiddenSV}
+        cobrowserEditProgressSV={sharedEditProgressSV}
+        composerFocused={hostComposerFocused}
+        onCobrowserInputFocusChange={(st) => {
+          hostChatHidden = st.addressEditing || (st.webInputFocused && !st.webInputKeyboardDismissed);
+        }}
+      />
+    );
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(renderWith());
+    });
+
+    const readViewportHeight = () => {
+      const vp = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' });
+      const st = flattenStyle(vp.props.style);
+      return st.height;
+    };
+    const readFadeOpacity = () => {
+      const fade = tree.root.findByProps({ testID: 'collab-workspace-bottom-fade' });
+      return flattenStyle(fade.props.style).opacity;
+    };
+    const initialWebView = tree.root.findByProps({ testID: 'cobrowser-webview-shared:t1' });
+    const initialInsetBottom = (
+      mockWebViewPropsByTestId['cobrowser-webview-shared:t1']?.contentInset as
+        | { bottom?: number }
+        | undefined
+    )?.bottom;
+
+    expect(readViewportHeight()).toBe(312);
+    expect(readFadeOpacity()).toBe(1);
+
+    // 触发一条与地址栏无关的拦截提示条（例如 Remy 3D 的第三方 scheme 拦截提示），
+    // 点击地址栏进入编辑时绝不能清掉该无关提示条导致网页顶部 y 跳变。
+    const wvProps = mockWebViewPropsByTestId['cobrowser-webview-shared:t1'];
+    const onShouldStart = wvProps.onShouldStartLoadWithRequest as (req: {
+      url: string;
+      isTopFrame?: boolean;
+    }) => boolean;
+    await act(async () => {
+      onShouldStart({ url: 'weixin://dl/business/?t=1', isTopFrame: true });
+    });
+    const bannerNode = tree.root.findByProps({ testID: 'cobrowser-notice-banner' });
+    await act(async () => {
+      bannerNode.props.onLayout?.({ nativeEvent: { layout: { height: 42 } } });
+    });
+    expect(readViewportHeight()).toBe(270);
+
+    // 1) 展开工具栏 -> 点击地址栏进入编辑 -> 键盘升起/收起全程视口高度锁定 270，无关提示条保留，渐变平滑淡隐
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-bar').props.onPress();
+    });
+    expect(hostChatHidden).toBe(true);
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' }).length).toBeGreaterThan(
+      0,
+    );
+
+    chatHiddenSV.value = 0.5;
+    kbAnimHeight.value = -150;
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(readViewportHeight()).toBe(270);
+    expect(readFadeOpacity()).toBeCloseTo(0.5, 2);
+
+    chatHiddenSV.value = 1;
+    kbAnimHeight.value = -300;
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(readViewportHeight()).toBe(270);
+    expect(readFadeOpacity()).toBe(0);
+    expect(tree.root.findByProps({ testID: 'cobrowser-webview-shared:t1' })).toBe(initialWebView);
+    expect(
+      (
+        mockWebViewPropsByTestId['cobrowser-webview-shared:t1']?.contentInset as
+          | { bottom?: number }
+          | undefined
+      )?.bottom,
+    ).toBe(initialInsetBottom);
+
+    // 取消地址栏编辑 -> 键盘收回 -> 视口保持 270，渐变恢复 1
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+    });
+    chatHiddenSV.value = 0;
+    kbAnimHeight.value = 0;
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(readViewportHeight()).toBe(270);
+    expect(readFadeOpacity()).toBe(1);
+
+    // 2) 聊天输入栏获焦弹键盘 -> 视口保持 270，绝不塌缩为 0
+    hostComposerFocused = true;
+    kbAnimHeight.value = -300;
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(readViewportHeight()).toBe(270);
+    expect(tree.root.findByProps({ testID: 'cobrowser-webview-shared:t1' })).toBe(initialWebView);
+
+    hostComposerFocused = false;
+    kbAnimHeight.value = 0;
+    await act(async () => {
+      tree.update(renderWith());
+    });
+    expect(readViewportHeight()).toBe(270);
 
     await act(async () => {
       tree.unmount();

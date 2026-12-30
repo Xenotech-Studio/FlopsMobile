@@ -43,6 +43,8 @@ export type CobrowserInputFocusMessage = {
   crossOriginIframe: boolean;
   /** 用户再次点按已持有 DOM 焦点的可编辑元素（浏览器不会重复派发 focusin）时触发的轻量重激活信号。 */
   reengage: boolean;
+  /** 无用户手势的程序化自动聚焦（如登录页 autofocus / setTimeout(el.focus)）：iOS WKWebView 不会弹键盘，宿主不得凭空隐藏聊天区。 */
+  programmatic?: boolean;
 };
 
 export type CobrowserChatVisibilityInput = {
@@ -127,11 +129,15 @@ export function parseCobrowserInputFocusMessage(
     }
   }
 
-  return {
+  const result: CobrowserInputFocusMessage = {
     focused: parsed.focused,
     crossOriginIframe: parsed.crossOriginIframe === true,
     reengage: parsed.reengage === true,
   };
+  if (parsed.programmatic === true) {
+    result.programmatic = true;
+  }
+  return result;
 }
 
 /**
@@ -159,12 +165,15 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
       file: 1, image: 1, hidden: 1, range: 1, color: 1
     };
     var activeToken = NEXT_TOKEN;
-    var boundHref = String(window.location && window.location.href || '');
+    var boundOrigin = String(window.location && window.location.origin || '');
     var lastSentKey = '';
     var lastFocusedEl = null;
     var lastReengageAt = 0;
+    var lastUserGestureAt = 0;
     var blurTimer = null;
     var attachedDocs = typeof WeakSet === 'function' ? new WeakSet() : null;
+    var attachedIframes = typeof WeakSet === 'function' ? new WeakSet() : null;
+    var observedRoots = typeof WeakSet === 'function' ? new WeakSet() : null;
 
     function isEditableElement(el) {
       if (!el || el.nodeType !== 1) return false;
@@ -204,6 +213,28 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
       return false;
     }
 
+    function markUserGesture() {
+      lastUserGestureAt = Date.now();
+    }
+
+    function isProgrammaticFocus(fromPassiveScan) {
+      if (Date.now() - lastUserGestureAt < 1200) return false;
+      if (fromPassiveScan) return true;
+      // 在真实移动端触摸浏览器（iOS WKWebView / Android WebView）中，任何由用户点击或按键触发的聚焦
+      // 必先经过 touchstart/pointerdown/mousedown/keydown；无用户手势的脚本 el.focus()/autofocus
+      // 在 iOS WKWebView 下不会弹软件键盘，标记 programmatic=true 避免凭空隐藏底部聊天区与标签胶囊。
+      try {
+        var isTouchEnv =
+          'ontouchstart' in window ||
+          (typeof navigator !== 'undefined' && Number(navigator.maxTouchPoints) > 0);
+        if (isTouchEnv) return true;
+        if (typeof navigator !== 'undefined' && navigator.userActivation) {
+          return !navigator.userActivation.isActive;
+        }
+      } catch (e) {}
+      return false;
+    }
+
     function attachSameOriginDoc(doc) {
       if (!doc || (attachedDocs && attachedDocs.has(doc))) return;
       try {
@@ -212,6 +243,8 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
         doc.addEventListener('focusout', onFocusOut, true);
         doc.addEventListener('pointerdown', onActiveTap, { capture: true, passive: true });
         doc.addEventListener('touchstart', onActiveTap, { capture: true, passive: true });
+        doc.addEventListener('mousedown', markUserGesture, { capture: true, passive: true });
+        doc.addEventListener('keydown', markUserGesture, { capture: true, passive: true });
         doc.addEventListener('click', onActiveTap, { capture: true, passive: true });
       } catch (e) {
         try {
@@ -220,6 +253,68 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
           doc.addEventListener('click', onActiveTap, true);
         } catch (e2) {}
       }
+      scanAndAttachIframes(doc, 0);
+      observeDocForIframes(doc);
+    }
+
+    function attachIframeNode(iframe, depth) {
+      if (!iframe || depth > 4) return;
+      try {
+        if (!attachedIframes || !attachedIframes.has(iframe)) {
+          if (attachedIframes) attachedIframes.add(iframe);
+          if (typeof iframe.addEventListener === 'function') {
+            iframe.addEventListener('load', function() {
+              try {
+                var loadedDoc = iframe.contentDocument;
+                if (loadedDoc) {
+                  attachSameOriginDoc(loadedDoc);
+                  postState(inspectFocusState(), false, false, true);
+                }
+              } catch (e) {}
+            }, true);
+          }
+        }
+        var childDoc = iframe.contentDocument;
+        if (childDoc) {
+          attachSameOriginDoc(childDoc);
+        }
+      } catch (e) {}
+    }
+
+    function scanAndAttachIframes(doc, depth) {
+      if (!doc || depth > 4 || typeof doc.querySelectorAll !== 'function') return;
+      try {
+        var frames = doc.querySelectorAll('iframe');
+        if (!frames || !frames.length) return;
+        for (var i = 0; i < frames.length; i++) {
+          attachIframeNode(frames[i], depth + 1);
+        }
+      } catch (e) {}
+    }
+
+    function observeDocForIframes(doc) {
+      if (!doc || typeof MutationObserver !== 'function') return;
+      var root = doc.documentElement || doc.body;
+      if (!root || (observedRoots && observedRoots.has(root))) return;
+      try {
+        if (observedRoots) observedRoots.add(root);
+        var mo = new MutationObserver(function(mutations) {
+          for (var i = 0; i < mutations.length; i++) {
+            var added = mutations[i] && mutations[i].addedNodes;
+            if (!added || !added.length) continue;
+            for (var j = 0; j < added.length; j++) {
+              var node = added[j];
+              if (!node || node.nodeType !== 1) continue;
+              if (String(node.tagName || '').toUpperCase() === 'IFRAME') {
+                attachIframeNode(node, 1);
+              } else if (typeof node.querySelectorAll === 'function') {
+                scanAndAttachIframes(node, 1);
+              }
+            }
+          }
+        });
+        mo.observe(root, { childList: true, subtree: true });
+      } catch (e) {}
     }
 
     function inspectFocusState() {
@@ -255,21 +350,21 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
       return { focused: false, crossOriginIframe: false, activeEl: null };
     }
 
-    function postState(state, force, reengage) {
+    function postState(state, force, reengage, fromPassiveScan) {
       try {
         if (window.top !== window.self) return;
-        var currentHref = String(window.location && window.location.href || '');
-        if (boundHref && currentHref && currentHref !== boundHref) return;
         var origin = String(window.location && window.location.origin || '');
         if (!/^https?:\\/\\//i.test(origin)) return;
+        if (boundOrigin && origin !== boundOrigin) return;
         var isReengage = !!reengage && !!state.focused;
+        var isProgrammatic = !!state.focused && !isReengage && isProgrammaticFocus(!!fromPassiveScan);
         var nextEl = state.focused ? (state.activeEl || null) : null;
         var changedEl = !!(state.focused && nextEl && nextEl !== lastFocusedEl);
-        var key = activeToken + '|' + (state.focused ? '1' : '0') + '|' + (state.crossOriginIframe ? '1' : '0');
+        var key = activeToken + '|' + (state.focused ? '1' : '0') + '|' + (state.crossOriginIframe ? '1' : '0') + '|' + (isProgrammatic ? '1' : '0');
         if (!force && !isReengage && !changedEl && key === lastSentKey) return;
         lastSentKey = key;
         lastFocusedEl = nextEl;
-        window.ReactNativeWebView.postMessage(JSON.stringify({
+        var msg = {
           type: '${COBROWSER_INPUT_FOCUS_MESSAGE_TYPE}',
           token: activeToken,
           isTopFrame: true,
@@ -277,19 +372,22 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
           focused: !!state.focused,
           crossOriginIframe: !!state.crossOriginIframe,
           reengage: isReengage
-        }));
+        };
+        if (isProgrammatic) msg.programmatic = true;
+        window.ReactNativeWebView.postMessage(JSON.stringify(msg));
       } catch (e) {}
     }
 
     function onFocusIn() {
       if (blurTimer) { clearTimeout(blurTimer); blurTimer = null; }
       var st = inspectFocusState();
-      if (st.focused) lastReengageAt = Date.now();
-      postState(st, false, false);
+      if (st.focused && !isProgrammaticFocus(false)) lastReengageAt = Date.now();
+      postState(st, false, false, false);
     }
 
     function onActiveTap(ev) {
       try {
+        lastUserGestureAt = Date.now();
         var st = inspectFocusState();
         if (!st.focused || !st.activeEl) return;
         var matched = false;
@@ -307,7 +405,7 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
         if (now - lastReengageAt < 120) return;
         lastReengageAt = now;
         if (blurTimer) { clearTimeout(blurTimer); blurTimer = null; }
-        postState(st, true, true);
+        postState(st, true, true, false);
       } catch (e) {}
     }
 
@@ -339,16 +437,28 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
 
     function updateToken(nextToken) {
       activeToken = nextToken;
-      boundHref = String(window.location && window.location.href || '');
+      boundOrigin = String(window.location && window.location.origin || '');
       lastSentKey = '';
       lastFocusedEl = null;
       lastReengageAt = 0;
       if (blurTimer) { clearTimeout(blurTimer); blurTimer = null; }
-      postState(inspectFocusState(), true, false);
+      scanAndAttachIframes(document, 0);
+      postState(inspectFocusState(), true, false, true);
+    }
+
+    function recheck(expectedToken) {
+      if (expectedToken && expectedToken !== activeToken) return;
+      scanAndAttachIframes(document, 0);
+      var st = inspectFocusState();
+      if (st.focused || st.crossOriginIframe) {
+        // recheck 仅在系统键盘已经弹出时由宿主主动发起，不应再按无手势自动聚焦挂起
+        lastUserGestureAt = Date.now();
+        postState(st, true, false, false);
+      }
     }
 
     if (PROBE_SYM && document) {
-      try { document[PROBE_SYM] = { updateToken: updateToken, inspect: inspectFocusState }; } catch (e) {}
+      try { document[PROBE_SYM] = { updateToken: updateToken, inspect: inspectFocusState, recheck: recheck }; } catch (e) {}
     }
 
     attachSameOriginDoc(document);
@@ -361,7 +471,24 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
         if (document.hidden) onHide();
       }, true);
     }
-    postState(inspectFocusState(), true, false);
+    postState(inspectFocusState(), true, false, true);
+  } catch (e) {}
+})();true;`;
+}
+
+/**
+ * 在系统键盘弹出而宿主尚未收到网页焦点消息（例如跨域 iframe / 动态加载同源认证 iframe）时，
+ * 通知已绑定的文档焦点探针立即重检 `document.activeElement` 并上报真实焦点/跨域 iframe 状态。
+ */
+export function buildCobrowserInputFocusRecheckJs(probeToken: string): string {
+  const safeToken = COBROWSER_INPUT_FOCUS_TOKEN_RE.test(probeToken) ? probeToken : 'invalid';
+  return `(function(){
+  try {
+    if (window.top !== window.self) return;
+    var PROBE_SYM = typeof Symbol === 'function' ? Symbol.for('flops.cobrowser.inputFocusProbe') : null;
+    if (PROBE_SYM && document && document[PROBE_SYM] && typeof document[PROBE_SYM].recheck === 'function') {
+      document[PROBE_SYM].recheck('${safeToken}');
+    }
   } catch (e) {}
 })();true;`;
 }
