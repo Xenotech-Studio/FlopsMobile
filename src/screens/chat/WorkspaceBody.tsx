@@ -423,8 +423,12 @@ export function WorkspaceBody({
     tabKey: string;
     props: CobrowserBottomDockProps;
   } | null>(null);
-  /** 与 CobrowserBottomDock 共享的 UI 线程小胶囊↔三浮岛展开进度（0=小胶囊，1=三浮岛），点击胶囊首帧即可起步。 */
+  /** 与 CobrowserBottomDock 共享的 UI 线程小胶囊↔三浮岛展开进度（0=小胶囊，1=三浮岛）与目标值（消除点击首帧与 React effect 双启弹簧造成的起始停顿）。 */
   const cobrowserToolbarProgressSV = useSharedValue(0);
+  const cobrowserToolbarTargetSV = useSharedValue(0);
+  /** 当前活跃 CoBrowser 小胶囊真实测量的宽与相对屏中水平偏置（pt），用于中心玻璃胶囊首帧像素级对齐与连续形变。 */
+  const cobrowserPillWidthSV = useSharedValue(0);
+  const cobrowserPillOffsetXSV = useSharedValue(0);
   const cobrowserDockSlotRef = useRef(cobrowserDockSlot);
   cobrowserDockSlotRef.current = cobrowserDockSlot;
   const handleCobrowserBottomDockPropsChange = useCallback(
@@ -454,6 +458,7 @@ export function WorkspaceBody({
             a.viewportBottomInset === b.viewportBottomInset &&
             a.toolbarOpen === b.toolbarOpen &&
             a.toolbarProgressSV === b.toolbarProgressSV &&
+            a.collapsedPillLabel === b.collapsedPillLabel &&
             a.editProgressSV === b.editProgressSV &&
             a.infoOpen === b.infoOpen &&
             a.addressEditing === b.addressEditing &&
@@ -499,8 +504,9 @@ export function WorkspaceBody({
         curSlot.tabKey === tab.id &&
         !curSlot.props.toolbarOpen
       ) {
-        // 首帧直接从 UI 线程启动展开弹簧（零 React 多跳延迟）；若窄屏被拒开，CobrowserWebViewPage effect 会立刻同步回弹
-        cancelAnimation(cobrowserToolbarProgressSV);
+        // 首帧直接从 UI 线程启动展开弹簧（零 React 多跳延迟，不先 cancelAnimation 以保留快速反点时的连贯动量）；
+        // 若窄屏被拒开，CobrowserWebViewPage effect 会立刻同步回弹。
+        cobrowserToolbarTargetSV.value = 1;
         cobrowserToolbarProgressSV.value = withSpring(1, COBROWSER_TOOLBAR_SPRING);
       }
       setToolbarToggleState((prev) => ({
@@ -509,7 +515,7 @@ export function WorkspaceBody({
         nonce: prev.ownerKey === titleOwnerKey ? prev.nonce + 1 : 1,
       }));
     },
-    [titleOwnerKey, cobrowserToolbarProgressSV],
+    [titleOwnerKey, cobrowserToolbarProgressSV, cobrowserToolbarTargetSV],
   );
 
   const tabs = useMemo(
@@ -1072,9 +1078,10 @@ export function WorkspaceBody({
   useEffect(() => {
     if (!activeCobrowserDockSlot) {
       cancelAnimation(cobrowserToolbarProgressSV);
+      cobrowserToolbarTargetSV.value = 0;
       cobrowserToolbarProgressSV.value = 0;
     }
-  }, [activeCobrowserDockSlot, cobrowserToolbarProgressSV]);
+  }, [activeCobrowserDockSlot, cobrowserToolbarProgressSV, cobrowserToolbarTargetSV]);
 
   /* 数据没到就只画 loading + 那条底部渐变：走马灯、指示器一概不挂 —— 挂了就得先按
      EMPTY_COLLAB_LAYOUT 铺出两个占位 tab，等数据到了再整个换掉，闪一次。 */
@@ -1186,6 +1193,10 @@ export function WorkspaceBody({
                             : 0
                         }
                         toolbarProgressSV={cobrowserToolbarProgressSV}
+                        toolbarTargetSV={cobrowserToolbarTargetSV}
+                        collapsedPillWidthSV={cobrowserPillWidthSV}
+                        collapsedPillOffsetXSV={cobrowserPillOffsetXSV}
+                        collapsedPillLabel={labelOf(tab)}
                         editProgressSV={cobrowserEditProgressSV}
                         sheetTopY={sheetTopY}
                         sheetTopYMax={sheetTopYMax}
@@ -1313,6 +1324,8 @@ export function WorkspaceBody({
         hidden={isTabIndicatorHardHidden}
         toolbarOpen={isCobrowserToolbarOpen}
         toolbarProgressSV={cobrowserToolbarProgressSV}
+        pillWidthSV={cobrowserPillWidthSV}
+        pillOffsetXSV={cobrowserPillOffsetXSV}
         pan={indicatorPan}
         dragStyle={indicatorDragStyle}
         animStyle={indicatorAnimStyle}
@@ -1383,6 +1396,8 @@ function TabIndicator({
   hidden = false,
   toolbarOpen = false,
   toolbarProgressSV,
+  pillWidthSV,
+  pillOffsetXSV,
   pan,
   dragStyle,
   animStyle,
@@ -1399,6 +1414,8 @@ function TabIndicator({
   hidden?: boolean;
   toolbarOpen?: boolean;
   toolbarProgressSV?: SharedValue<number>;
+  pillWidthSV?: SharedValue<number>;
+  pillOffsetXSV?: SharedValue<number>;
   pan: ReturnType<typeof Gesture.Pan>;
   dragStyle: ReturnType<typeof useAnimatedStyle>;
   animStyle: ReturnType<typeof useAnimatedStyle>;
@@ -1415,18 +1432,53 @@ function TabIndicator({
   const fallbackToolbarProgressSV = useSharedValue(toolbarOpen ? 1 : 0);
   const activeToolbarProgressSV = toolbarProgressSV ?? fallbackToolbarProgressSV;
   const interactive = !hidden && !toolbarOpen;
-  /** 与 CobrowserBottomDock 共享同一 UI 线程 toolbarProgressSV：小胶囊与三浮岛中心同帧交接，零瞬灭跳变。
+  const clusterWidthRef = useRef(0);
+  const activePillLayoutRef = useRef<{ x: number; width: number } | null>(null);
+  const syncPillGeometry = useCallback(() => {
+    const pillRect = activePillLayoutRef.current;
+    if (!pillRect || pillRect.width <= 0) return;
+    if (pillWidthSV) {
+      pillWidthSV.value = pillRect.width;
+    }
+    if (pillOffsetXSV) {
+      if (clusterWidthRef.current > 0 && !scrollable) {
+        const pillCenter = pillRect.x + pillRect.width / 2;
+        const clusterCenter = clusterWidthRef.current / 2;
+        pillOffsetXSV.value = pillCenter - clusterCenter;
+      } else {
+        pillOffsetXSV.value = 0;
+      }
+    }
+  }, [pillWidthSV, pillOffsetXSV, scrollable]);
+  const handleClusterLayout = useCallback(
+    (e: { nativeEvent: { layout: { width: number } } }) => {
+      clusterWidthRef.current = e.nativeEvent.layout.width;
+      syncPillGeometry();
+    },
+    [syncPillGeometry],
+  );
+  const handleActivePillLayout = useCallback(
+    (e: { nativeEvent: { layout: { x: number; width: number } } }) => {
+      activePillLayoutRef.current = {
+        x: e.nativeEvent.layout.x,
+        width: e.nativeEvent.layout.width,
+      };
+      syncPillGeometry();
+    },
+    [syncPillGeometry],
+  );
+  /** 活跃 CoBrowser 小胶囊自身交接：p >= 0.015 首帧像素级无感让位给同位置同尺寸的中心玻璃胶囊。
    *  iOS 26+ Liquid Glass 下严禁对玻璃祖先置 opacity: 0，隐藏统一走非奇异 scale: 0.001。 */
-  const revealAnimStyle = useAnimatedStyle(() => {
+  const activePillAnimStyle = useAnimatedStyle(() => {
     if (hidden) {
       return useLiquidGlass
         ? {
             opacity: 1,
-            transform: [{ translateY: -3 }, { scale: 0.001 }],
+            transform: [{ scale: 0.001 }],
           }
         : {
             opacity: 0,
-            transform: [{ translateY: -3 }, { scale: 0.001 }],
+            transform: [{ scale: 0.001 }],
           };
     }
     const t = computeCobrowserTabIndicatorTransition(activeToolbarProgressSV.value, useLiquidGlass);
@@ -1435,30 +1487,49 @@ function TabIndicator({
       transform: [{ translateY: t.translateY }, { scale: t.scale }],
     };
   }, [useLiquidGlass, hidden]);
+  /** 非活跃小圆点（普通 View，非玻璃）：展开前段 0→0.24 柔和淡出微缩，不再 1 帧硬消失。 */
+  const dotFadeAnimStyle = useAnimatedStyle(() => {
+    if (hidden) {
+      return {
+        opacity: 0,
+        transform: [{ scale: 0.65 }],
+      };
+    }
+    const t = computeCobrowserTabIndicatorTransition(activeToolbarProgressSV.value, useLiquidGlass);
+    return {
+      opacity: t.dotOpacity,
+      transform: [{ scale: t.dotScale }],
+    };
+  }, [useLiquidGlass, hidden]);
   const tabItems = tabs.map((tab) =>
     tab.key === selectedKey ? (
       tab.mode === 'cobrowser' && tab.id ? (
-        <CrossPlatformGlassCapsule
+        <Reanimated.View
           key={tab.key}
-          glassStyle={styles.pillGlass}
-          fallbackStyle={styles.pill}
-          cornerRadius={PILL_HEIGHT / 2}
-          interactive
-          pressScale={1.12}
-          fallbackTouchMode="pressable"
-          onPress={() => onPressActiveTab?.(tab)}
-          hitSlop={HIT_SLOP}
-          accessible
-          accessibilityRole="button"
-          accessibilityLabel={labelOf(tab)}
-          accessibilityHint="点击展开底部浏览器工具栏"
-          testID={`collab-tab-pill-${tab.key}`}
+          style={activePillAnimStyle}
+          onLayout={handleActivePillLayout}
         >
-          <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
-          <Text numberOfLines={1} style={styles.pillText}>
-            {labelOf(tab)}
-          </Text>
-        </CrossPlatformGlassCapsule>
+          <CrossPlatformGlassCapsule
+            glassStyle={styles.pillGlass}
+            fallbackStyle={styles.pill}
+            cornerRadius={PILL_HEIGHT / 2}
+            interactive
+            pressScale={1.12}
+            fallbackTouchMode="pressable"
+            onPress={() => onPressActiveTab?.(tab)}
+            hitSlop={HIT_SLOP}
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel={labelOf(tab)}
+            accessibilityHint="点击展开底部浏览器工具栏"
+            testID={`collab-tab-pill-${tab.key}`}
+          >
+            <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
+            <Text numberOfLines={1} style={styles.pillText}>
+              {labelOf(tab)}
+            </Text>
+          </CrossPlatformGlassCapsule>
+        </Reanimated.View>
       ) : (
         <View key={tab.key} style={styles.pill} testID={`collab-tab-pill-${tab.key}`}>
           <Ionicons name={MODE_ICON[tab.mode]} size={14} color={colors.textPrimary} />
@@ -1468,16 +1539,17 @@ function TabIndicator({
         </View>
       )
     ) : (
-      <TouchableOpacity
-        key={tab.key}
-        onPress={() => onSelect(tab.key)}
-        activeOpacity={0.6}
-        hitSlop={HIT_SLOP}
-        style={styles.dotHit}
-        testID={`collab-tab-dot-${tab.key}`}
-      >
-        <View style={[styles.dot, compactTouchTarget && styles.dotCompact]} />
-      </TouchableOpacity>
+      <Reanimated.View key={tab.key} style={compactTouchTarget ? dotFadeAnimStyle : undefined}>
+        <TouchableOpacity
+          onPress={() => onSelect(tab.key)}
+          activeOpacity={0.6}
+          hitSlop={HIT_SLOP}
+          style={styles.dotHit}
+          testID={`collab-tab-dot-${tab.key}`}
+        >
+          <View style={[styles.dot, compactTouchTarget && styles.dotCompact]} />
+        </TouchableOpacity>
+      </Reanimated.View>
     ),
   );
 
@@ -1507,20 +1579,17 @@ function TabIndicator({
             contentContainerStyle={styles.tabStripCompactScrollContent}
             testID="collab-tab-indicator-cluster"
           >
-            <Reanimated.View style={revealAnimStyle}>
-              <Reanimated.View style={[styles.tabStripRow, dragStyle]}>{tabItems}</Reanimated.View>
-            </Reanimated.View>
+            <Reanimated.View style={[styles.tabStripRow, dragStyle]}>{tabItems}</Reanimated.View>
           </ScrollView>
         ) : (
           <GestureDetector gesture={pan}>
-            <Reanimated.View style={revealAnimStyle} pointerEvents={interactive ? 'box-none' : 'none'}>
-              <Reanimated.View
-                style={[styles.tabStripRow, styles.tabStripCompactCluster, dragStyle]}
-                pointerEvents={interactive ? 'auto' : 'none'}
-                testID="collab-tab-indicator-cluster"
-              >
-                {tabItems}
-              </Reanimated.View>
+            <Reanimated.View
+              style={[styles.tabStripRow, styles.tabStripCompactCluster, dragStyle]}
+              onLayout={handleClusterLayout}
+              pointerEvents={interactive ? 'auto' : 'none'}
+              testID="collab-tab-indicator-cluster"
+            >
+              {tabItems}
             </Reanimated.View>
           </GestureDetector>
         )}

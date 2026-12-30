@@ -3982,12 +3982,28 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       });
     };
 
-    // 状态 A：空历史 (!back && !fwd) -> 禁用态单返回圆钮，不触发导航
+    // 状态 A：空历史 (!back && !fwd) -> 左箭头仍可点击，空闲态点击执行 reload()，加载态点击执行 stopLoading()
     emitNav({ canGoBack: false, canGoForward: false, loading: false });
-    const disabledBack = findPressable(tree, 'cobrowser-back-btn');
-    expect(disabledBack.props.disabled).toBe(true);
+    const emptyHistoryBack = findPressable(tree, 'cobrowser-back-btn');
+    expect(emptyHistoryBack.props.disabled).toBeFalsy();
     expect(tree.root.findAllByProps({ testID: 'cobrowser-nav-expand-btn' })).toHaveLength(0);
     expect(tree.root.findAllByProps({ testID: 'cobrowser-forward-btn' })).toHaveLength(0);
+    act(() => {
+      emptyHistoryBack.props.onPress();
+    });
+    expect(wvInst.reload).toHaveBeenCalledTimes(1);
+    expect(wvInst.goBack).not.toHaveBeenCalled();
+
+    // 空历史加载中：点击左箭头沿现有刷新/停止语义执行 stopLoading() 而非 reload()
+    emitNav({ canGoBack: false, canGoForward: false, loading: true });
+    act(() => {
+      findPressable(tree, 'cobrowser-back-btn').props.onPress();
+    });
+    expect(wvInst.stopLoading).toHaveBeenCalledTimes(1);
+    expect(wvInst.reload).toHaveBeenCalledTimes(1);
+    wvInst.reload.mockClear();
+    wvInst.stopLoading.mockClear();
+    emitNav({ canGoBack: false, canGoForward: false, loading: false });
 
     // 状态 B：仅后退无前进 (back && !fwd) -> 直接点后退立即执行 goBack()
     emitNav({ url: 'https://docs.example.com/p2', canGoBack: true, canGoForward: false });
@@ -4006,10 +4022,14 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     });
     expect(wvInst.goForward).toHaveBeenCalledTimes(1);
 
-    // 状态 D：同时有后退与前进 (back && fwd) -> 首次点击展开双箭头胶囊，不触发导航；第二次按具体箭头才导航
+    // 状态 D：同时有后退与前进 (back && fwd) -> 首次点击展开双箭头胶囊，不触发导航，且单箭头右下角不再显示小点提示；第二次按具体箭头才导航
     emitNav({ url: 'https://docs.example.com/mid', canGoBack: true, canGoForward: true });
     expect(tree.root.findAllByProps({ testID: 'cobrowser-nav-expand-btn' }).length).toBeGreaterThan(0);
     expect(tree.root.findAllByProps({ testID: 'cobrowser-nav-capsule' })).toHaveLength(0);
+    const leftIslandWrap = tree.root.find(
+      (n) => typeof n.type === 'string' && n.props?.testID === 'cobrowser-left-island',
+    );
+    expect(leftIslandWrap.children).toHaveLength(1);
 
     act(() => {
       findPressable(tree, 'cobrowser-nav-expand-btn').props.onPress();
@@ -4305,7 +4325,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           ).toHaveLength(0);
         };
 
-        verifyNativeGlassButton('cobrowser-back-btn', 'chevron.backward', themeColors.placeholder);
+        verifyNativeGlassButton('cobrowser-back-btn', 'chevron.backward', themeColors.textPrimary);
         verifyNativeGlassButton('cobrowser-collapse-btn', 'chevron.down', themeColors.textPrimary);
         verifyGlassCapsule('cobrowser-center-island');
 

@@ -125,11 +125,11 @@ import {
   type CobrowserNativeInsetReason,
 } from '../../utils/cobrowserNativeInset';
 
-/** 三浮岛展开/收起与左侧单圆钮↔双箭头胶囊形变的自然弹簧参数（对齐 Safari 约 280–310ms 连续丝滑展开与利落收尾）。 */
+/** 三浮岛展开/收起与左侧单圆钮↔双箭头胶囊形变的自然临界阻尼弹簧（约 270–300ms，起动干脆、收尾顺滑、支持连点动量衔接）。 */
 export const COBROWSER_TOOLBAR_SPRING = {
-  damping: 24,
-  stiffness: 215,
-  mass: 0.92,
+  damping: 26,
+  stiffness: 280,
+  mass: 0.9,
 } as const;
 /** 底部展开三浮岛的高度（pt）。 */
 const COBROWSER_ISLAND_HEIGHT = 44;
@@ -212,6 +212,13 @@ export type CobrowserWebViewPageProps = {
   toolbarToggleNonce?: number;
   /** 与 TabIndicator 共享的 UI 线程展开/收起进度（0 = 小胶囊，1 = 三浮岛工具栏），消除双组件割裂与帧差。 */
   toolbarProgressSV?: SharedValue<number>;
+  /** 与宿主共享的弹簧目标态（0 | 1），避免首帧起动与 effect 重复 cancelAnimation 造成 1-2 帧速度停顿。 */
+  toolbarTargetSV?: SharedValue<number>;
+  /** 宿主 TabIndicator 测得的当前小胶囊真实宽与相对屏中水平偏置（pt）。 */
+  collapsedPillWidthSV?: SharedValue<number>;
+  collapsedPillOffsetXSV?: SharedValue<number>;
+  /** 宿主小胶囊展示的网页标题文本（用于单一中心胶囊内部丝滑交叉淡出）。 */
+  collapsedPillLabel?: string;
   /** 与 ChatScreen 共享的 UI 线程地址编辑键盘同步进度（0 = 浏览态，1 = 键盘上方编辑态），使抽屉隐藏与输入框跟键盘同帧。 */
   editProgressSV?: SharedValue<number>;
   /** 聊天 sheet 视觉顶沿（含键盘位移），供底部临时地址栏 1:1 跟随走马灯并避让键盘。 */
@@ -296,6 +303,9 @@ export type CobrowserBottomDockProps = {
   addressEditingSV: SharedValue<boolean>;
   toolbarOpen: boolean;
   toolbarProgressSV: SharedValue<number>;
+  collapsedPillWidthSV?: SharedValue<number>;
+  collapsedPillOffsetXSV?: SharedValue<number>;
+  collapsedPillLabel?: string;
   editProgressSV?: SharedValue<number>;
   editTransitionControlRef: React.MutableRefObject<CobrowserEditTransitionControl | null>;
   onEditTransitionOpened?: () => void;
@@ -354,6 +364,9 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     addressEditingSV,
     toolbarOpen,
     toolbarProgressSV,
+    collapsedPillWidthSV,
+    collapsedPillOffsetXSV,
+    collapsedPillLabel,
     editProgressSV: externalEditProgressSV,
     editTransitionControlRef,
     onEditTransitionOpened,
@@ -371,13 +384,19 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
   const navWidthSV = useSharedValue(
     navMode === 'dual_arrows' ? COBROWSER_NAV_EXPANDED_WIDTH : COBROWSER_ISLAND_HEIGHT,
   );
-  /** 中间地址胶囊满宽测量值（pt），用于 Safari 式中心胶囊连续宽度伸缩（AnimatedBouncyGlassCard 真实布局宽度，无 scaleX 变形）。 */
+  /** 中间地址胶囊满宽测量值（pt），用于 Safari 式中心胶囊连续宽高形变与内部定宽防截断闪烁。 */
   const centerSlotWidthSV = useSharedValue(0);
+  const [centerSlotWidth, setCenterSlotWidth] = useState(0);
+  const fallbackPillWidthSV = useSharedValue(0);
+  const fallbackPillOffsetXSV = useSharedValue(0);
+  const activePillWidthSV = collapsedPillWidthSV ?? fallbackPillWidthSV;
+  const activePillOffsetXSV = collapsedPillOffsetXSV ?? fallbackPillOffsetXSV;
   const handleCenterSlotLayout = useCallback(
     (e: { nativeEvent: { layout: { width: number } } }) => {
-      const nextW = Math.round(e.nativeEvent.layout.width);
-      if (nextW > 0 && centerSlotWidthSV.value !== nextW) {
+      const nextW = e.nativeEvent.layout.width;
+      if (nextW > 0 && Math.abs(centerSlotWidthSV.value - nextW) > 0.5) {
         centerSlotWidthSV.value = nextW;
+        setCenterSlotWidth(nextW);
       }
     },
     [centerSlotWidthSV],
@@ -496,10 +515,14 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
   }, [useLiquidGlass]);
 
   const leftIslandMorphStyle = useAnimatedStyle(() => {
+    const fullW = centerSlotWidthSV.value;
+    const pillW = activePillWidthSV.value > 0 ? activePillWidthSV.value : fullW * 0.52;
+    const sideOffset = fullW > 0 ? Math.max(48, (fullW - pillW) / 2 + 44) : 108;
     const m = computeCobrowserToolbarMorphTransforms(
       toolbarProgressSV.value,
       editProgressSV.value,
       useLiquidGlass,
+      sideOffset,
     );
     return {
       width: navWidthSV.value,
@@ -514,9 +537,15 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       editProgressSV.value,
       useLiquidGlass,
     );
+    const p = Math.max(0, Math.min(1, toolbarProgressSV.value));
+    const offsetX = activePillOffsetXSV.value * (1 - p);
     return {
       opacity: m.centerOpacity,
-      transform: [{ scaleX: m.centerScaleX }, { scaleY: m.centerScaleY }],
+      transform: [
+        { translateX: offsetX },
+        { scaleX: m.centerScaleX },
+        { scaleY: m.centerScaleY },
+      ],
     };
   }, [useLiquidGlass]);
 
@@ -526,12 +555,50 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       editProgressSV.value,
       useLiquidGlass,
     );
+    const p = Math.max(0, Math.min(1, toolbarProgressSV.value));
     const fullW = centerSlotWidthSV.value;
     if (fullW <= 0) {
       return { width: '100%' };
     }
-    const targetW = Math.min(fullW, Math.max(124, Math.round(fullW * m.centerWidthFactor)));
-    return { width: targetW };
+    const height = m.centerHeight;
+    const measuredPillW = activePillWidthSV.value;
+    if (measuredPillW > 0) {
+      const clampedStart = Math.min(fullW, Math.max(96, measuredPillW));
+      const editTuck =
+        editProgressSV.value > 0 && editProgressSV.value < 0.22
+          ? 1 - 0.04 * (editProgressSV.value / 0.22)
+          : 1;
+      return {
+        width: (clampedStart + (fullW - clampedStart) * p) * editTuck,
+        height,
+      };
+    }
+    return {
+      width: Math.min(fullW, Math.max(112, fullW * m.centerWidthFactor)),
+      height,
+    };
+  }, [useLiquidGlass]);
+
+  const collapsedLabelFadeStyle = useAnimatedStyle(() => {
+    const m = computeCobrowserToolbarMorphTransforms(
+      toolbarProgressSV.value,
+      editProgressSV.value,
+      useLiquidGlass,
+    );
+    return {
+      opacity: m.collapsedLabelOpacity,
+    };
+  }, [useLiquidGlass]);
+
+  const expandedAddressFadeStyle = useAnimatedStyle(() => {
+    const m = computeCobrowserToolbarMorphTransforms(
+      toolbarProgressSV.value,
+      editProgressSV.value,
+      useLiquidGlass,
+    );
+    return {
+      opacity: m.expandedAddressOpacity,
+    };
   }, [useLiquidGlass]);
 
   const centerChromeFadeStyle = useAnimatedStyle(() => {
@@ -546,10 +613,14 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
   }, [useLiquidGlass]);
 
   const rightIslandMorphStyle = useAnimatedStyle(() => {
+    const fullW = centerSlotWidthSV.value;
+    const pillW = activePillWidthSV.value > 0 ? activePillWidthSV.value : fullW * 0.52;
+    const sideOffset = fullW > 0 ? Math.max(48, (fullW - pillW) / 2 + 44) : 108;
     const m = computeCobrowserToolbarMorphTransforms(
       toolbarProgressSV.value,
       editProgressSV.value,
       useLiquidGlass,
+      sideOffset,
     );
     return {
       opacity: m.rightOpacity,
@@ -1283,7 +1354,6 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                       style={styles.dockChevronBack20}
                     />
                   </AnimatedCircleButton>
-                  <View style={styles.navForwardHintDot} pointerEvents="none" />
                 </View>
               ) : navMode === 'direct_forward' ? (
                 <View style={styles.circleIslandSlot} testID="cobrowser-left-island">
@@ -1313,28 +1383,31 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
               ) : (
                 <View style={styles.circleIslandSlot} testID="cobrowser-left-island">
                   <AnimatedCircleButton
-                    style={[
-                      styles.circleIsland,
-                      !useLiquidGlass && !props.canGoBack && styles.iconBtnDisabled,
-                    ]}
+                    style={styles.circleIsland}
                     onPress={() => {
-                      if (isDockActionCurrent()) props.handlersRef.current.onGoBack();
+                      if (!isDockActionCurrent()) return;
+                      if (props.canGoBack) {
+                        props.handlersRef.current.onGoBack();
+                      } else {
+                        props.handlersRef.current.onReloadOrStop();
+                      }
                     }}
-                    disabled={!props.canGoBack}
                     iosSfSymbol={{
                       name: 'chevron.backward',
                       size: 16,
-                      color: props.canGoBack ? colors.textPrimary : colors.placeholder,
+                      color: colors.textPrimary,
                     }}
                     accessible={browseRowInteractive}
                     accessibilityRole="button"
-                    accessibilityLabel={props.canGoBack ? '后退' : '后退（暂无历史记录）'}
+                    accessibilityLabel={
+                      props.canGoBack ? '后退' : props.loading ? '停止加载' : '刷新网页'
+                    }
                     testID="cobrowser-back-btn"
                   >
                     <Ionicons
                       name="chevron-back"
                       size={20}
-                      color={props.canGoBack ? colors.textPrimary : colors.placeholder}
+                      color={colors.textPrimary}
                       style={styles.dockChevronBack20}
                     />
                   </AnimatedCircleButton>
@@ -1362,99 +1435,120 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                 pressScale={1.04}
                 testID="cobrowser-center-island"
               >
-                <View
-                  style={styles.centerAddressRow}
-                  onTouchStart={() => {
-                    if (isDockActionCurrent()) props.handlersRef.current.onToolbarInteract();
-                  }}
-                >
-                  <Reanimated.View style={centerChromeFadeStyle}>
-                    <Pressable
-                      style={({ pressed }) => [
-                        styles.centerSideBtn,
-                        infoOpen && styles.iconBtnActive,
-                        pressed && styles.capsuleIconPressed,
-                      ]}
-                      onPress={() => {
-                        if (isDockActionCurrent()) props.handlersRef.current.onToggleInfo();
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel="浏览器菜单与网址信息"
-                      testID="cobrowser-info-btn"
-                    >
-                      <Ionicons
-                        name="menu-outline"
-                        size={19}
-                        color={infoOpen ? colors.textPrimary : colors.textSecondary}
-                        style={styles.dockIconGlyph19}
-                      />
-                    </Pressable>
-                  </Reanimated.View>
-
-                  <Pressable
-                    style={({ pressed }) => [
-                      styles.addressCenterHit,
-                      pressed && styles.capsuleIconPressed,
-                    ]}
-                    onPress={() => {
-                      if (isDockActionCurrent()) props.handlersRef.current.onOpenAddressEditor();
-                    }}
-                    accessibilityRole="button"
-                    accessibilityLabel="编辑网址"
-                    testID="cobrowser-address-bar"
-                  >
-                    <Ionicons
-                      name={
-                        props.isRemoteLan
-                          ? 'wifi-outline'
-                          : props.isCleartextHttp
-                            ? 'warning-outline'
-                            : 'lock-closed-outline'
-                      }
-                      size={12}
-                      color={props.isCleartextHttp ? colors.textSecondary : colors.textMuted}
-                    />
-                    <Text style={styles.addressPillText} numberOfLines={1}>
-                      {props.compactUrl}
-                    </Text>
-                  </Pressable>
-
-                  <Reanimated.View style={centerChromeFadeStyle}>
-                    <Pressable
-                      style={({ pressed }) => [
-                        styles.centerSideBtn,
-                        pressed && styles.capsuleIconPressed,
-                      ]}
-                      onPress={() => {
-                        if (isDockActionCurrent()) props.handlersRef.current.onReloadOrStop();
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel={props.loading ? '停止加载' : '刷新网页'}
-                      testID="cobrowser-reload-btn"
-                    >
-                      <Ionicons
-                        name={props.loading ? 'close' : 'refresh'}
-                        size={18}
-                        color={colors.textPrimary}
-                        style={styles.dockIconGlyph18}
-                      />
-                    </Pressable>
-                  </Reanimated.View>
-
-                  {props.loading ? (
-                    <View
-                      style={styles.dockProgressTrack}
+                <View style={styles.centerAddressStage}>
+                  {/* 折叠态标题交叉淡出层：展开首帧像素级承接 TabIndicator 小胶囊文字，平滑溶出 */}
+                  {collapsedPillLabel ? (
+                    <Reanimated.View
+                      style={[styles.collapsedPillLabelOverlay, collapsedLabelFadeStyle]}
                       pointerEvents="none"
-                      testID="cobrowser-dock-progress"
                     >
-                      <View
-                        style={[
-                          styles.dockProgressBar,
-                          { width: `${Math.max(10, Math.round(props.progress * 100))}%` },
-                        ]}
-                      />
-                    </View>
+                      <Ionicons name="globe-outline" size={14} color={colors.textPrimary} />
+                      <Text numberOfLines={1} style={styles.collapsedPillLabelText}>
+                        {collapsedPillLabel}
+                      </Text>
+                    </Reanimated.View>
                   ) : null}
+
+                  {/* 展开态地址栏定宽层：按满槽宽度固定居中排版，随外层胶囊平滑舒展自然显露，绝不逐帧重排截断跳字 */}
+                  <View
+                    style={[
+                      styles.centerAddressRow,
+                      centerSlotWidth > 0 ? { width: centerSlotWidth } : styles.centerAddressRowFull,
+                    ]}
+                    onTouchStart={() => {
+                      if (isDockActionCurrent()) props.handlersRef.current.onToolbarInteract();
+                    }}
+                  >
+                    <Reanimated.View style={centerChromeFadeStyle}>
+                      <Pressable
+                        style={({ pressed }) => [
+                          styles.centerSideBtn,
+                          infoOpen && styles.iconBtnActive,
+                          pressed && styles.capsuleIconPressed,
+                        ]}
+                        onPress={() => {
+                          if (isDockActionCurrent()) props.handlersRef.current.onToggleInfo();
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel="浏览器菜单与网址信息"
+                        testID="cobrowser-info-btn"
+                      >
+                        <Ionicons
+                          name="menu-outline"
+                          size={19}
+                          color={infoOpen ? colors.textPrimary : colors.textSecondary}
+                          style={styles.dockIconGlyph19}
+                        />
+                      </Pressable>
+                    </Reanimated.View>
+
+                    <Reanimated.View style={[styles.addressCenterFadeWrap, expandedAddressFadeStyle]}>
+                      <Pressable
+                        style={({ pressed }) => [
+                          styles.addressCenterHit,
+                          pressed && styles.capsuleIconPressed,
+                        ]}
+                        onPress={() => {
+                          if (isDockActionCurrent()) props.handlersRef.current.onOpenAddressEditor();
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel="编辑网址"
+                        testID="cobrowser-address-bar"
+                      >
+                        <Ionicons
+                          name={
+                            props.isRemoteLan
+                              ? 'wifi-outline'
+                              : props.isCleartextHttp
+                                ? 'warning-outline'
+                                : 'lock-closed-outline'
+                          }
+                          size={12}
+                          color={props.isCleartextHttp ? colors.textSecondary : colors.textMuted}
+                        />
+                        <Text style={styles.addressPillText} numberOfLines={1}>
+                          {props.compactUrl}
+                        </Text>
+                      </Pressable>
+                    </Reanimated.View>
+
+                    <Reanimated.View style={centerChromeFadeStyle}>
+                      <Pressable
+                        style={({ pressed }) => [
+                          styles.centerSideBtn,
+                          pressed && styles.capsuleIconPressed,
+                        ]}
+                        onPress={() => {
+                          if (isDockActionCurrent()) props.handlersRef.current.onReloadOrStop();
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel={props.loading ? '停止加载' : '刷新网页'}
+                        testID="cobrowser-reload-btn"
+                      >
+                        <Ionicons
+                          name={props.loading ? 'close' : 'refresh'}
+                          size={18}
+                          color={colors.textPrimary}
+                          style={styles.dockIconGlyph18}
+                        />
+                      </Pressable>
+                    </Reanimated.View>
+
+                    {props.loading ? (
+                      <View
+                        style={styles.dockProgressTrack}
+                        pointerEvents="none"
+                        testID="cobrowser-dock-progress"
+                      >
+                        <View
+                          style={[
+                            styles.dockProgressBar,
+                            { width: `${Math.max(10, Math.round(props.progress * 100))}%` },
+                          ]}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
                 </View>
               </CrossPlatformGlassCapsule>
             </Reanimated.View>
@@ -1639,6 +1733,10 @@ export function CobrowserWebViewPage({
   onBottomDockPropsChange,
   toolbarToggleNonce = 0,
   toolbarProgressSV: externalToolbarProgressSV,
+  toolbarTargetSV: externalToolbarTargetSV,
+  collapsedPillWidthSV,
+  collapsedPillOffsetXSV,
+  collapsedPillLabel,
   editProgressSV: externalEditProgressSV,
   sheetTopY,
   sheetTopYMax = 0,
@@ -1704,6 +1802,8 @@ export function CobrowserWebViewPage({
   navExpandedRef.current = navExpanded;
   const localToolbarProgressSV = useSharedValue(0);
   const activeToolbarProgressSV = externalToolbarProgressSV ?? localToolbarProgressSV;
+  const localToolbarTargetSV = useSharedValue(0);
+  const activeToolbarTargetSV = externalToolbarTargetSV ?? localToolbarTargetSV;
   const editTransitionControlRef = useRef<CobrowserEditTransitionControl | null>(null);
   const handleEditTransitionClosed = useCallback(() => {
     if (!mountedRef.current) return;
@@ -2038,16 +2138,30 @@ export function CobrowserWebViewPage({
     barHeightSV,
   ]);
 
-  // 驱动与 TabIndicator 共享的 UI 线程 toolbarProgressSV（0 ↔ 1 弹簧对称过渡；失焦/切会话/失权立即复位 0，绝不播放旧页动画）
+  // 驱动与 TabIndicator 共享的 UI 线程 toolbarProgressSV（0 ↔ 1 弹簧对称过渡；失焦/切会话/失权立即复位 0，绝不播放旧页动画；
+  // 若首帧点击回调已启动同一目标态弹簧则不重复 cancelAnimation，消除 1-2 帧速度归零停顿并保留快速反点动量）
   useEffect(() => {
     if (!isPageActive || !canLoad || processTerminated !== null) {
       cancelAnimation(activeToolbarProgressSV);
+      activeToolbarTargetSV.value = 0;
       activeToolbarProgressSV.value = 0;
       return;
     }
-    cancelAnimation(activeToolbarProgressSV);
-    activeToolbarProgressSV.value = withSpring(toolbarOpen ? 1 : 0, COBROWSER_TOOLBAR_SPRING);
-  }, [isPageActive, canLoad, processTerminated, toolbarOpen, ownerIdentity, activeToolbarProgressSV]);
+    const target = toolbarOpen ? 1 : 0;
+    if (activeToolbarTargetSV.value === target) {
+      return;
+    }
+    activeToolbarTargetSV.value = target;
+    activeToolbarProgressSV.value = withSpring(target, COBROWSER_TOOLBAR_SPRING);
+  }, [
+    isPageActive,
+    canLoad,
+    processTerminated,
+    toolbarOpen,
+    ownerIdentity,
+    activeToolbarProgressSV,
+    activeToolbarTargetSV,
+  ]);
 
   // 失焦、收起工作区、权限撤销或 App 退后台时立即收起底部工具栏与编辑/菜单/双箭头态并释放输入焦点
   useEffect(() => {
@@ -3361,6 +3475,8 @@ export function CobrowserWebViewPage({
     }
     toolbarOpenRef.current = false;
     toolbarOpenSV.value = false;
+    activeToolbarTargetSV.value = 0;
+    activeToolbarProgressSV.value = withSpring(0, COBROWSER_TOOLBAR_SPRING);
     navExpandedRef.current = false;
     webScrollBaselineYRef.current = null;
     addressEditingRef.current = false;
@@ -3371,7 +3487,14 @@ export function CobrowserWebViewPage({
     setAddressEditing(false);
     setAddressError(null);
     setInfoOpen(false);
-  }, [ownerIdentity, renderAuthEpoch, toolbarOpenSV, addressEditingSV]);
+  }, [
+    ownerIdentity,
+    renderAuthEpoch,
+    toolbarOpenSV,
+    addressEditingSV,
+    activeToolbarProgressSV,
+    activeToolbarTargetSV,
+  ]);
 
   const handleExpandNavArrows = useCallback(() => {
     if (!isUserActionCurrent({ requireLiveProcess: true })) return;
@@ -4698,6 +4821,9 @@ export function CobrowserWebViewPage({
       addressEditingSV,
       toolbarOpen,
       toolbarProgressSV: activeToolbarProgressSV,
+      collapsedPillWidthSV,
+      collapsedPillOffsetXSV,
+      collapsedPillLabel,
       editProgressSV: externalEditProgressSV,
       editTransitionControlRef,
       onEditTransitionClosed: handleEditTransitionClosed,
@@ -4752,6 +4878,9 @@ export function CobrowserWebViewPage({
     infoOpenSV,
     addressEditingSV,
     activeToolbarProgressSV,
+    collapsedPillWidthSV,
+    collapsedPillOffsetXSV,
+    collapsedPillLabel,
     externalEditProgressSV,
     handleEditTransitionClosed,
     infoOpen,
@@ -5820,29 +5949,50 @@ function createStyles(c: AppColors, isDark: boolean) {
       height: 18,
       backgroundColor: c.border,
     },
-    navForwardHintDot: {
-      position: 'absolute',
-      right: 9,
-      bottom: 9,
-      width: 4,
-      height: 4,
-      borderRadius: 2,
-      backgroundColor: c.textSecondary,
-      opacity: 0.75,
-    },
     centerAddressIsland: {
       width: '100%',
       height: COBROWSER_ISLAND_HEIGHT,
       borderRadius: COBROWSER_ISLAND_HEIGHT / 2,
       overflow: 'hidden',
     },
-    centerAddressRow: {
+    centerAddressStage: {
       flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      overflow: 'hidden',
+      position: 'relative',
+    },
+    collapsedPillLabelOverlay: {
+      position: 'absolute',
+      top: 0,
+      bottom: 0,
+      maxWidth: 180,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      paddingHorizontal: 12,
+    },
+    collapsedPillLabelText: {
+      flexShrink: 1,
+      fontSize: 13,
+      fontWeight: '600',
+      color: c.textPrimary,
+    },
+    centerAddressRow: {
+      height: COBROWSER_ISLAND_HEIGHT,
       flexDirection: 'row',
       alignItems: 'center',
       paddingHorizontal: 6,
       gap: 2,
       position: 'relative',
+    },
+    centerAddressRowFull: {
+      width: '100%',
+    },
+    addressCenterFadeWrap: {
+      flex: 1,
+      height: '100%',
     },
     centerSideBtn: {
       width: 34,
