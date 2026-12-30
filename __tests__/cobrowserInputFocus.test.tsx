@@ -1592,4 +1592,80 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       tree.unmount();
     });
   });
+
+  test('进入地址编辑触发宿主 sheetTopYMax 切换（collabSheetLowestTopY -> collabHostHeight）时绝不误调 resetEditTransition 杀掉键盘过渡', async () => {
+    mockKeyboardHandlers.length = 0;
+    const layout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 1,
+      layout: { active_mode: 'cobrowser', cobrowser: { open: true } },
+    })!;
+    mockUseCobrowserTabs.mockReturnValue(makeSingleTabState('conv-sheetmax-flip'));
+    const sheetTopY = { value: 442 } as SharedValue<number>;
+    const kbAnimHeight = { value: 0 } as SharedValue<number>;
+    const sharedEditProgressSV = { value: 0 } as SharedValue<number>;
+    let hostChatHidden = false;
+
+    const renderWith = () => (
+      <WorkspaceBody
+        layout={layout}
+        conversationId="conv-sheetmax-flip"
+        workspaceVisible
+        onSelectTab={jest.fn()}
+        topInset={130}
+        bottomInset={220}
+        viewportBottomInset={220}
+        sheetTopY={sheetTopY}
+        sheetTopYMax={hostChatHidden ? 874 : 682}
+        settledSheetTopY={442}
+        kbAnimHeight={kbAnimHeight}
+        hostHeight={874}
+        bottomSafeInset={34}
+        followKeyboardWhenEditing
+        cobrowserChatHidden={hostChatHidden}
+        cobrowserEditProgressSV={sharedEditProgressSV}
+        onCobrowserInputFocusChange={(st) => {
+          hostChatHidden = st.addressEditing || st.webInputFocused;
+        }}
+      />
+    );
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(renderWith());
+    });
+
+    // 1) 点击小胶囊展开三浮岛工具栏
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+
+    // 2) 点击中间地址栏 -> addressEditing=true -> 宿主 cobrowserChatHidden=true -> sheetTopYMax 682 -> 874
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-bar').props.onPress();
+    });
+    expect(hostChatHidden).toBe(true);
+    await act(async () => {
+      tree.update(renderWith());
+    });
+
+    // 3) 真实键盘事件帧到来：transition 不得已被 sheetTopYMax 变更所 reset，必须正常推进至 1.0！
+    const latestKbHandler = mockKeyboardHandlers[mockKeyboardHandlers.length - 1];
+    act(() => {
+      latestKbHandler.onStart?.({ height: 280, progress: 1, duration: 250, target: 0 });
+      kbAnimHeight.value = -140;
+      latestKbHandler.onMove?.({ height: 140, progress: 0.5 });
+    });
+    expect(sharedEditProgressSV.value).toBeCloseTo(0.5, 2);
+
+    await act(async () => {
+      kbAnimHeight.value = -280;
+      latestKbHandler.onMove?.({ height: 280, progress: 1 });
+      latestKbHandler.onEnd?.({ height: 280, progress: 1 });
+    });
+    expect(sharedEditProgressSV.value).toBe(1);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
 });

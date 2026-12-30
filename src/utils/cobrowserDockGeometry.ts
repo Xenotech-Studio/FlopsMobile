@@ -543,24 +543,28 @@ export function computeCobrowserTabIndicatorTransition(
 ): CobrowserTabIndicatorTransition {
   'worklet';
   const p = Math.max(0, Math.min(1, Number.isFinite(toolbarProgress) ? toolbarProgress : 0));
-  const handoffEnd = 0.36;
-  const t = Math.max(0, Math.min(1, p / handoffEnd));
-  const translateY = t === 0 ? 0 : -5 * t;
+  const handoffP = 0.24;
   if (useLiquidGlass) {
-    if (p >= handoffEnd) {
+    // Strictly disjoint handoff at p = 0.24:
+    // - p in [0, 0.24): small capsule gently expands upward/outward (1.0 -> 1.08, translateY 0 -> -5)
+    //   at full opacity=1 (no UIGlassEffect allowsGroupOpacity flicker, no shrink-to-dot artifact);
+    // - p >= 0.24: cleanly hands off to the center address island with zero double-vision text overlap.
+    if (p >= handoffP) {
       return { opacity: 0, scale: 0.001, translateY: -5 };
     }
-    const shrinkT = Math.max(0, Math.min(1, (p - 0.04) / (handoffEnd - 0.04)));
+    const t = p / handoffP;
     return {
       opacity: 1,
-      scale: 1 - 0.999 * shrinkT,
-      translateY,
+      scale: 1 + 0.08 * t,
+      translateY: t === 0 ? 0 : -5 * t,
     };
   }
+  const androidEnd = 0.3;
+  const t = Math.max(0, Math.min(1, p / androidEnd));
   return {
     opacity: 1 - t,
     scale: 1 + 0.08 * t,
-    translateY,
+    translateY: t === 0 ? 0 : -5 * t,
   };
 }
 
@@ -572,6 +576,7 @@ export type CobrowserToolbarMorphTransforms = {
   centerScaleX: number;
   centerScaleY: number;
   centerOpacity: number;
+  centerChromeOpacity: number;
   rightTranslateX: number;
   rightScale: number;
   rightOpacity: number;
@@ -586,13 +591,14 @@ export type CobrowserToolbarMorphTransforms = {
 /**
  * Safari 风格三浮岛展开/收起 + 地址编辑态键盘同步交接的逐帧 GPU 变换纯函数（UI 线程 worklet）：
  * - 展开/收起（`toolbarProgress: 0 ↔ 1`）：
- *   - 整行垂直基准由 `translateY: +6 → 0` 对齐小胶囊中心（`effectiveSheetY - 24 → -30`），消除上下跳变；
- *   - 中间地址胶囊从小胶囊宽度/高度比例（`scaleX: 0.54→1, scaleY: 0.68→1`）原地向两侧舒展；
- *   - 左右圆形浮岛从中心两侧（`±44pt → 0`）对称滑出并缩放到位，收起时沿原路径平滑收拢回中心；
+ *   - `p < 0.24` 仅小胶囊轻扩上抬，三浮岛全部收隐于 `scale: 0.001`，彻底杜绝旧版双行文字重叠撞车与侧边微点；
+ *   - `p >= 0.24` 单帧干净交接给中间地址胶囊（等比 `0.86 → 1.0`，消除旧版非等比 `scaleX/scaleY` 挤压变形），
+ *     两侧圆钮从中间胶囊后缘（`±34pt → 0`，等比 `0.68 → 1.0`）对称舒展滑出，中间非玻璃图标（`≡`/`↻`）柔和淡入；
  * - 地址编辑（`editProgress: 0 ↔ 1`，由 `useSearchKeyboardTransition` 绑定真实 OS 键盘帧）：
- *   - 浏览态三浮岛随 `browseP = p * (1 - e)` 向中心收拢，编辑输入框胶囊与右侧 `×` 圆钮在同位置平滑接管并随键盘上行；
- *   - iOS 26 Liquid Glass 下所有 `UIGlassEffect` 祖先恒保持 `opacity: 1`，隐藏时以非零 `scale: 0.001` 保活
- *     （同 TodayScreen：避免奇异矩阵阻断 `UITextField.focus()` 同步起键盘，也杜绝离屏玻璃闪烁）。
+ *   - `e < 0.22` 浏览三浮岛轻度内收，编辑胶囊与 `×` 严格隐藏于 `scale: 0.001`；
+ *   - `e >= 0.22` 干净交接给编辑输入胶囊（等比 `0.94 → 1.0`）与右侧 `×` 圆钮（`-18 → 0`, 等比 `0.76 → 1.0`），
+ *     零重影、零非等比变形，与键盘上行同帧同步；
+ * - iOS 26+ Liquid Glass 下所有 `UIGlassEffect` 祖先恒保持 `opacity: 1` 且 `scale >= 0.001`（无离屏闪烁、无奇异矩阵）。
  */
 export function computeCobrowserToolbarMorphTransforms(
   toolbarProgress: number,
@@ -602,93 +608,97 @@ export function computeCobrowserToolbarMorphTransforms(
   'worklet';
   const p = Math.max(0, Math.min(1, Number.isFinite(toolbarProgress) ? toolbarProgress : 0));
   const e = Math.max(0, Math.min(1, Number.isFinite(editProgress) ? editProgress : 0));
-  // 浏览态→编辑态采用清晰分拍交接：browse 在 e∈[0, 0.40] 干净收拢，edit 在 e∈[0.28, 1.0] 顺势承接，
-  // 消除中段（e≈0.25~0.50）左右按钮（v 与 ×）及两套地址文案长时间重叠重影。
-  const editBrowseFactor = Math.max(0, Math.min(1, 1 - e / 0.4));
-  const browseP = p * editBrowseFactor;
+  const expandHandoff = 0.24;
+  const sideRevealStart = 0.28;
+  const editHandoff = 0.22;
+  const editCancelStart = 0.24;
+
   const browseRowTranslateY = (1 - p) * 6;
 
-  const sideSpread = (1 - browseP) * 44;
-
-  let leftScale: number;
-  let leftOpacity: number;
-  let centerScaleX: number;
-  let centerScaleY: number;
-  let centerOpacity: number;
-  let editInputScaleX: number;
-  let editInputScaleY: number;
-  let editInputOpacity: number;
-  let editCancelScale: number;
-  let editCancelOpacity: number;
+  let leftTranslateX = 0;
+  let leftScale = 0.001;
+  let leftOpacity = useLiquidGlass ? 1 : 0;
+  let centerScale = 0.001;
+  let centerOpacity = useLiquidGlass ? 1 : 0;
+  let centerChromeOpacity = 0;
+  let editInputScale = 0.001;
+  let editInputOpacity = useLiquidGlass ? 1 : 0;
+  let editCancelTranslateX = -18;
+  let editCancelScale = 0.001;
+  let editCancelOpacity = useLiquidGlass ? 1 : 0;
 
   if (useLiquidGlass) {
-    leftOpacity = 1;
-    centerOpacity = 1;
-    editInputOpacity = 1;
-    editCancelOpacity = 1;
+    // ── Browse 3-island state (strictly disjoint from TabIndicator p < 0.24 and Edit e >= 0.22) ──
+    if (p >= expandHandoff && e < editHandoff) {
+      const expandT = (p - expandHandoff) / (1 - expandHandoff);
+      const editTuckT = e / editHandoff;
+      centerScale = (0.86 + 0.14 * expandT) * (1 - 0.06 * editTuckT);
+      centerChromeOpacity = Math.max(0, Math.min(1, (p - expandHandoff) / 0.42)) * (1 - editTuckT);
 
-    leftScale =
-      browseP <= 0.12 ? 0.001 : 0.001 + 0.999 * Math.max(0, Math.min(1, (browseP - 0.12) / 0.88));
-
-    if (browseP <= 0.02) {
-      centerScaleX = 0.001;
-      centerScaleY = 0.001;
-    } else if (browseP < 0.14) {
-      const k = (browseP - 0.02) / 0.12;
-      centerScaleX = 0.001 + 0.539 * k;
-      centerScaleY = 0.001 + 0.679 * k;
+      if (p >= sideRevealStart) {
+        const sideT = (p - sideRevealStart) / (1 - sideRevealStart);
+        leftScale = (0.68 + 0.32 * sideT) * (1 - 0.22 * editTuckT);
+        leftTranslateX = (1 - sideT) * 34 + editTuckT * 26;
+      } else {
+        leftScale = 0.001;
+        leftTranslateX = 34;
+      }
     } else {
-      const k = Math.max(0, Math.min(1, (browseP - 0.14) / 0.86));
-      centerScaleX = 0.54 + 0.46 * k;
-      centerScaleY = 0.68 + 0.32 * k;
+      leftTranslateX = 34;
+      leftScale = 0.001;
+      centerScale = 0.001;
+      centerChromeOpacity = 0;
     }
 
-    if (e <= 0.3) {
-      editInputScaleX = 0.001;
-      editInputScaleY = 0.001;
-    } else if (e < 0.48) {
-      const k = (e - 0.3) / 0.18;
-      editInputScaleX = 0.001 + 0.839 * k;
-      editInputScaleY = 0.001 + 0.919 * k;
-    } else {
-      const k = Math.max(0, Math.min(1, (e - 0.48) / 0.52));
-      editInputScaleX = 0.84 + 0.16 * k;
-      editInputScaleY = 0.92 + 0.08 * k;
+    // ── Edit input + cancel X state (strictly disjoint from Browse e < 0.22) ──
+    if (e >= editHandoff) {
+      const editT = (e - editHandoff) / (1 - editHandoff);
+      editInputScale = 0.94 + 0.06 * editT;
+      if (e >= editCancelStart) {
+        const cancelT = (e - editCancelStart) / (1 - editCancelStart);
+        editCancelScale = 0.76 + 0.24 * cancelT;
+        editCancelTranslateX = cancelT >= 1 ? 0 : -(1 - cancelT) * 18;
+      }
     }
-
-    editCancelScale =
-      e <= 0.36 ? 0.001 : 0.001 + 0.999 * Math.max(0, Math.min(1, (e - 0.36) / 0.64));
   } else {
-    leftOpacity = Math.max(0, Math.min(1, (browseP - 0.06) / 0.44));
-    leftScale = 0.65 + 0.35 * browseP;
+    // Android / iOS < 26: smooth opacity crossfades + uniform scale (no non-uniform squash)
+    const editBrowseFade = Math.max(0, Math.min(1, 1 - e / 0.32));
+    const browseExpandCenter = Math.max(0, Math.min(1, (p - 0.14) / 0.36));
+    const browseExpandSide = Math.max(0, Math.min(1, (p - 0.22) / 0.48));
 
-    centerOpacity = Math.max(0, Math.min(1, browseP / 0.35));
-    centerScaleX = 0.54 + 0.46 * browseP;
-    centerScaleY = 0.68 + 0.32 * browseP;
+    centerOpacity = browseExpandCenter * editBrowseFade;
+    centerScale = (0.86 + 0.14 * p) * (1 - 0.06 * (1 - editBrowseFade));
+    centerChromeOpacity = centerOpacity;
 
-    editInputOpacity = Math.max(0, Math.min(1, (e - 0.28) / 0.32));
-    editInputScaleX = 0.84 + 0.16 * e;
-    editInputScaleY = 0.92 + 0.08 * e;
+    leftOpacity = browseExpandSide * editBrowseFade;
+    leftScale = (0.72 + 0.28 * p) * (1 - 0.18 * (1 - editBrowseFade));
+    leftTranslateX = (1 - p) * 34 + (1 - editBrowseFade) * 24;
 
-    editCancelOpacity = Math.max(0, Math.min(1, (e - 0.34) / 0.32));
-    editCancelScale = 0.72 + 0.28 * e;
+    const editReveal = Math.max(0, Math.min(1, (e - 0.18) / 0.34));
+    const cancelReveal = Math.max(0, Math.min(1, (e - 0.24) / 0.34));
+    editInputOpacity = editReveal;
+    editInputScale = 0.92 + 0.08 * e;
+    editCancelOpacity = cancelReveal;
+    editCancelScale = 0.76 + 0.24 * e;
+    editCancelTranslateX = e >= 1 ? 0 : -(1 - e) * 18;
   }
 
   return {
     browseRowTranslateY,
-    leftTranslateX: sideSpread,
+    leftTranslateX,
     leftScale,
     leftOpacity,
-    centerScaleX,
-    centerScaleY,
+    centerScaleX: centerScale,
+    centerScaleY: centerScale,
     centerOpacity,
-    rightTranslateX: sideSpread === 0 ? 0 : -sideSpread,
+    centerChromeOpacity,
+    rightTranslateX: leftTranslateX === 0 ? 0 : -leftTranslateX,
     rightScale: leftScale,
     rightOpacity: leftOpacity,
-    editInputScaleX,
-    editInputScaleY,
+    editInputScaleX: editInputScale,
+    editInputScaleY: editInputScale,
     editInputOpacity,
-    editCancelTranslateX: e >= 1 ? 0 : -(1 - e) * 28,
+    editCancelTranslateX,
     editCancelScale,
     editCancelOpacity,
   };

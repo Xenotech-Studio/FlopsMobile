@@ -124,10 +124,10 @@ import {
   type CobrowserNativeInsetReason,
 } from '../../utils/cobrowserNativeInset';
 
-/** 三浮岛展开/收起与左侧单圆钮↔双箭头胶囊形变的自然弹簧参数（约 250–290ms）。 */
+/** 三浮岛展开/收起与左侧单圆钮↔双箭头胶囊形变的自然弹簧参数（约 250–280ms，微过冲利落收尾）。 */
 export const COBROWSER_TOOLBAR_SPRING = {
-  damping: 22,
-  stiffness: 260,
+  damping: 26,
+  stiffness: 320,
   mass: 0.85,
 } as const;
 /** 底部展开三浮岛的高度（pt）。 */
@@ -403,27 +403,29 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     externalProgress: externalEditProgressSV,
   });
 
+  const sheetAnchorRef = useRef({ hasSheetTopY, activeSheetTopY, sheetTopYMax });
+  sheetAnchorRef.current = { hasSheetTopY, activeSheetTopY, sheetTopYMax };
+
   const requestEditTransition = useCallback(
     (direction: 1 | -1) => {
-      if (direction === 1 && editStartSheetTopYSV.value <= 0 && hasSheetTopY) {
-        editStartSheetTopYSV.value = Math.min(activeSheetTopY.value, sheetTopYMax);
+      const anchor = sheetAnchorRef.current;
+      if (direction === 1 && editStartSheetTopYSV.value <= 0 && anchor.hasSheetTopY) {
+        editStartSheetTopYSV.value = Math.min(anchor.activeSheetTopY.value, anchor.sheetTopYMax);
       }
       requestEditTransitionRaw(direction);
     },
-    [
-      editStartSheetTopYSV,
-      hasSheetTopY,
-      activeSheetTopY,
-      sheetTopYMax,
-      requestEditTransitionRaw,
-    ],
+    [editStartSheetTopYSV, requestEditTransitionRaw],
   );
   const resetEditTransition = useCallback(() => {
     editStartSheetTopYSV.value = 0;
     resetEditTransitionRaw();
   }, [editStartSheetTopYSV, resetEditTransitionRaw]);
+  const resetEditTransitionRef = useRef(resetEditTransition);
+  resetEditTransitionRef.current = resetEditTransition;
 
-  // 同步注册命令式控制句柄，保证点击地址栏 / 取消 / 返回键首帧（同步）触发 UI 线程过渡与原生 focus/blur
+  // 同步注册命令式控制句柄，保证点击地址栏 / 取消 / 返回键首帧（同步）触发 UI 线程过渡与原生 focus/blur；
+  // 严禁在 sheetTopYMax / 回调引用变化时误调 resetEditTransition（否则进入编辑隐藏抽屉改变 sheetTopYMax 会立即杀掉刚启动的过渡！），
+  // 仅在真正卸载时重置。
   editTransitionControlRef.current = {
     request: requestEditTransition,
     reset: resetEditTransition,
@@ -433,13 +435,28 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       request: requestEditTransition,
       reset: resetEditTransition,
     };
+  }, [editTransitionControlRef, requestEditTransition, resetEditTransition]);
+  useEffect(() => {
     return () => {
-      resetEditTransition();
-      if (editTransitionControlRef.current?.reset === resetEditTransition) {
+      resetEditTransitionRef.current();
+      if (editTransitionControlRef.current?.reset === resetEditTransitionRef.current) {
         editTransitionControlRef.current = null;
       }
     };
-  }, [editTransitionControlRef, requestEditTransition, resetEditTransition]);
+  }, [editTransitionControlRef]);
+
+  // 与 TodayScreen 搜索框（TodayScreen.tsx:1010-1017）同源的 rAF focus 兜底：
+  // 首帧同步 focus() 已由 handleOpenAddressEditor 立即发出；若因布局/焦点竞态未命中，下一帧 rAF 自动补焦唤起软键盘。
+  useEffect(() => {
+    if (!addressEditing || addressEditClosing) return;
+    const frame = requestAnimationFrame(() => {
+      const live = props.addressInputRef.current;
+      if (live && !live.isFocused?.()) {
+        live.focus();
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [addressEditing, addressEditClosing, props.addressInputRef]);
 
   useEffect(() => {
     navWidthSV.value = withSpring(
@@ -481,6 +498,17 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     return {
       opacity: m.centerOpacity,
       transform: [{ scaleX: m.centerScaleX }, { scaleY: m.centerScaleY }],
+    };
+  }, [useLiquidGlass]);
+
+  const centerChromeFadeStyle = useAnimatedStyle(() => {
+    const m = computeCobrowserToolbarMorphTransforms(
+      toolbarProgressSV.value,
+      editProgressSV.value,
+      useLiquidGlass,
+    );
+    return {
+      opacity: m.centerChromeOpacity,
     };
   }, [useLiquidGlass]);
 
@@ -528,7 +556,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       const lockBrowseSheetY =
         followKeyboardWhenEditing &&
         editStartSheetTopYSV.value > 0 &&
-        editProgressSV.value > 0 &&
+        (addressEditingSV.value || editProgressSV.value > 0) &&
         editProgressSV.value < 0.999;
       const d = computeCobrowserDockLayout({
         sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
@@ -568,7 +596,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       const lockBrowseSheetY =
         followKeyboardWhenEditing &&
         editStartSheetTopYSV.value > 0 &&
-        editProgressSV.value > 0 &&
+        (addressEditingSV.value || editProgressSV.value > 0) &&
         editProgressSV.value < 0.999;
       const d = computeCobrowserDockLayout({
         sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
@@ -613,7 +641,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     const lockBrowseSheetY =
       followKeyboardWhenEditing &&
       editStartSheetTopYSV.value > 0 &&
-      editProgressSV.value > 0 &&
+      (addressEditing || editProgressSV.value > 0) &&
       editProgressSV.value < 0.999;
     const d = computeCobrowserDockLayout({
       sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
@@ -659,7 +687,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     const lockBrowseSheetY =
       followKeyboardWhenEditing &&
       editStartSheetTopYSV.value > 0 &&
-      editProgressSV.value > 0 &&
+      (addressEditing || editProgressSV.value > 0) &&
       editProgressSV.value < 0.999;
     const dock = computeCobrowserDockLayout({
       sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
@@ -690,7 +718,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     const lockBrowseSheetY =
       followKeyboardWhenEditing &&
       editStartSheetTopYSV.value > 0 &&
-      editProgressSV.value > 0 &&
+      (addressEditing || editProgressSV.value > 0) &&
       editProgressSV.value < 0.999;
     const dock = computeCobrowserDockLayout({
       sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
@@ -722,7 +750,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     const lockBrowseSheetY =
       followKeyboardWhenEditing &&
       editStartSheetTopYSV.value > 0 &&
-      editProgressSV.value > 0 &&
+      (addressEditing || editProgressSV.value > 0) &&
       editProgressSV.value < 0.999;
     const dock = computeCobrowserDockLayout({
       sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
@@ -754,7 +782,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     const lockBrowseSheetY =
       followKeyboardWhenEditing &&
       editStartSheetTopYSV.value > 0 &&
-      editProgressSV.value > 0 &&
+      (addressEditing || editProgressSV.value > 0) &&
       editProgressSV.value < 0.999;
     const dock = computeCobrowserDockLayout({
       sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
@@ -980,16 +1008,20 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
           pointerEvents="box-none"
           testID="cobrowser-bottom-toolbar-card"
         >
-          {/* 浏览态三浮岛（常驻预挂，与 TabIndicator 共享 toolbarProgressSV 中心外扩/内收形变，避免反复冷挂载原生玻璃） */}
+          {/* 浏览态三浮岛（常驻预挂，与 TabIndicator 共享 toolbarProgressSV 干净交接，避免反复冷挂载原生玻璃） */}
           <Reanimated.View
-            style={[styles.islandsRow, browseRowAnimStyle]}
+            style={[
+              styles.islandsRow,
+              browseRowAnimStyle,
+              browseRowInteractive ? styles.browseRowLayerActive : styles.dockRowLayerInactive,
+            ]}
             pointerEvents={browseRowInteractive ? 'box-none' : 'none'}
             accessibilityElementsHidden={!browseRowInteractive}
             importantForAccessibility={browseRowInteractive ? 'auto' : 'no-hide-descendants'}
           >
             {/* ── 左侧浮岛：单圆钮复用 AnimatedCircleButton（同顶栏左右圆钮），双箭头胶囊复用 CrossPlatformGlassCapsule（同顶栏多按钮胶囊，绝不嵌套双层玻璃） ── */}
             <Reanimated.View
-              style={[styles.navIslandAnimWrap, leftIslandMorphStyle]}
+              style={[styles.navIslandAnimWrap, styles.sideIslandLayer, leftIslandMorphStyle]}
               pointerEvents={browseRowInteractive ? 'auto' : 'none'}
               testID="cobrowser-nav-island"
             >
@@ -1131,7 +1163,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
 
             {/* ── 中间浮岛：菜单 ≡ + 居中地址编辑区 + 刷新/停止（复用 CrossPlatformGlassCapsule，同顶栏多按钮胶囊/底部搜索栏） ── */}
             <Reanimated.View
-              style={[styles.centerIslandFlexWrap, centerIslandMorphStyle]}
+              style={[styles.centerIslandFlexWrap, styles.centerIslandLayer, centerIslandMorphStyle]}
               pointerEvents={browseRowInteractive ? 'auto' : 'none'}
             >
               <CrossPlatformGlassCapsule
@@ -1144,31 +1176,32 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
               >
                 <View
                   style={styles.centerAddressRow}
-                  onStartShouldSetResponder={() => true}
-                  onResponderGrant={() => {
+                  onTouchStart={() => {
                     if (isDockActionCurrent()) props.handlersRef.current.onToolbarInteract();
                   }}
                 >
-                  <Pressable
-                    style={({ pressed }) => [
-                      styles.centerSideBtn,
-                      infoOpen && styles.iconBtnActive,
-                      pressed && styles.capsuleIconPressed,
-                    ]}
-                    onPress={() => {
-                      if (isDockActionCurrent()) props.handlersRef.current.onToggleInfo();
-                    }}
-                    accessibilityRole="button"
-                    accessibilityLabel="浏览器菜单与网址信息"
-                    testID="cobrowser-info-btn"
-                  >
-                    <Ionicons
-                      name="menu-outline"
-                      size={19}
-                      color={infoOpen ? colors.textPrimary : colors.textSecondary}
-                      style={styles.dockIconGlyph19}
-                    />
-                  </Pressable>
+                  <Reanimated.View style={centerChromeFadeStyle}>
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.centerSideBtn,
+                        infoOpen && styles.iconBtnActive,
+                        pressed && styles.capsuleIconPressed,
+                      ]}
+                      onPress={() => {
+                        if (isDockActionCurrent()) props.handlersRef.current.onToggleInfo();
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel="浏览器菜单与网址信息"
+                      testID="cobrowser-info-btn"
+                    >
+                      <Ionicons
+                        name="menu-outline"
+                        size={19}
+                        color={infoOpen ? colors.textPrimary : colors.textSecondary}
+                        style={styles.dockIconGlyph19}
+                      />
+                    </Pressable>
+                  </Reanimated.View>
 
                   <Pressable
                     style={({ pressed }) => [
@@ -1198,25 +1231,27 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                     </Text>
                   </Pressable>
 
-                  <Pressable
-                    style={({ pressed }) => [
-                      styles.centerSideBtn,
-                      pressed && styles.capsuleIconPressed,
-                    ]}
-                    onPress={() => {
-                      if (isDockActionCurrent()) props.handlersRef.current.onReloadOrStop();
-                    }}
-                    accessibilityRole="button"
-                    accessibilityLabel={props.loading ? '停止加载' : '刷新网页'}
-                    testID="cobrowser-reload-btn"
-                  >
-                    <Ionicons
-                      name={props.loading ? 'close' : 'refresh'}
-                      size={18}
-                      color={colors.textPrimary}
-                      style={styles.dockIconGlyph18}
-                    />
-                  </Pressable>
+                  <Reanimated.View style={centerChromeFadeStyle}>
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.centerSideBtn,
+                        pressed && styles.capsuleIconPressed,
+                      ]}
+                      onPress={() => {
+                        if (isDockActionCurrent()) props.handlersRef.current.onReloadOrStop();
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={props.loading ? '停止加载' : '刷新网页'}
+                      testID="cobrowser-reload-btn"
+                    >
+                      <Ionicons
+                        name={props.loading ? 'close' : 'refresh'}
+                        size={18}
+                        color={colors.textPrimary}
+                        style={styles.dockIconGlyph18}
+                      />
+                    </Pressable>
+                  </Reanimated.View>
 
                   {props.loading ? (
                     <View
@@ -1238,7 +1273,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
 
             {/* ── 右侧浮岛：向下箭头（复用 AnimatedCircleButton，与聊天页顶栏左右圆钮同一跨平台玻璃/弹簧组件） ── */}
             <Reanimated.View
-              style={[styles.circleIslandSlot, rightIslandMorphStyle]}
+              style={[styles.circleIslandSlot, styles.sideIslandLayer, rightIslandMorphStyle]}
               pointerEvents={browseRowInteractive ? 'auto' : 'none'}
               testID="cobrowser-right-island"
             >
@@ -1264,16 +1299,20 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
           </Reanimated.View>
 
           {/* 编辑态输入胶囊 + 取消圆钮（与 TodayScreen 搜索框同款常驻预挂 + scale 0.001 保活，
-              点击地址栏首帧即可同步 focus() 起键盘，通过 useSearchKeyboardTransition 逐帧跟随真实 OS 键盘上下行） */}
+              外层保持 box-none + 低 zIndex 绝不对 TextInput 祖先置 pointerEvents='none'，
+              点击地址栏首帧即可同步 focus() 起键盘，配合 post-commit rAF 兜底与 useSearchKeyboardTransition 逐帧跟随真实 OS 键盘上下行） */}
           <View
-            style={styles.editOverlayRow}
-            pointerEvents={editRowInteractive ? 'box-none' : 'none'}
+            style={[
+              styles.editOverlayRow,
+              editRowInteractive ? styles.editRowLayerActive : styles.dockRowLayerInactive,
+            ]}
+            pointerEvents="box-none"
             accessibilityElementsHidden={!editRowInteractive}
             importantForAccessibility={editRowInteractive ? 'auto' : 'no-hide-descendants'}
           >
             <Reanimated.View
               style={[styles.centerIslandFlexWrap, editInputMorphStyle]}
-              pointerEvents={editRowInteractive ? 'auto' : 'none'}
+              pointerEvents={editRowInteractive ? 'auto' : 'box-none'}
             >
               <CrossPlatformGlassCapsule
                 glassStyle={styles.editInputIslandGlass}
@@ -1288,8 +1327,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
               >
                 <View
                   style={styles.addressEditRow}
-                  onStartShouldSetResponder={() => true}
-                  onResponderGrant={() => {
+                  onTouchStart={() => {
                     if (isDockActionCurrent()) props.handlersRef.current.onToolbarInteract();
                   }}
                 >
@@ -5542,6 +5580,21 @@ function createStyles(c: AppColors, isDark: boolean) {
     centerIslandFlexWrap: {
       flex: 1,
       height: COBROWSER_ISLAND_HEIGHT,
+    },
+    centerIslandLayer: {
+      zIndex: 2,
+    },
+    sideIslandLayer: {
+      zIndex: 1,
+    },
+    browseRowLayerActive: {
+      zIndex: 2,
+    },
+    editRowLayerActive: {
+      zIndex: 3,
+    },
+    dockRowLayerInactive: {
+      zIndex: 0,
     },
     editIslandsWrap: {
       width: '100%',
