@@ -124,7 +124,11 @@ import {
   type CobrowserTabItem,
 } from '../src/utils/cobrowserTabs';
 import type { UseCobrowserTabsResult } from '../src/hooks/useCobrowserTabs';
-import { CobrowserBottomDock } from '../src/screens/chat/CobrowserWebViewPage';
+import {
+  CobrowserBottomDock,
+  type CobrowserBottomDockHandlers,
+  type CobrowserBottomDockProps,
+} from '../src/screens/chat/CobrowserWebViewPage';
 import type { SharedValue } from 'react-native-reanimated';
 
 const mockUseCobrowserTabs = jest.fn<
@@ -3293,6 +3297,327 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
     expect(page1.props.pointerEvents).toBe('none');
     expect(page2.props.accessibilityElementsHidden).toBe(false);
     expect(page2.props.pointerEvents).toBe('auto');
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('CobrowserBottomDock 待机态彻底 pointerEvents=none/禁用无障碍/零反点层且切主后零旧回调泄露、恢复正常交互', async () => {
+    const liveSheetY = { value: 640 } as unknown as SharedValue<number>;
+    const hostHeightSV = { value: 852 } as unknown as SharedValue<number>;
+    const barHeightSV = { value: 44 } as unknown as SharedValue<number>;
+    const infoOpenSV = { value: false } as unknown as SharedValue<boolean>;
+    const addressEditingSV = { value: false } as unknown as SharedValue<boolean>;
+    const toolbarProgressSV = { value: 1 } as unknown as SharedValue<number>;
+    const progressSV = { value: 0 } as unknown as SharedValue<number>;
+    const collapsedPillWidthSV = { value: 112 } as unknown as SharedValue<number>;
+    const collapsedPillOffsetXSV = { value: 0 } as unknown as SharedValue<number>;
+    const editProgressSV = { value: 0 } as unknown as SharedValue<number>;
+    const editTransitionControlRef = { current: null };
+    const addressInputRef = { current: null };
+
+    const makeHandlers = (ownerIdentity: string) => ({
+      current: {
+        ownerIdentity,
+        authEpoch: 1,
+        processExitEpoch: 0,
+        editSessionEpoch: 0,
+        onToolbarCardLayout: jest.fn(),
+        onAddressDraftChange: jest.fn(),
+        onClearAddressDraft: jest.fn(),
+        onSubmitAddress: jest.fn(),
+        onCancelAddressEditor: jest.fn(),
+        onOpenAddressEditor: jest.fn(),
+        onExpandNavArrows: jest.fn(),
+        onGoBack: jest.fn(),
+        onGoForward: jest.fn(),
+        onCollapseToolbar: jest.fn(),
+        onReexpandToolbar: jest.fn(),
+        isToolbarOpen: jest.fn(() => false),
+        onResetToCanonical: jest.fn(),
+        onReload: jest.fn(),
+        onReloadOrStop: jest.fn(),
+        onToggleInfo: jest.fn(),
+        onCloseInfo: jest.fn(),
+        onRefreshTabs: jest.fn(),
+        onReleaseBackgroundTabs: jest.fn(),
+        onToolbarInteract: jest.fn(),
+      } satisfies CobrowserBottomDockHandlers,
+    });
+
+    const t1Handlers = makeHandlers('u1::conv-sb::t1');
+    const standbyHandlers = makeHandlers('');
+    standbyHandlers.current.authEpoch = -1;
+    standbyHandlers.current.processExitEpoch = -1;
+    standbyHandlers.current.editSessionEpoch = -1;
+    const t2Handlers = makeHandlers('u1::conv-sb::t2');
+    const t3Handlers = makeHandlers('u1::conv-sb::t3');
+
+    const baseProps: CobrowserBottomDockProps = {
+      ownerIdentity: 'u1::conv-sb::t1',
+      authEpoch: 1,
+      processExitEpoch: 0,
+      editSessionEpoch: 0,
+      activeSheetTopY: liveSheetY,
+      hasSheetTopY: true,
+      sheetTopYMax: 640,
+      hostHeight: 852,
+      bottomSafeInset: 34,
+      followKeyboardWhenEditing: false,
+      topInset: 84,
+      viewportBottomInset: 220,
+      hostHeightSV,
+      barHeightSV,
+      infoOpenSV,
+      addressEditingSV,
+      toolbarOpen: true,
+      toolbarProgressSV,
+      collapsedPillWidthSV,
+      collapsedPillOffsetXSV,
+      collapsedPillLabel: 'Tab 1',
+      editProgressSV,
+      editTransitionControlRef,
+      infoOpen: false,
+      addressEditing: false,
+      addressEditClosing: false,
+      navExpanded: false,
+      addressDraft: '',
+      addressError: null,
+      addressInputRef,
+      canGoBack: true,
+      canGoForward: false,
+      loading: false,
+      progressSV,
+      refreshing: false,
+      showResetOrigin: false,
+      allDevicesOffline: false,
+      backgroundRetainedCount: 1,
+      hasReleaseHandler: true,
+      currentUrlDisplay: 'tab1.example.com',
+      compactUrl: 'tab1.example.com',
+      canonicalLoadUrl: 'https://tab1.example.com/a',
+      currentUrl: 'https://tab1.example.com/a',
+      deviceLine: 'MacBook Pro',
+      isRemoteLan: false,
+      isCleartextHttp: false,
+      hasQueryOrFragment: false,
+      standby: false,
+      handlersRef: t1Handlers,
+    };
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(<CobrowserBottomDock {...baseProps} />);
+    });
+
+    // 1) t1 展开态切入待机态（模拟切标签交接 1 帧，即使 toolbarProgressSV 仍非 0 且 infoOpen=true）：
+    //    绝不能触发 collapseReexpandCatchOverlay，外层与内层必须彻底 pointerEvents='none' + 无障碍隐藏
+    await act(async () => {
+      tree.update(
+        <CobrowserBottomDock
+          {...baseProps}
+          standby
+          ownerIdentity=""
+          authEpoch={-1}
+          processExitEpoch={-1}
+          editSessionEpoch={-1}
+          toolbarOpen={false}
+          infoOpen
+          handlersRef={standbyHandlers}
+        />,
+      );
+    });
+    const dockOuterStandby = tree.root.findByProps({ testID: 'cobrowser-bottom-toolbar' });
+    const dockInnerStandby = tree.root.findByProps({ testID: 'cobrowser-bottom-toolbar-card' });
+    expect(dockOuterStandby.props.pointerEvents).toBe('none');
+    expect(dockOuterStandby.props.accessibilityElementsHidden).toBe(true);
+    expect(dockOuterStandby.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(dockInnerStandby.props.pointerEvents).toBe('none');
+    expect(
+      tree.root.findAll((n) => n.props?.testID === 'cobrowser-collapse-reexpand-catch'),
+    ).toHaveLength(0);
+    expect(tree.root.findAll((n) => n.props?.testID === 'cobrowser-info-panel')).toHaveLength(0);
+    expect(t1Handlers.current.onReexpandToolbar).not.toHaveBeenCalled();
+    expect(t1Handlers.current.onCollapseToolbar).not.toHaveBeenCalled();
+
+    // 2) 待机态交接给 t2 收起态：仍无反点层，且收起态本身继续对辅助功能隐藏
+    toolbarProgressSV.value = 0;
+    await act(async () => {
+      tree.update(
+        <CobrowserBottomDock
+          {...baseProps}
+          standby={false}
+          ownerIdentity="u1::conv-sb::t2"
+          currentUrlDisplay="tab2.example.com"
+          compactUrl="tab2.example.com"
+          currentUrl="https://tab2.example.com/b"
+          toolbarOpen={false}
+          infoOpen={false}
+          handlersRef={t2Handlers}
+        />,
+      );
+    });
+    const dockOuterT2 = tree.root.findByProps({ testID: 'cobrowser-bottom-toolbar' });
+    expect(dockOuterT2.props.pointerEvents).toBe('none');
+    expect(dockOuterT2.props.accessibilityElementsHidden).toBe(true);
+    expect(
+      tree.root.findAll((n) => n.props?.testID === 'cobrowser-collapse-reexpand-catch'),
+    ).toHaveLength(0);
+
+    // 3) 展开 t2 工具栏后，无障碍与交互恢复正常，点击收起按钮只触发 t2 回调，绝不误触 t1
+    toolbarProgressSV.value = 1;
+    await act(async () => {
+      tree.update(
+        <CobrowserBottomDock
+          {...baseProps}
+          standby={false}
+          ownerIdentity="u1::conv-sb::t2"
+          currentUrlDisplay="tab2.example.com"
+          compactUrl="tab2.example.com"
+          currentUrl="https://tab2.example.com/b"
+          toolbarOpen
+          handlersRef={t2Handlers}
+        />,
+      );
+    });
+    const dockOuterT2Expanded = tree.root.findByProps({ testID: 'cobrowser-bottom-toolbar' });
+    expect(dockOuterT2Expanded.props.accessibilityElementsHidden).toBe(false);
+    expect(dockOuterT2Expanded.props.importantForAccessibility).toBe('auto');
+    await act(async () => {
+      findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
+    });
+    expect(t2Handlers.current.onCollapseToolbar).toHaveBeenCalledTimes(1);
+    expect(t1Handlers.current.onCollapseToolbar).not.toHaveBeenCalled();
+
+    // 4) 同标签 t2 收起动画中途（collapseCatchActive=true）直接切主到 t3（不经 standby）：
+    //    透明反点层必须在同一渲染帧立即卸载，不得挡住 t3 网页触摸
+    toolbarProgressSV.value = 0.55;
+    await act(async () => {
+      tree.update(
+        <CobrowserBottomDock
+          {...baseProps}
+          standby={false}
+          ownerIdentity="u1::conv-sb::t2"
+          currentUrlDisplay="tab2.example.com"
+          compactUrl="tab2.example.com"
+          currentUrl="https://tab2.example.com/b"
+          toolbarOpen={false}
+          handlersRef={t2Handlers}
+        />,
+      );
+    });
+    expect(
+      tree.root.findAll((n) => n.props?.testID === 'cobrowser-collapse-reexpand-catch').length,
+    ).toBeGreaterThan(0);
+
+    await act(async () => {
+      tree.update(
+        <CobrowserBottomDock
+          {...baseProps}
+          standby={false}
+          ownerIdentity="u1::conv-sb::t3"
+          currentUrlDisplay="tab3.example.com"
+          compactUrl="tab3.example.com"
+          currentUrl="https://tab3.example.com/c"
+          toolbarOpen={false}
+          handlersRef={t3Handlers}
+        />,
+      );
+    });
+    expect(
+      tree.root.findAll((n) => n.props?.testID === 'cobrowser-collapse-reexpand-catch'),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test('WorkspaceBody 工具栏展开态切标签后：零透明反点层阻挡、共享展开进度归零、新页网页可触控且再点胶囊正确展开新标签地址', async () => {
+    const rawTabs = [
+      { id: 't1', url: 'https://remy.example.com/scene', title: 'Scene 1' },
+      { id: 't2', url: 'https://apple.example.com/home', title: 'Site 2' },
+    ];
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(rawTabs, {
+        conversationId: 'conv-handoff',
+        remoteSelectedKey: 'shared:t1',
+        remoteSelectedRevision: 1,
+      }),
+    );
+    const localLayout = resolveEffectiveCollabLayout(EMPTY_COLLAB_LAYOUT, true);
+    const liveSheetY = { value: 640 } as unknown as SharedValue<number>;
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={localLayout}
+          conversationId="conv-handoff"
+          workspaceVisible
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={220}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={640}
+          settledSheetTopY={640}
+        />,
+      );
+    });
+
+    // 1) 点击 t1 小胶囊展开工具栏
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+    const dockExpanded = tree.root.findByType(CobrowserBottomDock);
+    expect(dockExpanded.props.toolbarOpen).toBe(true);
+    expect(dockExpanded.props.currentUrl).toContain('remy.example.com');
+
+    // 2) 工具栏仍展开时，模拟远端 SSE 选中切换到 t2
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(rawTabs, {
+        conversationId: 'conv-handoff',
+        remoteSelectedKey: 'shared:t2',
+        remoteSelectedRevision: 2,
+      }),
+    );
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={localLayout}
+          conversationId="conv-handoff"
+          workspaceVisible
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={220}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={640}
+          settledSheetTopY={640}
+        />,
+      );
+    });
+
+    // 断言：透明反点层绝未挂载，Dock 外层 pointerEvents='none'，共享进度归零，t2 网页视口可直接响应点击
+    expect(
+      tree.root.findAll((n) => n.props?.testID === 'cobrowser-collapse-reexpand-catch'),
+    ).toHaveLength(0);
+    const dockAfterSwitch = tree.root.findByType(CobrowserBottomDock);
+    expect(dockAfterSwitch.props.toolbarOpen).toBe(false);
+    expect(dockAfterSwitch.props.currentUrl).toContain('apple.example.com');
+    expect(dockAfterSwitch.props.toolbarProgressSV.value).toBe(0);
+    const dockOuterAfterSwitch = tree.root.findByProps({ testID: 'cobrowser-bottom-toolbar' });
+    expect(dockOuterAfterSwitch.props.pointerEvents).toBe('none');
+    const vp2 = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t2' });
+    expect(vp2.props.pointerEvents).toBe('auto');
+
+    // 3) 再次点击 t2 小胶囊，正常展开 t2 工具栏并显示 t2 地址
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t2').props.onPress();
+    });
+    const dockT2Expanded = tree.root.findByType(CobrowserBottomDock);
+    expect(dockT2Expanded.props.toolbarOpen).toBe(true);
+    expect(dockT2Expanded.props.currentUrl).toContain('apple.example.com');
 
     await act(async () => {
       tree.unmount();

@@ -26,7 +26,7 @@
  * 早期版本刻意"纯本地不回写"，怕抢桌面端焦点；后来明确了：**用户主动划**就是明确的切换
  * 意图，该回写；要避免的只是"被动跟随也回写"那种回弹。
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
@@ -90,6 +90,7 @@ import {
   CobrowserBottomDock,
   CobrowserStatusPage,
   CobrowserWebViewPage,
+  type CobrowserBottomDockHandlers,
   type CobrowserBottomDockProps,
 } from './CobrowserWebViewPage';
 import {
@@ -217,6 +218,36 @@ type IoniconName = React.ComponentProps<typeof Ionicons>['name'];
 const DOC_BASE_FONT_SIZE = 14;
 const DOC_BODY_LH_RATIO = 1.45;
 const DOC_MAX_CONTENT_WIDTH = 380;
+
+const NOOP_FN = () => {};
+const STANDBY_DOCK_HANDLERS_REF: React.MutableRefObject<CobrowserBottomDockHandlers> = {
+  current: {
+    ownerIdentity: '',
+    authEpoch: -1,
+    processExitEpoch: -1,
+    editSessionEpoch: -1,
+    onToolbarCardLayout: NOOP_FN,
+    onAddressDraftChange: NOOP_FN,
+    onClearAddressDraft: NOOP_FN,
+    onSubmitAddress: NOOP_FN,
+    onCancelAddressEditor: NOOP_FN,
+    onOpenAddressEditor: NOOP_FN,
+    onExpandNavArrows: NOOP_FN,
+    onGoBack: NOOP_FN,
+    onGoForward: NOOP_FN,
+    onCollapseToolbar: NOOP_FN,
+    onReexpandToolbar: NOOP_FN,
+    isToolbarOpen: () => false,
+    onResetToCanonical: NOOP_FN,
+    onReload: NOOP_FN,
+    onReloadOrStop: NOOP_FN,
+    onToggleInfo: NOOP_FN,
+    onCloseInfo: NOOP_FN,
+    onRefreshTabs: NOOP_FN,
+    onReleaseBackgroundTabs: NOOP_FN,
+    onToolbarInteract: NOOP_FN,
+  },
+};
 
 const MODE_ICON: Record<MobileCollabMode, IoniconName> = {
   cowriter: 'document-text-outline',
@@ -1080,8 +1111,10 @@ export function WorkspaceBody({
       ? cobrowserDockSlot
       : null;
   // 同账号同会话内从一个可加载浏览器标签切到另一个可加载标签时，在目标页 useLayoutEffect
-  // 提交新 Dock props 前的 1 帧内保持原生 Liquid Glass 宿主处于收起非交互待机态，
-  // 避免每次切标签都整树卸载并冷重建 4 个原生玻璃视图、TextInput 与全部 Reanimated worklet。
+  // 提交新 Dock props 前的 1 帧内保持原生 Liquid Glass 宿主处于彻底非交互待机态：
+  //  - 传 standby=true、空 ownerIdentity 与惰性空回调 ref（绝不保留旧标签 handlers）；
+  //  - CobrowserBottomDock 内部强制 pointerEvents='none'、无障碍隐藏、禁用 collapseReexpandCatchable，
+  //    避免透明反点层挡住新网页触摸或触发旧标签动作，同时不冷销毁原生玻璃视图。
   const standbyCobrowserDockProps = useMemo<CobrowserBottomDockProps | null>(() => {
     if (
       activeCobrowserDockSlot ||
@@ -1096,11 +1129,17 @@ export function WorkspaceBody({
     }
     return {
       ...cobrowserDockSlot.props,
+      standby: true,
+      ownerIdentity: '',
+      authEpoch: -1,
+      processExitEpoch: -1,
+      editSessionEpoch: -1,
       toolbarOpen: false,
       infoOpen: false,
       addressEditing: false,
       addressEditClosing: false,
       navExpanded: false,
+      handlersRef: STANDBY_DOCK_HANDLERS_REF,
     };
   }, [
     activeCobrowserDockSlot,
@@ -1115,6 +1154,17 @@ export function WorkspaceBody({
   const renderedCobrowserDockProps = activeCobrowserDockSlot?.props ?? standbyCobrowserDockProps;
   const isCobrowserToolbarOpen = Boolean(activeCobrowserDockSlot?.props.toolbarOpen);
   const isTabIndicatorHardHidden = isCobrowserAddressEditing || cobrowserChatHidden;
+  // 切换标签页（含工具栏展开态或收起中途切到新标签）时立即同步复位共享展开进度，
+  // 防止旧标签 toolbarProgressSV > 0 带入新标签误触发收起反点承接层或挡住新标签小胶囊。
+  const prevToolbarOwnerTabRef = useRef<string | null>(activeCobrowserTabId);
+  useLayoutEffect(() => {
+    if (prevToolbarOwnerTabRef.current !== activeCobrowserTabId) {
+      prevToolbarOwnerTabRef.current = activeCobrowserTabId;
+      cancelAnimation(cobrowserToolbarProgressSV);
+      cobrowserToolbarTargetSV.value = 0;
+      cobrowserToolbarProgressSV.value = 0;
+    }
+  }, [activeCobrowserTabId, cobrowserToolbarProgressSV, cobrowserToolbarTargetSV]);
   useEffect(() => {
     if (!renderedCobrowserDockProps) {
       cancelAnimation(cobrowserToolbarProgressSV);
@@ -1547,6 +1597,18 @@ function TabIndicator({
     },
     [syncPillGeometry],
   );
+  const [pillMorphReadyKey, setPillMorphReadyKey] = useState<string>(selectedKey);
+  useEffect(() => {
+    if (pillMorphReadyKey === selectedKey) return;
+    // 切换标签页首帧先以原始 scale:1/opacity:1 提交新挂载的 CrossPlatformGlassCapsule，
+    // 等一帧 rAF 确保 UI 线程已消费 cobrowserToolbarProgressSV=0 复位后再挂载 activePillAnimStyle，
+    // 避免展开态切标签时 iOS 26 Liquid Glass 继承旧 tab 的 scale:0.001 导致玻璃材质丢失。
+    const rafId = requestAnimationFrame(() => {
+      setPillMorphReadyKey(selectedKey);
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [pillMorphReadyKey, selectedKey]);
+  const attachPillMorphStyle = !useLiquidGlass || pillMorphReadyKey === selectedKey;
   /** 活跃 CoBrowser 小胶囊自身交接：p >= 0.015 首帧像素级无感让位给同位置同尺寸的中心玻璃胶囊。
    *  iOS 26+ Liquid Glass 下严禁对玻璃祖先置 opacity: 0，隐藏统一走非奇异 scale: 0.001。 */
   const activePillAnimStyle = useAnimatedStyle(() => {
@@ -1585,8 +1647,8 @@ function TabIndicator({
     tab.key === selectedKey ? (
       tab.mode === 'cobrowser' && tab.id ? (
         <Reanimated.View
-          key={tab.key}
-          style={activePillAnimStyle}
+          key={`pill:${tab.key}`}
+          style={attachPillMorphStyle ? activePillAnimStyle : undefined}
           onLayout={handleActivePillLayout}
         >
           <CrossPlatformGlassCapsule
@@ -1619,7 +1681,7 @@ function TabIndicator({
         </View>
       )
     ) : (
-      <Reanimated.View key={tab.key} style={compactTouchTarget ? dotFadeAnimStyle : undefined}>
+      <Reanimated.View key={`dot:${tab.key}`} style={compactTouchTarget ? dotFadeAnimStyle : undefined}>
         <TouchableOpacity
           onPress={() => onSelect(tab.key)}
           activeOpacity={0.6}

@@ -346,6 +346,8 @@ export type CobrowserBottomDockProps = {
   isRemoteLan: boolean;
   isCleartextHttp: boolean;
   hasQueryOrFragment: boolean;
+  /** 同会话切标签 1 帧交接待机态：保留原生 Liquid Glass 宿主不销毁，但彻底禁用全部触摸/辅助功能/事件回调且不武装收起反点层。 */
+  standby?: boolean;
   handlersRef: React.MutableRefObject<CobrowserBottomDockHandlers>;
 };
 
@@ -992,7 +994,10 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     followKeyboardWhenEditing,
   ]);
 
+  const isStandby = props.standby === true;
+
   const isDockActionCurrent = () => {
+    if (isStandby) return false;
     const h = props.handlersRef.current;
     return (
       h.ownerIdentity === props.ownerIdentity &&
@@ -1002,6 +1007,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
   };
 
   const isDockEditActionCurrent = () => {
+    if (isStandby) return false;
     const h = props.handlersRef.current;
     return (
       h.ownerIdentity === props.ownerIdentity &&
@@ -1013,13 +1019,24 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
 
   const [collapseCatchActive, setCollapseCatchActive] = useState(false);
   const prevToolbarOpenForCatchRef = useRef(toolbarOpen);
+  const prevCatchOwnerRef = useRef(props.ownerIdentity);
+  const sameOwnerForCatch =
+    !isStandby &&
+    Boolean(props.ownerIdentity) &&
+    prevCatchOwnerRef.current === props.ownerIdentity;
   const justStartedCollapse =
+    sameOwnerForCatch &&
     prevToolbarOpenForCatchRef.current &&
     !toolbarOpen &&
     !addressEditing &&
     !addressEditClosing;
-  prevToolbarOpenForCatchRef.current = toolbarOpen;
-  if (justStartedCollapse && !collapseCatchActive) {
+  prevToolbarOpenForCatchRef.current = isStandby ? false : toolbarOpen;
+  prevCatchOwnerRef.current = isStandby ? '' : props.ownerIdentity;
+  if (isStandby || !sameOwnerForCatch) {
+    if (collapseCatchActive) {
+      setCollapseCatchActive(false);
+    }
+  } else if (justStartedCollapse && !collapseCatchActive) {
     setCollapseCatchActive(true);
   }
   const updateCollapseCatchActive = useCallback((next: boolean) => {
@@ -1030,7 +1047,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
   // （-1=非收起态，1=真实收起动画中途 >=0.05，0=已收起落位 <0.05）驱动承接层开关。
   useAnimatedReaction(
     () => {
-      if (toolbarOpen || addressEditing || addressEditClosing) return -1;
+      if (isStandby || toolbarOpen || addressEditing || addressEditClosing) return -1;
       return toolbarProgressSV.value >= 0.05 ? 1 : 0;
     },
     (state, prev) => {
@@ -1038,17 +1055,26 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
         runOnJS(updateCollapseCatchActive)(state === 1);
       }
     },
-    [toolbarOpen, addressEditing, addressEditClosing, toolbarProgressSV, updateCollapseCatchActive],
+    [
+      isStandby,
+      toolbarOpen,
+      addressEditing,
+      addressEditClosing,
+      toolbarProgressSV,
+      updateCollapseCatchActive,
+    ],
   );
   useEffect(() => {
-    if (toolbarOpen || addressEditing || addressEditClosing) {
+    if (isStandby || toolbarOpen || addressEditing || addressEditClosing) {
       setCollapseCatchActive(false);
     }
-  }, [toolbarOpen, addressEditing, addressEditClosing]);
+  }, [isStandby, toolbarOpen, addressEditing, addressEditClosing, props.ownerIdentity]);
 
-  const browseRowInteractive = dockVisible && toolbarOpen && !addressEditing && !addressEditClosing;
-  const editRowInteractive = dockVisible && addressEditing && !addressEditClosing;
+  const browseRowInteractive =
+    !isStandby && dockVisible && toolbarOpen && !addressEditing && !addressEditClosing;
+  const editRowInteractive = !isStandby && dockVisible && addressEditing && !addressEditClosing;
   const collapseReexpandCatchable =
+    sameOwnerForCatch &&
     dockVisible &&
     (collapseCatchActive || justStartedCollapse) &&
     !toolbarOpen &&
@@ -1057,7 +1083,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
 
   return (
     <>
-      {infoOpen && toolbarOpen ? (
+      {!isStandby && infoOpen && toolbarOpen ? (
         <>
           {/* 临时浮层遮罩（仅覆于 [topInset, barTopY] 网页区之上、信息卡片与底栏之下）：
               明确浮层边界，阻断误点被遮网页；点击卡片外区域直接收起浮层并立即恢复网页操作，不影响顶栏/底栏/标签与聊天区。 */}
@@ -1224,20 +1250,24 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       <Reanimated.View
         style={[styles.floatingBottomDock, addressBarAnimStyle]}
         pointerEvents={
-          browseRowInteractive || editRowInteractive || collapseReexpandCatchable
+          !isStandby && (browseRowInteractive || editRowInteractive || collapseReexpandCatchable)
             ? 'box-none'
             : 'none'
         }
-        accessibilityElementsHidden={!browseRowInteractive && !editRowInteractive}
+        accessibilityElementsHidden={isStandby || (!browseRowInteractive && !editRowInteractive)}
         importantForAccessibility={
-          browseRowInteractive || editRowInteractive ? 'auto' : 'no-hide-descendants'
+          !isStandby && (browseRowInteractive || editRowInteractive)
+            ? 'auto'
+            : 'no-hide-descendants'
         }
         testID="cobrowser-bottom-toolbar"
       >
         <View
           style={styles.bottomDockContainer}
-          onLayout={(e) => props.handlersRef.current.onToolbarCardLayout(e)}
-          pointerEvents="box-none"
+          onLayout={(e) => {
+            if (!isStandby) props.handlersRef.current.onToolbarCardLayout(e);
+          }}
+          pointerEvents={isStandby ? 'none' : 'box-none'}
           testID="cobrowser-bottom-toolbar-card"
         >
           {/* 编辑态输入胶囊 + 取消圆钮（固定位于浏览态之下 zIndex:1，绝不在状态切换时反转 zIndex，
@@ -1245,13 +1275,13 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
               浏览态开启时由上方 islandsRow zIndex:2 接管点击，编辑态开启时 islandsRow pointerEvents='none' 直透至此） */}
           <View
             style={[styles.editOverlayRow, styles.editRowLayer]}
-            pointerEvents="box-none"
+            pointerEvents={editRowInteractive ? 'box-none' : 'none'}
             accessibilityElementsHidden={!editRowInteractive}
             importantForAccessibility={editRowInteractive ? 'auto' : 'no-hide-descendants'}
           >
             <Reanimated.View
               style={[styles.centerIslandFlexWrap, editInputMorphStyle]}
-              pointerEvents={editRowInteractive ? 'auto' : 'box-none'}
+              pointerEvents={editRowInteractive ? 'auto' : 'none'}
             >
               <CrossPlatformGlassCapsule
                 glassStyle={styles.editInputIslandGlass}

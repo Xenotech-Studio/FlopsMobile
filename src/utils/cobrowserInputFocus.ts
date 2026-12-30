@@ -258,9 +258,11 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
     }
 
     function attachIframeNode(iframe, depth) {
-      if (!iframe || depth > 4) return;
+      if (!iframe || depth > 4) return false;
+      var newlyAttached = false;
       try {
         if (!attachedIframes || !attachedIframes.has(iframe)) {
+          newlyAttached = true;
           if (attachedIframes) attachedIframes.add(iframe);
           if (typeof iframe.addEventListener === 'function') {
             iframe.addEventListener('load', function() {
@@ -277,8 +279,15 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
         var childDoc = iframe.contentDocument;
         if (childDoc) {
           attachSameOriginDoc(childDoc);
+          if (newlyAttached && document.activeElement === iframe) {
+            var cur = inspectFocusState();
+            if (cur.focused || cur.crossOriginIframe) {
+              postState(cur, false, false, true);
+            }
+          }
         }
       } catch (e) {}
+      return newlyAttached;
     }
 
     function scanAndAttachIframes(doc, depth) {
@@ -298,15 +307,35 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
       if (!root || (observedRoots && observedRoots.has(root))) return;
       try {
         if (observedRoots) observedRoots.add(root);
+        // 使用浏览器原生 O(1) 实时 HTMLCollection 跟踪文档内 iframe 列表：
+        // - 无 iframe 的动态 SPA 变更仅做一次 liveFrames.length === 0 整数判断（零子树 querySelectorAll 遍历）；
+        // - 动态插入包装容器 <div><iframe></div> 时零延迟即时绑定，确保 <250ms 首焦不漏检。
+        var liveFrames =
+          typeof doc.getElementsByTagName === 'function' ? doc.getElementsByTagName('iframe') : null;
         var iframeScanTimer = null;
         var scheduleIframeScan = function() {
           if (iframeScanTimer) return;
           iframeScanTimer = setTimeout(function() {
             iframeScanTimer = null;
             scanAndAttachIframes(doc, 0);
-          }, 250);
+          }, 50);
         };
         var mo = new MutationObserver(function(mutations) {
+          if (liveFrames) {
+            var count = liveFrames.length;
+            if (count === 0) return;
+            if (count <= 12) {
+              for (var k = 0; k < count; k++) {
+                var frame = liveFrames[k];
+                if (!attachedIframes || !attachedIframes.has(frame)) {
+                  attachIframeNode(frame, 1);
+                }
+              }
+              return;
+            }
+            scheduleIframeScan();
+            return;
+          }
           var needsSubtreeScan = false;
           for (var i = 0; i < mutations.length; i++) {
             var added = mutations[i] && mutations[i].addedNodes;

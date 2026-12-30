@@ -531,6 +531,119 @@ describe('cobrowserInputFocus: 网页可编辑焦点探针、跨域边界与横�
     expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: false, reengage: false });
   });
 
+  test('动态包装容器 <div><iframe> 零延迟首焦绑定 + 非 iframe SPA 高频 DOM 变更零 querySelectorAll + 键盘 recheck 兜底', () => {
+    const dom = makeFakeDomSandbox();
+    const liveIframes: Array<Record<string, unknown>> = [];
+    const moCallbacks: Array<(mutations: unknown[]) => void> = [];
+    const querySelectorAllSpy = jest.fn(() => liveIframes);
+
+    dom.documentObj.getElementsByTagName = (tag: string) =>
+      String(tag).toLowerCase() === 'iframe' ? liveIframes : [];
+    dom.documentObj.querySelectorAll = querySelectorAllSpy;
+
+    class MockMutationObserver {
+      private cb: (mutations: unknown[]) => void;
+      constructor(cb: (mutations: unknown[]) => void) {
+        this.cb = cb;
+        moCallbacks.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    }
+    (dom.sandbox as Record<string, unknown>).MutationObserver = MockMutationObserver;
+    (dom.windowObj as Record<string, unknown>).MutationObserver = MockMutationObserver;
+
+    dom.run(buildCobrowserInputFocusProbeJs('tok_dyn_iframe'));
+    const initialQsaCalls = querySelectorAllSpy.mock.calls.length;
+    expect(moCallbacks.length).toBeGreaterThanOrEqual(1);
+
+    const lastParsed = () =>
+      parseCobrowserInputFocusMessage(dom.posted[dom.posted.length - 1], {
+        expectedToken: 'tok_dyn_iframe',
+        expectedUrl: 'https://app.example.com/login',
+      });
+
+    // 1) 非 iframe SPA 高频 DOM 插入（20 次 <div><span>）：通过实时 HTMLCollection O(1) 返回，零额外 querySelectorAll
+    for (let i = 0; i < 20; i += 1) {
+      moCallbacks[0]([
+        {
+          addedNodes: [{ nodeType: 1, tagName: 'DIV', firstElementChild: { tagName: 'SPAN' } }],
+        },
+      ]);
+    }
+    expect(querySelectorAllSpy.mock.calls.length).toBe(initialQsaCalls);
+
+    // 2) 动态插入包装容器 <div><iframe></div>：不推进任何定时器（0ms），立即绑定 iframe 文档监听并即时捕获首焦
+    const childListeners: Record<string, Array<(ev?: unknown) => void>> = {};
+    const childInput = { nodeType: 1, tagName: 'INPUT', type: 'text', value: 'secret-otp' };
+    const childDoc: Record<string, unknown> = {
+      body: { nodeType: 1, tagName: 'BODY' },
+      documentElement: { nodeType: 1, tagName: 'HTML' },
+      activeElement: childInput,
+      addEventListener(type: string, fn: (ev?: unknown) => void) {
+        (childListeners[type] = childListeners[type] || []).push(fn);
+      },
+      getElementsByTagName: () => [],
+      querySelectorAll: () => [],
+    };
+    const dynIframe = {
+      nodeType: 1,
+      tagName: 'IFRAME',
+      contentDocument: childDoc,
+      addEventListener: jest.fn(),
+    };
+    liveIframes.push(dynIframe);
+    moCallbacks[0]([
+      {
+        addedNodes: [{ nodeType: 1, tagName: 'DIV', firstElementChild: dynIframe }],
+      },
+    ]);
+    // 0ms 内用户立刻聚焦 iframe 内输入框（绝不依赖 250ms 延迟扫描）
+    dom.documentObj.activeElement = dynIframe;
+    for (const fn of childListeners.focusin || []) fn({ target: childInput });
+    expect(dom.posted[dom.posted.length - 1]).not.toContain('secret-otp');
+    expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false, reengage: false });
+
+    // 3) 若插入时同步已先聚焦（focusin 发生在 MutationObserver 微任务之前），MO 回调绑定时也能立即补报
+    const childDoc2Input = { nodeType: 1, tagName: 'TEXTAREA', value: '' };
+    const childDoc2: Record<string, unknown> = {
+      body: { nodeType: 1, tagName: 'BODY' },
+      documentElement: { nodeType: 1, tagName: 'HTML' },
+      activeElement: childDoc2Input,
+      addEventListener: jest.fn(),
+      getElementsByTagName: () => [],
+      querySelectorAll: () => [],
+    };
+    const dynIframe2 = {
+      nodeType: 1,
+      tagName: 'IFRAME',
+      contentDocument: childDoc2,
+      addEventListener: jest.fn(),
+    };
+    dom.documentObj.activeElement = dom.documentObj.body;
+    dom.fireDoc('focusout');
+    jest.advanceTimersByTime(COBROWSER_WEB_INPUT_BLUR_DEBOUNCE_MS + 10);
+    expect(lastParsed()).toEqual({ focused: false, crossOriginIframe: false, reengage: false });
+
+    // 3) 若用户刚点击页面按钮（pointerdown）打开弹窗 iframe 并在 MutationObserver 微任务前已聚焦，
+    //    MO 回调绑定时立即识别为真实用户首焦（非 programmatic）；若无用户手势则诚实标记 programmatic
+    dom.fireDoc('pointerdown', { target: dom.documentObj.body });
+    liveIframes.push(dynIframe2);
+    dom.documentObj.activeElement = dynIframe2;
+    moCallbacks[0]([
+      {
+        addedNodes: [{ nodeType: 1, tagName: 'DIV', firstElementChild: dynIframe2 }],
+      },
+    ]);
+    expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false, reengage: false });
+
+    // 4) 键盘弹出触发 recheck 兜底仍稳定有效
+    const postedBeforeRecheck = dom.posted.length;
+    dom.run(buildCobrowserInputFocusRecheckJs('tok_dyn_iframe'));
+    expect(dom.posted.length).toBeGreaterThan(postedBeforeRecheck);
+    expect(lastParsed()).toEqual({ focused: true, crossOriginIframe: false, reengage: false });
+  });
+
   test('严格拦截伪造/过期 token/非顶层 frame/跨源消息；横竖屏统一隐藏裁决不排除横屏', () => {
     const valid = JSON.stringify({
       type: COBROWSER_INPUT_FOCUS_MESSAGE_TYPE,
