@@ -47,7 +47,10 @@ class FlopsWebViewControlModule(private val reactContext: ReactApplicationContex
   override fun getName(): String = "FlopsWebViewControlModule"
 
   override fun getConstants(): MutableMap<String, Any> =
-    hashMapOf("isNativeReloadSupported" to true)
+    hashMapOf(
+      "isNativeReloadSupported" to true,
+      "nativeReloadProtocolVersion" to 2,
+    )
 
   @ReactMethod
   fun cancelReloadWebView(nativeId: String, requestToken: String) {

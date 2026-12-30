@@ -33,6 +33,7 @@ type RawNativeReceipt = {
 type FlopsWebViewInsetNativeModule = {
   isObscuredContentInsetsSupported?: boolean;
   isNativeReloadSupported?: boolean;
+  nativeReloadProtocolVersion?: unknown;
   setObscuredBottomInset?: (
     nativeId: string,
     bottomInset: number,
@@ -50,6 +51,7 @@ type FlopsWebViewInsetNativeModule = {
 
 type FlopsWebViewControlNativeModule = {
   isNativeReloadSupported?: boolean;
+  nativeReloadProtocolVersion?: unknown;
   reloadWebView?: (
     nativeId: string,
     expectedInitialUrl: string,
@@ -58,6 +60,10 @@ type FlopsWebViewControlNativeModule = {
   ) => Promise<RawNativeReloadReceipt> | RawNativeReloadReceipt | void;
   cancelReloadWebView?: (nativeId: string, requestToken: string) => void;
 };
+
+export const COBROWSER_NATIVE_RELOAD_PROTOCOL_VERSION = 2;
+
+export type CobrowserNativeReloadCapability = 'v2_ready' | 'legacy_incompatible' | 'missing';
 
 export type CobrowserNativeReloadMethod =
   | 'wkwebview_reload'
@@ -70,6 +76,7 @@ export type CobrowserNativeReloadReason =
   | 'ok'
   | 'unsupported'
   | 'module_missing'
+  | 'incompatible_bridge'
   | 'empty_id'
   | 'invalid_url'
   | 'not_found'
@@ -322,6 +329,7 @@ const VALID_RELOAD_REASONS = new Set<CobrowserNativeReloadReason>([
   'ok',
   'unsupported',
   'module_missing',
+  'incompatible_bridge',
   'empty_id',
   'invalid_url',
   'not_found',
@@ -345,6 +353,7 @@ const VALID_RELOAD_REASONS = new Set<CobrowserNativeReloadReason>([
 const PROVABLY_NOT_DISPATCHED_RELOAD_REASONS = new Set<CobrowserNativeReloadReason>([
   'unsupported',
   'module_missing',
+  'incompatible_bridge',
   'empty_id',
   'invalid_url',
   'not_found',
@@ -418,6 +427,43 @@ export function isPlainGetWebViewSource(source: unknown): boolean {
   return true;
 }
 
+function getRawNativeReloadModule():
+  | FlopsWebViewInsetNativeModule
+  | FlopsWebViewControlNativeModule
+  | null {
+  if (Platform.OS === 'ios') {
+    const mod = NativeModules?.FlopsWebViewInsetModule as FlopsWebViewInsetNativeModule | undefined;
+    return mod && typeof mod === 'object' ? mod : null;
+  }
+  if (Platform.OS === 'android') {
+    const mod = NativeModules?.FlopsWebViewControlModule as
+      | FlopsWebViewControlNativeModule
+      | undefined;
+    return mod && typeof mod === 'object' ? mod : null;
+  }
+  return null;
+}
+
+/**
+ * 显式检测当前原生二进制刷新桥的协议版本兼容性：
+ * - `'v2_ready'`：原生显式导出 `nativeReloadProtocolVersion === 2`，同时具备 4 参 `reloadWebView` 与 `cancelReloadWebView`；
+ * - `'legacy_incompatible'`：存在旧版 3 参 `reloadWebView`（如 ee508c2 老包热更至新 JS）或版本号不匹配；
+ *   严禁调用不兼容签名，须在派发前安全降级并诚实提示需重新编译客户端；
+ * - `'missing'`：不支持的平台或原生模块缺失。
+ */
+export function getCobrowserNativeReloadCapability(): CobrowserNativeReloadCapability {
+  if (Platform.OS !== 'ios' && Platform.OS !== 'android') return 'missing';
+  const mod = getRawNativeReloadModule();
+  if (!mod || typeof mod.reloadWebView !== 'function') return 'missing';
+  if (
+    mod.nativeReloadProtocolVersion === COBROWSER_NATIVE_RELOAD_PROTOCOL_VERSION &&
+    typeof mod.cancelReloadWebView === 'function'
+  ) {
+    return 'v2_ready';
+  }
+  return 'legacy_incompatible';
+}
+
 function getNativeReloadModule():
   | {
       reloadWebView: (
@@ -426,47 +472,33 @@ function getNativeReloadModule():
         allowInitialGetReplay: boolean,
         requestToken: string,
       ) => Promise<RawNativeReloadReceipt> | RawNativeReloadReceipt | void;
-      cancelReloadWebView?: (nativeId: string, requestToken: string) => void;
+      cancelReloadWebView: (nativeId: string, requestToken: string) => void;
     }
   | null {
-  if (Platform.OS === 'ios') {
-    const mod = NativeModules?.FlopsWebViewInsetModule as FlopsWebViewInsetNativeModule | undefined;
-    return mod && typeof mod.reloadWebView === 'function'
-      ? {
-          reloadWebView: mod.reloadWebView.bind(mod),
-          cancelReloadWebView:
-            typeof mod.cancelReloadWebView === 'function'
-              ? mod.cancelReloadWebView.bind(mod)
-              : undefined,
-        }
-      : null;
+  if (getCobrowserNativeReloadCapability() !== 'v2_ready') return null;
+  const mod = getRawNativeReloadModule();
+  if (
+    !mod ||
+    typeof mod.reloadWebView !== 'function' ||
+    typeof mod.cancelReloadWebView !== 'function'
+  ) {
+    return null;
   }
-  if (Platform.OS === 'android') {
-    const mod = NativeModules?.FlopsWebViewControlModule as
-      | FlopsWebViewControlNativeModule
-      | undefined;
-    return mod && typeof mod.reloadWebView === 'function'
-      ? {
-          reloadWebView: mod.reloadWebView.bind(mod),
-          cancelReloadWebView:
-            typeof mod.cancelReloadWebView === 'function'
-              ? mod.cancelReloadWebView.bind(mod)
-              : undefined,
-        }
-      : null;
-  }
-  return null;
+  return {
+    reloadWebView: mod.reloadWebView.bind(mod),
+    cancelReloadWebView: mod.cancelReloadWebView.bind(mod),
+  };
 }
 
 /**
- * 取消原生主线程上尚未执行的刷新命令：
+ * 取消原生主线程上尚未执行的刷新命令（仅在 v2 兼容原生二进制上执行，绝不调用旧版不兼容桥）：
  * - 传入非空 `requestToken`：仅精确取消该次刷新命令（如超时或被新刷新取代）；
  * - 传入空串：使该 `nativeTargetId` 上此前已入队的全部刷新命令失效（用于隐藏/退后台/撤权/切会话/卸载/停止加载）。
  * 诚实异步边界：若原生主线程在取消到达前已调用 `reload()`/`load(...)`，无法跨线程撤回已发出的导航。
  */
 export function cancelCobrowserReloadNative(nativeTargetId: string, requestToken = ''): void {
   const mod = getNativeReloadModule();
-  if (!mod || typeof mod.cancelReloadWebView !== 'function') return;
+  if (!mod) return;
   const safeId = nativeTargetId.trim();
   const safeToken = requestToken.trim();
   if (!safeId && !safeToken) return;
@@ -478,14 +510,13 @@ export function cancelCobrowserReloadNative(nativeTargetId: string, requestToken
 }
 
 /**
- * 当前宿主二进制是否提供权威原生零重建刷新能力：
- * - iOS：`FlopsWebViewInsetModule.reloadWebView`（按 `WKWebView.backForwardList.currentItem` 权威决策
- *   `reload()` vs 经严格语义校验的初始纯 GET `loadRequest:`，无需猜测 `onLoadEnd`、绝不重建已提交页面）；
- * - Android：`FlopsWebViewControlModule.reloadWebView`（按 `WebView.copyBackForwardList().currentItem`
- *   权威决策 `reload()` vs 经严格语义校验的初始纯 GET `loadUrl()`）。
+ * 当前宿主二进制是否提供兼容的 v2 权威原生零重建刷新能力（协议版本 === 2 且具备取消方法）：
+ * - iOS：`FlopsWebViewInsetModule.reloadWebView` v2；
+ * - Android：`FlopsWebViewControlModule.reloadWebView` v2；
+ * - 旧版 3 参二进制（如热更新未重编）返回 `false`，严禁尝试调用不兼容签名。
  */
 export function isCobrowserNativeReloadSupported(): boolean {
-  return getNativeReloadModule() !== null;
+  return getCobrowserNativeReloadCapability() === 'v2_ready';
 }
 
 export async function reloadCobrowserWebViewNative(
@@ -500,6 +531,10 @@ export async function reloadCobrowserWebViewNative(
 
   if (Platform.OS !== 'ios' && Platform.OS !== 'android') {
     return { reloaded: false, method: 'none', reason: 'unsupported', requestToken };
+  }
+  const capability = getCobrowserNativeReloadCapability();
+  if (capability === 'legacy_incompatible') {
+    return { reloaded: false, method: 'none', reason: 'incompatible_bridge', requestToken };
   }
   const mod = getNativeReloadModule();
   if (!mod) {

@@ -123,7 +123,7 @@ import {
   cobrowserUrlsMatchIgnoringFragment,
   createOpaqueCobrowserNativeRequestToken,
   createOpaqueCobrowserNativeTargetId,
-  isCobrowserNativeReloadSupported,
+  getCobrowserNativeReloadCapability,
   isCobrowserObscuredInsetsSupported,
   isPlainGetWebViewSource,
   mayHaveDispatchedNativeReload,
@@ -4060,11 +4060,12 @@ export function CobrowserWebViewPage({
     const expectedInitialUrl =
       classifyCobrowserUrl(activeLoadUrlRef.current || canonicalLoadUrl || '').loadUrl || '';
     const liveTargetId = nativeTargetStateRef.current.targetId;
-    if (webViewRef.current && isCobrowserNativeReloadSupported() && liveTargetId) {
+    const reloadCap = getCobrowserNativeReloadCapability();
+    if (webViewRef.current && reloadCap === 'v2_ready' && liveTargetId) {
       // 单次操作严格至多一次派发（at-most-once）：
-      //  - 仅在调用原生前确定模块不可用时走下方同步 webView.reload()；
+      //  - 仅在调用原生前确定模块缺失或协议不兼容时走下方同步降级，绝不调用不兼容签名；
       //  - 一旦进入原生异步刷新桥，绝不在 timeout/error/cancelled/unsafe_request_semantics 后二次补发 webView.reload()；
-      //  - 原生主线程执行前会再次核验 token/实例取消、前台唯一附着可见目标、backForwardList.currentItem 及纯 GET 语义。
+      //  - 所有回执分支首先以 activeNativeReloadRef 的精确 (targetId, token) 身份门控，过期/被替代/已清除的旧回执一律丢弃。
       const prevReload = activeNativeReloadRef.current;
       if (prevReload && prevReload.targetId === liveTargetId) {
         cancelCobrowserReloadNative(liveTargetId, prevReload.token);
@@ -4107,9 +4108,19 @@ export function CobrowserWebViewPage({
         allowInitialGetReplay,
         requestToken: reqToken,
       }).then((receipt) => {
-        if (activeNativeReloadRef.current?.token === reqToken) {
-          activeNativeReloadRef.current = null;
+        // 严格按 (targetId, requestToken) 门控所有回执分支：
+        // 只要 token 已被新刷新替代、或已被 Stop/隐藏/撤权/切账号/卸载/WebView 实时导航事件清除，立即静默丢弃，
+        // 绝不允许旧成功回执写回 loading=true 或旧取消/拒绝回执抹掉新一轮状态。
+        const liveActive = activeNativeReloadRef.current;
+        if (
+          !liveActive ||
+          liveActive.targetId !== liveTargetId ||
+          liveActive.token !== reqToken ||
+          receipt.requestToken !== reqToken
+        ) {
+          return;
         }
+        activeNativeReloadRef.current = null;
         if (
           !mountedRef.current ||
           !canLoadRef.current ||
@@ -4156,10 +4167,17 @@ export function CobrowserWebViewPage({
       return;
     }
 
-    // 原生刷新桥确定不可用（如老二进制/不支持平台）才在派发前同步回退，保证单次点击至多一次派发
+    // 原生刷新桥确定不可用或旧二进制协议不兼容（严禁尝试调用不兼容 3 参签名）时，派发前同步安全降级，保证单次点击至多一次派发
     webErrorRef.current = null;
     setWebError(null);
-    setEphemeralNotice(null);
+    setEphemeralNotice(
+      reloadCap === 'legacy_incompatible'
+        ? {
+            tone: 'info',
+            text: '当前客户端原生版本较旧，已安全降级为常规刷新（完整原生零重建刷新需重新编译安装客户端）。',
+          }
+        : null,
+    );
     setLoading(true);
     setProgress(0.12);
     const reloadBinding = createDocumentBinding(
@@ -4594,6 +4612,7 @@ export function CobrowserWebViewPage({
         return;
       }
 
+      activeNativeReloadRef.current = null;
       setLoading(true);
       setProgress(0.12);
       setWebError(null);
@@ -4647,6 +4666,7 @@ export function CobrowserWebViewPage({
       ) {
         return;
       }
+      activeNativeReloadRef.current = null;
       setLoading(false);
       setProgress(1);
       // 文档加载完毕：按本机完整 URL（含 query/hash）核对最终落地地址（覆盖 302 重定向与 iOS HistoryShim SPA 路由），
@@ -4894,6 +4914,7 @@ export function CobrowserWebViewPage({
         docEpoch: clearedBinding.docEpoch,
         surface: null,
       });
+      activeNativeReloadRef.current = null;
       setLoading(false);
       setWebError({
         description: isAts

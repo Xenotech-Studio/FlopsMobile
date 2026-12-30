@@ -59,6 +59,7 @@ final class FlopsWebViewInsetModule: NSObject {
     return [
       "isObscuredContentInsetsSupported": supported,
       "isNativeReloadSupported": true,
+      "nativeReloadProtocolVersion": 2,
     ]
   }
 
@@ -260,19 +261,19 @@ final class FlopsWebViewInsetModule: NSObject {
           let committedUrl = currentItem.url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
           if !committedUrl.isEmpty && committedUrl.lowercased() != "about:blank" {
             if webView.reload() != nil {
-              resolve([
+              Self.deliverReloadReceipt([
                 "reloaded": true,
                 "method": "wkwebview_reload",
                 "reason": "ok",
                 "requestToken": safeToken,
-              ])
+              ], via: resolve)
             } else {
-              resolve([
+              Self.deliverReloadReceipt([
                 "reloaded": false,
                 "method": "none",
                 "reason": "reload_unavailable",
                 "requestToken": safeToken,
-              ])
+              ], via: resolve)
             }
             return
           }
@@ -327,12 +328,12 @@ final class FlopsWebViewInsetModule: NSObject {
 
         let req = URLRequest(url: validUrl, cachePolicy: .reloadIgnoringLocalCacheData)
         webView.load(req)
-        resolve([
+        Self.deliverReloadReceipt([
           "reloaded": true,
           "method": "wkwebview_load_request",
           "reason": "ok",
           "requestToken": safeToken,
-        ])
+        ], via: resolve)
 
       case .ambiguousTarget:
         resolve([
@@ -367,6 +368,29 @@ final class FlopsWebViewInsetModule: NSObject {
         ])
       }
     }
+  }
+
+  /// Delivers a reload receipt immediately in production Release builds.
+  /// Only in DEBUG or isolated builds explicitly compiled with `-DFLOPS_COBROWSER_RELOAD_TEST_HOOKS`,
+  /// honors a strictly bounded `FLOPS_TEST_RELOAD_RECEIPT_DELAY_MS` (1..5000ms) environment variable
+  /// so end-to-end XCUITests can exercise the real Hermes JS timeout chain against real WKWebView.
+  private static func deliverReloadReceipt(
+    _ payload: [String: Any],
+    via resolve: @escaping RCTPromiseResolveBlock
+  ) {
+#if DEBUG || FLOPS_COBROWSER_RELOAD_TEST_HOOKS
+    if let raw = ProcessInfo.processInfo.environment["FLOPS_TEST_RELOAD_RECEIPT_DELAY_MS"],
+       let parsed = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+       parsed > 0
+    {
+      let clampedMs = min(parsed, 5000)
+      DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(clampedMs)) {
+        resolve(payload)
+      }
+      return
+    }
+#endif
+    resolve(payload)
   }
 
   private static func validatedHttpUrl(from raw: String) -> URL? {

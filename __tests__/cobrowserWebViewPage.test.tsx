@@ -5056,6 +5056,7 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
     NativeModules.FlopsWebViewInsetModule = {
       isObscuredContentInsetsSupported: false,
       isNativeReloadSupported: true,
+      nativeReloadProtocolVersion: 2,
       reloadWebView: nativeReloadSpy,
       cancelReloadWebView: nativeCancelReloadSpy,
     };
@@ -5221,6 +5222,7 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
     NativeModules.FlopsWebViewInsetModule = {
       isObscuredContentInsetsSupported: false,
       isNativeReloadSupported: true,
+      nativeReloadProtocolVersion: 2,
       reloadWebView: nativeReloadSpy,
       cancelReloadWebView: nativeCancelReloadSpy,
     };
@@ -5401,6 +5403,260 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
 
       await act(async () => {
         tree.unmount();
+      });
+    } finally {
+      jest.useRealTimers();
+      NativeModules.FlopsWebViewInsetModule = origNativeMod;
+    }
+  });
+
+  test('同 owner/实例旧刷新回执严格按 token 门控（延迟成功/取消→新请求、超时→新请求、onLoadEnd→延迟成功、切账号、卸载）+ 旧版 3 参原生桥安全降级', async () => {
+    const origNativeMod = NativeModules.FlopsWebViewInsetModule;
+    const cancelSpy = jest.fn();
+    const pendingResolvers = new Map<string, (receipt: unknown) => void>();
+    const tokenOrder: string[] = [];
+    const reloadSpy = jest.fn(
+      (
+        _nativeId: string,
+        _expectedInitialUrl: string,
+        _allowInitialGetReplay: boolean,
+        requestToken: string,
+      ) => {
+        tokenOrder.push(requestToken);
+        return new Promise((resolve) => {
+          pendingResolvers.set(requestToken, resolve);
+        });
+      },
+    );
+    NativeModules.FlopsWebViewInsetModule = {
+      isObscuredContentInsetsSupported: false,
+      isNativeReloadSupported: true,
+      nativeReloadProtocolVersion: 2,
+      reloadWebView: reloadSpy,
+      cancelReloadWebView: cancelSpy,
+    };
+
+    jest.useFakeTimers();
+    try {
+      const tabItem = makeTab('https://token-gate.example.com/page');
+      const sheetY = { value: 480 } as never;
+      const renderFor = (acct: string, conv: string, item = tabItem) => (
+        <CobrowserWebViewPage
+          tab={item}
+          accountKey={acct}
+          conversationId={conv}
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={1}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          sheetTopY={sheetY}
+          sheetTopYMax={660}
+          topInset={96}
+          viewportBottomInset={200}
+        />
+      );
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(renderFor('u1|https://flops.test', 'conv-tok-gate'));
+      });
+      const targetId = tree.root.findByProps({
+        testID: `cobrowser-web-instance-${tabItem.key}`,
+      }).props.nativeID;
+      const wvInst = mockWebViewInstances[mockWebViewInstances.length - 1];
+
+      // 先让页面进入已加载空闲态（loading=false）
+      await act(async () => {
+        (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e: unknown) => void)({
+          nativeEvent: { url: 'https://token-gate.example.com/page' },
+        });
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+
+      // 1) T1 发起后未回执即被 T2 替代：T2 确认加载中（loading=true）后，T1 延迟返回 cancelled 绝不可抹掉 T2 的 loading=true
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t1 = tokenOrder[0];
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t2 = tokenOrder[1];
+      expect(cancelSpy).toHaveBeenCalledWith(targetId, t1);
+
+      await act(async () => {
+        pendingResolvers.get(t2)!({
+          reloaded: true,
+          method: 'wkwebview_reload',
+          reason: 'ok',
+          requestToken: t2,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' }).length).toBeGreaterThan(0);
+
+      // T1 晚到 cancelled（或 unsafe_request_semantics）回执：因 token 已被 T2 替代，严禁把 loading 改回 false！
+      await act(async () => {
+        pendingResolvers.get(t1)!({
+          reloaded: false,
+          method: 'none',
+          reason: 'cancelled',
+          requestToken: t1,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' }).length).toBeGreaterThan(0);
+      expect(wvInst.reload).not.toHaveBeenCalled();
+
+      // 2) T2 已通过 onLoadEnd 结束（loading=false），新发起 T3 后在 T3 回执到达前用户点击停止加载（或 onLoadEnd 先到达）：
+      //    T3 延迟成功回执（reloaded:true）绝不可把 loading 写回 true！
+      await act(async () => {
+        (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e: unknown) => void)({
+          nativeEvent: { url: 'https://token-gate.example.com/page' },
+        });
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t3 = tokenOrder[2];
+      // 模拟原生先执行并完成加载（onLoadEnd 早于延迟回执到达）
+      await act(async () => {
+        (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e: unknown) => void)({
+          nativeEvent: { url: 'https://token-gate.example.com/page' },
+        });
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+      await act(async () => {
+        pendingResolvers.get(t3)!({
+          reloaded: true,
+          method: 'wkwebview_reload',
+          reason: 'ok',
+          requestToken: t3,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+      expect(wvInst.reload).not.toHaveBeenCalled();
+
+      // 3) T4 超时（1500ms）后用户再发起 T5（成功 loading=true）：T4 超时不重投，T4 晚到任何回执均不影响 T5
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t4 = tokenOrder[3];
+      await act(async () => {
+        jest.advanceTimersByTime(1600);
+        await Promise.resolve();
+      });
+      expect(cancelSpy).toHaveBeenCalledWith(targetId, t4);
+      expect(wvInst.reload).not.toHaveBeenCalled();
+
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t5 = tokenOrder[4];
+      await act(async () => {
+        pendingResolvers.get(t5)!({
+          reloaded: true,
+          method: 'wkwebview_reload',
+          reason: 'ok',
+          requestToken: t5,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' }).length).toBeGreaterThan(0);
+
+      // T4 底层原生 Promise 晚到（已被 Promise.race 淘汰且 token 已被 T5 替代）：绝不干扰 T5
+      await act(async () => {
+        pendingResolvers.get(t4)!({
+          reloaded: false,
+          method: 'none',
+          reason: 'cancelled',
+          requestToken: t4,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' }).length).toBeGreaterThan(0);
+      expect(wvInst.reload).not.toHaveBeenCalled();
+
+      // 4) owner 切换与卸载期间在途回执：立即取消旧实例排队刷新，晚到回执零状态污染且零重投
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t6 = tokenOrder[5];
+      cancelSpy.mockClear();
+      const tabB = makeTab('https://token-gate.example.com/acct-b');
+      await act(async () => {
+        tree.update(renderFor('u2|https://flops.test', 'conv-tok-b', tabB));
+      });
+      expect(cancelSpy).toHaveBeenCalledWith(targetId, '');
+      const wvInstB = mockWebViewInstances[mockWebViewInstances.length - 1];
+      await act(async () => {
+        (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e: unknown) => void)({
+          nativeEvent: { url: 'https://token-gate.example.com/acct-b' },
+        });
+        pendingResolvers.get(t6)!({
+          reloaded: true,
+          method: 'wkwebview_reload',
+          reason: 'ok',
+          requestToken: t6,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+      expect(wvInstB.reload).not.toHaveBeenCalled();
+
+      // 卸载期间在途 T7：卸载触发取消且晚到回执静默忽略
+      const targetIdB = tree.root.findByProps({
+        testID: `cobrowser-web-instance-${tabB.key}`,
+      }).props.nativeID;
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t7 = tokenOrder[6];
+      cancelSpy.mockClear();
+      await act(async () => {
+        tree.unmount();
+      });
+      expect(cancelSpy).toHaveBeenCalledWith(targetIdB, '');
+      await act(async () => {
+        pendingResolvers.get(t7)!({
+          reloaded: true,
+          method: 'wkwebview_reload',
+          reason: 'ok',
+          requestToken: t7,
+        });
+        await Promise.resolve();
+      });
+      expect(wvInstB.reload).not.toHaveBeenCalled();
+
+      // 5) 旧版 3 参 ee508c2 原生二进制（无 nativeReloadProtocolVersion=2 / 无 cancelReloadWebView）：
+      //    严禁误调 4 参，安全同步降级 webView.reload() 恰好一次并弹出明确提示
+      const legacy3ArgSpy = jest.fn();
+      NativeModules.FlopsWebViewInsetModule = {
+        isObscuredContentInsetsSupported: false,
+        isNativeReloadSupported: true,
+        reloadWebView: legacy3ArgSpy,
+      };
+      let legacyTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        legacyTree = TestRenderer.create(renderFor('u1|https://flops.test', 'conv-legacy-bin'));
+      });
+      const legacyWv = mockWebViewInstances[mockWebViewInstances.length - 1];
+      legacyWv.reload.mockClear();
+      await act(async () => {
+        findPressable(legacyTree, 'cobrowser-back-btn').props.onPress();
+      });
+      expect(legacy3ArgSpy).not.toHaveBeenCalled();
+      expect(legacyWv.reload).toHaveBeenCalledTimes(1);
+      expect(
+        legacyTree.root.findAllByProps({ testID: 'cobrowser-notice-banner' }).length,
+      ).toBeGreaterThan(0);
+
+      await act(async () => {
+        legacyTree.unmount();
       });
     } finally {
       jest.useRealTimers();

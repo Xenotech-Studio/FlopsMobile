@@ -1,6 +1,7 @@
 import { NativeModules, Platform } from 'react-native';
 import {
   COBROWSER_NATIVE_INSET_TIMEOUT_MS,
+  COBROWSER_NATIVE_RELOAD_PROTOCOL_VERSION,
   applyCobrowserObscuredBottomInset,
   cancelCobrowserObscuredBottomInset,
   cancelCobrowserReloadNative,
@@ -8,6 +9,7 @@ import {
   cobrowserUrlsMatchIgnoringFragment,
   createOpaqueCobrowserNativeRequestToken,
   createOpaqueCobrowserNativeTargetId,
+  getCobrowserNativeReloadCapability,
   isCobrowserNativeReloadSupported,
   isCobrowserObscuredInsetsSupported,
   isPlainGetWebViewSource,
@@ -282,10 +284,45 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
     expect(mayHaveDispatchedNativeReload('not_visible')).toBe(false);
     expect(mayHaveDispatchedNativeReload('not_found')).toBe(false);
     expect(mayHaveDispatchedNativeReload('module_missing')).toBe(false);
+    expect(mayHaveDispatchedNativeReload('incompatible_bridge')).toBe(false);
     expect(mayHaveDispatchedNativeReload('reload_unavailable')).toBe(false);
 
-    // 1) iOS：支持已提交原地 wkwebview_reload、未提交/失败纯 GET wkwebview_load_request、语义不安全拒绝与超时精确取消
+    // 0b) 旧版 3 参原生二进制（如 ee508c2 热更未重编：缺少 nativeReloadProtocolVersion=2 或缺少 cancelReloadWebView）
+    //     严禁尝试调用不兼容签名，必须返回 legacy_incompatible / incompatible_bridge
     Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+    const legacy3ArgIosReload = jest.fn();
+    NativeModules.FlopsWebViewInsetModule = {
+      isNativeReloadSupported: true,
+      reloadWebView: legacy3ArgIosReload,
+    };
+    expect(getCobrowserNativeReloadCapability()).toBe('legacy_incompatible');
+    expect(isCobrowserNativeReloadSupported()).toBe(false);
+    await expect(
+      reloadCobrowserWebViewNative('cbwv_old_ios', 'https://legacy.example.com/', {
+        allowInitialGetReplay: true,
+        requestToken: 'cbreq_legacy_ios',
+      }),
+    ).resolves.toEqual({
+      reloaded: false,
+      method: 'none',
+      reason: 'incompatible_bridge',
+      requestToken: 'cbreq_legacy_ios',
+    });
+    expect(legacy3ArgIosReload).not.toHaveBeenCalled();
+
+    // 协议版本不匹配（例如 v1）同样禁止调用
+    const mismatchCancel = jest.fn();
+    NativeModules.FlopsWebViewInsetModule = {
+      isNativeReloadSupported: true,
+      nativeReloadProtocolVersion: 1,
+      reloadWebView: legacy3ArgIosReload,
+      cancelReloadWebView: mismatchCancel,
+    };
+    expect(getCobrowserNativeReloadCapability()).toBe('legacy_incompatible');
+    cancelCobrowserReloadNative('cbwv_old_ios', 'tok');
+    expect(mismatchCancel).not.toHaveBeenCalled();
+
+    // 1) iOS v2：支持已提交原地 wkwebview_reload、未提交/失败纯 GET wkwebview_load_request、语义不安全拒绝与超时精确取消
     const iosCancel = jest.fn();
     const iosReload = jest
       .fn()
@@ -310,9 +347,11 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
       .mockImplementationOnce(() => new Promise(() => {}));
     NativeModules.FlopsWebViewInsetModule = {
       isNativeReloadSupported: true,
+      nativeReloadProtocolVersion: COBROWSER_NATIVE_RELOAD_PROTOCOL_VERSION,
       reloadWebView: iosReload,
       cancelReloadWebView: iosCancel,
     };
+    expect(getCobrowserNativeReloadCapability()).toBe('v2_ready');
     expect(isCobrowserNativeReloadSupported()).toBe(true);
     await expect(
       reloadCobrowserWebViewNative('cbwv_10_ios', 'http://localtest.me:18932/probe/uncommitted', {
@@ -374,8 +413,27 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
     cancelCobrowserReloadNative('cbwv_10_ios', '');
     expect(iosCancel).toHaveBeenCalledWith('cbwv_10_ios', '');
 
-    // 2) Android：路由至 FlopsWebViewControlModule.reloadWebView / cancelReloadWebView
+    // 2) Android：旧版 3 参不兼容拒绝 + v2 路由至 FlopsWebViewControlModule.reloadWebView / cancelReloadWebView
     Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+    const legacyAndroidReload = jest.fn();
+    NativeModules.FlopsWebViewControlModule = {
+      isNativeReloadSupported: true,
+      reloadWebView: legacyAndroidReload,
+    };
+    expect(getCobrowserNativeReloadCapability()).toBe('legacy_incompatible');
+    await expect(
+      reloadCobrowserWebViewNative('cbwv_old_and', 'https://docs.example.com/slow', {
+        allowInitialGetReplay: true,
+        requestToken: 'cbreq_old_and',
+      }),
+    ).resolves.toEqual({
+      reloaded: false,
+      method: 'none',
+      reason: 'incompatible_bridge',
+      requestToken: 'cbreq_old_and',
+    });
+    expect(legacyAndroidReload).not.toHaveBeenCalled();
+
     const androidReload = jest.fn().mockResolvedValue({
       reloaded: true,
       method: 'android_webview_load_url',
@@ -385,9 +443,11 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
     const androidCancel = jest.fn();
     NativeModules.FlopsWebViewControlModule = {
       isNativeReloadSupported: true,
+      nativeReloadProtocolVersion: COBROWSER_NATIVE_RELOAD_PROTOCOL_VERSION,
       reloadWebView: androidReload,
       cancelReloadWebView: androidCancel,
     };
+    expect(getCobrowserNativeReloadCapability()).toBe('v2_ready');
     expect(isCobrowserNativeReloadSupported()).toBe(true);
     await expect(
       reloadCobrowserWebViewNative('cbwv_11_and', 'https://docs.example.com/slow', {
