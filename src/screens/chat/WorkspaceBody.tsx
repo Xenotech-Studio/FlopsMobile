@@ -1616,7 +1616,7 @@ function TabIndicator({
       return useLiquidGlass
         ? {
             opacity: 1,
-            transform: [{ scale: 0.001 }],
+            transform: [{ translateY: -10000 }, { scale: 1 }],
           }
         : {
             opacity: 0,

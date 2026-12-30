@@ -526,7 +526,7 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
     expect(resolveCobrowserNavControlMode(true, true, true)).toBe('dual_arrows');
   });
 
-  test('小胶囊↔三浮岛单一胶囊连续形变（iOS 26 Liquid Glass 与 Android/回退）：首帧像素对齐交接、28→44 连续长高、左右浮岛藏后滑出、玻璃祖先恒 opacity=1 且 scale>=0.001', () => {
+  test('小胶囊↔三浮岛纯 GPU transform 形变（iOS 26 Liquid Glass 与 Android/回退）：屏外 translateY 收隐防 0.001 压坏玻璃、文字严格分拍零重叠且零布局重排', () => {
     // 1) 垂直基线对齐：p=0 时 browseRowTranslateY === +6（抵消小胶囊中心 effectiveSheetY-24 与三浮岛中心 effectiveSheetY-30 的 6pt 差）
     for (const useGlass of [true, false]) {
       const m0 = computeCobrowserToolbarMorphTransforms(0, 0, useGlass);
@@ -543,16 +543,16 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
       expect(m1.leftTranslateX).toBe(0);
       expect(m1.rightTranslateX).toBe(0);
 
-      // 中间地址胶囊 Safari 式真实宽高连续舒展（widthFactor: 0.52 -> 1.0, height: 28 -> 44），展开全程等比 scale=1 无畸变
-      expect(m0.centerWidthFactor).toBeCloseTo(0.52, 5);
-      expect(mHalf.centerWidthFactor).toBeGreaterThan(0.52);
+      // 中间地址胶囊走纯 GPU transform（scaleX: 0.56->1, scaleY: 0.72->1，绝不逐帧改布局 width/height）
+      expect(m0.centerWidthFactor).toBeCloseTo(0.56, 5);
+      expect(mHalf.centerWidthFactor).toBeGreaterThan(0.56);
       expect(mHalf.centerWidthFactor).toBeLessThan(1);
       expect(m1.centerWidthFactor).toBe(1);
       expect(m0.centerHeight).toBe(28);
       expect(mHalf.centerHeight).toBe(36);
       expect(m1.centerHeight).toBe(44);
-      expect(mHalf.centerScaleX).toBe(1);
-      expect(mHalf.centerScaleY).toBe(1);
+      expect(mHalf.centerScaleX).toBeCloseTo(0.78, 5);
+      expect(mHalf.centerScaleY).toBeCloseTo(0.86, 5);
       expect(m1.centerScaleX).toBe(1);
       expect(m1.centerScaleY).toBe(1);
       expect(m1.leftScale).toBe(1);
@@ -560,21 +560,21 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
       expect(m1.collapsedLabelOpacity).toBe(0);
       expect(m1.expandedAddressOpacity).toBe(1);
       expect(m1.centerChromeOpacity).toBe(1);
-      // 文字严格分拍交叉淡变（绝不同帧重影叠加）：p=0.05 标题占主导、p=0.21 零重影、p=0.5 网址主导、p=1 图标完全就位
+      // 文字严格分拍交叉淡变（绝不同帧重影叠加、也不长时间空白）：p=0.05 标题主导、p=0.25 零重影、p=0.5 网址主导、p=1 图标就位
       const mEarly = computeCobrowserToolbarMorphTransforms(0.05, 0, useGlass);
-      const mCross = computeCobrowserToolbarMorphTransforms(0.21, 0, useGlass);
-      expect(mEarly.collapsedLabelOpacity).toBeGreaterThan(0.7);
+      const mCross = computeCobrowserToolbarMorphTransforms(0.25, 0, useGlass);
+      expect(mEarly.collapsedLabelOpacity).toBeGreaterThan(0.75);
       expect(mEarly.expandedAddressOpacity).toBe(0);
       expect(mCross.collapsedLabelOpacity).toBe(0);
       expect(mCross.expandedAddressOpacity).toBe(0);
       expect(mHalf.collapsedLabelOpacity).toBe(0);
-      expect(mHalf.expandedAddressOpacity).toBeGreaterThan(0.8);
+      expect(mHalf.expandedAddressOpacity).toBeGreaterThan(0.75);
 
       if (useGlass) {
         // iOS 26 Liquid Glass 硬红线：
-        // - 所有 UIGlassEffect 祖先恒保持 opacity === 1，且隐藏时 scale >= 0.001（非奇异矩阵）；
-        // - 小胶囊与中间地址胶囊在 p=0.015 严格分拍交接（零双胶囊重影）；
-        // - 浏览三浮岛与编辑态输入栏在 e=0.22 严格互斥交接。
+        // - 所有 UIGlassEffect 祖先恒保持 opacity === 1，且 scale 始终 >= 0.5（绝不压成 0.001 导致多次交互后玻璃背景/边框消失）；
+        // - 隐藏一律走屏外 translateY === -10000；
+        // - 小胶囊与中间地址胶囊在 p=0.015 严格分拍交接，浏览三浮岛与编辑态在 e=0.22 严格互斥交接。
         for (const p of [0, 0.01, 0.015, 0.14, 0.5, 0.8, 1]) {
           for (const e of [0, 0.1, 0.21, 0.22, 0.5, 1]) {
             const m = computeCobrowserToolbarMorphTransforms(p, e, true);
@@ -583,29 +583,29 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
             expect(m.rightOpacity).toBe(1);
             expect(m.editInputOpacity).toBe(1);
             expect(m.editCancelOpacity).toBe(1);
-            expect(m.leftScale).toBeGreaterThanOrEqual(0.001);
-            expect(m.centerScaleX).toBeGreaterThanOrEqual(0.001);
-            expect(m.centerScaleX).toBe(m.centerScaleY);
-            expect(m.editInputScaleX).toBeGreaterThanOrEqual(0.001);
-            expect(m.editInputScaleX).toBe(m.editInputScaleY);
-            expect(m.editCancelScale).toBeGreaterThanOrEqual(0.001);
+            expect(m.leftScale).toBeGreaterThanOrEqual(0.5);
+            expect(m.centerScaleX).toBeGreaterThanOrEqual(0.5);
+            expect(m.centerScaleY).toBeGreaterThanOrEqual(0.5);
+            expect(m.editInputScaleX).toBeGreaterThanOrEqual(0.5);
+            expect(m.editInputScaleY).toBeGreaterThanOrEqual(0.5);
+            expect(m.editCancelScale).toBeGreaterThanOrEqual(0.5);
 
-            // 小胶囊静止期（p < 0.015）：三浮岛全部收隐在 0.001
+            // 小胶囊静止期（p < 0.015）：三浮岛全部屏外 translateY === -10000 收隐
             if (p < 0.015) {
-              expect(m.centerScaleX).toBe(0.001);
-              expect(m.leftScale).toBe(0.001);
+              expect(m.centerTranslateY).toBe(-10000);
+              expect(m.leftTranslateY).toBe(-10000);
             }
-            // 浏览态与编辑态严格互斥：绝不同时 > 0.001
-            const browseVisible = m.centerScaleX > 0.001;
-            const editVisible = m.editInputScaleX > 0.001;
+            // 浏览态与编辑态严格互斥：绝不同时在屏内（translateY === 0）
+            const browseVisible = m.centerTranslateY === 0;
+            const editVisible = m.editInputTranslateY === 0;
             expect(browseVisible && editVisible).toBe(false);
           }
         }
       }
     }
 
-    // 2) TabIndicator 首帧像素对齐交接 + 非活跃圆点柔和淡出：
-    //    iOS 26 Liquid Glass 活跃胶囊全程 opacity === 1，p >= 0.015 以 scale=0.001 无缝交接给同位置同尺寸中心胶囊；
+    // 2) TabIndicator 首帧交接 + 非活跃圆点柔和淡出：
+    //    iOS 26 Liquid Glass 活跃胶囊全程 opacity === 1 且 scale === 1，p >= 0.015 屏外 translateY=-10000 收隐；
     //    其余小圆点（普通 View）在 p: 0→0.24 柔和淡出微缩。
     const indGlass0 = computeCobrowserTabIndicatorTransition(0, true);
     const indGlassHandoff = computeCobrowserTabIndicatorTransition(0.015, true);
@@ -613,7 +613,8 @@ describe('cobrowserDockGeometry (同源 Reanimated 定位、原地展开三浮�
     const indGlassEnd = computeCobrowserTabIndicatorTransition(1, true);
     expect(indGlass0).toEqual({ opacity: 1, scale: 1, translateY: 0, dotOpacity: 1, dotScale: 1 });
     expect(indGlassHandoff.opacity).toBe(1);
-    expect(indGlassHandoff.scale).toBe(0.001);
+    expect(indGlassHandoff.scale).toBe(1);
+    expect(indGlassHandoff.translateY).toBe(-10000);
     expect(indGlassMidDots.dotOpacity).toBeCloseTo(0.5, 5);
     expect(indGlassMidDots.dotScale).toBeLessThan(1);
     expect(indGlassEnd.dotOpacity).toBe(0);

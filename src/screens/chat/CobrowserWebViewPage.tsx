@@ -451,7 +451,8 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     request: requestEditTransitionRaw,
     reset: resetEditTransitionRaw,
   } = useSearchKeyboardTransition(handleEditTransitionOpened, handleEditTransitionClosed, {
-    inputTarget: addressInputTargetSV,
+    // 禁止静默 native auto-open：编辑态一律由 handleOpenAddressEditor 显式发起，
+    // 避免中文输入法切换或 keyboardDidHide 兜底后 UI 线程 progress=1 却处于 React addressEditing=false 的假死态。
     externalProgress: externalEditProgressSV,
   });
 
@@ -544,7 +545,11 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     return {
       width: navWidthSV.value,
       opacity: m.leftOpacity,
-      transform: [{ translateX: m.leftTranslateX }, { scale: m.leftScale }],
+      transform: [
+        { translateX: m.leftTranslateX },
+        { translateY: m.leftTranslateY },
+        { scale: m.leftScale },
+      ],
     };
   }, [useLiquidGlass]);
 
@@ -556,43 +561,25 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     );
     const p = Math.max(0, Math.min(1, toolbarProgressSV.value));
     const offsetX = activePillOffsetXSV.value * (1 - p);
+    const fullW = centerSlotWidthSV.value;
+    const measuredPillW = activePillWidthSV.value;
+    let scaleX = m.centerScaleX;
+    if (m.centerTranslateY === 0 && fullW > 0 && measuredPillW > 0 && m.centerScaleX > 0.01) {
+      const startRatio = Math.max(0.56, Math.min(0.94, measuredPillW / fullW));
+      const tuck =
+        editProgressSV.value > 0 && editProgressSV.value < 0.22
+          ? 1 - 0.04 * (editProgressSV.value / 0.22)
+          : 1;
+      scaleX = (startRatio + (1 - startRatio) * p) * tuck;
+    }
     return {
       opacity: m.centerOpacity,
       transform: [
         { translateX: offsetX },
-        { scaleX: m.centerScaleX },
+        { translateY: m.centerTranslateY },
+        { scaleX },
         { scaleY: m.centerScaleY },
       ],
-    };
-  }, [useLiquidGlass]);
-
-  const centerCapsuleWidthStyle = useAnimatedStyle(() => {
-    const m = computeCobrowserToolbarMorphTransforms(
-      toolbarProgressSV.value,
-      editProgressSV.value,
-      useLiquidGlass,
-    );
-    const p = Math.max(0, Math.min(1, toolbarProgressSV.value));
-    const fullW = centerSlotWidthSV.value;
-    if (fullW <= 0) {
-      return { width: '100%' };
-    }
-    const height = m.centerHeight;
-    const measuredPillW = activePillWidthSV.value;
-    if (measuredPillW > 0) {
-      const clampedStart = Math.min(fullW, Math.max(96, measuredPillW));
-      const editTuck =
-        editProgressSV.value > 0 && editProgressSV.value < 0.22
-          ? 1 - 0.04 * (editProgressSV.value / 0.22)
-          : 1;
-      return {
-        width: (clampedStart + (fullW - clampedStart) * p) * editTuck,
-        height,
-      };
-    }
-    return {
-      width: Math.min(fullW, Math.max(112, fullW * m.centerWidthFactor)),
-      height,
     };
   }, [useLiquidGlass]);
 
@@ -644,7 +631,11 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     );
     return {
       opacity: m.rightOpacity,
-      transform: [{ translateX: m.rightTranslateX }, { scale: m.rightScale }],
+      transform: [
+        { translateX: m.rightTranslateX },
+        { translateY: m.rightTranslateY },
+        { scale: m.rightScale },
+      ],
     };
   }, [useLiquidGlass]);
 
@@ -656,7 +647,11 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     );
     return {
       opacity: m.editInputOpacity,
-      transform: [{ scaleX: m.editInputScaleX }, { scaleY: m.editInputScaleY }],
+      transform: [
+        { translateY: m.editInputTranslateY },
+        { scaleX: m.editInputScaleX },
+        { scaleY: m.editInputScaleY },
+      ],
     };
   }, [useLiquidGlass]);
 
@@ -668,7 +663,11 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     );
     return {
       opacity: m.editCancelOpacity,
-      transform: [{ translateX: m.editCancelTranslateX }, { scale: m.editCancelScale }],
+      transform: [
+        { translateX: m.editCancelTranslateX },
+        { translateY: m.editCancelTranslateY },
+        { scale: m.editCancelScale },
+      ],
     };
   }, [useLiquidGlass]);
 
@@ -1375,7 +1374,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
               </CrossPlatformGlassCapsule>
             </Reanimated.View>
 
-            {/* 编辑态取消圆钮 ×：复用与顶栏圆钮/今日页关闭钮同一 AnimatedCircleButton（iOS 26 原生玻璃按钮 + SF Symbol xmark，Android 同款弹簧放大） */}
+            {/* 编辑态取消圆钮 ×：作为安全退出逃生口，仅校验非待机且同 ownerIdentity，绝不因 authEpoch/editSessionEpoch 后台同步漂移吞掉取消点击 */}
             <Reanimated.View
               style={[styles.circleIslandSlot, editCancelMorphStyle]}
               pointerEvents={editRowInteractive ? 'auto' : 'none'}
@@ -1384,7 +1383,8 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
               <AnimatedCircleButton
                 style={styles.circleIsland}
                 onPress={() => {
-                  if (isDockEditActionCurrent()) {
+                  if (isStandby) return;
+                  if (props.handlersRef.current.ownerIdentity === props.ownerIdentity) {
                     props.handlersRef.current.onCancelAddressEditor(props.editSessionEpoch);
                   }
                 }}
@@ -1573,7 +1573,6 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
             >
               <CrossPlatformGlassCapsule
                 glassStyle={styles.centerAddressIslandGlass}
-                animatedGlassStyle={centerCapsuleWidthStyle}
                 fallbackStyle={[styles.islandSurfaceFallback, styles.centerAddressIsland]}
                 cornerRadius={COBROWSER_ISLAND_HEIGHT / 2}
                 interactive
@@ -1988,6 +1987,20 @@ function CobrowserWebViewPageInner({
       setAddressDraft('');
     }
   }, []);
+  useEffect(() => {
+    if (!addressEditClosing) return;
+    // 兜底保护：若键盘退出动画被 IME/硬件键盘/切页中断未回调 onClosed，650ms 后强制复位，
+    // 绝不允许 addressEditClosing 永久停在 true 导致整行底栏 pointerEvents='none' 锁死。
+    const timer = setTimeout(() => {
+      if (!mountedRef.current) return;
+      editTransitionControlRef.current?.reset();
+      setAddressEditClosing(false);
+      if (!addressEditingRef.current) {
+        setAddressDraft('');
+      }
+    }, 650);
+    return () => clearTimeout(timer);
+  }, [addressEditClosing]);
   const webScrollBaselineYRef = useRef<number | null>(null);
   const [ephemeralNotice, setEphemeralNotice] = useState<InlineNotice | null>(null);
   const [dismissedContextHint, setDismissedContextHint] = useState(false);
@@ -3423,6 +3436,7 @@ function CobrowserWebViewPageInner({
         if (addressEditingRef.current) {
           editTransitionControlRef.current?.request(-1);
           addressInputRef.current?.blur();
+          Keyboard.dismiss();
           editSessionEpochRef.current += 1;
           addressEditingRef.current = false;
           addressEditingSV.value = false;
@@ -3959,15 +3973,21 @@ function CobrowserWebViewPageInner({
 
   const handleCancelAddressEditor = useCallback(
     (expectedEditEpoch?: number) => {
-      if (
-        !mountedRef.current ||
-        ownerIdentity !== ownerIdentityRef.current ||
-        renderAuthEpoch !== authEpochRef.current
-      ) {
+      if (!mountedRef.current || ownerIdentity !== ownerIdentityRef.current) {
         return;
       }
-      if (!addressEditingRef.current) return;
       if (expectedEditEpoch !== undefined && expectedEditEpoch !== editSessionEpochRef.current) {
+        // 阻断旧编辑会话/跨账号保留下来的异步旧取消回调误关新编辑会话。
+        return;
+      }
+      if (!addressEditingRef.current) {
+        // 仅对未携带过期 epoch 的显式逃生退出生效：若 addressEditing 已清但键盘/closing 仍残留，幂等强制释放。
+        if (expectedEditEpoch === undefined) {
+          addressInputRef.current?.blur();
+          Keyboard.dismiss();
+          editTransitionControlRef.current?.request(-1);
+          setAddressEditClosing(false);
+        }
         return;
       }
       editSessionEpochRef.current += 1;
@@ -3978,12 +3998,26 @@ function CobrowserWebViewPageInner({
       setAddressEditClosing(true);
       setAddressEditing(false);
       setAddressError(null);
-      editTransitionControlRef.current?.request(-1);
+      if (editTransitionControlRef.current) {
+        editTransitionControlRef.current.request(-1);
+      } else {
+        setAddressEditClosing(false);
+      }
       addressInputRef.current?.blur();
       Keyboard.dismiss();
     },
-    [ownerIdentity, renderAuthEpoch, addressEditingSV],
+    [ownerIdentity, addressEditingSV],
   );
+
+  // 编辑态点击网页本体或网页下方空白舞台（位于顶部提示条之下、地址栏之上）直接取消编辑并收键盘，
+  // 且消费该次触摸避免误触底层网页链接/下载按钮；非编辑态恒返回 false 零干扰。
+  const handleWebStageTouchCapture = useCallback(() => {
+    if (mountedRef.current && isPageActiveRef.current && addressEditingRef.current) {
+      handleCancelAddressEditor();
+      return true;
+    }
+    return false;
+  }, [handleCancelAddressEditor]);
 
   const handleClearAddressDraft = useCallback(
     (expectedEditEpoch?: number) => {
@@ -5845,6 +5879,7 @@ function CobrowserWebViewPageInner({
       {/* ── 主网页视口：直接承接在现有顶部按钮/标题栏正下方，并向下整体延伸进底部渐变遮罩 ── */}
       <View
         style={[styles.webStage, { backgroundColor: pageCanvasBg }]}
+        onStartShouldSetResponderCapture={handleWebStageTouchCapture}
         testID={`cobrowser-web-stage-${tab.key}`}
       >
         {activeProcessTerminated ? (

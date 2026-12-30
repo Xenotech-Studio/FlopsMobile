@@ -3623,4 +3623,98 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       tree.unmount();
     });
   });
+
+  test('地址编辑退出逃生口：伴随「已拦截跳转」提示时点右侧大×（含后台 epoch 漂移）或点网页/空白舞台均可可靠退出且不误触网页，提示×仍可独立关闭', async () => {
+    const rawTabs = [
+      { id: 't1', url: 'https://www.remy3d.cn/model/demo', title: 'demoData' },
+    ];
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(rawTabs, {
+        conversationId: 'conv-edit-escape',
+        remoteSelectedKey: 'shared:t1',
+        remoteSelectedRevision: 1,
+      }),
+    );
+    const localLayout = resolveEffectiveCollabLayout(EMPTY_COLLAB_LAYOUT, true);
+    const liveSheetY = { value: 420 } as unknown as SharedValue<number>;
+    const onInputFocusChange = jest.fn();
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={localLayout}
+          conversationId="conv-edit-escape"
+          workspaceVisible
+          followKeyboardWhenEditing
+          hostHeight={852}
+          bottomSafeInset={34}
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={220}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={640}
+          settledSheetTopY={420}
+          onCobrowserInputFocusChange={onInputFocusChange}
+        />,
+      );
+    });
+
+    // 1) 触发非 HTTP 跳转拦截提示条（「已拦截跳转」）
+    const wv1 = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
+    await act(async () => {
+      const allowed = (
+        wv1.latestProps.onShouldStartLoadWithRequest as (req: {
+          url: string;
+          isTopFrame?: boolean;
+        }) => boolean
+      )?.({ url: 'remy://open/demo', isTopFrame: true });
+      expect(allowed).toBe(false);
+    });
+    expect(tree.root.findByProps({ testID: 'cobrowser-notice-banner' })).toBeTruthy();
+
+    // 2) 展开工具栏并点击地址栏进入编辑态
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-bar').props.onPress();
+    });
+    expect(tree.root.findByType(CobrowserBottomDock).props.addressEditing).toBe(true);
+
+    // 3) 模拟编辑期间后台标签元数据刷新导致 authEpoch 漂移：右侧大 × 仍必须可靠退出编辑，绝不被 authEpoch 吞掉
+    const dockDuringEdit = tree.root.findByType(CobrowserBottomDock);
+    dockDuringEdit.props.handlersRef.current.authEpoch += 99;
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+    });
+    expect(tree.root.findByType(CobrowserBottomDock).props.addressEditing).toBe(false);
+
+    // 4) 再次进入地址编辑态，点击网页本体或下方空白舞台（webStage）立即退出并消费该次触摸（return true，防误触网页链接）
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-bar').props.onPress();
+    });
+    expect(tree.root.findByType(CobrowserBottomDock).props.addressEditing).toBe(true);
+    const webStage = tree.root.findByProps({ testID: 'cobrowser-web-stage-shared:t1' });
+    let captured = false;
+    await act(async () => {
+      captured = webStage.props.onStartShouldSetResponderCapture();
+    });
+    expect(captured).toBe(true);
+    expect(tree.root.findByType(CobrowserBottomDock).props.addressEditing).toBe(false);
+
+    // 5) 非编辑态点击 webStage 恒返回 false，零干扰正常网页交互；顶部「已拦截跳转」提示仍可正常点击关闭
+    expect(webStage.props.onStartShouldSetResponderCapture()).toBe(false);
+    const bannerCloseBtn = tree.root.find(
+      (n) => n.props?.accessibilityLabel === '关闭提示' && typeof n.props?.onPress === 'function',
+    );
+    await act(async () => {
+      bannerCloseBtn.props.onPress();
+    });
+    expect(tree.root.findAll((n) => n.props?.testID === 'cobrowser-notice-banner')).toHaveLength(0);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
 });

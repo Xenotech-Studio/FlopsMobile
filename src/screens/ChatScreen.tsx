@@ -2452,15 +2452,18 @@ export function ChatScreen({
     collabActive && cobrowserInputFocusState.ownerKey === collabWorkspaceOwnerKey
       ? cobrowserInputFocusState
       : null;
+  const isCobrowserAddressEditingNow = Boolean(activeCobrowserInputFocus?.addressEditing);
   const cobrowserChatHidden = resolveCobrowserShouldHideChat({
     collabActive,
     isCobrowserMode: true,
-    addressEditing: Boolean(activeCobrowserInputFocus?.addressEditing),
+    addressEditing: isCobrowserAddressEditingNow,
     webInputFocused: Boolean(activeCobrowserInputFocus?.webInputFocused),
     webInputKeyboardDismissed: Boolean(activeCobrowserInputFocus?.webInputKeyboardDismissed),
     crossOriginIframeActive: Boolean(activeCobrowserInputFocus?.crossOriginIframe),
     keyboardVisible: cobrowserKeyboardVisible,
-    composerFocused: effectiveComposerFocused,
+    // 地址栏编辑为主动进入的顶层焦点态：绝不被过期的 composerFocused / userMessageEdit 反压，
+    // 防止聊天抽屉与 composer 视觉 opacity=0 却保持 pointerEvents='auto' 拦死地址栏右侧取消 × 按钮。
+    composerFocused: isCobrowserAddressEditingNow ? false : effectiveComposerFocused,
   });
   /** 仅由网页内输入框 / 跨域 iframe 触发的隐藏态（走原有 180ms 平滑淡隐）；
    *  地址栏编辑态则由 `cobrowserEditProgressSV`（useSearchKeyboardTransition）逐帧绑定真实 OS 键盘进度，
@@ -2487,8 +2490,12 @@ export function ChatScreen({
   }, [collabActive, collabWorkspaceOwnerKey, cobrowserEditProgressSV]);
   const cobrowserChatHiddenSV = useDerivedValue(() => {
     if (!collabActive) return 0;
-    return Math.max(cobrowserWebHideSV.value, cobrowserEditProgressSV.value);
-  });
+    const editHide =
+      effectiveComposerFocused && !isCobrowserAddressEditingNow
+        ? 0
+        : cobrowserEditProgressSV.value;
+    return Math.max(cobrowserWebHideSV.value, editHide);
+  }, [collabActive, effectiveComposerFocused, isCobrowserAddressEditingNow]);
   const cobrowserChatHideStyle = useAnimatedStyle(() => ({
     opacity: 1 - cobrowserChatHiddenSV.value,
     transform: [{ translateY: collabSideBySide ? 0 : cobrowserChatHiddenSV.value * 36 }],
