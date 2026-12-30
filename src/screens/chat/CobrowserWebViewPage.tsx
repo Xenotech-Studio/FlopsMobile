@@ -2742,6 +2742,8 @@ export function CobrowserWebViewPage({
   const activeNativeReloadRef = useRef<{
     targetId: string;
     token: string;
+    observedLoadStartAfterDispatch: boolean;
+    observedLoadFinishAfterDispatch: boolean;
   } | null>(null);
   const nativeAppliedBottomRef = useRef<{ targetId: string; bottom: number }>({
     targetId: nativeTargetStateRef.current.targetId,
@@ -4071,7 +4073,12 @@ export function CobrowserWebViewPage({
         cancelCobrowserReloadNative(liveTargetId, prevReload.token);
       }
       const reqToken = createOpaqueCobrowserNativeRequestToken();
-      activeNativeReloadRef.current = { targetId: liveTargetId, token: reqToken };
+      activeNativeReloadRef.current = {
+        targetId: liveTargetId,
+        token: reqToken,
+        observedLoadStartAfterDispatch: false,
+        observedLoadFinishAfterDispatch: false,
+      };
 
       const prevWebError = webErrorRef.current;
       const prevLoading = loadingRef.current;
@@ -4109,8 +4116,11 @@ export function CobrowserWebViewPage({
         requestToken: reqToken,
       }).then((receipt) => {
         // 严格按 (targetId, requestToken) 门控所有回执分支：
-        // 只要 token 已被新刷新替代、或已被 Stop/隐藏/撤权/切账号/卸载/WebView 实时导航事件清除，立即静默丢弃，
+        // 只要 token 已被新刷新替代、或已被 Stop/显式新导航/隐藏/撤权/切账号/卸载清除，立即静默丢弃，
         // 绝不允许旧成功回执写回 loading=true 或旧取消/拒绝回执抹掉新一轮状态。
+        // 注意：普通 WebView onLoadStart/onLoadEnd/onError 不会清除当前 token（仅记录派发后观测标记），
+        // 从而保证“前一导航恰好 onLoadEnd 完成 → 当前刷新返回 unsafe_request_semantics”仍能向用户呈现拒绝提示，
+        // 同时也不会让延迟成功回执覆盖已完成的导航状态。
         const liveActive = activeNativeReloadRef.current;
         if (
           !liveActive ||
@@ -4134,11 +4144,17 @@ export function CobrowserWebViewPage({
         ) {
           return;
         }
+        const hasNewerNavEvent =
+          liveActive.observedLoadStartAfterDispatch || liveActive.observedLoadFinishAfterDispatch;
         if (receipt.reloaded) {
-          webErrorRef.current = null;
-          setWebError(null);
-          setLoading(true);
-          setProgress(0.12);
+          // 若派发后 WebView 已上报新的 onLoadStart / onLoadEnd / onError，以实时导航状态为准，
+          // 绝不因延迟成功回执把已完成页面改回 loading=true 或将进度条倒退至 0.12。
+          if (!hasNewerNavEvent) {
+            webErrorRef.current = null;
+            setWebError(null);
+            setLoading(true);
+            setProgress(0.12);
+          }
           return;
         }
         // timeout / error 属于“原生可能已执行或仍在排队”的未知结果：严禁重投 webView.reload()
@@ -4146,13 +4162,16 @@ export function CobrowserWebViewPage({
           return;
         }
         // 原生明确未派发（unsafe_request_semantics / reload_unavailable / not_found / not_visible / cancelled 等）：
-        // 严禁二次派发或隐式伪造 GET，并恢复先前错误页/加载态且对语义不安全情况给出明确提示
-        if (prevWebError && !webErrorRef.current) {
-          webErrorRef.current = prevWebError;
-          setWebError(prevWebError);
-        }
-        if (!prevLoading) {
-          setLoading(false);
+        // 严禁二次派发或隐式伪造 GET。仅当派发后未发生新的导航起止事件时恢复先前错误页/加载态；
+        // 无论前一导航是否恰好刚结束，均必须向用户呈现明确的语义拒绝提示。
+        if (!hasNewerNavEvent) {
+          if (prevWebError && !webErrorRef.current) {
+            webErrorRef.current = prevWebError;
+            setWebError(prevWebError);
+          }
+          if (!prevLoading) {
+            setLoading(false);
+          }
         }
         if (
           receipt.reason === 'unsafe_request_semantics' ||
@@ -4612,7 +4631,10 @@ export function CobrowserWebViewPage({
         return;
       }
 
-      activeNativeReloadRef.current = null;
+      if (activeNativeReloadRef.current) {
+        activeNativeReloadRef.current.observedLoadStartAfterDispatch = true;
+      }
+      webErrorRef.current = null;
       setLoading(true);
       setProgress(0.12);
       setWebError(null);
@@ -4666,7 +4688,9 @@ export function CobrowserWebViewPage({
       ) {
         return;
       }
-      activeNativeReloadRef.current = null;
+      if (activeNativeReloadRef.current) {
+        activeNativeReloadRef.current.observedLoadFinishAfterDispatch = true;
+      }
       setLoading(false);
       setProgress(1);
       // 文档加载完毕：按本机完整 URL（含 query/hash）核对最终落地地址（覆盖 302 重定向与 iOS HistoryShim SPA 路由），
@@ -4914,9 +4938,10 @@ export function CobrowserWebViewPage({
         docEpoch: clearedBinding.docEpoch,
         surface: null,
       });
-      activeNativeReloadRef.current = null;
-      setLoading(false);
-      setWebError({
+      if (activeNativeReloadRef.current) {
+        activeNativeReloadRef.current.observedLoadFinishAfterDispatch = true;
+      }
+      const nextWebError: WebErrorState = {
         description: isAts
           ? 'iOS 系统网络安全策略（ATS）已阻止加载此公网明文 HTTP 网页。'
           : failedInfo.kind === 'remote_lan'
@@ -4924,7 +4949,10 @@ export function CobrowserWebViewPage({
             : desc,
         isAtsCleartext: isAts,
         httpsFallbackUrl: isAts ? upgradeHttpToHttpsUrl(failedUrl) : null,
-      });
+      };
+      webErrorRef.current = nextWebError;
+      setLoading(false);
+      setWebError(nextWebError);
     },
     [ownerIdentity, instanceIdentity, createDocumentBinding],
   );

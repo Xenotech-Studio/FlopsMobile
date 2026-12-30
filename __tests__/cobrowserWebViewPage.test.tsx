@@ -5663,4 +5663,291 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
       NativeModules.FlopsWebViewInsetModule = origNativeMod;
     }
   });
+
+  test('前一导航 onLoadEnd/onError 不吞掉当前 unsafe_request_semantics 拒绝提示，且不削弱旧回执/新导航/停止/撤权门控', async () => {
+    const origNativeMod = NativeModules.FlopsWebViewInsetModule;
+    const cancelSpy = jest.fn();
+    const pendingResolvers = new Map<string, (receipt: unknown) => void>();
+    const tokenOrder: string[] = [];
+    const reloadSpy = jest.fn(
+      (
+        _nativeId: string,
+        _expectedInitialUrl: string,
+        _allowInitialGetReplay: boolean,
+        requestToken: string,
+      ) => {
+        tokenOrder.push(requestToken);
+        return new Promise((resolve) => {
+          pendingResolvers.set(requestToken, resolve);
+        });
+      },
+    );
+    NativeModules.FlopsWebViewInsetModule = {
+      isObscuredContentInsetsSupported: false,
+      isNativeReloadSupported: true,
+      nativeReloadProtocolVersion: 2,
+      reloadWebView: reloadSpy,
+      cancelReloadWebView: cancelSpy,
+    };
+
+    jest.useFakeTimers();
+    try {
+      const sheetY = { value: 480 } as never;
+      const baseTab = makeTab('https://redir-race.example.com/start');
+      const renderPage = (tabItem: CobrowserTabItem, toolbarToggleNonce = 0) => (
+        <CobrowserWebViewPage
+          tab={tabItem}
+          accountKey="u1|https://flops.test"
+          conversationId="conv-prior-nav-race"
+          isFocused
+          workspaceVisible
+          toolbarToggleNonce={toolbarToggleNonce}
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          sheetTopY={sheetY}
+          sheetTopYMax={660}
+          topInset={96}
+          viewportBottomInset={200}
+        />
+      );
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(renderPage(baseTab, 0));
+      });
+      // 模拟点击底部小胶囊展开工具栏（toolbarToggleNonce 0 -> 1）
+      await act(async () => {
+        tree.update(renderPage(baseTab, 1));
+      });
+      const targetId = tree.root.findByProps({
+        testID: `cobrowser-web-instance-${baseTab.key}`,
+      }).props.nativeID;
+      const wvInst = mockWebViewInstances[mockWebViewInstances.length - 1];
+
+      // ── 1) 旧导航（未提交 302 重定向）正在加载中：用户点击刷新（T1）后，前一导航恰好先触发 onLoadEnd 完成，
+      //       随后 T1 返回 unsafe_request_semantics -> MUST 展示安全拒绝提示，loading 保持 false，绝不重复刷新！
+      await act(async () => {
+        const wvProps = mockWebViewPropsLog[mockWebViewPropsLog.length - 1];
+        (wvProps.onShouldStartLoadWithRequest as (r: unknown) => boolean)({
+          url: 'https://redir-race.example.com/redirect-target',
+          isTopFrame: true,
+          navigationType: 'other',
+        });
+      });
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t1 = tokenOrder[0];
+      expect(reloadSpy.mock.calls[0][2]).toBe(false);
+
+      // 前一导航在 T1 等待原生回执期间抢先完成（onLoadEnd -> loading=false）
+      await act(async () => {
+        (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e: unknown) => void)({
+          nativeEvent: { url: 'https://redir-race.example.com/redirect-target' },
+        });
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+
+      // T1 当前刷新返回 unsafe_request_semantics：绝不可因前一导航 onLoadEnd 被忽略，必须弹出拒绝提示！
+      await act(async () => {
+        pendingResolvers.get(t1)!({
+          reloaded: false,
+          method: 'none',
+          reason: 'unsafe_request_semantics',
+          requestToken: t1,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' }).length).toBeGreaterThan(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+      expect(wvInst.reload).not.toHaveBeenCalled();
+
+      // ── 2) 前一导航在 T2 等待回执期间触发 onError：T2 返回 unsafe_request_semantics 时保留错误页且仍弹出安全拒绝提示
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t2 = tokenOrder[1];
+      await act(async () => {
+        (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onError as (e: unknown) => void)({
+          nativeEvent: {
+            code: -1005,
+            description: 'connection reset',
+            url: 'https://redir-race.example.com/redirect-target',
+          },
+        });
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-webview-error-overlay' }).length).toBeGreaterThan(0);
+      await act(async () => {
+        pendingResolvers.get(t2)!({
+          reloaded: false,
+          method: 'none',
+          reason: 'unsafe_request_semantics',
+          requestToken: t2,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-webview-error-overlay' }).length).toBeGreaterThan(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' }).length).toBeGreaterThan(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+      expect(wvInst.reload).not.toHaveBeenCalled();
+
+      // ── 3) 同 owner 旧刷新回执（unsafe_request_semantics / cancelled）被新请求 T4 替代后晚到：
+      //       绝不可覆盖 T4 的 loading=true，也绝不可把 T3 的旧拒绝提示显示到 T4 上！
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t3 = tokenOrder[2];
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t4 = tokenOrder[3];
+      expect(cancelSpy).toHaveBeenCalledWith(targetId, t3);
+      await act(async () => {
+        pendingResolvers.get(t4)!({
+          reloaded: true,
+          method: 'wkwebview_reload',
+          reason: 'ok',
+          requestToken: t4,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' }).length).toBeGreaterThan(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' })).toHaveLength(0);
+
+      // 旧 T3 晚到 unsafe_request_semantics -> 被 token 门控直接丢弃
+      await act(async () => {
+        pendingResolvers.get(t3)!({
+          reloaded: false,
+          method: 'none',
+          reason: 'unsafe_request_semantics',
+          requestToken: t3,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' }).length).toBeGreaterThan(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' })).toHaveLength(0);
+
+      // ── 4) 停止加载（Stop）后，延迟成功回执绝不可把 loading 重新改回 true
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t5 = tokenOrder[4];
+      cancelSpy.mockClear();
+      await act(async () => {
+        findPressable(tree, 'cobrowser-reload-btn').props.onPress();
+      });
+      expect(cancelSpy).toHaveBeenCalledWith(targetId, '');
+      expect(wvInst.stopLoading).toHaveBeenCalled();
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+      await act(async () => {
+        pendingResolvers.get(t5)!({
+          reloaded: true,
+          method: 'wkwebview_reload',
+          reason: 'ok',
+          requestToken: t5,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+
+      // ── 5) T6 发出后页内发生新导航（onLoadStart -> onLoadEnd），随后 T6 延迟成功回执到达 -> 不回弹 loading=true
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t6 = tokenOrder[5];
+      await act(async () => {
+        const wvProps = mockWebViewPropsLog[mockWebViewPropsLog.length - 1];
+        (wvProps.onLoadStart as (e: unknown) => void)({
+          nativeEvent: { url: 'https://redir-race.example.com/new-page', loading: true },
+        });
+        (wvProps.onLoadEnd as (e: unknown) => void)({
+          nativeEvent: { url: 'https://redir-race.example.com/new-page' },
+        });
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+      await act(async () => {
+        pendingResolvers.get(t6)!({
+          reloaded: true,
+          method: 'wkwebview_reload',
+          reason: 'ok',
+          requestToken: t6,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+
+      // ── 6) 显式新导航（地址栏提交新 URL）立即取消旧刷新；旧 T7 晚到 unsafe_request_semantics 绝不污染新页提示
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t7 = tokenOrder[6];
+      cancelSpy.mockClear();
+      await act(async () => {
+        findPressable(tree, 'cobrowser-address-bar').props.onPress();
+      });
+      await act(async () => {
+        const input = tree.root.findByProps({ testID: 'cobrowser-address-input' });
+        input.props.onSubmitEditing({ nativeEvent: { text: 'https://clean-next.example.com/home' } });
+      });
+      expect(cancelSpy).toHaveBeenCalledWith(targetId, '');
+      await act(async () => {
+        pendingResolvers.get(t7)!({
+          reloaded: false,
+          method: 'none',
+          reason: 'unsafe_request_semantics',
+          requestToken: t7,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' })).toHaveLength(0);
+
+      // ── 7) 撤权后再恢复授权（provenance unverifiable_no_instance -> verified）：
+      //       撤权立即取消在途刷新并推进 authEpoch，恢复后旧 T8 晚到回执零状态污染且零重投
+      await act(async () => {
+        tree.update(renderPage(baseTab, 2));
+      });
+      const liveTargetBeforeRevoke = tree.root.findByProps({
+        testID: `cobrowser-web-instance-${baseTab.key}`,
+      }).props.nativeID;
+      await act(async () => {
+        findPressable(tree, 'cobrowser-back-btn').props.onPress();
+      });
+      const t8 = tokenOrder[7];
+      cancelSpy.mockClear();
+      const revokedTab: CobrowserTabItem = {
+        ...baseTab,
+        provenance: 'unverifiable_no_instance',
+      };
+      await act(async () => {
+        tree.update(renderPage(revokedTab, 2));
+      });
+      expect(cancelSpy).toHaveBeenCalledWith(liveTargetBeforeRevoke, '');
+      // 恢复授权后切回空闲态
+      await act(async () => {
+        tree.update(renderPage(baseTab, 3));
+      });
+      await act(async () => {
+        (mockWebViewPropsLog[mockWebViewPropsLog.length - 1].onLoadEnd as (e: unknown) => void)({
+          nativeEvent: { url: 'https://redir-race.example.com/start' },
+        });
+        pendingResolvers.get(t8)!({
+          reloaded: false,
+          method: 'none',
+          reason: 'unsafe_request_semantics',
+          requestToken: t8,
+        });
+        await Promise.resolve();
+      });
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' })).toHaveLength(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-dock-progress' })).toHaveLength(0);
+      expect(wvInst.reload).not.toHaveBeenCalled();
+
+      await act(async () => {
+        tree.unmount();
+      });
+    } finally {
+      jest.useRealTimers();
+      NativeModules.FlopsWebViewInsetModule = origNativeMod;
+    }
+  });
 });
