@@ -559,4 +559,132 @@ describe('真实 WorkspaceBody + useCobrowserTabs 全链路旧回调重放与跨
       tree.unmount();
     });
   });
+
+  test('桌面退出/离线、共享设备、缺失来源及设备目录 500 均直接挂载手机本地 WebView，绝不显示「暂无已授权的浏览器标签」；注销立即卸载', async () => {
+    // 桌面退出后：设备目录返回 1 个离线且无浏览器能力的设备 + 1 个共享设备，随后刷新时甚至返回 500
+    mockGetDevices.mockResolvedValueOnce({
+      devices: [
+        {
+          device_id: 'dev-mac-exited',
+          device_name: 'Steven Mac',
+          online: false,
+          shared: false,
+          capabilities: [],
+        },
+        {
+          device_id: 'dev-shared@shared:owner_other',
+          device_name: 'Shared Mac',
+          online: true,
+          shared: true,
+          capabilities: ['executor.browser'],
+        },
+      ],
+    });
+    mockGetSharedTabs.mockResolvedValueOnce({
+      shared_tabs: [
+        {
+          shared_tab_id: 't-exited',
+          conversation_id: 'conv-offline',
+          canonical_url: 'https://apple.example.com/exited-desktop',
+          title: 'Exited Desktop Tab',
+          instances: [{ device_id: 'dev-mac-exited' }],
+        },
+        {
+          shared_tab_id: 't-shared',
+          conversation_id: 'conv-offline',
+          canonical_url: 'https://docs.example.com/from-shared',
+          title: 'Shared Device Tab',
+          instances: [{ device_id: 'dev-shared@shared:owner_other' }],
+        },
+        {
+          shared_tab_id: 't-nosrc',
+          conversation_id: 'conv-offline',
+          canonical_url: 'https://notes.example.com/missing-source',
+          title: 'Missing Source Tab',
+          instances: [],
+        },
+        {
+          // 危险 URL 仍必须被安全拦截，不能挂载 WebView
+          shared_tab_id: 't-danger',
+          conversation_id: 'conv-offline',
+          canonical_url: 'http://localhost:3000/internal',
+          title: 'Localhost Blocked',
+          instances: [{ device_id: 'dev-mac-exited' }],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't-exited', revision: 1 },
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={cobrowserLayout}
+          conversationId="conv-offline"
+          workspaceVisible
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    // 三个合法标签（桌面退出/共享/缺失来源）均可直接点击并挂载 WebView
+    expect(mockRenderedWebViewSources).toContainEqual({
+      testID: 'cobrowser-webview-shared:t-exited',
+      uri: 'https://apple.example.com/exited-desktop',
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-unauthorized-filtered' })).toHaveLength(0);
+
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cobrowser:shared:t-shared').props.onPress();
+    });
+    expect(mockRenderedWebViewSources).toContainEqual({
+      testID: 'cobrowser-webview-shared:t-shared',
+      uri: 'https://docs.example.com/from-shared',
+    });
+
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cobrowser:shared:t-nosrc').props.onPress();
+    });
+    expect(mockRenderedWebViewSources).toContainEqual({
+      testID: 'cobrowser-webview-shared:t-nosrc',
+      uri: 'https://notes.example.com/missing-source',
+    });
+
+    // 切换到 localhost 危险标签：绝不挂载 WebView
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cobrowser:shared:t-danger').props.onPress();
+    });
+    expect(
+      mockRenderedWebViewSources.some((s) => s.testID === 'cobrowser-webview-shared:t-danger'),
+    ).toBe(false);
+
+    // 注销（session=null）：立即卸载所有 WebView，进入登录态提示，不留旧网页
+    mockSessionValue = null;
+    await act(async () => {
+      tree.update(
+        <WorkspaceBody
+          layout={cobrowserLayout}
+          conversationId="conv-offline"
+          workspaceVisible
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={310}
+          sheetTopY={fakeSheetTopY}
+          sheetTopYMax={600}
+        />,
+      );
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-webview-shared:t-exited' })).toHaveLength(0);
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-webview-shared:t-shared' })).toHaveLength(0);
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-webview-shared:t-nosrc' })).toHaveLength(0);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
 });

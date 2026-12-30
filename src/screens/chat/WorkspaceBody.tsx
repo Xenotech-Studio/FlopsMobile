@@ -1218,11 +1218,8 @@ export function WorkspaceBody({
                         refreshing={cobrowser.refreshing}
                         authExpired={cobrowser.authExpired}
                         forbiddenError={cobrowser.forbiddenError}
-                        deviceVerifyError={cobrowser.deviceVerifyError}
                         error={cobrowser.error}
                         deviceSummary={cobrowser.deviceSummary}
-                        excludedUnauthorizedCount={cobrowser.excludedUnauthorizedCount}
-                        unverifiableDeviceCount={cobrowser.unverifiableDeviceCount}
                         onRefresh={handleCobrowserRefresh}
                         topInset={contentTopInset}
                         viewportBottomInset={viewportBottomInset + INDICATOR_RESERVE}

@@ -1,18 +1,17 @@
 /**
- * useCobrowserTabs —— 会话级真实 CoBrowser 标签同步与设备授权守卫 hook。
+ * useCobrowserTabs —— 会话级真实 CoBrowser 共享标签同步 hook。
  *
- * 供 `WorkspaceBody` 在工作区挂载时统一拉取并维持当前对话的真实 CoBrowser 标签列表，
+ * 供 `WorkspaceBody` 在工作区挂载时统一拉取并维持当前对话的真实 CoBrowser 共享标签列表，
  * 让**每一个真实浏览器标签页**都能作为底部走马灯点点里的独立页面（与文档/项目标签同构）。
  *
- * 完整保留并强化全部安全与并发不变量：
- *  1. 独立单路响应即时处理（绝不等 Promise.allSettled 齐备）：
- *     - 设备目录先返 401/403/500 或网络失败 → 立即清空可见标签（卸载所有 WebView）并 abort 挂起的 v2；
- *     - 设备目录先成功但移除原设备或降级无浏览器能力 → 即使 v2 挂起永不返回，也立刻重过滤旧缓存并卸载失权 WebView；
- *     - v2/v1 先返 401/403 → 立即清空可见标签并 abort 挂起的目录请求；
- *  2. 顺序 v1 fallback：仅在设备目录验证通过、存在已授权自有浏览器设备，且 v2 404 或 v2 空 + 仅 v1 设备时顺序回退；
- *  3. 同步 `ownerKey = ${sessionKey}::${cid}` 失效守卫：账号或会话切换当帧即清空可见标签，零跨账号/跨对话残留；
- *  4. 实时 SSE（`cobrowser_shared_tabs_changed` / `cobrowser_shared_selection` 带 revision 守卫）+ 断线重连 + AppState 回前台对账；
- *  5. 纯只读同步：绝不向服务端创建/删除/导航/选择远端标签，绝不干扰桌面端或 Agent。
+ * 完整保留账号/会话权限隔离，并移除设备在线/共享/额外浏览器授权过滤：
+ *  1. 标签以当前登录账号的 `/api/cobrowser/shared_tabs`（v2，404 或空+仅v1桌面时顺序回退 v1 `/api/cobrowser/windows`）为真源：
+ *     - 标签接口返回 401/403 → 立即清空可见标签（卸载所有 WebView）并中止在途请求；
+ *     - `/api/local_executor/devices` 仅作为可选元数据补充（设备名称与在线态）；其离线、空列表、
+ *       缺失来源设备、共享设备或 5xx/网络失败绝不隐藏、阻塞或卸载当前会话的共享标签（仅 401 登录失效时清态）；
+ *  2. 同步 `ownerKey = ${sessionKey}::${cid}` 失效守卫：注销、账号切换（含 A→B→A）或会话切换当帧即清空可见标签，零跨账号/跨对话残留；
+ *  3. 实时 SSE（`cobrowser_shared_tabs_changed` / `cobrowser_shared_selection` 带 revision 守卫）+ 断线重连 + AppState 回前台对账；
+ *  4. 纯只读同步：绝不向服务端创建/删除/导航/选择远端标签，绝不干扰桌面端或 Agent。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState } from 'react-native';
@@ -30,10 +29,10 @@ import {
 } from '../utils/cobrowserBus';
 import {
   EMPTY_COBROWSER_SELECTION,
+  enrichCobrowserTabsWithDevices,
   mergeCobrowserTabs,
   normalizeCobrowserDevices,
   reconcileCobrowserSelection,
-  refilterCachedCobrowserTabs,
   shouldFallbackToLegacyCobrowserWindows,
   summarizeCobrowserDevices,
   type CobrowserDeviceCatalog,
@@ -81,15 +80,11 @@ export type UseCobrowserTabsResult = {
   tabByKey: Record<string, CobrowserTabItem>;
   remoteSelectedKey: string | null;
   deviceSummary: CobrowserDeviceSummary;
-  devicesVerified: boolean;
-  excludedUnauthorizedCount: number;
-  unverifiableDeviceCount: number;
   hasLoaded: boolean;
   loading: boolean;
   refreshing: boolean;
   authExpired: boolean;
   forbiddenError: string | null;
-  deviceVerifyError: string | null;
   error: string | null;
   refresh: (opts?: { silent?: boolean }) => void;
 };
@@ -118,14 +113,10 @@ export function useCobrowserTabs(params: {
   const [tabs, setTabs] = useState<CobrowserTabItem[]>([]);
   const [selection, setSelection] = useState<CobrowserSelectionState>(EMPTY_COBROWSER_SELECTION);
   const [deviceCatalog, setDeviceCatalog] = useState<CobrowserDeviceCatalog | null>(null);
-  const [devicesVerified, setDevicesVerified] = useState(false);
-  const [excludedUnauthorizedCount, setExcludedUnauthorizedCount] = useState(0);
-  const [unverifiableDeviceCount, setUnverifiableDeviceCount] = useState(0);
   const [hasLoaded, setHasLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [deviceVerifyError, setDeviceVerifyError] = useState<string | null>(null);
   const [forbiddenError, setForbiddenError] = useState<string | null>(null);
   const [authExpired, setAuthExpired] = useState(false);
 
@@ -141,16 +132,18 @@ export function useCobrowserTabs(params: {
   const abortRef = useRef<AbortController | null>(null);
   const sseRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tabsRef = useRef<CobrowserTabItem[]>([]);
+  const deviceCatalogRef = useRef<CobrowserDeviceCatalog | null>(null);
   const prevStreamConnectedRef = useRef(streamConnected);
 
-  // 渲染期同步失效守卫：账号 / 会话 / enabled 任一变化当帧立即推进代次并中止在途请求，
-  // 彻底阻止旧会话、旧账号（含 A→B→A 切回）或旧轮次回调发起请求或回写状态。
+  // 渲染期同步失效守卫：注销 / 账号切换（含 A→B→A）/ 会话切换 / enabled 变化当帧立即推进代次并中止在途请求，
+  // 彻底阻止旧会话或旧账号回调发起请求或回写状态。
   if (lastOwnerKeyRef.current !== ownerKey || lastEnabledRef.current !== enabled) {
     lastOwnerKeyRef.current = ownerKey;
     lastEnabledRef.current = enabled;
     epochRef.current += 1;
     fetchSeqRef.current += 1;
     tabsRef.current = [];
+    deviceCatalogRef.current = null;
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
@@ -166,16 +159,12 @@ export function useCobrowserTabs(params: {
   const visibleTabs = useMemo(() => (isStateCurrent ? tabs : []), [isStateCurrent, tabs]);
   const visibleSelection = isStateCurrent ? selection : EMPTY_COBROWSER_SELECTION;
   const visibleDeviceCatalog = isStateCurrent ? deviceCatalog : null;
-  const visibleDevicesVerified = isStateCurrent ? devicesVerified : false;
-  const visibleExcludedUnauthorized = isStateCurrent ? excludedUnauthorizedCount : 0;
-  const visibleUnverifiableDevices = isStateCurrent ? unverifiableDeviceCount : 0;
   const visibleHasLoaded = isStateCurrent ? hasLoaded : false;
   const visibleLoading = isStateCurrent
     ? loading
     : Boolean(enabled && session?.access_token && cid);
   const visibleRefreshing = isStateCurrent ? refreshing : false;
   const visibleError = isStateCurrent ? error : null;
-  const visibleDeviceVerifyError = isStateCurrent ? deviceVerifyError : null;
   const visibleForbiddenError = isStateCurrent ? forbiddenError : null;
   const visibleAuthExpired = isStateCurrent ? authExpired : false;
 
@@ -193,12 +182,10 @@ export function useCobrowserTabs(params: {
     }
   }, []);
 
-  const clearAuthorizedTabs = useCallback(() => {
+  const clearTabs = useCallback(() => {
     tabsRef.current = [];
     setTabs([]);
     setSelection(EMPTY_COBROWSER_SELECTION);
-    setExcludedUnauthorizedCount(0);
-    setUnverifiableDeviceCount(0);
   }, []);
 
   useEffect(() => {
@@ -208,6 +195,7 @@ export function useCobrowserTabs(params: {
       epochRef.current += 1;
       fetchSeqRef.current += 1;
       tabsRef.current = [];
+      deviceCatalogRef.current = null;
       cancelInflight();
     };
   }, [cancelInflight]);
@@ -243,8 +231,7 @@ export function useCobrowserTabs(params: {
       abortRef.current = controller;
 
       let terminated = false;
-      let devicesDone = false;
-      let devicesCatalog: CobrowserDeviceCatalog | null = null;
+      let devicesCatalog: CobrowserDeviceCatalog | null = deviceCatalogRef.current;
       let sharedDone = false;
       let sharedOk = false;
       let sharedRouteNotFound = false;
@@ -273,12 +260,11 @@ export function useCobrowserTabs(params: {
       const terminateForUnauthorized = (err: unknown) => {
         if (!isStillCurrent()) return;
         terminated = true;
-        clearAuthorizedTabs();
+        clearTabs();
+        deviceCatalogRef.current = null;
         setDeviceCatalog(null);
-        setDevicesVerified(false);
         setAuthExpired(true);
         setForbiddenError(null);
-        setDeviceVerifyError(null);
         setError(errorMessageOf(err, '登录状态已过期，请重新登录'));
         setHasLoaded(true);
         finishRoundFlags();
@@ -288,11 +274,8 @@ export function useCobrowserTabs(params: {
       const terminateForForbidden = (err: unknown) => {
         if (!isStillCurrent()) return;
         terminated = true;
-        clearAuthorizedTabs();
-        setDeviceCatalog(null);
-        setDevicesVerified(false);
+        clearTabs();
         setAuthExpired(false);
-        setDeviceVerifyError(null);
         setError(null);
         setForbiddenError(errorMessageOf(err, '当前账号无权查看该 CoBrowser 标签'));
         setHasLoaded(true);
@@ -300,27 +283,12 @@ export function useCobrowserTabs(params: {
         controller.abort();
       };
 
-      const terminateForDeviceVerifyFailure = (err: unknown) => {
-        if (!isStillCurrent() || isAbortError(err)) return;
-        terminated = true;
-        clearAuthorizedTabs();
-        setDeviceCatalog(null);
-        setDevicesVerified(false);
-        setAuthExpired(false);
-        setForbiddenError(null);
-        setError(null);
-        setDeviceVerifyError(errorMessageOf(err, '暂时无法验证设备访问授权，请重试'));
-        setHasLoaded(true);
-        finishRoundFlags();
-        controller.abort();
-      };
-
-      const applyFinalMerge = (
+      const applyTabsResult = (
         legacyWindows: RawCobrowserLegacyWindow[],
         legacyOk: boolean,
         legacyErr: unknown,
       ) => {
-        if (!isStillCurrent() || !devicesCatalog) return;
+        if (!isStillCurrent()) return;
         if (!sharedOk && !legacyOk) {
           const primaryErr = sharedErr ?? legacyErr;
           if (isAbortError(primaryErr)) {
@@ -328,10 +296,7 @@ export function useCobrowserTabs(params: {
             return;
           }
           const bothNotFound =
-            sharedRouteNotFound &&
-            (legacyErr
-              ? isRouteNotFound(legacyErr)
-              : devicesCatalog.authorizedBrowserDevices.length === 0);
+            sharedRouteNotFound && (legacyErr ? isRouteNotFound(legacyErr) : false);
           setAuthExpired(false);
           setForbiddenError(null);
           setError(
@@ -349,15 +314,12 @@ export function useCobrowserTabs(params: {
           sharedTabs: sharedRawTabs,
           legacyWindows,
           devices: devicesCatalog,
-          devicesVerified: true,
         });
 
         tabsRef.current = merged.tabs;
         setAuthExpired(false);
         setForbiddenError(null);
         setError(null);
-        setExcludedUnauthorizedCount(merged.excludedUnauthorizedCount);
-        setUnverifiableDeviceCount(merged.unverifiableDeviceCount);
         setTabs(merged.tabs);
         setSelection((prev) =>
           reconcileCobrowserSelection(
@@ -375,41 +337,28 @@ export function useCobrowserTabs(params: {
         finishRoundFlags();
       };
 
-      const maybeFinalizeIfBothReady = () => {
-        if (!isStillCurrent() || !devicesDone || !sharedDone || !devicesCatalog) return;
-        if (
-          !v1Started &&
-          shouldFallbackToLegacyCobrowserWindows({
-            devicesVerified: true,
-            devices: devicesCatalog,
-            sharedRouteNotFound,
-            sharedOk,
-            sharedRawCount: sharedRawTabs.length,
-          })
-        ) {
-          v1Started = true;
-          getCobrowserWindows(activeSession, cid, { signal: controller.signal }).then(
-            (winResp) => {
-              if (!isStillCurrent()) return;
-              applyFinalMerge(winResp.windows as RawCobrowserLegacyWindow[], true, null);
-            },
-            (e) => {
-              if (!isStillCurrent() || isAbortError(e)) return;
-              const status = httpStatusOf(e);
-              if (status === 401) {
-                terminateForUnauthorized(e);
-                return;
-              }
-              if (status === 403) {
-                terminateForForbidden(e);
-                return;
-              }
-              applyFinalMerge([], false, e);
-            },
-          );
-          return;
-        }
-        applyFinalMerge([], false, null);
+      const runLegacyWindowsFallback = () => {
+        if (!isStillCurrent() || v1Started) return;
+        v1Started = true;
+        getCobrowserWindows(activeSession, cid, { signal: controller.signal }).then(
+          (winResp) => {
+            if (!isStillCurrent()) return;
+            applyTabsResult(winResp.windows as RawCobrowserLegacyWindow[], true, null);
+          },
+          (e) => {
+            if (!isStillCurrent() || isAbortError(e)) return;
+            const status = httpStatusOf(e);
+            if (status === 401) {
+              terminateForUnauthorized(e);
+              return;
+            }
+            if (status === 403) {
+              terminateForForbidden(e);
+              return;
+            }
+            applyTabsResult([], false, e);
+          },
+        );
       };
 
       setStateOwnerKey(capturedOwnerKey);
@@ -418,47 +367,10 @@ export function useCobrowserTabs(params: {
       } else {
         setLoading(true);
         setError(null);
-        setDeviceVerifyError(null);
         setForbiddenError(null);
       }
 
-      getLocalExecutorDevices(activeSession, { signal: controller.signal }).then(
-        (res) => {
-          if (!isStillCurrent()) return;
-          const nextCatalog = normalizeCobrowserDevices(res?.devices);
-          devicesDone = true;
-          devicesCatalog = nextCatalog;
-          setDeviceCatalog(nextCatalog);
-          setDevicesVerified(true);
-          setDeviceVerifyError(null);
-
-          // 目录更新后立刻重过滤旧缓存，即便 v2 挂起永不返回也立即卸载失权/缺设备标签
-          const currentCachedTabs = tabsRef.current;
-          if (currentCachedTabs.length > 0) {
-            const refiltered = refilterCachedCobrowserTabs(currentCachedTabs, nextCatalog);
-            tabsRef.current = refiltered.tabs;
-            setTabs(refiltered.tabs);
-            setExcludedUnauthorizedCount(refiltered.excludedUnauthorizedCount);
-            setUnverifiableDeviceCount(refiltered.unverifiableDeviceCount);
-            setSelection((prev) => reconcileCobrowserSelection(prev, refiltered.tabs));
-          }
-          maybeFinalizeIfBothReady();
-        },
-        (err) => {
-          if (!isStillCurrent() || isAbortError(err)) return;
-          const status = httpStatusOf(err);
-          if (status === 401) {
-            terminateForUnauthorized(err);
-            return;
-          }
-          if (status === 403) {
-            terminateForForbidden(err);
-            return;
-          }
-          terminateForDeviceVerifyFailure(err);
-        },
-      );
-
+      // 1) 主链路：直接拉取当前账号+会话的共享标签，绝不等待或受限于设备目录接口
       getCobrowserSharedTabs(activeSession, cid, { signal: controller.signal }).then(
         (res) => {
           if (!isStillCurrent()) return;
@@ -466,7 +378,18 @@ export function useCobrowserTabs(params: {
           sharedOk = true;
           sharedRawTabs = res.shared_tabs as RawCobrowserSharedTab[];
           sharedSelection = res.shared_selection;
-          maybeFinalizeIfBothReady();
+          if (
+            shouldFallbackToLegacyCobrowserWindows({
+              devices: devicesCatalog,
+              sharedRouteNotFound: false,
+              sharedOk: true,
+              sharedRawCount: sharedRawTabs.length,
+            })
+          ) {
+            runLegacyWindowsFallback();
+            return;
+          }
+          applyTabsResult([], false, null);
         },
         (err) => {
           if (!isStillCurrent() || isAbortError(err)) return;
@@ -483,11 +406,61 @@ export function useCobrowserTabs(params: {
           sharedOk = false;
           sharedRouteNotFound = isRouteNotFound(err);
           sharedErr = err;
-          maybeFinalizeIfBothReady();
+          if (
+            shouldFallbackToLegacyCobrowserWindows({
+              devices: devicesCatalog,
+              sharedRouteNotFound,
+              sharedOk: false,
+              sharedRawCount: 0,
+            })
+          ) {
+            runLegacyWindowsFallback();
+            return;
+          }
+          applyTabsResult([], false, null);
+        },
+      );
+
+      // 2) 可选元数据链路：拉取设备目录仅用于补充展示设备名/在线态（以及空 v2 时识别仅 v1 桌面端）；
+      //    除 401 登录过期外，设备目录失败、离线、缺失或共享状态绝不阻塞、隐藏或卸载标签。
+      getLocalExecutorDevices(activeSession, { signal: controller.signal }).then(
+        (res) => {
+          if (!isStillCurrent()) return;
+          const nextCatalog = normalizeCobrowserDevices(res?.devices);
+          devicesCatalog = nextCatalog;
+          deviceCatalogRef.current = nextCatalog;
+          setDeviceCatalog(nextCatalog);
+
+          const currentCachedTabs = tabsRef.current;
+          if (currentCachedTabs.length > 0) {
+            const enriched = enrichCobrowserTabsWithDevices(currentCachedTabs, nextCatalog);
+            tabsRef.current = enriched;
+            setTabs(enriched);
+          } else if (
+            sharedDone &&
+            sharedOk &&
+            sharedRawTabs.length === 0 &&
+            !v1Started &&
+            shouldFallbackToLegacyCobrowserWindows({
+              devices: nextCatalog,
+              sharedRouteNotFound: false,
+              sharedOk: true,
+              sharedRawCount: 0,
+            })
+          ) {
+            runLegacyWindowsFallback();
+          }
+        },
+        (err) => {
+          if (!isStillCurrent() || isAbortError(err)) return;
+          if (httpStatusOf(err) === 401) {
+            terminateForUnauthorized(err);
+          }
+          // 设备目录 403/5xx/断网不影响手机本地打开当前会话已有共享标签
         },
       );
     },
-    [ownerKey, cid, stableSession, enabled, renderEpoch, clearAuthorizedTabs],
+    [ownerKey, cid, stableSession, enabled, renderEpoch, clearTabs],
   );
 
   const scheduleCoalescedRefresh = useCallback(() => {
@@ -521,18 +494,15 @@ export function useCobrowserTabs(params: {
   useEffect(() => {
     cancelInflight();
     tabsRef.current = [];
+    deviceCatalogRef.current = null;
     setStateOwnerKey(ownerKey);
     setTabs([]);
     setSelection(EMPTY_COBROWSER_SELECTION);
     setDeviceCatalog(null);
-    setDevicesVerified(false);
-    setExcludedUnauthorizedCount(0);
-    setUnverifiableDeviceCount(0);
     setHasLoaded(false);
     setLoading(false);
     setRefreshing(false);
     setError(null);
-    setDeviceVerifyError(null);
     setForbiddenError(null);
     setAuthExpired(false);
 
@@ -590,7 +560,7 @@ export function useCobrowserTabs(params: {
     }
   }, [streamConnected, enabled, cid, stableSession, ownerKey, renderEpoch, loadSnapshot]);
 
-  // App 回前台时静默刷新标签与设备状态（绑定当次 ownerKey + renderEpoch，绝不跨账号/会话触发）
+  // App 回前台时静默刷新标签与设备元数据（绑定当次 ownerKey + renderEpoch，绝不跨账号/会话触发）
   useEffect(() => {
     if (!enabled || !cid || !stableSession?.access_token) return;
     const sub = AppState.addEventListener('change', (nextState) => {
@@ -618,8 +588,8 @@ export function useCobrowserTabs(params: {
     return map;
   }, [visibleTabs]);
   const deviceSummary = useMemo(
-    () => summarizeCobrowserDevices(visibleDeviceCatalog, visibleDevicesVerified),
-    [visibleDeviceCatalog, visibleDevicesVerified],
+    () => summarizeCobrowserDevices(visibleDeviceCatalog),
+    [visibleDeviceCatalog],
   );
 
   return {
@@ -631,15 +601,11 @@ export function useCobrowserTabs(params: {
     tabByKey,
     remoteSelectedKey: visibleSelection.remoteSelectedKey,
     deviceSummary,
-    devicesVerified: visibleDevicesVerified,
-    excludedUnauthorizedCount: visibleExcludedUnauthorized,
-    unverifiableDeviceCount: visibleUnverifiableDevices,
     hasLoaded: visibleHasLoaded,
     loading: visibleLoading,
     refreshing: visibleRefreshing,
     authExpired: visibleAuthExpired,
     forbiddenError: visibleForbiddenError,
-    deviceVerifyError: visibleDeviceVerifyError,
     error: visibleError,
     refresh: loadSnapshot,
   };

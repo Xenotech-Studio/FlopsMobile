@@ -1,17 +1,17 @@
 /**
- * CoBrowser 真实标签归一化、来源核验分类（已授权 / 无实例无法验证 / 缺设备无法验证 / 明确未授权）、
- * 缓存重过滤（目录更新先于 503 提前返回）、v1 回退条件与多端选中态并发守卫测试。
+ * CoBrowser 共享标签归一化、来源设备元数据标注、缓存元数据刷新、
+ * v1 回退条件、会话/URL 安全边界与多端选中态并发守卫测试。
  */
 import {
   EMPTY_COBROWSER_SELECTION,
   authorizedCobrowserActionSignature,
   canLoadCobrowserTabInWebView,
   cobrowserTabMatchesActionSnapshot,
+  enrichCobrowserTabsWithDevices,
   isSharedDeviceId,
   mergeCobrowserTabs,
   normalizeCobrowserDevices,
   reconcileCobrowserSelection,
-  refilterCachedCobrowserTabs,
   selectCobrowserTabLocally,
   shouldFallbackToLegacyCobrowserWindows,
   summarizeCobrowserDevices,
@@ -25,7 +25,7 @@ describe('isSharedDeviceId & normalizeCobrowserDevices', () => {
     expect(isSharedDeviceId('mac@shared:')).toBe(false);
   });
 
-  test('即使原始设备缺少 shared:true，组合 @shared: ID 仍按共享设备拒绝浏览器授权', () => {
+  test('规范化设备列表作为来源元数据（含在线/离线/共享/旧版 v1 设备，不阻断标签打开）', () => {
     const catalog = normalizeCobrowserDevices([
       {
         device_id: 'dev-mac',
@@ -58,23 +58,24 @@ describe('isSharedDeviceId & normalizeCobrowserDevices', () => {
     ]);
 
     expect(catalog.sharedDeviceIds.has('mac-other@shared:owner_u2')).toBe(true);
-    expect(catalog.authorizedBrowserDevices.map((d) => d.deviceId)).toEqual([
+    expect(catalog.browserDevices.map((d) => d.deviceId)).toEqual([
       'dev-mac',
       'dev-win-legacy',
+      'mac-other@shared:owner_u2',
     ]);
     expect(catalog.hasLegacyOnlyBrowserDevice).toBe(true);
-    expect(summarizeCobrowserDevices(catalog, true)).toEqual({
+    expect(summarizeCobrowserDevices(catalog)).toEqual({
       kind: 'online',
-      label: 'MacBook Pro 在线',
-      onlineCount: 1,
+      label: '2 台桌面浏览器在线',
+      onlineCount: 2,
       offlineCount: 1,
     });
   });
 
-  test('设备目录未验证时返回 unverified，绝不伪装成无标签或离线', () => {
-    expect(summarizeCobrowserDevices(null, false)).toEqual({
-      kind: 'unverified',
-      label: '设备授权暂不可验证',
+  test('设备目录缺失或为空时仅返回手机本机独立浏览，不产生阻塞态', () => {
+    expect(summarizeCobrowserDevices(null)).toEqual({
+      kind: 'no_browser_device',
+      label: '手机本机独立浏览',
       onlineCount: 0,
       offlineCount: 0,
     });
@@ -98,19 +99,10 @@ describe('shouldFallbackToLegacyCobrowserWindows', () => {
       capabilities: ['executor.browser'],
     },
   ]);
-  const noBrowserCatalog = normalizeCobrowserDevices([
-    {
-      device_id: 'dev-shared@shared:u2',
-      online: true,
-      shared: true,
-      capabilities: ['executor.browser'],
-    },
-  ]);
 
-  test('现代服务端 v2 正常返回且无旧版执行端时不调用 v1；设备未验证/无浏览器设备绝不回退 v1', () => {
+  test('现代服务端 v2 正常返回且无旧版执行端时不调用 v1', () => {
     expect(
       shouldFallbackToLegacyCobrowserWindows({
-        devicesVerified: true,
         devices: v2OnlyCatalog,
         sharedRouteNotFound: false,
         sharedOk: true,
@@ -119,7 +111,6 @@ describe('shouldFallbackToLegacyCobrowserWindows', () => {
     ).toBe(false);
     expect(
       shouldFallbackToLegacyCobrowserWindows({
-        devicesVerified: true,
         devices: v2OnlyCatalog,
         sharedRouteNotFound: false,
         sharedOk: true,
@@ -128,28 +119,25 @@ describe('shouldFallbackToLegacyCobrowserWindows', () => {
     ).toBe(false);
     expect(
       shouldFallbackToLegacyCobrowserWindows({
-        devicesVerified: false,
         devices: null,
-        sharedRouteNotFound: true,
-        sharedOk: false,
-        sharedRawCount: 0,
-      }),
-    ).toBe(false);
-    expect(
-      shouldFallbackToLegacyCobrowserWindows({
-        devicesVerified: true,
-        devices: noBrowserCatalog,
-        sharedRouteNotFound: true,
-        sharedOk: false,
+        sharedRouteNotFound: false,
+        sharedOk: true,
         sharedRawCount: 0,
       }),
     ).toBe(false);
   });
 
-  test('仅在 v2 404 或 v2 空且存在旧版 v1 自有桌面端时允许顺序回退 v1', () => {
+  test('v2 404（即便无设备目录）或 v2 空且存在旧版 v1 设备时允许顺序回退 v1', () => {
     expect(
       shouldFallbackToLegacyCobrowserWindows({
-        devicesVerified: true,
+        devices: null,
+        sharedRouteNotFound: true,
+        sharedOk: false,
+        sharedRawCount: 0,
+      }),
+    ).toBe(true);
+    expect(
+      shouldFallbackToLegacyCobrowserWindows({
         devices: v2OnlyCatalog,
         sharedRouteNotFound: true,
         sharedOk: false,
@@ -158,7 +146,6 @@ describe('shouldFallbackToLegacyCobrowserWindows', () => {
     ).toBe(true);
     expect(
       shouldFallbackToLegacyCobrowserWindows({
-        devicesVerified: true,
         devices: legacyCatalog,
         sharedRouteNotFound: false,
         sharedOk: true,
@@ -168,7 +155,7 @@ describe('shouldFallbackToLegacyCobrowserWindows', () => {
   });
 });
 
-describe('mergeCobrowserTabs: 来源核验区分与无实例 canonical 保守禁用', () => {
+describe('mergeCobrowserTabs: 标签为共享对象，不因设备离线/共享/无浏览器能力/缺失来源而隐藏，但严守会话与 URL 隔离', () => {
   const catalog = normalizeCobrowserDevices([
     {
       device_id: 'dev-mac',
@@ -176,6 +163,13 @@ describe('mergeCobrowserTabs: 来源核验区分与无实例 canonical 保守禁
       online: true,
       shared: false,
       capabilities: ['executor.browser', 'executor.browser.shared_tabs.v2'],
+    },
+    {
+      device_id: 'dev-offline-exited',
+      device_name: 'Exited Mac',
+      online: false,
+      shared: false,
+      capabilities: [],
     },
     {
       device_id: 'dev-headless',
@@ -193,11 +187,10 @@ describe('mergeCobrowserTabs: 来源核验区分与无实例 canonical 保守禁
     },
   ]);
 
-  test('设备目录未验证时默认拒绝（fail-closed）', () => {
+  test('设备目录不可用（devices=null）时依然正常展示并允许加载本会话合法标签', () => {
     const res = mergeCobrowserTabs({
       conversationId: 'conv-1',
       devices: null,
-      devicesVerified: false,
       sharedTabs: [
         {
           shared_tab_id: 'stab-1',
@@ -206,18 +199,30 @@ describe('mergeCobrowserTabs: 来源核验区分与无实例 canonical 保守禁
           title: 'Example',
           instances: [{ device_id: 'dev-mac' }],
         },
+        {
+          shared_tab_id: 'stab-no-inst',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://docs.example.com/guide',
+          title: 'Guide',
+          instances: [],
+        },
       ],
       legacyWindows: [],
     });
-    expect(res.blockedUnverified).toBe(true);
-    expect(res.tabs).toEqual([]);
+    expect(res.tabs.map((t) => t.key)).toEqual(['shared:stab-1', 'shared:stab-no-inst']);
+    expect(res.tabs.every((t) => canLoadCobrowserTabInWebView(t))).toBe(true);
+    expect(res.tabs[0].devices[0]).toMatchObject({
+      deviceId: 'dev-mac',
+      known: false,
+      online: false,
+    });
+    expect(res.tabs[1].devices).toEqual([]);
   });
 
-  test('精确区分：已授权设备、无实例 canonical（无法验证来源/保守禁用）、缺设备（无法验证）、明确未授权（共享/无浏览器能力）', () => {
+  test('离线/已退出、共享设备、无浏览器能力设备、缺失来源、目录外设备均直接可见可打开；跨会话与危险 URL 仍严格拦截', () => {
     const res = mergeCobrowserTabs({
       conversationId: 'conv-1',
       devices: catalog,
-      devicesVerified: true,
       sharedTabs: [
         {
           shared_tab_id: 'stab-ok',
@@ -230,8 +235,15 @@ describe('mergeCobrowserTabs: 来源核验区分与无实例 canonical 保守禁
           ],
         },
         {
-          // 服务端允许关闭最后实例后保留 canonical_url 且 instances=[]
-          // 不可误判为未授权，也不可无条件放开打开/复制 → 标为 unverifiable_no_instance 保守禁用
+          // 桌面端退出后离线且 capabilities=[]：必须仍可直接打开
+          shared_tab_id: 'stab-exited-desktop',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://apple.com/iphone',
+          title: 'Apple',
+          instances: [{ device_id: 'dev-offline-exited' }],
+        },
+        {
+          // 无来源设备实例（instances=[]）：仍可直接打开
           shared_tab_id: 'stab-no-instance',
           conversation_id: 'conv-1',
           canonical_url: 'https://docs.example.com/canonical-only',
@@ -239,7 +251,7 @@ describe('mergeCobrowserTabs: 来源核验区分与无实例 canonical 保守禁
           instances: [],
         },
         {
-          // 设备不在当前目录中 → unverifiableDeviceCount（不臆测已撤权或自有）
+          // 来源设备不在设备目录中：仍可直接打开
           shared_tab_id: 'stab-absent-dev',
           conversation_id: 'conv-1',
           canonical_url: 'https://absent.example.com',
@@ -247,7 +259,7 @@ describe('mergeCobrowserTabs: 来源核验区分与无实例 canonical 保守禁
           instances: [{ device_id: 'dev-not-in-catalog' }],
         },
         {
-          // 明确共享设备 → excludedUnauthorizedCount
+          // 共享设备：仍可直接打开并标记 shared 元数据
           shared_tab_id: 'stab-shared',
           conversation_id: 'conv-1',
           canonical_url: 'https://shared.example.com',
@@ -255,7 +267,7 @@ describe('mergeCobrowserTabs: 来源核验区分与无实例 canonical 保守禁
           instances: [{ device_id: 'other@shared:u9' }],
         },
         {
-          // 目录中明确无浏览器能力设备 → excludedUnauthorizedCount
+          // 无浏览器能力设备：仍可直接打开
           shared_tab_id: 'stab-headless',
           conversation_id: 'conv-1',
           canonical_url: 'https://headless.example.com',
@@ -263,12 +275,35 @@ describe('mergeCobrowserTabs: 来源核验区分与无实例 canonical 保守禁
           instances: [{ device_id: 'dev-headless' }],
         },
         {
-          // 桌面通用默认页 flops://newtab
+          // 跨会话标签：必须严格剔除，绝不泄露给 conv-1
+          shared_tab_id: 'stab-other-conv',
+          conversation_id: 'conv-other',
+          canonical_url: 'https://secret.example.com',
+          title: 'Other Conversation',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+        {
+          // 桌面通用默认页 flops://newtab：保留展示但不可在 WebView 加载
           shared_tab_id: 'stab-newtab',
           conversation_id: 'conv-1',
           canonical_url: 'flops://newtab',
           title: '',
           instances: [],
+        },
+        {
+          // 危险 URL 与远程回环地址：保留安全拦截，绝不可在 WebView 加载
+          shared_tab_id: 'stab-js',
+          conversation_id: 'conv-1',
+          canonical_url: 'javascript:alert(1)',
+          title: 'XSS',
+          instances: [{ device_id: 'dev-mac' }],
+        },
+        {
+          shared_tab_id: 'stab-localhost',
+          conversation_id: 'conv-1',
+          canonical_url: 'http://127.0.0.1:8080/admin',
+          title: 'Local Admin',
+          instances: [{ device_id: 'dev-mac' }],
         },
       ],
       legacyWindows: [
@@ -291,29 +326,46 @@ describe('mergeCobrowserTabs: 来源核验区分与无实例 canonical 保守禁
           owner_conversation_id: 'conv-1',
           url: 'https://legacy-missing.example.com',
         },
+        {
+          window_id: 'dev-mac:win-other-conv',
+          executor_id: 'dev-mac',
+          owner_conversation_id: 'conv-other',
+          url: 'https://legacy-other-conv.example.com',
+        },
       ],
     });
 
-    expect(res.tabs.map((t) => [t.key, t.provenance])).toEqual([
-      ['shared:stab-ok', 'authorized_device'],
-      ['shared:stab-no-instance', 'unverifiable_no_instance'],
-      ['shared:stab-newtab', 'neutral_newtab'],
-      ['legacy:dev-mac:win-1', 'authorized_device'],
+    expect(res.tabs.map((t) => [t.key, t.provenance, canLoadCobrowserTabInWebView(t)])).toEqual([
+      ['shared:stab-ok', 'shared_tab', true],
+      ['shared:stab-exited-desktop', 'shared_tab', true],
+      ['shared:stab-no-instance', 'shared_tab', true],
+      ['shared:stab-absent-dev', 'shared_tab', true],
+      ['shared:stab-shared', 'shared_tab', true],
+      ['shared:stab-headless', 'shared_tab', true],
+      ['shared:stab-newtab', 'neutral_newtab', false],
+      ['shared:stab-js', 'shared_tab', false],
+      ['shared:stab-localhost', 'shared_tab', false],
+      ['legacy:dev-mac:win-1', 'shared_tab', true],
+      ['legacy:mac-2@shared:owner_u2:win-2', 'shared_tab', true],
+      ['legacy:dev-missing:win-3', 'shared_tab', true],
     ]);
 
-    // 只有 authorized_device 且 URL 合法时才允许挂载应用内 WebView；unverifiable_no_instance 与内部页保守禁用
-    expect(canLoadCobrowserTabInWebView(res.tabs[0])).toBe(true);
-    expect(res.tabs[0].urlInfo.loadUrl).toBe('https://github.com/flow/flops');
-    expect(canLoadCobrowserTabInWebView(res.tabs[1])).toBe(false);
-    expect(canLoadCobrowserTabInWebView(res.tabs[2])).toBe(false);
+    const sharedTab = res.tabs.find((t) => t.key === 'shared:stab-shared')!;
+    expect(sharedTab.devices[0].shared).toBe(true);
+    expect(sharedTab.urlInfo.loadUrl).toBe('https://shared.example.com/');
 
-    // 明确未授权（stab-shared + stab-headless + legacy-shared = 3）与设备缺席无法验证（stab-absent-dev + legacy-missing = 2）严格分开
-    expect(res.excludedUnauthorizedCount).toBe(3);
-    expect(res.unverifiableDeviceCount).toBe(2);
+    const exitedTab = res.tabs.find((t) => t.key === 'shared:stab-exited-desktop')!;
+    expect(exitedTab.devices[0]).toMatchObject({
+      deviceId: 'dev-offline-exited',
+      deviceName: 'Exited Mac',
+      online: false,
+      known: true,
+    });
+    expect(exitedTab.hasOnlineDevice).toBe(false);
   });
 });
 
-describe('refilterCachedCobrowserTabs: 目录更新后同步重过滤旧缓存', () => {
+describe('enrichCobrowserTabsWithDevices: 目录变更仅刷新设备元数据，绝不隐藏已有标签', () => {
   const initialCatalog = normalizeCobrowserDevices([
     {
       device_id: 'dev-mac',
@@ -327,7 +379,6 @@ describe('refilterCachedCobrowserTabs: 目录更新后同步重过滤旧缓存',
   const cached = mergeCobrowserTabs({
     conversationId: 'conv-1',
     devices: initialCatalog,
-    devicesVerified: true,
     sharedTabs: [
       {
         shared_tab_id: 't1',
@@ -340,31 +391,42 @@ describe('refilterCachedCobrowserTabs: 目录更新后同步重过滤旧缓存',
     legacyWindows: [],
   }).tabs;
 
-  test('目录移除原设备时立即剔除旧缓存并记入 unverifiableDeviceCount', () => {
+  test('目录移除原设备时保留标签并标记为未记录/离线', () => {
     const emptyCatalog = normalizeCobrowserDevices([]);
-    const res = refilterCachedCobrowserTabs(cached, emptyCatalog);
-    expect(res.tabs).toEqual([]);
-    expect(res.unverifiableDeviceCount).toBe(1);
-    expect(res.excludedUnauthorizedCount).toBe(0);
+    const enriched = enrichCobrowserTabsWithDevices(cached, emptyCatalog);
+    expect(enriched).toHaveLength(1);
+    expect(canLoadCobrowserTabInWebView(enriched[0])).toBe(true);
+    expect(enriched[0].hasOnlineDevice).toBe(false);
+    expect(enriched[0].devices[0]).toMatchObject({
+      deviceId: 'dev-mac',
+      online: false,
+      known: false,
+    });
   });
 
-  test('原设备变为无浏览器能力或共享设备时立即剔除旧缓存并记入 excludedUnauthorizedCount', () => {
+  test('原设备变为无浏览器能力或共享设备时保留标签并同步更新元数据', () => {
     const downgraded = normalizeCobrowserDevices([
       {
         device_id: 'dev-mac',
         device_name: 'MacBook Pro',
-        online: true,
-        shared: false,
+        online: false,
+        shared: true,
         capabilities: ['executor.shell'],
       },
     ]);
-    const res = refilterCachedCobrowserTabs(cached, downgraded);
-    expect(res.tabs).toEqual([]);
-    expect(res.excludedUnauthorizedCount).toBe(1);
-    expect(res.unverifiableDeviceCount).toBe(0);
+    const enriched = enrichCobrowserTabsWithDevices(cached, downgraded);
+    expect(enriched).toHaveLength(1);
+    expect(canLoadCobrowserTabInWebView(enriched[0])).toBe(true);
+    expect(enriched[0].hasOnlineDevice).toBe(false);
+    expect(enriched[0].devices[0]).toMatchObject({
+      deviceId: 'dev-mac',
+      online: false,
+      known: true,
+      shared: true,
+    });
   });
 
-  test('原设备仍在已授权目录中仅离线时保留缓存并同步刷新离线状态', () => {
+  test('原设备仅离线时保留缓存并同步刷新离线状态', () => {
     const offlineCatalog = normalizeCobrowserDevices([
       {
         device_id: 'dev-mac',
@@ -374,9 +436,9 @@ describe('refilterCachedCobrowserTabs: 目录更新后同步重过滤旧缓存',
         capabilities: ['executor.browser', 'executor.browser.shared_tabs.v2'],
       },
     ]);
-    const res = refilterCachedCobrowserTabs(cached, offlineCatalog);
-    expect(res.tabs).toHaveLength(1);
-    expect(res.tabs[0].hasOnlineDevice).toBe(false);
+    const enriched = enrichCobrowserTabsWithDevices(cached, offlineCatalog);
+    expect(enriched).toHaveLength(1);
+    expect(enriched[0].hasOnlineDevice).toBe(false);
   });
 });
 
@@ -393,7 +455,6 @@ describe('reconcileCobrowserSelection & selectCobrowserTabLocally', () => {
   const tabs = mergeCobrowserTabs({
     conversationId: 'conv-1',
     devices: catalog,
-    devicesVerified: true,
     sharedTabs: [
       {
         shared_tab_id: 't1',
@@ -462,7 +523,6 @@ describe('cobrowserTabMatchesActionSnapshot & authorizedCobrowserActionSignature
     mergeCobrowserTabs({
       conversationId: 'conv-1',
       devices: catalog,
-      devicesVerified: true,
       sharedTabs: [
         {
           shared_tab_id: 't1',
@@ -478,9 +538,10 @@ describe('cobrowserTabMatchesActionSnapshot & authorizedCobrowserActionSignature
       legacyWindows: [],
     }).tabs[0];
 
-  test('精确比较完整 URL、query、fragment、canonicalRevision、generation 与 provenance', () => {
+  test('精确比较完整 URL、query、fragment、canonicalRevision、generation 与可加载性（无来源实例仍可加载）', () => {
     const base = buildTab();
     expect(cobrowserTabMatchesActionSnapshot(buildTab(), base)).toBe(true);
+    expect(cobrowserTabMatchesActionSnapshot(buildTab({ instances: [] }), base)).toBe(true);
     expect(
       cobrowserTabMatchesActionSnapshot(
         buildTab({ canonical_url: 'https://app.example.com/doc?v=2#top' }),
@@ -497,11 +558,21 @@ describe('cobrowserTabMatchesActionSnapshot & authorizedCobrowserActionSignature
       cobrowserTabMatchesActionSnapshot(buildTab({ canonical_revision: 2 }), base),
     ).toBe(false);
     expect(cobrowserTabMatchesActionSnapshot(buildTab({ generation: 2 }), base)).toBe(false);
-    expect(cobrowserTabMatchesActionSnapshot(buildTab({ instances: [] }), base)).toBe(false);
+    expect(
+      cobrowserTabMatchesActionSnapshot(buildTab({ canonical_url: 'flops://newtab' }), base),
+    ).toBe(false);
+    expect(
+      cobrowserTabMatchesActionSnapshot(buildTab({ canonical_url: 'javascript:alert(1)' }), base),
+    ).toBe(false);
 
     expect(authorizedCobrowserActionSignature([base])).not.toBe(
-      authorizedCobrowserActionSignature([buildTab({ canonical_url: 'https://app.example.com/doc?v=2#top' })]),
+      authorizedCobrowserActionSignature([
+        buildTab({ canonical_url: 'https://app.example.com/doc?v=2#top' }),
+      ]),
     );
-    expect(authorizedCobrowserActionSignature([buildTab({ instances: [] })])).toBe('');
+    expect(authorizedCobrowserActionSignature([buildTab({ instances: [] })])).not.toBe('');
+    expect(authorizedCobrowserActionSignature([buildTab({ canonical_url: 'flops://newtab' })])).toBe(
+      '',
+    );
   });
 });

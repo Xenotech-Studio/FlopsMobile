@@ -1,21 +1,16 @@
 /**
- * CoBrowser 真实标签与授权设备状态归一化（默认保守 / fail-closed 策略）。
+ * CoBrowser 共享标签与设备元数据归一化。
  *
- * 严格遵循真实服务端契约（cobrowser_store.py + executor_sharing.py + server.py）：
- *  1. 明确区分三类来源状态，禁止靠设备缺席猜测「已撤权」或「自有」：
- *     - `authorized_device`：关联设备存在于当前 `/api/local_executor/devices` 目录中、
- *       `shared === false`、非 `@shared:` 组合 ID 且具备浏览器能力；允许按 URL 安全规则本地打开。
- *     - `unverifiable_no_instance`：v2 共享标签保留了 `canonical_url` 但 `instances` 为空
- *       （例如桌面端执行 `close_shared_instance` 关掉最后一个实例后）；服务端 `_shared_public`
- *       不返回来源设备权威字段，无法核验来源，保守禁用打开/复制，但**不误称未授权**。
- *     - `neutral_newtab`：无设备绑定的桌面默认新标签页 `flops://newtab`（不可打开）。
- *  2. 明确区分两类过滤计数：
- *     - `excludedUnauthorizedCount`：有明确证据证明未授权（`@shared:` 组合 ID、`shared === true`
- *       或目录中明确不具备 `executor.browser*` 能力），严格隐藏；
- *     - `unverifiableDeviceCount`：标签引用了某 `device_id`，但该设备不在当前设备目录中
- *       （可能是离线注册过期、设备移除或权限变更——不臆测原因），从可操作列表中剔除并保守停用。
- *  3. 提供 `refilterCachedCobrowserTabs`：每轮设备目录更新成功后，必须在任何标签接口错误（如 503）
- *     提前返回之前立即同步重过滤现有缓存，确保失权或设备移除后旧标签绝对不可点击/打开/复制。
+ * 产品与安全边界：
+ *  1. 浏览器标签是系统按「当前登录账号 + 会话（conversation_id）」记录的共享对象；
+ *     来源设备（`instances[].device_id` / `executor_id`）及设备是否在线、是否为共享设备、
+ *     是否仍在线声明 `executor.browser*` 能力，均仅作为展示用元数据，绝不用于隐藏或禁止
+ *     手机在本地独立 WebView 中打开该会话的网页标签（来源设备缺失或桌面退出时同样可直接打开）。
+ *  2. 严格保留账号/会话隔离与 URL 安全校验：
+ *     - 严格校验 `conversation_id` 归属，绝不跨会话混入；
+ *     - 严格通过 `classifyCobrowserUrl` 拦截危险协议（`javascript:`/`file:`/`data:`/`blob:`）、
+ *       桌面内部页（`flops://newtab`）、远端回环（`localhost`/`127.0.0.1`）与内嵌凭据 URL；
+ *     - 每个网页都在手机本机独立 WebView 会话中加载，不共享桌面 Cookie，不依赖桌面进程或远端流。
  */
 import { classifyCobrowserUrl, type CobrowserUrlClassification } from './cobrowserUrl';
 
@@ -68,16 +63,15 @@ export type CobrowserDeviceInfo = {
   shared: boolean;
   hasBrowserCapability: boolean;
   hasSharedTabsV2Capability: boolean;
-  isAuthorizedBrowser: boolean;
 };
 
 export type CobrowserDeviceCatalog = {
   byId: Record<string, CobrowserDeviceInfo>;
   sharedDeviceIds: Set<string>;
-  authorizedBrowserDevices: CobrowserDeviceInfo[];
+  browserDevices: CobrowserDeviceInfo[];
   onlineBrowserDevices: CobrowserDeviceInfo[];
   offlineBrowserDevices: CobrowserDeviceInfo[];
-  /** 是否存在仅具备 v1 浏览器能力（无 shared_tabs.v2）的已授权自有桌面设备。 */
+  /** 是否存在仅具备 v1 浏览器能力（无 shared_tabs.v2）的桌面设备，用于空 v2 时的按需回退。 */
   hasLegacyOnlyBrowserDevice: boolean;
 };
 
@@ -86,12 +80,10 @@ export type CobrowserTabDeviceBadge = {
   deviceName: string;
   online: boolean;
   known: boolean;
+  shared?: boolean;
 };
 
-export type CobrowserTabProvenance =
-  | 'authorized_device'
-  | 'neutral_newtab'
-  | 'unverifiable_no_instance';
+export type CobrowserTabProvenance = 'shared_tab' | 'neutral_newtab';
 
 export type CobrowserTabItem = {
   /** React key 与本地选中标识（`shared:<id>` 或 `legacy:<id>`）。 */
@@ -113,19 +105,9 @@ export type CobrowserTabItem = {
 
 export type MergeCobrowserTabsResult = {
   tabs: CobrowserTabItem[];
-  /** 有明确证据表明未授权（共享设备 / 无浏览器能力）而被隐藏的标签数。 */
-  excludedUnauthorizedCount: number;
-  /** 关联设备不在当前设备目录中（无法核验归属或状态，不臆测撤权/自有）而被保守停用的标签数。 */
-  unverifiableDeviceCount: number;
-  /** 设备目录未验证时强制 fail-closed 拦截。 */
-  blockedUnverified: boolean;
 };
 
-export type CobrowserDeviceSummaryKind =
-  | 'unverified'
-  | 'online'
-  | 'all_offline'
-  | 'no_browser_device';
+export type CobrowserDeviceSummaryKind = 'online' | 'all_offline' | 'no_browser_device';
 
 export type CobrowserDeviceSummary = {
   kind: CobrowserDeviceSummaryKind;
@@ -157,7 +139,7 @@ function num(v: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-/** 对齐服务端 executor_sharing.is_shared_id：`&lt;did&gt;@shared:&lt;owner&gt;` 一律识别为共享执行端。 */
+/** 识别 `<did>@shared:<owner>` 共享执行端 ID（仅作设备元数据标识，不用于隐藏或拦截标签）。 */
 export function isSharedDeviceId(value: unknown): boolean {
   const s = str(value);
   const idx = s.indexOf(SHARED_DEVICE_ID_MARK);
@@ -180,7 +162,7 @@ export function normalizeCobrowserDevices(
 ): CobrowserDeviceCatalog {
   const byId: Record<string, CobrowserDeviceInfo> = {};
   const sharedDeviceIds = new Set<string>();
-  const authorizedBrowserDevices: CobrowserDeviceInfo[] = [];
+  const browserDevices: CobrowserDeviceInfo[] = [];
   const onlineBrowserDevices: CobrowserDeviceInfo[] = [];
   const offlineBrowserDevices: CobrowserDeviceInfo[] = [];
   let hasLegacyOnlyBrowserDevice = false;
@@ -198,7 +180,6 @@ export function normalizeCobrowserDevices(
     );
     const hasBrowserCapability =
       hasSharedTabsV2Capability || hasCapability(raw.capabilities, 'executor.browser');
-    const isAuthorizedBrowser = !shared && hasBrowserCapability;
     const deviceName =
       str(raw.device_name) || str(raw.hostname) || str(raw.name) || deviceId;
 
@@ -209,11 +190,10 @@ export function normalizeCobrowserDevices(
       shared,
       hasBrowserCapability,
       hasSharedTabsV2Capability,
-      isAuthorizedBrowser,
     };
     byId[deviceId] = info;
-    if (isAuthorizedBrowser) {
-      authorizedBrowserDevices.push(info);
+    if (hasBrowserCapability) {
+      browserDevices.push(info);
       if (online) onlineBrowserDevices.push(info);
       else offlineBrowserDevices.push(info);
       if (!hasSharedTabsV2Capability) {
@@ -225,7 +205,7 @@ export function normalizeCobrowserDevices(
   return {
     byId,
     sharedDeviceIds,
-    authorizedBrowserDevices,
+    browserDevices,
     onlineBrowserDevices,
     offlineBrowserDevices,
     hasLegacyOnlyBrowserDevice,
@@ -234,10 +214,9 @@ export function normalizeCobrowserDevices(
 
 export function summarizeCobrowserDevices(
   catalog: CobrowserDeviceCatalog | null,
-  devicesVerified: boolean,
 ): CobrowserDeviceSummary {
-  if (!devicesVerified || !catalog) {
-    return { kind: 'unverified', label: '设备授权暂不可验证', onlineCount: 0, offlineCount: 0 };
+  if (!catalog) {
+    return { kind: 'no_browser_device', label: '手机本机独立浏览', onlineCount: 0, offlineCount: 0 };
   }
   const onlineCount = catalog.onlineBrowserDevices.length;
   const offlineCount = catalog.offlineBrowserDevices.length;
@@ -252,53 +231,66 @@ export function summarizeCobrowserDevices(
     const label =
       offlineCount === 1
         ? `${catalog.offlineBrowserDevices[0].deviceName} 离线`
-        : '关联桌面设备均离线';
+        : '关联桌面设备当前离线';
     return { kind: 'all_offline', label, onlineCount: 0, offlineCount };
+  }
+  const allDevices = Object.values(catalog.byId);
+  if (allDevices.length > 0 && allDevices.every((d) => !d.online)) {
+    const label =
+      allDevices.length === 1 ? `${allDevices[0].deviceName} 离线` : '关联桌面设备当前离线';
+    return { kind: 'all_offline', label, onlineCount: 0, offlineCount: allDevices.length };
   }
   return {
     kind: 'no_browser_device',
-    label: '暂无可用桌面浏览器',
+    label: '手机本机独立浏览',
     onlineCount: 0,
     offlineCount: 0,
   };
 }
 
 /**
- * 判定是否需要顺序回退到 v1 `GET /api/cobrowser/windows`。
+ * 判定是否需要顺序回退到 v1 `GET /api/cobrowser/windows`：
+ * - v2 路由 404 时始终回退（不依赖设备目录在线或浏览器能力声明）；
+ * - v2 成功但为空且设备目录表明存在仅 v1 桌面端时按需回退。
  */
 export function shouldFallbackToLegacyCobrowserWindows(params: {
-  devicesVerified: boolean;
-  devices: CobrowserDeviceCatalog | null;
+  devices?: CobrowserDeviceCatalog | null;
   sharedRouteNotFound: boolean;
   sharedOk: boolean;
   sharedRawCount: number;
 }): boolean {
-  if (!params.devicesVerified || !params.devices) return false;
-  if (params.devices.authorizedBrowserDevices.length === 0) return false;
   if (params.sharedRouteNotFound) return true;
-  if (params.sharedOk && params.sharedRawCount === 0 && params.devices.hasLegacyOnlyBrowserDevice) {
+  if (
+    params.sharedOk &&
+    params.sharedRawCount === 0 &&
+    Boolean(params.devices?.hasLegacyOnlyBrowserDevice)
+  ) {
     return true;
   }
   return false;
 }
 
-type DeviceCheckOutcome =
-  | { status: 'authorized'; info: CobrowserDeviceInfo }
-  | { status: 'explicitly_unauthorized' }
-  | { status: 'absent_unverifiable' };
-
-function inspectDeviceAuthorization(
+function buildDeviceBadge(
   deviceId: string,
-  catalog: CobrowserDeviceCatalog,
-): DeviceCheckOutcome {
-  if (!deviceId) return { status: 'absent_unverifiable' };
-  if (isSharedDeviceId(deviceId) || catalog.sharedDeviceIds.has(deviceId)) {
-    return { status: 'explicitly_unauthorized' };
+  catalog: CobrowserDeviceCatalog | null | undefined,
+): CobrowserTabDeviceBadge {
+  const info = catalog?.byId[deviceId];
+  if (info) {
+    return {
+      deviceId: info.deviceId,
+      deviceName: info.deviceName,
+      online: info.online,
+      known: true,
+      shared: info.shared,
+    };
   }
-  const info = catalog.byId[deviceId];
-  if (!info) return { status: 'absent_unverifiable' };
-  if (!info.isAuthorizedBrowser) return { status: 'explicitly_unauthorized' };
-  return { status: 'authorized', info };
+  return {
+    deviceId,
+    deviceName: deviceId,
+    online: false,
+    known: false,
+    shared: isSharedDeviceId(deviceId),
+  };
 }
 
 function readableTitleFor(rawTitle: string, urlInfo: CobrowserUrlClassification): string {
@@ -315,37 +307,22 @@ export function mergeCobrowserTabs(params: {
   conversationId: string;
   sharedTabs: RawCobrowserSharedTab[] | null | undefined;
   legacyWindows: RawCobrowserLegacyWindow[] | null | undefined;
-  devices: CobrowserDeviceCatalog | null;
-  devicesVerified: boolean;
+  devices?: CobrowserDeviceCatalog | null;
 }): MergeCobrowserTabsResult {
   const cid = str(params.conversationId);
   if (!cid) {
-    return {
-      tabs: [],
-      excludedUnauthorizedCount: 0,
-      unverifiableDeviceCount: 0,
-      blockedUnverified: false,
-    };
-  }
-  if (!params.devicesVerified || !params.devices) {
-    return {
-      tabs: [],
-      excludedUnauthorizedCount: 0,
-      unverifiableDeviceCount: 0,
-      blockedUnverified: true,
-    };
+    return { tabs: [] };
   }
 
-  const catalog = params.devices;
+  const catalog = params.devices ?? null;
   const out: CobrowserTabItem[] = [];
   const seenKeys = new Set<string>();
-  let excludedUnauthorizedCount = 0;
-  let unverifiableDeviceCount = 0;
 
   for (const raw of Array.isArray(params.sharedTabs) ? params.sharedTabs : []) {
     if (!raw || typeof raw !== 'object') continue;
     const tabId = str(raw.shared_tab_id);
     const tabCid = str(raw.conversation_id);
+    // 严格会话隔离：绝不混入其他 conversation_id 的标签
     if (!tabId || (tabCid && tabCid !== cid)) continue;
     const key = `shared:${tabId}`;
     if (seenKeys.has(key)) continue;
@@ -358,108 +335,40 @@ export function mergeCobrowserTabs(params: {
     const rawInstances = Array.isArray(raw.instances)
       ? (raw.instances as RawCobrowserSharedInstance[])
       : [];
-    const authorizedBadges: CobrowserTabDeviceBadge[] = [];
+    const deviceBadges: CobrowserTabDeviceBadge[] = [];
     const seenDevIds = new Set<string>();
     let fallbackInstanceTitle = '';
-    let sawExplicitUnauthorized = false;
-    let sawAbsentDevice = false;
 
     for (const inst of rawInstances) {
       if (!inst || typeof inst !== 'object') continue;
       const did = str(inst.device_id);
-      const check = inspectDeviceAuthorization(did, catalog);
-      if (check.status === 'authorized') {
-        if (!seenDevIds.has(did)) {
-          seenDevIds.add(did);
-          authorizedBadges.push({
-            deviceId: check.info.deviceId,
-            deviceName: check.info.deviceName,
-            online: check.info.online,
-            known: true,
-          });
-        }
-        if (!fallbackInstanceTitle) {
-          const t = str(inst.last_known_title);
-          if (t) fallbackInstanceTitle = t;
-        }
-      } else if (check.status === 'explicitly_unauthorized') {
-        sawExplicitUnauthorized = true;
-      } else {
-        sawAbsentDevice = true;
+      if (did && !seenDevIds.has(did)) {
+        seenDevIds.add(did);
+        deviceBadges.push(buildDeviceBadge(did, catalog));
+      }
+      if (!fallbackInstanceTitle) {
+        const t = str(inst.last_known_title);
+        if (t) fallbackInstanceTitle = t;
       }
     }
 
-    // 情况 A：至少存在一个已验证自有浏览器设备实例
-    if (authorizedBadges.length > 0) {
-      const title = readableTitleFor(str(raw.title) || fallbackInstanceTitle, urlInfo);
-      seenKeys.add(key);
-      out.push({
-        key,
-        source: 'shared_v2',
-        id: tabId,
-        title,
-        rawUrl,
-        urlInfo,
-        provenance: 'authorized_device',
-        canonicalRevision,
-        generation,
-        devices: authorizedBadges,
-        hasOnlineDevice: authorizedBadges.some((b) => b.online),
-        updatedAt: num(raw.updated_at) || num(raw.created_at),
-      });
-      continue;
-    }
-
-    // 情况 B：无设备实例（instances 为空）
-    if (rawInstances.length === 0) {
-      if (urlInfo.kind === 'internal' && urlInfo.isNewtab) {
-        if (catalog.authorizedBrowserDevices.length > 0) {
-          seenKeys.add(key);
-          out.push({
-            key,
-            source: 'shared_v2',
-            id: tabId,
-            title: readableTitleFor(str(raw.title), urlInfo),
-            rawUrl,
-            urlInfo,
-            provenance: 'neutral_newtab',
-            canonicalRevision,
-            generation,
-            devices: [],
-            hasOnlineDevice: false,
-            updatedAt: num(raw.updated_at) || num(raw.created_at),
-          });
-        } else {
-          unverifiableDeviceCount += 1;
-        }
-        continue;
-      }
-      // 服务端允许关闭最后一个设备实例后保留 canonical_url 且 instances=[]，
-      // 但 _shared_public 无来源设备权威字段：保守展示为「无法验证来源」并禁用打开/复制，绝不误判未授权。
-      seenKeys.add(key);
-      out.push({
-        key,
-        source: 'shared_v2',
-        id: tabId,
-        title: readableTitleFor(str(raw.title), urlInfo),
-        rawUrl,
-        urlInfo,
-        provenance: 'unverifiable_no_instance',
-        canonicalRevision,
-        generation,
-        devices: [],
-        hasOnlineDevice: false,
-        updatedAt: num(raw.updated_at) || num(raw.created_at),
-      });
-      continue;
-    }
-
-    // 情况 C：有实例但全部未能通过已授权自有设备校验
-    if (sawExplicitUnauthorized && !sawAbsentDevice) {
-      excludedUnauthorizedCount += 1;
-    } else {
-      unverifiableDeviceCount += 1;
-    }
+    const isNeutralNewtab = urlInfo.kind === 'internal' && urlInfo.isNewtab;
+    const title = readableTitleFor(str(raw.title) || fallbackInstanceTitle, urlInfo);
+    seenKeys.add(key);
+    out.push({
+      key,
+      source: 'shared_v2',
+      id: tabId,
+      title,
+      rawUrl,
+      urlInfo,
+      provenance: isNeutralNewtab ? 'neutral_newtab' : 'shared_tab',
+      canonicalRevision,
+      generation,
+      devices: deviceBadges,
+      hasOnlineDevice: deviceBadges.some((b) => b.online),
+      updatedAt: num(raw.updated_at) || num(raw.created_at),
+    });
   }
 
   for (const raw of Array.isArray(params.legacyWindows) ? params.legacyWindows : []) {
@@ -468,156 +377,66 @@ export function mergeCobrowserTabs(params: {
     if (!wid) continue;
     const ownerCid = str(raw.owner_conversation_id);
     const sharedWith = Array.isArray(raw.shared_with) ? raw.shared_with.map(str) : [];
+    // 严格会话隔离
     if (ownerCid !== cid && !sharedWith.includes(cid)) continue;
 
     const key = `legacy:${wid}`;
     if (seenKeys.has(key)) continue;
 
-    if (wid.includes(SHARED_DEVICE_ID_MARK)) {
-      excludedUnauthorizedCount += 1;
-      continue;
-    }
-
     const eid = str(raw.executor_id);
     const rawUrl = raw.special === 'newtab' ? 'flops://newtab' : str(raw.url);
     const urlInfo = classifyCobrowserUrl(rawUrl);
+    const isNeutralNewtab =
+      raw.special === 'newtab' || (urlInfo.kind === 'internal' && urlInfo.isNewtab);
+    const devices = eid ? [buildDeviceBadge(eid, catalog)] : [];
 
-    if ((raw.special === 'newtab' || (urlInfo.kind === 'internal' && urlInfo.isNewtab)) && !eid) {
-      if (catalog.authorizedBrowserDevices.length > 0) {
-        seenKeys.add(key);
-        out.push({
-          key,
-          source: 'legacy_v1',
-          id: wid,
-          title: readableTitleFor(str(raw.title), urlInfo),
-          rawUrl,
-          urlInfo,
-          provenance: 'neutral_newtab',
-          canonicalRevision: 0,
-          generation: 0,
-          devices: [],
-          hasOnlineDevice: false,
-          updatedAt: num(raw.updated_at) || num(raw.created_at),
-        });
-      } else {
-        unverifiableDeviceCount += 1;
-      }
-      continue;
-    }
-
-    const check = inspectDeviceAuthorization(eid, catalog);
-    if (check.status === 'authorized') {
-      seenKeys.add(key);
-      out.push({
-        key,
-        source: 'legacy_v1',
-        id: wid,
-        title: readableTitleFor(str(raw.title), urlInfo),
-        rawUrl,
-        urlInfo,
-        provenance: 'authorized_device',
-        canonicalRevision: 0,
-        generation: 0,
-        devices: [
-          {
-            deviceId: check.info.deviceId,
-            deviceName: check.info.deviceName,
-            online: check.info.online,
-            known: true,
-          },
-        ],
-        hasOnlineDevice: check.info.online,
-        updatedAt: num(raw.updated_at) || num(raw.created_at),
-      });
-    } else if (check.status === 'explicitly_unauthorized') {
-      excludedUnauthorizedCount += 1;
-    } else {
-      unverifiableDeviceCount += 1;
-    }
+    seenKeys.add(key);
+    out.push({
+      key,
+      source: 'legacy_v1',
+      id: wid,
+      title: readableTitleFor(str(raw.title), urlInfo),
+      rawUrl,
+      urlInfo,
+      provenance: isNeutralNewtab ? 'neutral_newtab' : 'shared_tab',
+      canonicalRevision: 0,
+      generation: 0,
+      devices,
+      hasOnlineDevice: devices.some((b) => b.online),
+      updatedAt: num(raw.updated_at) || num(raw.created_at),
+    });
   }
 
-  return {
-    tabs: out,
-    excludedUnauthorizedCount,
-    unverifiableDeviceCount,
-    blockedUnverified: false,
-  };
+  return { tabs: out };
 }
 
 /**
- * 设备目录更新成功后、任何标签接口失败（如 503）提前返回之前，
- * 立即用最新设备目录重过滤已缓存标签，确保被移除或失权设备的旧缓存绝不可继续打开/复制。
+ * 设备目录到达或刷新后，仅同步更新已有缓存标签的设备名称与在线状态元数据，
+ * 绝不因设备离线、退出、缺失、共享或无浏览器能力而隐藏或卸载已打开标签。
  */
-export function refilterCachedCobrowserTabs(
+export function enrichCobrowserTabsWithDevices(
   cachedTabs: CobrowserTabItem[],
-  catalog: CobrowserDeviceCatalog,
-): MergeCobrowserTabsResult {
-  const out: CobrowserTabItem[] = [];
-  let excludedUnauthorizedCount = 0;
-  let unverifiableDeviceCount = 0;
-
-  for (const tab of cachedTabs) {
-    if (tab.provenance === 'unverifiable_no_instance') {
-      out.push(tab);
-      continue;
-    }
-    if (tab.provenance === 'neutral_newtab') {
-      if (catalog.authorizedBrowserDevices.length > 0) {
-        out.push(tab);
-      } else {
-        unverifiableDeviceCount += 1;
-      }
-      continue;
-    }
-
-    const stillAuthorized: CobrowserTabDeviceBadge[] = [];
-    let sawExplicitUnauthorized = false;
-    let sawAbsentDevice = false;
-
-    for (const dev of tab.devices) {
-      const check = inspectDeviceAuthorization(dev.deviceId, catalog);
-      if (check.status === 'authorized') {
-        stillAuthorized.push({
-          deviceId: check.info.deviceId,
-          deviceName: check.info.deviceName,
-          online: check.info.online,
-          known: true,
-        });
-      } else if (check.status === 'explicitly_unauthorized') {
-        sawExplicitUnauthorized = true;
-      } else {
-        sawAbsentDevice = true;
-      }
-    }
-
-    if (stillAuthorized.length > 0) {
-      out.push({
-        ...tab,
-        devices: stillAuthorized,
-        hasOnlineDevice: stillAuthorized.some((b) => b.online),
-      });
-    } else if (sawExplicitUnauthorized && !sawAbsentDevice) {
-      excludedUnauthorizedCount += 1;
-    } else {
-      unverifiableDeviceCount += 1;
-    }
-  }
-
-  return {
-    tabs: out,
-    excludedUnauthorizedCount,
-    unverifiableDeviceCount,
-    blockedUnverified: false,
-  };
+  catalog: CobrowserDeviceCatalog | null,
+): CobrowserTabItem[] {
+  if (!catalog || cachedTabs.length === 0) return cachedTabs;
+  return cachedTabs.map((tab) => {
+    if (tab.devices.length === 0) return tab;
+    const nextDevices = tab.devices.map((dev) => buildDeviceBadge(dev.deviceId, catalog));
+    return {
+      ...tab,
+      devices: nextDevices,
+      hasOnlineDevice: nextDevices.some((b) => b.online),
+    };
+  });
 }
 
 export function canLoadCobrowserTabInWebView(tab: CobrowserTabItem): boolean {
-  return tab.provenance === 'authorized_device' && tab.urlInfo.canLoadInWebView;
+  return tab.provenance !== 'neutral_newtab' && tab.urlInfo.canLoadInWebView;
 }
 
 /**
- * 精确核验当前最新授权标签是否与某次操作捕获的快照完全一致（含完整 URL、query/fragment、
- * generation、canonicalRevision 与 provenance）。
+ * 精确核验当前最新标签是否与某次操作捕获的快照完全一致（含完整 URL、query/fragment、
+ * generation、canonicalRevision 与可加载状态），防止旧闭包跨版本/URL 变更误触。
  */
 export function cobrowserTabMatchesActionSnapshot(
   latest: CobrowserTabItem,
@@ -625,8 +444,9 @@ export function cobrowserTabMatchesActionSnapshot(
 ): boolean {
   return (
     latest.key === captured.key &&
-    latest.provenance === 'authorized_device' &&
-    captured.provenance === 'authorized_device' &&
+    canLoadCobrowserTabInWebView(latest) &&
+    canLoadCobrowserTabInWebView(captured) &&
+    latest.provenance === captured.provenance &&
     latest.generation === captured.generation &&
     latest.canonicalRevision === captured.canonicalRevision &&
     latest.rawUrl === captured.rawUrl &&
@@ -635,16 +455,13 @@ export function cobrowserTabMatchesActionSnapshot(
   );
 }
 
-/** 生成已授权可加载标签的指纹，用于检测失权、降级无实例、重授权或 URL/版本变化。 */
+/** 生成可加载标签的指纹，用于检测 URL、代次或修订号变化。 */
 export function authorizedCobrowserActionSignature(list: CobrowserTabItem[]): string {
   return list
-    .filter((t) => t.provenance === 'authorized_device')
+    .filter((t) => canLoadCobrowserTabInWebView(t))
     .map(
       (t) =>
-        `${t.key}|${t.generation}|${t.canonicalRevision}|${t.rawUrl}|${t.urlInfo.loadUrl ?? ''}|${t.devices
-          .map((d) => d.deviceId)
-          .sort()
-          .join(',')}`,
+        `${t.key}|${t.generation}|${t.canonicalRevision}|${t.rawUrl}|${t.urlInfo.loadUrl ?? ''}`,
     )
     .join('\n');
 }

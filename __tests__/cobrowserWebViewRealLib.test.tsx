@@ -177,7 +177,6 @@ function makeTab(url: string) {
   return mergeCobrowserTabs({
     conversationId: 'conv-1',
     devices: OWNED_CATALOG,
-    devicesVerified: true,
     sharedTabs: [
       {
         shared_tab_id: 't1',

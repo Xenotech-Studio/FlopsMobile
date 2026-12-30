@@ -757,7 +757,6 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
     const merged = mergeCobrowserTabs({
       conversationId,
       devices,
-      devicesVerified: true,
       sharedTabs: [
         {
           shared_tab_id: 't1',
@@ -781,21 +780,17 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
       refreshing: false,
       authExpired: false,
       forbiddenError: null,
-      deviceVerifyError: null,
       error: null,
       tabs,
       tabKeys: tabs.map((t) => t.key),
       tabByKey,
       remoteSelectedKey: tabs[0].key,
       deviceSummary: {
-        totalDevices: 1,
-        onlineDevices: 1,
-        authorizedBrowserDevices: 1,
-        onlineAuthorizedBrowserDevices: 1,
-        sharedDevices: 0,
+        kind: 'online' as const,
+        label: 'MacBook Pro 在线',
+        onlineCount: 1,
+        offlineCount: 0,
       },
-      excludedUnauthorizedCount: 0,
-      unverifiableDeviceCount: 0,
       refresh: jest.fn(),
     };
   }

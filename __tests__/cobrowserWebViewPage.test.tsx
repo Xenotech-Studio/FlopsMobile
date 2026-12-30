@@ -1,7 +1,8 @@
 /**
  * CobrowserWebViewPage & CobrowserStatusPage 真实组件测试：
  *  - 已授权 http(s)/内网标签直接在上区挂载应用内 <WebView>，严守安全属性与零 Flops 授权头；
- *  - unverifiable_no_instance、localhost、内部页、含 userinfo、危险协议绝不挂载 <WebView>；
+ *  - localhost、内部页、含 userinfo、危险协议绝不挂载 <WebView>；
+ *  - 桌面端退出/离线、共享设备、无浏览器能力或无来源实例标签直接挂载 <WebView> 并在手机本机独立打开；
  *  - 页面内跳转（onShouldStartLoadWithRequest）与弹窗（onOpenWindow）按白名单放行/拦截；
  *  - 地址栏纯本地导航、输入校验与一键“原页”复位（不写回桌面/服务端）；
  *  - Android 物理返回键优先执行网页后退；iOS ATS 明文 HTTP 失败提供“改用 HTTPS 重试”；
@@ -189,7 +190,6 @@ function makeTab(url: string, extra: Record<string, unknown> = {}) {
   return mergeCobrowserTabs({
     conversationId: 'conv-1',
     devices: OWNED_CATALOG,
-    devicesVerified: true,
     sharedTabs: [
       {
         shared_tab_id: 't1',
@@ -315,12 +315,11 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
   });
 
   test.each([
-    ['unverifiable_no_instance', 'https://docs.example.com/orphan', { instances: [] }],
     ['remote_loopback', 'http://localhost:3000/app', {}],
     ['internal', 'flops://newtab', {}],
     ['credentials_embedded', 'https://alice:secret@example.com/private', {}],
     ['dangerous', 'javascript:alert(1)', {}],
-  ])('%s 标签绝不挂载 <WebView>，且诚实说明原因（无实例不误称未授权）', async (_label, url, extra) => {
+  ])('%s 标签绝不挂载 <WebView>，且诚实说明原因（不泄露敏感凭据）', async (_label, url, extra) => {
     const tab = makeTab(url, extra);
     let tree!: TestRenderer.ReactTestRenderer;
     await act(async () => {
@@ -340,10 +339,42 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     expect(mockWebViewPropsLog).toHaveLength(0);
     const text = collectAllText(tree);
     expect(text).not.toContain('secret');
-    if (_label === 'unverifiable_no_instance') {
-      expect(text).toContain('无法验证来源');
-      expect(text).not.toContain('未授权');
-    }
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
+  test.each([
+    ['missing_source', 'https://docs.example.com/orphan', { instances: [] }],
+    ['shared_device', 'https://docs.example.com/shared', { instances: [{ device_id: 'mac-2@shared:u2' }] }],
+    ['absent_device', 'https://docs.example.com/exited', { instances: [{ device_id: 'dev-exited-mac' }] }],
+  ])('%s 标签直接挂载本地 <WebView> 独立打开，不因缺少在线来源设备而禁用', async (_label, url, extra) => {
+    const tab = makeTab(url, extra);
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          isFocused
+          deviceSummary={{
+            kind: 'no_browser_device',
+            label: '桌面端未在线',
+            onlineCount: 0,
+            offlineCount: 0,
+          }}
+          onRefreshTabs={jest.fn()}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+
+    expect(mockWebViewPropsLog.length).toBeGreaterThan(0);
+    const wvProps = mockWebViewPropsLog[mockWebViewPropsLog.length - 1];
+    expect(wvProps.source).toEqual({ uri: url });
+    expect(wvProps.sharedCookiesEnabled).toBe(false);
 
     await act(async () => {
       tree.unmount();
@@ -1190,7 +1221,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         uri: 'https://u1.example.com/page?v=1#top',
       });
 
-      // 5) 权限撤销（unverifiable_no_instance）再恢复同 URL → 撤权前旧闭包永久失效，新按钮正常
+      // 5) 不可加载态切换（如退回 flops://newtab）再恢复同 URL → 切换前旧闭包永久失效，新按钮正常
       toggleNonce += 1;
       await act(async () => {
         tree.update(
@@ -1210,8 +1241,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
       });
       const preRevokeReload = findPressable(tree, 'cobrowser-reload-btn').props
         .onPress as () => void;
-      const tabRevoked = makeTab('https://u1.example.com/page?v=1#top', {
-        instances: [],
+      const tabRevoked = makeTab('flops://newtab', {
         canonical_revision: 1,
         generation: 1,
       });
@@ -1230,7 +1260,7 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
           />,
         );
       });
-      expect(tree.root.findAllByProps({ testID: 'cobrowser-webview-unverifiable' }).length).toBeGreaterThan(0);
+      expect(tree.root.findAllByProps({ testID: 'cobrowser-webview-blocked-internal' }).length).toBeGreaterThan(0);
       await act(async () => {
         tree.update(
           <CobrowserWebViewPage
@@ -3222,11 +3252,11 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
         right: 0,
       });
 
-      // 7) 失权（canLoad 变 false）与卸载：立即取消当前 nativeID
+      // 7) 不可加载（canLoad 变 false）与跨账号切换：立即取消当前 nativeID
       cancelObscuredBottomInset.mockClear();
       const revokedTab = {
         ...tab,
-        provenance: 'unverifiable_no_instance' as const,
+        provenance: 'neutral_newtab' as const,
         devices: [],
         hasOnlineDevice: false,
       };
@@ -4614,23 +4644,19 @@ describe('CobrowserStatusPage: 各类状态槽位诚实展示', () => {
     refreshing: false,
     authExpired: false,
     forbiddenError: null,
-    deviceVerifyError: null,
     error: null,
     deviceSummary: ONLINE_SUMMARY,
-    excludedUnauthorizedCount: 0,
-    unverifiableDeviceCount: 0,
     onRefresh: jest.fn(),
     topInset: 80,
     viewportBottomInset: 260,
   };
 
-  test('精确区分登录失效、403、设备目录验证失败、无法验证来源与空态', async () => {
+  test('精确区分登录失效、403、网络错误、加载中与空态（不再展示设备授权隐藏拦截页）', async () => {
     const cases: Array<[string, Partial<CobrowserStatusPageProps>, string]> = [
       ['cobrowser-auth-state', { authExpired: true }, '需要重新登录'],
       ['cobrowser-forbidden-state', { forbiddenError: 'Forbidden 403' }, '无权访问'],
-      ['cobrowser-device-verify-error', { deviceVerifyError: '目录超时' }, '暂时无法验证设备授权'],
-      ['cobrowser-source-unverifiable', { unverifiableDeviceCount: 2 }, '无法核验来源'],
-      ['cobrowser-unauthorized-filtered', { excludedUnauthorizedCount: 1 }, '已隐藏 1 个'],
+      ['cobrowser-error', { error: '网络超时' }, '获取浏览器标签失败'],
+      ['cobrowser-loading', { loading: true, hasLoaded: false }, '正在同步浏览器标签'],
       ['cobrowser-empty', {}, '暂无浏览器标签页'],
     ];
 
@@ -4640,7 +4666,9 @@ describe('CobrowserStatusPage: 各类状态槽位诚实展示', () => {
         tree = TestRenderer.create(<CobrowserStatusPage {...baseProps} {...override} />);
       });
       expect(tree.root.findAllByProps({ testID }).length).toBeGreaterThan(0);
-      expect(collectAllText(tree)).toContain(expectedText);
+      const text = collectAllText(tree);
+      expect(text).toContain(expectedText);
+      expect(text).not.toContain('已授权的浏览器标签');
       await act(async () => {
         tree.unmount();
       });
@@ -5901,8 +5929,8 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
       });
       expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' })).toHaveLength(0);
 
-      // ── 7) 撤权后再恢复授权（provenance unverifiable_no_instance -> verified）：
-      //       撤权立即取消在途刷新并推进 authEpoch，恢复后旧 T8 晚到回执零状态污染且零重投
+      // ── 7) 不可加载态切换后再恢复（provenance neutral_newtab -> shared_tab）：
+      //       切换立即取消在途刷新并推进 authEpoch，恢复后旧 T8 晚到回执零状态污染且零重投
       await act(async () => {
         tree.update(renderPage(baseTab, 2));
       });
@@ -5916,7 +5944,7 @@ describe('CobrowserBottomDock: 左右箭头视觉居中与触摸热区', () => {
       cancelSpy.mockClear();
       const revokedTab: CobrowserTabItem = {
         ...baseTab,
-        provenance: 'unverifiable_no_instance',
+        provenance: 'neutral_newtab',
       };
       await act(async () => {
         tree.update(renderPage(revokedTab, 2));

@@ -22,8 +22,9 @@
  *       2) 两端 `onShouldStartLoadWithRequest` 仅覆盖导航请求（iOS `decidePolicyForNavigationAction`、
  *          Android `shouldOverrideUrlLoading`），不覆盖子资源加载（`<img>`/`<script>`/`fetch`/XHR），
  *          且 Android 不透传 `isForMainFrame`（本组件按最严格主框架规则兜底）。
- *     - 对 `unverifiable_no_instance`、`internal`、`remote_loopback`、`credentials_embedded` 与
- *       `dangerous` 初始地址绝不挂载 `<WebView>`。 */
+ *     - 对 `internal`、`remote_loopback`、`credentials_embedded` 与
+ *       `dangerous` 初始地址绝不挂载 `<WebView>`；来源设备离线/缺失/共享的合法 http(s) 共享标签
+ *       直接在手机本地 WebView 独立加载。 */
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
@@ -1703,11 +1704,8 @@ export type CobrowserStatusPageProps = {
   refreshing: boolean;
   authExpired: boolean;
   forbiddenError: string | null;
-  deviceVerifyError: string | null;
   error: string | null;
   deviceSummary: CobrowserDeviceSummary;
-  excludedUnauthorizedCount: number;
-  unverifiableDeviceCount: number;
   onRefresh: () => void;
   topInset: number;
   viewportBottomInset: number;
@@ -1743,7 +1741,6 @@ type ProcessTerminatedState = {
 };
 
 function nonLoadableIcon(tab: CobrowserTabItem): React.ComponentProps<typeof Ionicons>['name'] {
-  if (tab.provenance === 'unverifiable_no_instance') return 'help-circle-outline';
   switch (tab.urlInfo.kind) {
     case 'remote_loopback':
       return 'laptop-outline';
@@ -1759,24 +1756,22 @@ function nonLoadableIcon(tab: CobrowserTabItem): React.ComponentProps<typeof Ion
 }
 
 function formatDeviceLine(tab: CobrowserTabItem): string {
-  if (tab.provenance === 'unverifiable_no_instance') {
-    return '来源设备：无活跃设备实例（无法核验归属）';
-  }
   if (tab.urlInfo.kind === 'internal' && tab.urlInfo.isNewtab && tab.devices.length === 0) {
     return '桌面端通用默认页（未绑定特定电脑）';
   }
   if (tab.devices.length === 0) {
-    return '未关联到已授权桌面设备';
+    return '来源设备：未记录或已退出（手机本机独立打开）';
   }
   if (tab.devices.length === 1) {
     const d = tab.devices[0];
-    return `来源设备：${d.deviceName}（${d.online ? '在线' : '离线'}）`;
+    const statusText = d.known ? (d.online ? '在线' : '离线') : '未在线';
+    return `来源设备：${d.deviceName}（${statusText}）`;
   }
   const onlineNames = tab.devices.filter((d) => d.online).map((d) => d.deviceName);
   if (onlineNames.length > 0) {
     return `来源设备：${onlineNames.join('、')} 在线（共 ${tab.devices.length} 台）`;
   }
-  return `来源设备：${tab.devices.map((d) => d.deviceName).join('、')}（均离线）`;
+  return `来源设备：${tab.devices.map((d) => d.deviceName).join('、')}（当前未在线）`;
 }
 
 function compactUrlLabel(rawUrl: string): string {
@@ -5620,11 +5615,8 @@ export function CobrowserWebViewPage({
 
   // ── 不可在应用内 WebView 加载的标签（严禁挂载 <WebView>） ──
   if (!canLoad || !activeLoadUrl || !webViewSource) {
-    const isUnverifiable = tab.provenance === 'unverifiable_no_instance';
-    const badgeText = isUnverifiable ? '无法验证来源' : tab.urlInfo.badge;
-    const explanationText = isUnverifiable
-      ? '该共享标签目前没有活跃设备实例，现有服务端接口未返回来源设备字段，无法核验归属，已保守停用应用内加载。请在电脑端重新打开该标签后再刷新。'
-      : tab.urlInfo.explanation;
+    const badgeText = tab.urlInfo.badge;
+    const explanationText = tab.urlInfo.explanation;
 
     return (
       <View
@@ -5632,9 +5624,7 @@ export function CobrowserWebViewPage({
           styles.blockedWrap,
           { paddingTop: topInset + 16, paddingBottom: viewportBottomInset + 16 },
         ]}
-        testID={
-          isUnverifiable ? 'cobrowser-webview-unverifiable' : `cobrowser-webview-blocked-${tab.urlInfo.kind}`
-        }
+        testID={`cobrowser-webview-blocked-${tab.urlInfo.kind}`}
       >
         <View style={styles.blockedCard}>
           <Ionicons
@@ -5914,11 +5904,8 @@ export function CobrowserStatusPage({
   refreshing,
   authExpired,
   forbiddenError,
-  deviceVerifyError,
   error,
   deviceSummary,
-  excludedUnauthorizedCount,
-  unverifiableDeviceCount,
   onRefresh,
   topInset,
   viewportBottomInset,
@@ -5929,7 +5916,7 @@ export function CobrowserStatusPage({
   const [appState, setAppState] = useState<AppStateStatus>(AppState.currentState || 'active');
   const isStatusActive = workspaceVisible && isFocused && isAppStateForeground(appState);
   const statusOwner = `${accountKey}::${conversationId}`;
-  const statusFingerprint = `${statusOwner}|${hasSession ? '1' : '0'}|${authExpired ? '1' : '0'}|${forbiddenError ?? ''}|${deviceVerifyError ?? ''}|${error ?? ''}`;
+  const statusFingerprint = `${statusOwner}|${hasSession ? '1' : '0'}|${authExpired ? '1' : '0'}|${forbiddenError ?? ''}|${error ?? ''}`;
 
   const mountedRef = useRef(true);
   const workspaceVisibleRef = useRef(workspaceVisible);
@@ -6018,7 +6005,7 @@ export function CobrowserStatusPage({
     return (
       <View style={containerStyle} testID="cobrowser-loading">
         <ActivityIndicator size="small" color={colors.textSecondary} />
-        <Text style={styles.loadingText}>正在验证设备授权并同步浏览器标签…</Text>
+        <Text style={styles.loadingText}>正在同步浏览器标签…</Text>
       </View>
     );
   }
@@ -6038,29 +6025,6 @@ export function CobrowserStatusPage({
             testID="cobrowser-status-refresh-btn"
           >
             <Text style={styles.actionBtnText}>{refreshing ? '刷新中…' : '重新检查'}</Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-    );
-  }
-
-  if (deviceVerifyError) {
-    return (
-      <View style={containerStyle} testID="cobrowser-device-verify-error">
-        <View style={styles.blockedCard}>
-          <Ionicons name="warning-outline" size={36} color={colors.textSecondary} style={styles.blockedIcon} />
-          <Text style={styles.blockedTitle}>暂时无法验证设备授权</Text>
-          <Text style={styles.blockedExplanation}>
-            {deviceVerifyError}。为避免展示或加载未授权设备的标签页，当前已暂不加载网页。
-          </Text>
-          <TouchableOpacity
-            style={styles.actionBtn}
-            onPress={handleStatusRefresh}
-            disabled={refreshing}
-            activeOpacity={0.7}
-            testID="cobrowser-status-refresh-btn"
-          >
-            <Text style={styles.actionBtnText}>{refreshing ? '重试中…' : '重试验证'}</Text>
           </TouchableOpacity>
         </View>
       </View>
@@ -6088,58 +6052,10 @@ export function CobrowserStatusPage({
     );
   }
 
-  if (unverifiableDeviceCount > 0) {
-    return (
-      <View style={containerStyle} testID="cobrowser-source-unverifiable">
-        <View style={styles.blockedCard}>
-          <Ionicons name="help-circle-outline" size={36} color={colors.textSecondary} style={styles.blockedIcon} />
-          <Text style={styles.blockedTitle}>存在无法核验来源的标签</Text>
-          <Text style={styles.blockedExplanation}>
-            已检测到 {unverifiableDeviceCount} 个标签所关联的设备不在当前设备列表中（可能是设备离线过期或状态变更），已保守停用应用内加载。
-          </Text>
-          <TouchableOpacity
-            style={styles.actionBtn}
-            onPress={handleStatusRefresh}
-            disabled={refreshing}
-            activeOpacity={0.7}
-            testID="cobrowser-status-refresh-btn"
-          >
-            <Text style={styles.actionBtnText}>{refreshing ? '刷新中…' : '刷新检查'}</Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-    );
-  }
-
-  if (excludedUnauthorizedCount > 0) {
-    return (
-      <View style={containerStyle} testID="cobrowser-unauthorized-filtered">
-        <View style={styles.blockedCard}>
-          <Ionicons name="shield-checkmark-outline" size={36} color={colors.textSecondary} style={styles.blockedIcon} />
-          <Text style={styles.blockedTitle}>暂无已授权的浏览器标签</Text>
-          <Text style={styles.blockedExplanation}>
-            已隐藏 {excludedUnauthorizedCount} 个来自共享或无浏览器授权设备的标签页。
-          </Text>
-          <TouchableOpacity
-            style={styles.actionBtn}
-            onPress={handleStatusRefresh}
-            disabled={refreshing}
-            activeOpacity={0.7}
-            testID="cobrowser-status-refresh-btn"
-          >
-            <Text style={styles.actionBtnText}>{refreshing ? '刷新中…' : '刷新'}</Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-    );
-  }
-
   const emptyHint =
-    deviceSummary.kind === 'no_browser_device'
-      ? '当前账号下暂无具备 CoBrowser 能力的桌面设备。在电脑端打开浏览器标签后，每个标签页都会作为独立页签出现在这里并直接内置加载。'
-      : deviceSummary.kind === 'all_offline'
-        ? '已授权桌面设备当前离线，且该对话暂无已同步的浏览器标签页。'
-        : '当前对话还没有打开的 CoBrowser 标签页。在电脑端或由 Agent 打开网页后，每个标签页都会作为底部走马灯中的独立页签直接加载。';
+    deviceSummary.kind === 'all_offline'
+      ? '当前对话暂无共享浏览器标签页（桌面设备当前离线，已有共享标签均会直接在本机独立加载）。'
+      : '当前对话还没有打开的 CoBrowser 标签页。在电脑端或由 Agent 打开网页后，每个标签页都会作为底部走马灯中的独立页签直接在本机加载。';
 
   return (
     <View style={containerStyle} testID="cobrowser-empty">
@@ -6149,7 +6065,7 @@ export function CobrowserStatusPage({
         <Text style={styles.blockedExplanation}>{emptyHint}</Text>
         <TouchableOpacity
           style={styles.actionBtn}
-          onPress={onRefresh}
+          onPress={handleStatusRefresh}
           disabled={refreshing}
           activeOpacity={0.7}
           testID="cobrowser-status-refresh-btn"

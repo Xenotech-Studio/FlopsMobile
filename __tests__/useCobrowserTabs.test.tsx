@@ -1,10 +1,11 @@
 /**
- * useCobrowserTabs 并发授权、独立请求即时结算与会话/账号切换回归测试：
- *  - 设备目录 401/403/500 先返回而 v2 挂起永不结束时，立即同步清空旧缓存并 abort 在途请求；
- *  - 设备目录移除原设备而 v2 挂起或 503 时，立即同步重过滤旧缓存，绝不残留失权标签；
- *  - v2 返回 403 而设备目录挂起时，立即失效旧缓存并 abort；
- *  - 不与 v1 并发；仅在旧版服务端（v2 404）或 v2 空且存在仅支持 v1 的自有设备时顺序回退 v1；
- *  - 账号/会话切换当帧同步清空可见标签，SSE 事件实时收敛，无实例 canonical 保守保留为不可加载态。
+ * useCobrowserTabs 共享标签加载、设备目录解耦与会话/账号切换回归测试：
+ *  - 桌面端退出/离线、共享设备、无浏览器能力、无来源实例（instances=[]）及设备目录 403/500/挂起时，
+ *    均不影响当前会话合法浏览器标签直接加载；
+ *  - 设备目录 401（账号登录态失效）仍立即清空旧缓存并 abort 在途请求；
+ *  - v2 返回 403（会话无权访问）而设备目录挂起时，立即失效旧缓存并 abort；
+ *  - 不与 v1 并发；仅在旧版服务端（v2 404）或 v2 空且存在仅支持 v1 设备时顺序回退 v1；
+ *  - 注销、账号/会话切换当帧同步清空可见标签，旧 refresh 闭包与迟到旧响应彻底拒绝，SSE 事件实时收敛。
  */
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
@@ -133,19 +134,36 @@ describe('useCobrowserTabs: 独立并发结算、fail-closed 与协议回退', (
     mockStreamConnected = true;
   });
 
-  test('目录先返回 403 而 v2 永不结束时，立即清空旧缓存并 abort 在途 v2 请求', async () => {
-    mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
+  test('设备目录 403/500 或挂起时不阻塞本会话标签直接加载（含桌面退出/共享/无来源标签），但目录 401 立即触发登录失效', async () => {
+    // 1) 设备目录返回 500，但 v2 正常返回来自已退出/离线、共享、无来源设备及合法标签：全部立即加载
+    mockGetDevices.mockRejectedValueOnce(
+      new CobrowserApiError('Device catalog down', { status: 500, code: 'http_error' }),
+    );
     mockGetSharedTabs.mockResolvedValueOnce({
       shared_tabs: [
         {
-          shared_tab_id: 't1',
+          shared_tab_id: 't-offline',
           conversation_id: 'conv-1',
-          canonical_url: 'https://docs.example.com/a',
-          title: 'Doc A',
-          instances: [{ device_id: 'dev-mac' }],
+          canonical_url: 'https://docs.example.com/offline',
+          title: 'Offline Desktop Tab',
+          instances: [{ device_id: 'dev-exited' }],
+        },
+        {
+          shared_tab_id: 't-shared',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://docs.example.com/shared',
+          title: 'Shared Device Tab',
+          instances: [{ device_id: 'mac-b@shared:owner_u2' }],
+        },
+        {
+          shared_tab_id: 't-no-source',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://docs.example.com/no-source',
+          title: 'Missing Source Tab',
+          instances: [],
         },
       ],
-      shared_selection: { shared_tab_id: 't1', revision: 1 },
+      shared_selection: { shared_tab_id: 't-offline', revision: 1 },
     });
 
     let tree!: TestRenderer.ReactTestRenderer;
@@ -154,41 +172,71 @@ describe('useCobrowserTabs: 独立并发结算、fail-closed 与协议回退', (
     });
     await flushMicrotasks();
 
-    expect(latest.tabKeys).toEqual(['shared:t1']);
+    expect(latest.tabKeys).toEqual(['shared:t-offline', 'shared:t-shared', 'shared:t-no-source']);
+    expect(latest.error).toBeNull();
+    expect(latest.forbiddenError).toBeNull();
+    expect(latest.authExpired).toBe(false);
     expect(mockGetWindows).not.toHaveBeenCalled();
 
-    // 第二轮刷新：目录先 403，v2 永不返回
-    const devDeferred = createDeferred<unknown>();
-    const v2Deferred = createDeferred<unknown>();
+    // 2) 设备目录返回 403 且 v2 仍挂起时，不清空现有标签也不报错；待 v2 返回后正常更新
+    const dev403Deferred = createDeferred<unknown>();
+    const v2NextDeferred = createDeferred<unknown>();
+    mockGetDevices.mockImplementationOnce(() => dev403Deferred.promise);
+    mockGetSharedTabs.mockImplementationOnce(() => v2NextDeferred.promise);
+    act(() => {
+      latest.refresh({ silent: true });
+    });
+    dev403Deferred.reject(new CobrowserApiError('Devices Forbidden', { status: 403, code: 'forbidden' }));
+    await flushMicrotasks();
+    expect(latest.tabKeys).toEqual(['shared:t-offline', 'shared:t-shared', 'shared:t-no-source']);
+    expect(latest.forbiddenError).toBeNull();
+
+    v2NextDeferred.resolve({
+      shared_tabs: [
+        {
+          shared_tab_id: 't-offline',
+          conversation_id: 'conv-1',
+          canonical_url: 'https://docs.example.com/v2-still-works',
+          title: 'Still Works',
+          instances: [],
+        },
+      ],
+      shared_selection: { shared_tab_id: 't-offline', revision: 2 },
+    });
+    await flushMicrotasks();
+    expect(latest.tabByKey['shared:t-offline']?.urlInfo.loadUrl).toBe(
+      'https://docs.example.com/v2-still-works',
+    );
+
+    // 3) 设备目录返回 401（账号 token 失效）而 v2 永不结束时，必须立即清空旧缓存并 abort 在途 v2 请求
+    const dev401Deferred = createDeferred<unknown>();
+    const v2HungDeferred = createDeferred<unknown>();
     let capturedV2Signal: AbortSignal | undefined;
-    mockGetDevices.mockImplementationOnce(() => devDeferred.promise);
+    mockGetDevices.mockImplementationOnce(() => dev401Deferred.promise);
     mockGetSharedTabs.mockImplementationOnce((_s: unknown, _cid: unknown, opts?: { signal?: AbortSignal }) => {
       capturedV2Signal = opts?.signal;
-      return v2Deferred.promise;
+      return v2HungDeferred.promise;
     });
 
     act(() => {
       latest.refresh({ silent: true });
     });
-    expect(latest.tabKeys).toEqual(['shared:t1']);
-
-    // 目录 403 到达：不等 v2，立即清空旧缓存并 abort
-    devDeferred.reject(new CobrowserApiError('Forbidden', { status: 403, code: 'forbidden' }));
+    dev401Deferred.reject(new CobrowserApiError('Unauthorized', { status: 401, code: 'unauthorized' }));
     await flushMicrotasks();
 
     expect(latest.tabs).toEqual([]);
     expect(latest.tabKeys).toEqual([]);
-    expect(latest.forbiddenError).toContain('Forbidden');
+    expect(latest.authExpired).toBe(true);
     expect(capturedV2Signal?.aborted).toBe(true);
 
-    // 晚到的 v2 响应绝不可复活已失效数据
-    v2Deferred.resolve({
+    // 晚到的 v2 响应绝不可复活已失效会话数据
+    v2HungDeferred.resolve({
       shared_tabs: [
         {
-          shared_tab_id: 't1',
+          shared_tab_id: 't-offline',
           conversation_id: 'conv-1',
-          canonical_url: 'https://docs.example.com/a',
-          title: 'Doc A',
+          canonical_url: 'https://docs.example.com/zombie',
+          title: 'Zombie',
           instances: [{ device_id: 'dev-mac' }],
         },
       ],
@@ -201,7 +249,7 @@ describe('useCobrowserTabs: 独立并发结算、fail-closed 与协议回退', (
     });
   });
 
-  test('目录移除原设备而同轮 v2 挂起或 503 时，立即重过滤旧缓存绝不保留失权标签', async () => {
+  test('桌面退出导致设备目录移除原设备而同轮 v2 挂起或 503 时，仅刷新离线元数据、不隐藏已有标签', async () => {
     mockGetDevices.mockResolvedValueOnce({ devices: [OWNED_V2_DEVICE] });
     mockGetSharedTabs.mockResolvedValueOnce({
       shared_tabs: [
@@ -222,8 +270,9 @@ describe('useCobrowserTabs: 独立并发结算、fail-closed 与协议回退', (
     });
     await flushMicrotasks();
     expect(latest.tabKeys).toEqual(['shared:t1']);
+    expect(latest.tabByKey['shared:t1']?.hasOnlineDevice).toBe(true);
 
-    // 目录先返回空列表，v2 先挂起后 503
+    // 桌面退出后目录先返回空列表，v2 挂起随后 503
     const devDeferred = createDeferred<{ devices: unknown[] }>();
     const v2Deferred = createDeferred<unknown>();
     mockGetDevices.mockImplementationOnce(() => devDeferred.promise);
@@ -235,13 +284,13 @@ describe('useCobrowserTabs: 独立并发结算、fail-closed 与协议回退', (
 
     devDeferred.resolve({ devices: [] });
     await flushMicrotasks();
-    // 即使 v2 还在挂起，旧缓存已同步清零
-    expect(latest.tabs).toEqual([]);
-    expect(latest.unverifiableDeviceCount).toBe(1);
+    // 已有标签仍保留，仅元数据更新为未在线
+    expect(latest.tabKeys).toEqual(['shared:t1']);
+    expect(latest.tabByKey['shared:t1']?.hasOnlineDevice).toBe(false);
 
     v2Deferred.reject(new CobrowserApiError('Service Unavailable', { status: 503, code: 'http_error' }));
     await flushMicrotasks();
-    expect(latest.tabs).toEqual([]);
+    expect(latest.tabKeys).toEqual(['shared:t1']);
     expect(latest.error).toContain('Service Unavailable');
 
     await act(async () => {
@@ -393,7 +442,17 @@ describe('useCobrowserTabs: 独立并发结算、fail-closed 与协议回退', (
       });
       await flushMicrotasks();
       expect(latest.tabKeys).toEqual(['shared:t2']);
-      expect(latest.tabByKey['shared:t2']?.provenance).toBe('unverifiable_no_instance');
+      expect(latest.tabByKey['shared:t2']?.provenance).toBe('shared_tab');
+      expect(latest.tabByKey['shared:t2']?.devices).toEqual([]);
+
+      // 注销（session=null）：当帧立即清零且无标签残留
+      mockSessionValue = null;
+      await act(async () => {
+        tree.update(<Harness conversationId="conv-1" />);
+      });
+      expect(latest.hasSession).toBe(false);
+      expect(latest.tabs).toEqual([]);
+      expect(latest.tabKeys).toEqual([]);
 
       // 切换账号：挂起新请求，但可见态必须当帧立即清零
       const nextDev = createDeferred<unknown>();

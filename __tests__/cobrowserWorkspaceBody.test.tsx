@@ -267,7 +267,6 @@ function makeHookState(
   const merged = mergeCobrowserTabs({
     conversationId: cid,
     devices: CATALOG,
-    devicesVerified: true,
     sharedTabs: rawTabs.map((t) => ({
       shared_tab_id: t.id,
       conversation_id: cid,
@@ -293,15 +292,11 @@ function makeHookState(
       onlineCount: 1,
       offlineCount: 0,
     },
-    devicesVerified: true,
-    excludedUnauthorizedCount: 0,
-    unverifiableDeviceCount: 0,
     hasLoaded: true,
     loading: false,
     refreshing: false,
     authExpired: false,
     forbiddenError: null,
-    deviceVerifyError: null,
     error: null,
     refresh: jest.fn(),
     ...over,
@@ -776,7 +771,7 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
 
     // 权限撤销（收起态）→ 立即销毁
     mockUseCobrowserTabs.mockReturnValue(
-      makeHookState([], { forbiddenError: 'Forbidden 403', devicesVerified: false }),
+      makeHookState([], { forbiddenError: 'Forbidden 403' }),
     );
     await act(async () => {
       tree.update(
@@ -1622,13 +1617,12 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       const revokedMerged = mergeCobrowserTabs({
         conversationId: 'conv-B',
         devices: CATALOG,
-        devicesVerified: true,
         sharedTabs: [
           {
             shared_tab_id: 't1',
             conversation_id: 'conv-B',
-            canonical_url: 'https://b.example.com/home',
-            title: 'B 账号页（已撤权无实例）',
+            canonical_url: 'flops://newtab',
+            title: 'B 账号页（不可加载内部页）',
             instances: [],
           },
         ],
@@ -2977,13 +2971,12 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       const revoked = mergeCobrowserTabs({
         conversationId: convId,
         devices: CATALOG,
-        devicesVerified: true,
         sharedTabs: [
           {
             shared_tab_id: 't1',
             conversation_id: convId,
-            canonical_url: 'https://1.example.com/start',
-            title: 'Revoked Tab',
+            canonical_url: 'flops://newtab',
+            title: 'Non-loadable Tab',
             instances: [],
           },
         ],
