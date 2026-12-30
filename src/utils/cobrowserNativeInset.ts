@@ -32,12 +32,61 @@ type RawNativeReceipt = {
 
 type FlopsWebViewInsetNativeModule = {
   isObscuredContentInsetsSupported?: boolean;
+  isNativeReloadSupported?: boolean;
   setObscuredBottomInset?: (
     nativeId: string,
     bottomInset: number,
     requestToken: string,
   ) => Promise<RawNativeReceipt> | RawNativeReceipt | void;
   cancelObscuredBottomInset?: (nativeId: string, requestToken: string) => void;
+  reloadWebView?: (
+    nativeId: string,
+    fallbackUrl: string,
+    requestToken: string,
+  ) => Promise<RawNativeReloadReceipt> | RawNativeReloadReceipt | void;
+};
+
+type FlopsWebViewControlNativeModule = {
+  isNativeReloadSupported?: boolean;
+  reloadWebView?: (
+    nativeId: string,
+    fallbackUrl: string,
+    requestToken: string,
+  ) => Promise<RawNativeReloadReceipt> | RawNativeReloadReceipt | void;
+};
+
+export type CobrowserNativeReloadMethod =
+  | 'wkwebview_reload'
+  | 'wkwebview_load_request'
+  | 'android_webview_reload'
+  | 'android_webview_load_url'
+  | 'none';
+
+export type CobrowserNativeReloadReason =
+  | 'ok'
+  | 'unsupported'
+  | 'module_missing'
+  | 'empty_id'
+  | 'invalid_url'
+  | 'not_found'
+  | 'webview_not_found'
+  | 'ambiguous_target'
+  | 'ambiguous_webview'
+  | 'timeout'
+  | 'error';
+
+export type CobrowserNativeReloadReceipt = {
+  reloaded: boolean;
+  method: CobrowserNativeReloadMethod;
+  reason: CobrowserNativeReloadReason;
+  requestToken: string;
+};
+
+type RawNativeReloadReceipt = {
+  reloaded?: unknown;
+  method?: unknown;
+  reason?: unknown;
+  requestToken?: unknown;
 };
 
 export const COBROWSER_NATIVE_INSET_TIMEOUT_MS = 1500;
@@ -251,4 +300,135 @@ export function clearCobrowserObscuredBottomInset(
   opts?: { timeoutMs?: number; requestToken?: string },
 ): Promise<CobrowserNativeInsetReceipt> {
   return applyCobrowserObscuredBottomInset(nativeTargetId, 0, opts);
+}
+
+const VALID_RELOAD_METHODS = new Set<CobrowserNativeReloadMethod>([
+  'wkwebview_reload',
+  'wkwebview_load_request',
+  'android_webview_reload',
+  'android_webview_load_url',
+  'none',
+]);
+
+const VALID_RELOAD_REASONS = new Set<CobrowserNativeReloadReason>([
+  'ok',
+  'unsupported',
+  'module_missing',
+  'empty_id',
+  'invalid_url',
+  'not_found',
+  'webview_not_found',
+  'ambiguous_target',
+  'ambiguous_webview',
+  'timeout',
+  'error',
+]);
+
+function getNativeReloadModule():
+  | {
+      reloadWebView: (
+        nativeId: string,
+        fallbackUrl: string,
+        requestToken: string,
+      ) => Promise<RawNativeReloadReceipt> | RawNativeReloadReceipt | void;
+    }
+  | null {
+  if (Platform.OS === 'ios') {
+    const mod = NativeModules?.FlopsWebViewInsetModule as FlopsWebViewInsetNativeModule | undefined;
+    return mod && typeof mod.reloadWebView === 'function'
+      ? { reloadWebView: mod.reloadWebView.bind(mod) }
+      : null;
+  }
+  if (Platform.OS === 'android') {
+    const mod = NativeModules?.FlopsWebViewControlModule as
+      | FlopsWebViewControlNativeModule
+      | undefined;
+    return mod && typeof mod.reloadWebView === 'function'
+      ? { reloadWebView: mod.reloadWebView.bind(mod) }
+      : null;
+  }
+  return null;
+}
+
+/**
+ * 当前宿主二进制是否提供权威原生零重建刷新能力：
+ * - iOS：`FlopsWebViewInsetModule.reloadWebView`（按 `WKWebView.backForwardList.currentItem` 权威决策
+ *   `reload()` vs `loadRequest:`，无需猜测 `onLoadEnd`、绝不重建已提交页面）；
+ * - Android：`FlopsWebViewControlModule.reloadWebView`（按 `WebView.copyBackForwardList().currentItem`
+ *   权威决策 `reload()` vs `loadUrl()`）。
+ */
+export function isCobrowserNativeReloadSupported(): boolean {
+  return getNativeReloadModule() !== null;
+}
+
+export async function reloadCobrowserWebViewNative(
+  nativeTargetId: string,
+  fallbackUrl: string,
+  opts?: { timeoutMs?: number; requestToken?: string },
+): Promise<CobrowserNativeReloadReceipt> {
+  const requestToken =
+    typeof opts?.requestToken === 'string' && opts.requestToken.trim()
+      ? opts.requestToken.trim()
+      : createOpaqueCobrowserNativeRequestToken();
+
+  if (Platform.OS !== 'ios' && Platform.OS !== 'android') {
+    return { reloaded: false, method: 'none', reason: 'unsupported', requestToken };
+  }
+  const mod = getNativeReloadModule();
+  if (!mod) {
+    return { reloaded: false, method: 'none', reason: 'module_missing', requestToken };
+  }
+  const safeId = nativeTargetId.trim();
+  if (!safeId) {
+    return { reloaded: false, method: 'none', reason: 'empty_id', requestToken };
+  }
+  const safeFallbackUrl = typeof fallbackUrl === 'string' ? fallbackUrl.trim() : '';
+  const timeoutMs =
+    typeof opts?.timeoutMs === 'number' && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : COBROWSER_NATIVE_INSET_TIMEOUT_MS;
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const rawCall = mod.reloadWebView(safeId, safeFallbackUrl, requestToken);
+    const nativePromise = Promise.resolve(rawCall);
+    const timeoutPromise = new Promise<RawNativeReloadReceipt>((resolve) => {
+      timer = setTimeout(() => {
+        timer = null;
+        resolve({ reloaded: false, method: 'none', reason: 'timeout', requestToken });
+      }, timeoutMs);
+    });
+    const raw = await Promise.race([nativePromise, timeoutPromise]);
+    if (!raw || typeof raw !== 'object') {
+      return { reloaded: false, method: 'none', reason: 'error', requestToken };
+    }
+    if (
+      typeof raw.requestToken === 'string' &&
+      raw.requestToken.trim() &&
+      raw.requestToken.trim() !== requestToken
+    ) {
+      return { reloaded: false, method: 'none', reason: 'error', requestToken };
+    }
+    const reloaded = raw.reloaded === true;
+    const method: CobrowserNativeReloadMethod =
+      typeof raw.method === 'string' &&
+      VALID_RELOAD_METHODS.has(raw.method as CobrowserNativeReloadMethod)
+        ? (raw.method as CobrowserNativeReloadMethod)
+        : 'none';
+    const reason: CobrowserNativeReloadReason =
+      typeof raw.reason === 'string' &&
+      VALID_RELOAD_REASONS.has(raw.reason as CobrowserNativeReloadReason)
+        ? (raw.reason as CobrowserNativeReloadReason)
+        : reloaded
+          ? 'ok'
+          : 'error';
+    return { reloaded, method, reason, requestToken };
+  } catch {
+    return { reloaded: false, method: 'none', reason: 'error', requestToken };
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
 }

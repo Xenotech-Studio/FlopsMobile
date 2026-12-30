@@ -6,18 +6,22 @@ import {
   clearCobrowserObscuredBottomInset,
   createOpaqueCobrowserNativeRequestToken,
   createOpaqueCobrowserNativeTargetId,
+  isCobrowserNativeReloadSupported,
   isCobrowserObscuredInsetsSupported,
   mayHaveMutatedNativeObscuredInset,
+  reloadCobrowserWebViewNative,
 } from '../src/utils/cobrowserNativeInset';
 
 describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、回读校验与防叠加清零)', () => {
   const origPlatform = Platform.OS;
   const origModule = NativeModules.FlopsWebViewInsetModule;
+  const origControlModule = NativeModules.FlopsWebViewControlModule;
 
   afterEach(() => {
     jest.useRealTimers();
     Object.defineProperty(Platform, 'OS', { value: origPlatform, configurable: true });
     NativeModules.FlopsWebViewInsetModule = origModule;
+    NativeModules.FlopsWebViewControlModule = origControlModule;
   });
 
   test('createOpaqueCobrowserNativeTargetId / RequestToken：严格唯一且不含敏感值', () => {
@@ -239,5 +243,108 @@ describe('cobrowserNativeInset (每请求独立 requestToken、精准取消、�
       requestToken: 'cbreq_u3',
     });
     expect(setObscuredBottomInset).not.toHaveBeenCalled();
+  });
+
+  test('reloadCobrowserWebViewNative（iOS / Android 权威零重建刷新桥）：回执校验、失败闭环与超时隔离', async () => {
+    // 1) iOS：支持已提交原地 wkwebview_reload 与未提交/失败原地 wkwebview_load_request
+    Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+    const iosReload = jest
+      .fn()
+      .mockResolvedValueOnce({
+        reloaded: true,
+        method: 'wkwebview_load_request',
+        reason: 'ok',
+        requestToken: 'cbreq_r1',
+      })
+      .mockResolvedValueOnce({
+        reloaded: true,
+        method: 'wkwebview_reload',
+        reason: 'ok',
+        requestToken: 'cbreq_r2',
+      })
+      .mockResolvedValueOnce({
+        reloaded: false,
+        method: 'none',
+        reason: 'not_found',
+        requestToken: 'cbreq_r3',
+      });
+    NativeModules.FlopsWebViewInsetModule = {
+      isNativeReloadSupported: true,
+      reloadWebView: iosReload,
+    };
+    expect(isCobrowserNativeReloadSupported()).toBe(true);
+    await expect(
+      reloadCobrowserWebViewNative('cbwv_10_ios', 'http://localtest.me:18932/probe/uncommitted', {
+        requestToken: 'cbreq_r1',
+      }),
+    ).resolves.toEqual({
+      reloaded: true,
+      method: 'wkwebview_load_request',
+      reason: 'ok',
+      requestToken: 'cbreq_r1',
+    });
+    await expect(
+      reloadCobrowserWebViewNative('cbwv_10_ios', 'http://localtest.me:18932/probe/committed', {
+        requestToken: 'cbreq_r2',
+      }),
+    ).resolves.toEqual({
+      reloaded: true,
+      method: 'wkwebview_reload',
+      reason: 'ok',
+      requestToken: 'cbreq_r2',
+    });
+    await expect(
+      reloadCobrowserWebViewNative('cbwv_10_stale', 'http://localtest.me:18932/probe/idle', {
+        requestToken: 'cbreq_r3',
+      }),
+    ).resolves.toEqual({
+      reloaded: false,
+      method: 'none',
+      reason: 'not_found',
+      requestToken: 'cbreq_r3',
+    });
+
+    // 2) Android：路由至 FlopsWebViewControlModule.reloadWebView
+    Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+    const androidReload = jest.fn().mockResolvedValue({
+      reloaded: true,
+      method: 'android_webview_load_url',
+      reason: 'ok',
+      requestToken: 'cbreq_a1',
+    });
+    NativeModules.FlopsWebViewControlModule = {
+      isNativeReloadSupported: true,
+      reloadWebView: androidReload,
+    };
+    expect(isCobrowserNativeReloadSupported()).toBe(true);
+    await expect(
+      reloadCobrowserWebViewNative('cbwv_11_and', 'https://docs.example.com/slow', {
+        requestToken: 'cbreq_a1',
+      }),
+    ).resolves.toEqual({
+      reloaded: true,
+      method: 'android_webview_load_url',
+      reason: 'ok',
+      requestToken: 'cbreq_a1',
+    });
+    expect(androidReload).toHaveBeenCalledWith(
+      'cbwv_11_and',
+      'https://docs.example.com/slow',
+      'cbreq_a1',
+    );
+
+    // 3) 模块缺失（未重编旧二进制）明确返回 module_missing
+    NativeModules.FlopsWebViewControlModule = undefined;
+    expect(isCobrowserNativeReloadSupported()).toBe(false);
+    await expect(
+      reloadCobrowserWebViewNative('cbwv_11_and', 'https://docs.example.com/slow', {
+        requestToken: 'cbreq_a2',
+      }),
+    ).resolves.toEqual({
+      reloaded: false,
+      method: 'none',
+      reason: 'module_missing',
+      requestToken: 'cbreq_a2',
+    });
   });
 });

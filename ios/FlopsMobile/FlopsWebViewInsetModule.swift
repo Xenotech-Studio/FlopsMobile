@@ -42,6 +42,7 @@ final class FlopsWebViewInsetModule: NSObject {
     }
     return [
       "isObscuredContentInsetsSupported": supported,
+      "isNativeReloadSupported": true,
     ]
   }
 
@@ -127,6 +128,121 @@ final class FlopsWebViewInsetModule: NSObject {
         retriesRemaining: 6
       )
     }
+  }
+
+  /// Authoritative, zero-remount native reload for a strictly matched attached `WKWebView`.
+  ///
+  /// Uses WebKit's real `backForwardList.currentItem` and `WKWebView.reload()` return value
+  /// instead of guessing commit state from JS `onLoadEnd`:
+  /// - If a document has actually committed (`currentItem != nil`), calls `[webView reload]`
+  ///   in-place (preserving instance identity, cookies, history, and subresource state);
+  /// - Only when NO document has ever committed (`currentItem == nil`, e.g. initial uncommitted
+  ///   provisional load or failed initial load) or `reload()` returns `nil`, falls back to
+  ///   `[webView loadRequest:]` with the validated http(s) `fallbackUrl` on the SAME `WKWebView`.
+  @objc(reloadWebView:fallbackUrl:requestToken:resolver:rejecter:)
+  func reloadWebView(
+    _ nativeId: String,
+    fallbackUrl: String,
+    requestToken: String,
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter _reject: @escaping RCTPromiseRejectBlock
+  ) {
+    let trimmedToken = requestToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    let safeToken = trimmedToken.isEmpty ? UUID().uuidString : trimmedToken
+    let trimmedId = nativeId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedId.isEmpty else {
+      resolve([
+        "reloaded": false,
+        "method": "none",
+        "reason": "empty_id",
+        "requestToken": safeToken,
+      ])
+      return
+    }
+    let trimmedFallback = fallbackUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    DispatchQueue.main.async {
+      switch Self.locateUniqueAttachedWebView(forNativeId: trimmedId) {
+      case .found(let webView):
+        if webView.backForwardList.currentItem != nil, webView.reload() != nil {
+          resolve([
+            "reloaded": true,
+            "method": "wkwebview_reload",
+            "reason": "ok",
+            "requestToken": safeToken,
+          ])
+          return
+        }
+        guard let validUrl = Self.validatedHttpUrl(from: trimmedFallback) else {
+          if webView.reload() != nil {
+            resolve([
+              "reloaded": true,
+              "method": "wkwebview_reload",
+              "reason": "ok",
+              "requestToken": safeToken,
+            ])
+          } else {
+            resolve([
+              "reloaded": false,
+              "method": "none",
+              "reason": "invalid_url",
+              "requestToken": safeToken,
+            ])
+          }
+          return
+        }
+        let req = URLRequest(url: validUrl, cachePolicy: .reloadIgnoringLocalCacheData)
+        webView.load(req)
+        resolve([
+          "reloaded": true,
+          "method": "wkwebview_load_request",
+          "reason": "ok",
+          "requestToken": safeToken,
+        ])
+
+      case .ambiguousTarget:
+        resolve([
+          "reloaded": false,
+          "method": "none",
+          "reason": "ambiguous_target",
+          "requestToken": safeToken,
+        ])
+
+      case .ambiguousWebView:
+        resolve([
+          "reloaded": false,
+          "method": "none",
+          "reason": "ambiguous_webview",
+          "requestToken": safeToken,
+        ])
+
+      case .hostNotFound:
+        resolve([
+          "reloaded": false,
+          "method": "none",
+          "reason": "not_found",
+          "requestToken": safeToken,
+        ])
+
+      case .webViewNotFound:
+        resolve([
+          "reloaded": false,
+          "method": "none",
+          "reason": "webview_not_found",
+          "requestToken": safeToken,
+        ])
+      }
+    }
+  }
+
+  private static func validatedHttpUrl(from raw: String) -> URL? {
+    guard !raw.isEmpty, let comps = URLComponents(string: raw) else { return nil }
+    guard let scheme = comps.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+      return nil
+    }
+    guard let host = comps.host, !host.isEmpty else { return nil }
+    if comps.user != nil || comps.password != nil { return nil }
+    return comps.url
   }
 
   private func settlePendingOnMain(

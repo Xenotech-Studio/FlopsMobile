@@ -13,6 +13,7 @@ class FlopsNativePackage : ReactPackage {
       FlopsCryptoModule(reactContext),
       FlopsAudioModule(reactContext),
       FlopsHapticsModule(reactContext),
+      FlopsWebViewControlModule(reactContext),
     )
 
   override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
