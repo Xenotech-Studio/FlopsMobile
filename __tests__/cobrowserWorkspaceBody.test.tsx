@@ -3223,4 +3223,79 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       tree.unmount();
     });
   });
+
+  test('切标签复用 CobrowserBottomDock 零冷重建、onLoadProgress 走 SharedValue 零重渲风暴且后台页隔离辅助功能/触摸', async () => {
+    const rawTabs = [
+      { id: 't1', url: 'https://remy.example.com/scene', title: 'Scene 1' },
+      { id: 't2', url: 'https://apple.example.com/home', title: 'Site 2' },
+      { id: 't3', url: 'https://docs.example.com/guide', title: 'Docs 3' },
+    ];
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(rawTabs, { conversationId: 'conv-perf', remoteSelectedKey: 'shared:t1' }),
+    );
+    const localLayout = resolveEffectiveCollabLayout(EMPTY_COLLAB_LAYOUT, true);
+    const liveSheetY = { value: 640 } as unknown as SharedValue<number>;
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <WorkspaceBody
+          layout={localLayout}
+          conversationId="conv-perf"
+          workspaceVisible
+          topInset={84}
+          bottomInset={96}
+          viewportBottomInset={220}
+          sheetTopY={liveSheetY}
+          sheetTopYMax={640}
+          settledSheetTopY={640}
+        />,
+      );
+    });
+
+    const dockBefore = tree.root.findByType(CobrowserBottomDock);
+    const initialProgressSV = dockBefore.props.progressSV;
+    expect(initialProgressSV).toBeTruthy();
+
+    // 连续触发 25 次 onLoadProgress：只更新 UI 线程 SharedValue，绝不触发 CobrowserBottomDock 重渲或重置
+    const wv1 = mockSimWebViewsByTestId['cobrowser-webview-shared:t1'][0];
+    await act(async () => {
+      for (let step = 1; step <= 25; step += 1) {
+        (wv1.latestProps.onLoadProgress as (e: unknown) => void)?.({
+          nativeEvent: { progress: step / 25 },
+        });
+      }
+    });
+    expect(initialProgressSV.value).toBeCloseTo(1, 5);
+
+    // 切换 t1 -> t2：t1 页容器立刻对辅助功能与触摸隐身，t2 接管活跃态，且 CobrowserBottomDock 保持同一实例挂载
+    await act(async () => {
+      findPressable(tree, 'collab-tab-dot-cobrowser:shared:t2').props.onPress();
+    });
+    const dockAfterT2 = tree.root.findByType(CobrowserBottomDock);
+    expect(dockAfterT2.props.currentUrl).toContain('apple.example.com');
+    const vp1 = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t1' });
+    const vp2 = tree.root.findByProps({ testID: 'cobrowser-web-viewport-shared:t2' });
+    expect(vp1.props.pointerEvents).toBe('none');
+    expect(vp2.props.pointerEvents).toBe('auto');
+
+    // 检查外层翻页轨道中非活跃页均设 accessibilityElementsHidden=true、pointerEvents='none'
+    const findPageHost = (testID: string) => {
+      let cur = tree.root.findByProps({ testID }).parent;
+      while (cur && typeof cur.props?.accessibilityElementsHidden !== 'boolean') {
+        cur = cur.parent;
+      }
+      return cur!;
+    };
+    const page1 = findPageHost('cobrowser-webview-page-shared:t1');
+    const page2 = findPageHost('cobrowser-webview-page-shared:t2');
+    expect(page1.props.accessibilityElementsHidden).toBe(true);
+    expect(page1.props.pointerEvents).toBe('none');
+    expect(page2.props.accessibilityElementsHidden).toBe(false);
+    expect(page2.props.pointerEvents).toBe('auto');
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
 });

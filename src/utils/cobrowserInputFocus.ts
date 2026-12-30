@@ -298,7 +298,16 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
       if (!root || (observedRoots && observedRoots.has(root))) return;
       try {
         if (observedRoots) observedRoots.add(root);
+        var iframeScanTimer = null;
+        var scheduleIframeScan = function() {
+          if (iframeScanTimer) return;
+          iframeScanTimer = setTimeout(function() {
+            iframeScanTimer = null;
+            scanAndAttachIframes(doc, 0);
+          }, 250);
+        };
         var mo = new MutationObserver(function(mutations) {
+          var needsSubtreeScan = false;
           for (var i = 0; i < mutations.length; i++) {
             var added = mutations[i] && mutations[i].addedNodes;
             if (!added || !added.length) continue;
@@ -307,10 +316,13 @@ export function buildCobrowserInputFocusProbeJs(probeToken: string): string {
               if (!node || node.nodeType !== 1) continue;
               if (String(node.tagName || '').toUpperCase() === 'IFRAME') {
                 attachIframeNode(node, 1);
-              } else if (typeof node.querySelectorAll === 'function') {
-                scanAndAttachIframes(node, 1);
+              } else if (!needsSubtreeScan && node.firstElementChild) {
+                needsSubtreeScan = true;
               }
             }
+          }
+          if (needsSubtreeScan) {
+            scheduleIframeScan();
           }
         });
         mo.observe(root, { childList: true, subtree: true });

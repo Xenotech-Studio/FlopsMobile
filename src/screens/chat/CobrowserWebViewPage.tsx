@@ -331,7 +331,8 @@ export type CobrowserBottomDockProps = {
   canGoBack: boolean;
   canGoForward: boolean;
   loading: boolean;
-  progress: number;
+  progress?: number;
+  progressSV?: SharedValue<number>;
   refreshing: boolean;
   showResetOrigin: boolean;
   allDevicesOffline: boolean;
@@ -847,14 +848,28 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     followKeyboardWhenEditing,
   ]);
 
+  const dockProgressStyle = useAnimatedStyle(() => {
+    const p = props.progressSV ? props.progressSV.value : (props.progress ?? 0);
+    return {
+      width: `${Math.max(10, Math.round(p * 100))}%`,
+    };
+  }, [props.progressSV, props.progress]);
+
   const infoBackdropAnimStyle = useAnimatedStyle(() => {
+    if (!infoOpenSV.value) {
+      return {
+        transform: [{ translateY: topInset }],
+        height: 0,
+        opacity: 0,
+      };
+    }
     const effectiveHostH = hostHeight > 0 ? hostHeight : hostHeightSV.value;
     const fallbackBottom =
       effectiveHostH > 0 ? effectiveHostH - viewportBottomInset - 8 : topInset + 320;
     const lockBrowseSheetY =
       followKeyboardWhenEditing &&
       editStartSheetTopYSV.value > 0 &&
-      (addressEditing || editProgressSV.value > 0) &&
+      (addressEditingSV.value || editProgressSV.value > 0) &&
       editProgressSV.value < 0.999;
     const dock = computeCobrowserDockLayout({
       sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
@@ -863,7 +878,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       hasSheetTopY,
       fallbackAnchorBottomY: fallbackBottom,
       barHeight: barHeightSV.value,
-      infoOpen: infoOpenSV.value,
+      infoOpen: true,
       addressEditing: addressEditingSV.value,
       editTransitionProgress: editProgressSV.value,
       openKeyboardHeight: editOpenKbHeightSV.value,
@@ -877,16 +892,31 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       height: dock.infoVisible ? Math.max(0, dock.barTopY - topInset) : 0,
       opacity: dock.infoVisible ? 1 : 0,
     };
-  });
+  }, [
+    hasSheetTopY,
+    sheetTopYMax,
+    topInset,
+    viewportBottomInset,
+    hostHeight,
+    bottomSafeInset,
+    followKeyboardWhenEditing,
+  ]);
 
   const infoSlotAnimStyle = useAnimatedStyle(() => {
+    if (!infoOpenSV.value) {
+      return {
+        transform: [{ translateY: topInset }],
+        height: 0,
+        opacity: 0,
+      };
+    }
     const effectiveHostH = hostHeight > 0 ? hostHeight : hostHeightSV.value;
     const fallbackBottom =
       effectiveHostH > 0 ? effectiveHostH - viewportBottomInset - 8 : topInset + 320;
     const lockBrowseSheetY =
       followKeyboardWhenEditing &&
       editStartSheetTopYSV.value > 0 &&
-      (addressEditing || editProgressSV.value > 0) &&
+      (addressEditingSV.value || editProgressSV.value > 0) &&
       editProgressSV.value < 0.999;
     const dock = computeCobrowserDockLayout({
       sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
@@ -895,7 +925,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       hasSheetTopY,
       fallbackAnchorBottomY: fallbackBottom,
       barHeight: barHeightSV.value,
-      infoOpen: infoOpenSV.value,
+      infoOpen: true,
       addressEditing: addressEditingSV.value,
       editTransitionProgress: editProgressSV.value,
       openKeyboardHeight: editOpenKbHeightSV.value,
@@ -909,16 +939,29 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       height: dock.infoSlotHeight,
       opacity: dock.infoVisible ? 1 : 0,
     };
-  });
+  }, [
+    hasSheetTopY,
+    sheetTopYMax,
+    topInset,
+    viewportBottomInset,
+    hostHeight,
+    bottomSafeInset,
+    followKeyboardWhenEditing,
+  ]);
 
   const infoCardAnimStyle = useAnimatedStyle(() => {
+    if (!infoOpenSV.value) {
+      return {
+        maxHeight: 0,
+      };
+    }
     const effectiveHostH = hostHeight > 0 ? hostHeight : hostHeightSV.value;
     const fallbackBottom =
       effectiveHostH > 0 ? effectiveHostH - viewportBottomInset - 8 : topInset + 320;
     const lockBrowseSheetY =
       followKeyboardWhenEditing &&
       editStartSheetTopYSV.value > 0 &&
-      (addressEditing || editProgressSV.value > 0) &&
+      (addressEditingSV.value || editProgressSV.value > 0) &&
       editProgressSV.value < 0.999;
     const dock = computeCobrowserDockLayout({
       sheetTopY: lockBrowseSheetY ? editStartSheetTopYSV.value : activeSheetTopY.value,
@@ -927,7 +970,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
       hasSheetTopY,
       fallbackAnchorBottomY: fallbackBottom,
       barHeight: barHeightSV.value,
-      infoOpen: infoOpenSV.value,
+      infoOpen: true,
       addressEditing: addressEditingSV.value,
       editTransitionProgress: editProgressSV.value,
       openKeyboardHeight: editOpenKbHeightSV.value,
@@ -939,7 +982,15 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
     return {
       maxHeight: dock.infoMaxHeight,
     };
-  });
+  }, [
+    hasSheetTopY,
+    sheetTopYMax,
+    topInset,
+    viewportBottomInset,
+    hostHeight,
+    bottomSafeInset,
+    followKeyboardWhenEditing,
+  ]);
 
   const isDockActionCurrent = () => {
     const h = props.handlersRef.current;
@@ -1628,12 +1679,7 @@ export function CobrowserBottomDock(props: CobrowserBottomDockProps) {
                         pointerEvents="none"
                         testID="cobrowser-dock-progress"
                       >
-                        <View
-                          style={[
-                            styles.dockProgressBar,
-                            { width: `${Math.max(10, Math.round(props.progress * 100))}%` },
-                          ]}
-                        />
+                        <Reanimated.View style={[styles.dockProgressBar, dockProgressStyle]} />
                       </View>
                     ) : null}
                   </View>
@@ -1799,7 +1845,7 @@ function isAppStateForeground(state: AppStateStatus | null | undefined): boolean
   return state !== 'background' && state !== 'inactive';
 }
 
-export function CobrowserWebViewPage({
+function CobrowserWebViewPageInner({
   tab,
   accountKey,
   conversationId = '',
@@ -1872,7 +1918,13 @@ export function CobrowserWebViewPage({
   const [canGoBack, setCanGoBack] = useState(false);
   const [canGoForward, setCanGoForward] = useState(false);
   const [loading, setLoading] = useState(Boolean(canonicalLoadUrl));
-  const [progress, setProgress] = useState(0);
+  const progressSV = useSharedValue(0);
+  const floatingProgressStyle = useAnimatedStyle(
+    () => ({
+      width: `${Math.max(8, Math.round(progressSV.value * 100))}%`,
+    }),
+    [progressSV],
+  );
   const [reloadNonce, setReloadNonce] = useState(0);
   const [webError, setWebError] = useState<WebErrorState | null>(null);
   const [userNavigatedLocally, setUserNavigatedLocally] = useState(false);
@@ -1982,9 +2034,12 @@ export function CobrowserWebViewPage({
   const toolbarOpenSV = useSharedValue(toolbarOpen);
   const infoOpenSV = useSharedValue(infoOpen);
   const addressEditingSV = useSharedValue(addressEditing);
+  const isPageActiveSV = useSharedValue(isPageActive);
+  const editingSpaceSnapInFlightSV = useSharedValue(false);
   toolbarOpenSV.value = toolbarOpen;
   infoOpenSV.value = infoOpen;
   addressEditingSV.value = addressEditing;
+  isPageActiveSV.value = isPageActive;
   const fallbackSheetTopYSV = useSharedValue(0);
   const activeSheetTopY = sheetTopY ?? fallbackSheetTopYSV;
   const hasSheetTopY = Boolean(sheetTopY);
@@ -2009,8 +2064,9 @@ export function CobrowserWebViewPage({
   }, []);
   const handleSettleSnapGuard = useCallback(() => {
     lastSnapStartSheetYRef.current = null;
+    editingSpaceSnapInFlightSV.value = false;
     editingSpaceSnapGuardRef.current.settle();
-  }, []);
+  }, [editingSpaceSnapInFlightSV]);
   const requestEditingSpaceSafely = useCallback(() => {
     if (!hasSheetTopY || typeof onRequestEditingSpace !== 'function') return false;
     if (activeSheetTopY.value >= sheetTopYMax - 12) {
@@ -2018,10 +2074,18 @@ export function CobrowserWebViewPage({
       return false;
     }
     return editingSpaceSnapGuardRef.current.tryStart(() => {
+      editingSpaceSnapInFlightSV.value = true;
       lastSnapStartSheetYRef.current = activeSheetTopY.value;
       onRequestEditingSpace();
     });
-  }, [hasSheetTopY, onRequestEditingSpace, activeSheetTopY, sheetTopYMax, handleSettleSnapGuard]);
+  }, [
+    hasSheetTopY,
+    onRequestEditingSpace,
+    activeSheetTopY,
+    sheetTopYMax,
+    handleSettleSnapGuard,
+    editingSpaceSnapInFlightSV,
+  ]);
   const handleBannerLayout = useCallback(
     (e: { nativeEvent: { layout: { height: number } } }) => {
       const h = e.nativeEvent.layout.height;
@@ -2239,14 +2303,21 @@ export function CobrowserWebViewPage({
   ]);
 
   // 驱动与 TabIndicator 共享的 UI 线程 toolbarProgressSV（0 ↔ 1 弹簧对称过渡；失焦/切会话/失权立即复位 0，绝不播放旧页动画；
+  // 仅曾为当前活跃驱动页的失活过渡才复位共享 SV，避免后台驻留页无关重渲误杀前台活跃页的展开动画；
   // 若首帧点击回调已启动同一目标态弹簧则不重复 cancelAnimation，消除 1-2 帧速度归零停顿并保留快速反点动量）
+  const wasToolbarDriverRef = useRef(isPageActive);
   useEffect(() => {
-    if (!isPageActive || !canLoad || processTerminated !== null) {
-      cancelAnimation(activeToolbarProgressSV);
-      activeToolbarTargetSV.value = 0;
-      activeToolbarProgressSV.value = 0;
+    const canDrive = isPageActive && canLoad && processTerminated === null;
+    if (!canDrive) {
+      if (wasToolbarDriverRef.current) {
+        wasToolbarDriverRef.current = false;
+        cancelAnimation(activeToolbarProgressSV);
+        activeToolbarTargetSV.value = 0;
+        activeToolbarProgressSV.value = 0;
+      }
       return;
     }
+    wasToolbarDriverRef.current = true;
     const target = toolbarOpen ? 1 : 0;
     if (activeToolbarTargetSV.value === target) {
       return;
@@ -2328,7 +2399,7 @@ export function CobrowserWebViewPage({
     typeof settledSheetTopY === 'number' && Number.isFinite(settledSheetTopY);
   useAnimatedReaction(
     () => {
-      if (hasSettledSheetTopY) return true;
+      if (hasSettledSheetTopY || !isPageActiveSV.value) return true;
       return computeCobrowserBannerVisibility({
         sheetTopY: activeSheetTopY.value,
         sheetTopYMax,
@@ -2338,7 +2409,7 @@ export function CobrowserWebViewPage({
       }).unoccluded;
     },
     (nextUnoccluded, prevUnoccluded) => {
-      if (hasSettledSheetTopY) return;
+      if (hasSettledSheetTopY || !isPageActiveSV.value) return;
       if (nextUnoccluded !== prevUnoccluded) {
         runOnJS(setBannerUnoccluded)(nextUnoccluded);
       }
@@ -2373,9 +2444,9 @@ export function CobrowserWebViewPage({
   );
 
   useAnimatedReaction(
-    () => (hasSheetTopY ? activeSheetTopY.value : -1),
+    () => (hasSheetTopY && editingSpaceSnapInFlightSV.value ? activeSheetTopY.value : -1),
     (y, prevY) => {
-      if (hasSheetTopY && y !== prevY) {
+      if (hasSheetTopY && editingSpaceSnapInFlightSV.value && y >= 0 && y !== prevY) {
         runOnJS(handleInspectSnapProgress)(y);
       }
     },
@@ -2565,7 +2636,13 @@ export function CobrowserWebViewPage({
   // UI 线程逐帧监听（sheet 拖动 / 软键盘压缩 / 报错增高）：只要编辑态下真实可用空间不足即安全退出
   useAnimatedReaction(
     () => {
-      if (!addressEditingSV.value || (!hasSheetTopY && !followKeyboardWhenEditing)) return false;
+      if (
+        !isPageActiveSV.value ||
+        !addressEditingSV.value ||
+        (!hasSheetTopY && !followKeyboardWhenEditing)
+      ) {
+        return false;
+      }
       const effectiveHostH = hostHeightProp > 0 ? hostHeightProp : hostHeightSV.value;
       const dock = computeCobrowserDockLayout({
         sheetTopY: activeSheetTopY.value,
@@ -2640,7 +2717,9 @@ export function CobrowserWebViewPage({
   // UI 线程与布局变化兜底：浏览态展开三浮岛时若抽屉拖入极端狭窄区（< 44pt 空间），自动收起回底部小胶囊，绝不令工具栏与点点同时消失
   useAnimatedReaction(
     () => {
-      if (!toolbarOpenSV.value || addressEditingSV.value || !hasSheetTopY) return false;
+      if (!isPageActiveSV.value || !toolbarOpenSV.value || addressEditingSV.value || !hasSheetTopY) {
+        return false;
+      }
       const dock = computeCobrowserDockLayout({
         sheetTopY: activeSheetTopY.value,
         sheetTopYMax,
@@ -4148,7 +4227,7 @@ export function CobrowserWebViewPage({
             webErrorRef.current = null;
             setWebError(null);
             setLoading(true);
-            setProgress(0.12);
+            progressSV.value = 0.12;
           }
           return;
         }
@@ -4193,7 +4272,7 @@ export function CobrowserWebViewPage({
         : null,
     );
     setLoading(true);
-    setProgress(0.12);
+    progressSV.value = 0.12;
     const reloadBinding = createDocumentBinding(
       currentUrlRef.current || activeLoadUrlRef.current || canonicalLoadUrl || '',
       { pending: true },
@@ -4220,6 +4299,7 @@ export function CobrowserWebViewPage({
     webViewSource,
     canonicalLoadUrl,
     createDocumentBinding,
+    progressSV,
   ]);
 
   const handleReloadOrStop = useCallback(() => {
@@ -4631,7 +4711,7 @@ export function CobrowserWebViewPage({
       }
       webErrorRef.current = null;
       setLoading(true);
-      setProgress(0.12);
+      progressSV.value = 0.12;
       setWebError(null);
       if (usesNativeObscuredInsets && !isNativeObscuredConfirmedRef.current) {
         syncNativeObscuredInset(desiredObscuredBottomInsetRef.current);
@@ -4654,6 +4734,7 @@ export function CobrowserWebViewPage({
       usesNativeObscuredInsets,
       syncNativeObscuredInset,
       resetWebInputFocus,
+      progressSV,
     ],
   );
 
@@ -4668,9 +4749,9 @@ export function CobrowserWebViewPage({
         return;
       }
       const p = Number(e?.nativeEvent?.progress ?? 0);
-      setProgress(Number.isFinite(p) ? Math.max(0, Math.min(1, p)) : 0);
+      progressSV.value = Number.isFinite(p) ? Math.max(0, Math.min(1, p)) : 0;
     },
-    [ownerIdentity, instanceIdentity],
+    [ownerIdentity, instanceIdentity, progressSV],
   );
 
   const handleLoadEnd = useCallback(
@@ -4687,7 +4768,7 @@ export function CobrowserWebViewPage({
         activeNativeReloadRef.current.observedLoadFinishAfterDispatch = true;
       }
       setLoading(false);
-      setProgress(1);
+      progressSV.value = 1;
       // 文档加载完毕：按本机完整 URL（含 query/hash）核对最终落地地址（覆盖 302 重定向与 iOS HistoryShim SPA 路由），
       // 关闭 pending 并在主帧注入绑定本世代 token 的只读探针
       const loadedUrl =
@@ -4744,6 +4825,7 @@ export function CobrowserWebViewPage({
       scrollBottomInset,
       usesNativeObscuredInsets,
       syncNativeObscuredInset,
+      progressSV,
     ],
   );
 
@@ -5257,7 +5339,7 @@ export function CobrowserWebViewPage({
       canGoBack,
       canGoForward,
       loading,
-      progress,
+      progressSV,
       refreshing,
       showResetOrigin,
       allDevicesOffline,
@@ -5312,7 +5394,7 @@ export function CobrowserWebViewPage({
     canGoBack,
     canGoForward,
     loading,
-    progress,
+    progressSV,
     refreshing,
     showResetOrigin,
     allDevicesOffline,
@@ -5328,12 +5410,12 @@ export function CobrowserWebViewPage({
     hasQueryOrFragment,
   ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!renderDockInHost) return;
     onBottomDockPropsChange?.(tab.key, bottomDockProps);
   }, [renderDockInHost, onBottomDockPropsChange, tab.key, bottomDockProps]);
 
-  useEffect(
+  useLayoutEffect(
     () => () => {
       if (renderDockInHost) {
         onBottomDockPropsChange?.(tab.key, null);
@@ -5427,7 +5509,7 @@ export function CobrowserWebViewPage({
   // 若宿主提供了停稳态 settledSheetTopY，则直接由 settledViewportLayout 同步驱动，此处绝不订阅实时 sheetTopY。
   useAnimatedReaction(
     () => {
-      if (hasSettledSheetTopY) return '';
+      if (hasSettledSheetTopY || !isPageActiveSV.value) return '';
       const vp = computeCobrowserWebViewViewportLayout({
         sheetTopY: activeSheetTopY.value,
         sheetTopYMax,
@@ -5557,21 +5639,20 @@ export function CobrowserWebViewPage({
   // UI 线程同步网址信息临时浮层交互锁（展开且空间允许显示时锁底层网页防误触，窄空间自动让位解锁）
   useAnimatedReaction(
     () => {
+      if (!isPageActiveSV.value || !toolbarOpenSV.value || !infoOpenSV.value) return false;
       const fallbackBottom =
         hostHeightSV.value > 0 ? hostHeightSV.value - viewportBottomInset - 8 : topInset + 320;
       return Boolean(
-        toolbarOpenSV.value &&
-          infoOpenSV.value &&
-          computeCobrowserDockLayout({
-            sheetTopY: activeSheetTopY.value,
-            sheetTopYMax,
-            topInset,
-            hasSheetTopY,
-            fallbackAnchorBottomY: fallbackBottom,
-            barHeight: barHeightSV.value,
-            infoOpen: true,
-            addressEditing: addressEditingSV.value,
-          }).infoVisible,
+        computeCobrowserDockLayout({
+          sheetTopY: activeSheetTopY.value,
+          sheetTopYMax,
+          topInset,
+          hasSheetTopY,
+          fallbackAnchorBottomY: fallbackBottom,
+          barHeight: barHeightSV.value,
+          infoOpen: true,
+          addressEditing: addressEditingSV.value,
+        }).infoVisible,
       );
     },
     (nextInfoOverlay, prevInfoOverlay) => {
@@ -5680,15 +5761,10 @@ export function CobrowserWebViewPage({
       onLayout={handleContainerLayout}
       testID={`cobrowser-webview-page-${tab.key}`}
     >
-      {/* ── 悬浮 2px 加载进度条（不占顶部布局高度，紧贴顶栏下沿） ── */}
+      {/* ── 悬浮 2px 加载进度条（不占顶部布局高度，紧贴顶栏下沿，纯 UI 线程驱动零 React 重渲） ── */}
       {loading ? (
         <View style={[styles.floatingProgressTrack, { top: topInset }]} pointerEvents="none">
-          <View
-            style={[
-              styles.progressBar,
-              { width: `${Math.max(8, Math.round(progress * 100))}%` },
-            ]}
-          />
+          <Reanimated.View style={[styles.progressBar, floatingProgressStyle]} />
         </View>
       ) : null}
 
@@ -5797,7 +5873,7 @@ export function CobrowserWebViewPage({
           <Reanimated.View
             style={[styles.webViewport, webViewportStaticStyle ?? webViewportAnimStyle]}
             collapsable={false}
-            pointerEvents={viewportInteractive && !infoOverlayActive ? 'auto' : 'none'}
+            pointerEvents={isPageActive && viewportInteractive && !infoOverlayActive ? 'auto' : 'none'}
             onStartShouldSetResponderCapture={handleWebViewportTouchCapture}
             testID={viewportTestId}
           >
@@ -5892,6 +5968,41 @@ export function CobrowserWebViewPage({
     </View>
   );
 }
+
+function areCobrowserWebViewPagePropsEqual(
+  prev: CobrowserWebViewPageProps,
+  next: CobrowserWebViewPageProps,
+): boolean {
+  // 聚焦中的活跃页始终放行正常重渲（保证 SharedValue 驱动测试与即时 UI 更新语义不变）；
+  // 仅对后台驻留的非聚焦标签页做浅比拦截，避免前台页工具栏/标题/主题变化连带重渲全部后台 WebView。
+  if (prev.isFocused || next.isFocused) return false;
+  return (
+    prev.tab === next.tab &&
+    prev.accountKey === next.accountKey &&
+    prev.conversationId === next.conversationId &&
+    prev.workspaceVisible === next.workspaceVisible &&
+    prev.retainedWebViewCount === next.retainedWebViewCount &&
+    prev.memoryWarningActive === next.memoryWarningActive &&
+    prev.refreshError === next.refreshError &&
+    prev.refreshing === next.refreshing &&
+    prev.settledSheetTopY === next.settledSheetTopY &&
+    prev.sheetTopYMax === next.sheetTopYMax &&
+    prev.topInset === next.topInset &&
+    prev.viewportBottomInset === next.viewportBottomInset &&
+    prev.sheetBottomInset === next.sheetBottomInset &&
+    prev.collapsedPillLabel === next.collapsedPillLabel &&
+    prev.toolbarToggleNonce === next.toolbarToggleNonce &&
+    prev.composerFocused === next.composerFocused &&
+    prev.hostHeight === next.hostHeight &&
+    prev.bottomSafeInset === next.bottomSafeInset &&
+    prev.followKeyboardWhenEditing === next.followKeyboardWhenEditing
+  );
+}
+
+export const CobrowserWebViewPage = React.memo(
+  CobrowserWebViewPageInner,
+  areCobrowserWebViewPagePropsEqual,
+);
 
 export function CobrowserStatusPage({
   accountKey = '',

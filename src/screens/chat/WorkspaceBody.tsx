@@ -470,7 +470,7 @@ export function WorkspaceBody({
             a.canGoBack === b.canGoBack &&
             a.canGoForward === b.canGoForward &&
             a.loading === b.loading &&
-            a.progress === b.progress &&
+            a.progressSV === b.progressSV &&
             a.refreshing === b.refreshing &&
             a.showResetOrigin === b.showResetOrigin &&
             a.allDevicesOffline === b.allDevicesOffline &&
@@ -1063,6 +1063,11 @@ export function WorkspaceBody({
     [onCobrowserInputFocusChange],
   );
 
+  const selectedCobrowserItem =
+    selectedTab?.mode === 'cobrowser' && selectedTab.id ? cobrowser.tabByKey[selectedTab.id] : undefined;
+  const isSelectedCobrowserLoadable = Boolean(
+    selectedCobrowserItem && canLoadCobrowserTabInWebView(selectedCobrowserItem),
+  );
   const activeCobrowserDockSlot =
     workspaceVisible &&
     !pending &&
@@ -1074,15 +1079,49 @@ export function WorkspaceBody({
     cobrowserDockSlot.tabKey === selectedTab.id
       ? cobrowserDockSlot
       : null;
+  // 同账号同会话内从一个可加载浏览器标签切到另一个可加载标签时，在目标页 useLayoutEffect
+  // 提交新 Dock props 前的 1 帧内保持原生 Liquid Glass 宿主处于收起非交互待机态，
+  // 避免每次切标签都整树卸载并冷重建 4 个原生玻璃视图、TextInput 与全部 Reanimated worklet。
+  const standbyCobrowserDockProps = useMemo<CobrowserBottomDockProps | null>(() => {
+    if (
+      activeCobrowserDockSlot ||
+      !workspaceVisible ||
+      pending ||
+      cobrowser.conversationId !== (conversationId ?? '') ||
+      !isSelectedCobrowserLoadable ||
+      !cobrowserDockSlot ||
+      cobrowserDockSlot.ownerKey !== titleOwnerKey
+    ) {
+      return null;
+    }
+    return {
+      ...cobrowserDockSlot.props,
+      toolbarOpen: false,
+      infoOpen: false,
+      addressEditing: false,
+      addressEditClosing: false,
+      navExpanded: false,
+    };
+  }, [
+    activeCobrowserDockSlot,
+    workspaceVisible,
+    pending,
+    cobrowser.conversationId,
+    conversationId,
+    isSelectedCobrowserLoadable,
+    cobrowserDockSlot,
+    titleOwnerKey,
+  ]);
+  const renderedCobrowserDockProps = activeCobrowserDockSlot?.props ?? standbyCobrowserDockProps;
   const isCobrowserToolbarOpen = Boolean(activeCobrowserDockSlot?.props.toolbarOpen);
   const isTabIndicatorHardHidden = isCobrowserAddressEditing || cobrowserChatHidden;
   useEffect(() => {
-    if (!activeCobrowserDockSlot) {
+    if (!renderedCobrowserDockProps) {
       cancelAnimation(cobrowserToolbarProgressSV);
       cobrowserToolbarTargetSV.value = 0;
       cobrowserToolbarProgressSV.value = 0;
     }
-  }, [activeCobrowserDockSlot, cobrowserToolbarProgressSV, cobrowserToolbarTargetSV]);
+  }, [renderedCobrowserDockProps, cobrowserToolbarProgressSV, cobrowserToolbarTargetSV]);
 
   /* 数据没到就只画 loading + 那条底部渐变：走马灯、指示器一概不挂 —— 挂了就得先按
      EMPTY_COLLAB_LAYOUT 铺出两个占位 tab，等数据到了再整个换掉，闪一次。 */
@@ -1146,8 +1185,16 @@ export function WorkspaceBody({
                     ? mountedCobrowserWebViewSet.has(tab.id)
                     : workspaceVisible && i === selectedIndex
                   : workspaceVisible && (isPlaceholder || Math.abs(i - selectedIndex) <= 1);
+              const isPageFocused = workspaceVisible && i === selectedIndex;
               return (
-                <View key={tab.key} style={[styles.page, { width: pageWidth }]} collapsable={false}>
+                <View
+                  key={tab.key}
+                  style={[styles.page, { width: pageWidth }]}
+                  collapsable={false}
+                  pointerEvents={isPageFocused ? 'auto' : 'none'}
+                  accessibilityElementsHidden={!isPageFocused}
+                  importantForAccessibility={isPageFocused ? 'auto' : 'no-hide-descendants'}
+                >
                   {!mounted ? null : isPlaceholder ? (
                     <PlaceholderPage
                       icon={MODE_ICON[tab.mode]}
@@ -1335,10 +1382,10 @@ export function WorkspaceBody({
           绝不被渐变色遮挡，同时绝不改变 WebView 视口高度与原生留白。
           key 绑定到账号+会话（titleOwnerKey）而非单个 tabId：切账号/会话彻底重建保隔离，
           同会话切标签页复用已预热的原生 Liquid Glass 宿主避免重复冷挂/回收竞态。 */}
-      {activeCobrowserDockSlot ? (
+      {renderedCobrowserDockProps ? (
         <CobrowserBottomDock
           key={titleOwnerKey}
-          {...activeCobrowserDockSlot.props}
+          {...renderedCobrowserDockProps}
         />
       ) : null}
     </View>
