@@ -1874,6 +1874,119 @@ describe('WorkspaceBody + CobrowserWebViewPage: 真实键盘跟随、网页输�
     });
     expect(readViewportHeight()).toBe(270);
 
+    // 3) 网页输入框曾获焦并收起键盘（focused=true, keyboardDismissed=true）后，再点地址栏编辑并取消：
+    //    地址栏触发的 keyboardWillShow/keyboardDidShow 绝不能误把 webInputKeyboardDismissed 清回 false，
+    //    否则点 X 取消地址栏时聊天区会被陈旧 webInputFocused 锁死隐藏 260ms！
+    let latestFocusReport: {
+      addressEditing: boolean;
+      webInputFocused: boolean;
+      webInputKeyboardDismissed: boolean;
+      crossOriginIframe: boolean;
+    } | null = null;
+    const renderWithReport = () => (
+      <WorkspaceBody
+        layout={layout}
+        conversationId="conv-kb-layout-stable"
+        workspaceVisible
+        onSelectTab={jest.fn()}
+        topInset={130}
+        bottomInset={220}
+        viewportBottomInset={220}
+        sheetTopY={sheetTopY}
+        sheetTopYMax={hostChatHidden ? 874 : 682}
+        settledSheetTopY={442}
+        kbAnimHeight={kbAnimHeight}
+        hostHeight={874}
+        bottomSafeInset={34}
+        followKeyboardWhenEditing
+        cobrowserChatHidden={hostChatHidden}
+        cobrowserChatHiddenSV={chatHiddenSV}
+        cobrowserEditProgressSV={sharedEditProgressSV}
+        composerFocused={hostComposerFocused}
+        onCobrowserInputFocusChange={(st) => {
+          latestFocusReport = st;
+          hostChatHidden = st.addressEditing || (st.webInputFocused && !st.webInputKeyboardDismissed);
+        }}
+      />
+    );
+    await act(async () => {
+      tree.update(renderWithReport());
+    });
+    const kbListenersLocal: Record<string, Array<() => void>> = {};
+    const addListenerSpy = jest
+      .spyOn(Keyboard, 'addListener')
+      .mockImplementation(((ev: string, cb: () => void) => {
+        kbListenersLocal[ev] = kbListenersLocal[ev] || [];
+        kbListenersLocal[ev].push(cb);
+        return { remove: jest.fn() };
+      }) as never);
+    // 重新触发 onLoadEnd 注入探针并模拟网页 programmatic autofocus（focused=true, keyboardDismissed=true）
+    await act(async () => {
+      tree.update(renderWithReport());
+      (
+        mockWebViewPropsByTestId['cobrowser-webview-shared:t1']?.onLoadEnd as
+          | ((e: unknown) => void)
+          | undefined
+      )?.({ nativeEvent: { url: 'https://apple.example.com/sign-in' } });
+    });
+    const focusScriptLocal = [...mockInjectedScripts]
+      .reverse()
+      .find((s) => s.includes(COBROWSER_INPUT_FOCUS_MESSAGE_TYPE));
+    const activeTokenLocal = /var NEXT_TOKEN = '([^']+)'/.exec(focusScriptLocal || '')?.[1] || '';
+    expect(activeTokenLocal).toBeTruthy();
+    await act(async () => {
+      (
+        mockWebViewPropsByTestId['cobrowser-webview-shared:t1']?.onMessage as
+          | ((e: unknown) => void)
+          | undefined
+      )?.({
+        nativeEvent: {
+          url: 'https://apple.example.com/sign-in',
+          data: JSON.stringify({
+            type: COBROWSER_INPUT_FOCUS_MESSAGE_TYPE,
+            token: activeTokenLocal,
+            isTopFrame: true,
+            frameOrigin: 'https://apple.example.com',
+            focused: true,
+            crossOriginIframe: false,
+            programmatic: true,
+          }),
+        },
+      });
+    });
+    expect(latestFocusReport).toEqual({
+      addressEditing: false,
+      webInputFocused: true,
+      webInputKeyboardDismissed: true,
+      crossOriginIframe: false,
+    });
+    // 点击地址栏进入编辑并触发 keyboardWillShow/keyboardDidShow -> webInputKeyboardDismissed 必须保持 true
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-bar').props.onPress();
+    });
+    await act(async () => {
+      for (const fn of kbListenersLocal.keyboardWillShow || []) fn();
+      for (const fn of kbListenersLocal.keyboardDidShow || []) fn();
+    });
+    expect(latestFocusReport).toEqual({
+      addressEditing: true,
+      webInputFocused: true,
+      webInputKeyboardDismissed: true,
+      crossOriginIframe: false,
+    });
+    // 取消地址栏 -> 立刻退出隐藏态，绝不残留 webInputFocused 锁定隐藏
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+    });
+    expect(latestFocusReport).toEqual({
+      addressEditing: false,
+      webInputFocused: true,
+      webInputKeyboardDismissed: true,
+      crossOriginIframe: false,
+    });
+    expect(hostChatHidden).toBe(false);
+    addListenerSpy.mockRestore();
+
     await act(async () => {
       tree.unmount();
     });

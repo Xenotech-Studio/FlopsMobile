@@ -2988,6 +2988,7 @@ export function CobrowserWebViewPage({
       clearKeyboardHideRecoveryTimer();
       if (
         !composerFocusedRef.current &&
+        !addressEditingRef.current &&
         webInputFocusRef.current.focused &&
         webInputFocusRef.current.keyboardDismissed
       ) {
@@ -3445,6 +3446,13 @@ export function CobrowserWebViewPage({
     navExpandedRef.current = false;
     setNavExpanded(false);
     setAddressEditClosing(false);
+    if (webInputFocusRef.current.focused && !webInputFocusRef.current.keyboardDismissed) {
+      updateWebInputFocusState({
+        focused: true,
+        crossOriginIframe: webInputFocusRef.current.crossOriginIframe,
+        keyboardDismissed: true,
+      });
+    }
     addressEditingRef.current = true;
     addressEditingSV.value = true;
     setAddressEditing(true);
@@ -3470,6 +3478,7 @@ export function CobrowserWebViewPage({
     activeKbHeightSV,
     bottomSafeInset,
     ownerIdentity,
+    updateWebInputFocusState,
     addressEditingSV,
     toolbarOpenSV,
   ]);
