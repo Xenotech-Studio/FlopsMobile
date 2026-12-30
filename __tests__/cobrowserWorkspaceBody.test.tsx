@@ -2954,4 +2954,203 @@ describe('WorkspaceBody + 真实 CobrowserWebViewPage：5 标签无静默淘汰�
       mockWorkspaceThemeIsDark = false;
     }
   });
+
+  test('同实例重渲染 hooks 顺序严格恒定：pending true↔false、空/有 tab、浏览器工具栏展开/编辑/收起、授权撤销恢复与切会话均不报 Rendered more hooks', async () => {
+    const liveSheetY = { value: 660 } as SharedValue<number>;
+    const cobrowserLayout = applyCollabLayoutPayload(EMPTY_COLLAB_LAYOUT, {
+      seq: 1,
+      layout: {
+        active_mode: 'cobrowser',
+        cowriter: { open: true, doc_ids: ['doc-hooks'] },
+        cobrowser: { open: true },
+      },
+    })!;
+    const tabsConv1 = [
+      { id: 't1', url: 'https://1.example.com/start', title: 'Site 1' },
+      { id: 't2', url: 'https://2.example.com/start', title: 'Site 2' },
+    ];
+    const tabsConv2 = [{ id: 't1', url: 'https://3.example.com/start', title: 'Site 3' }];
+    const emptyHookState = (convId: string) =>
+      makeHookState([], { conversationId: convId, remoteSelectedKey: null });
+    const revokedHookState = (convId: string) => {
+      const revoked = mergeCobrowserTabs({
+        conversationId: convId,
+        devices: CATALOG,
+        devicesVerified: true,
+        sharedTabs: [
+          {
+            shared_tab_id: 't1',
+            conversation_id: convId,
+            canonical_url: 'https://1.example.com/start',
+            title: 'Revoked Tab',
+            instances: [],
+          },
+        ],
+        legacyWindows: [],
+      });
+      const tabByKey: Record<string, CobrowserTabItem> = {};
+      for (const t of revoked.tabs) tabByKey[t.key] = t;
+      return makeHookState([], {
+        conversationId: convId,
+        tabs: revoked.tabs,
+        tabKeys: revoked.tabs.map((t) => t.key),
+        tabByKey,
+        remoteSelectedKey: 'shared:t1',
+      });
+    };
+
+    const renderInstance = (opts: {
+      convId: string;
+      layout: typeof EMPTY_COLLAB_LAYOUT;
+      pending: boolean;
+      workspaceVisible: boolean;
+    }) => (
+      <WorkspaceBody
+        conversationId={opts.convId}
+        layout={opts.layout}
+        pending={opts.pending}
+        workspaceVisible={opts.workspaceVisible}
+        onSelectTab={jest.fn()}
+        topInset={84}
+        bottomInset={192}
+        viewportBottomInset={192}
+        sheetTopY={liveSheetY}
+        sheetTopYMax={660}
+        settledSheetTopY={660}
+      />
+    );
+
+    // 1) 首帧以 pending=true + EMPTY_COLLAB_LAYOUT 挂载（复现真机乐观展开首帧）
+    mockUseCobrowserTabs.mockReturnValue(emptyHookState('conv-hooks-1'));
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        renderInstance({
+          convId: 'conv-hooks-1',
+          layout: EMPTY_COLLAB_LAYOUT,
+          pending: true,
+          workspaceVisible: true,
+        }),
+      );
+    });
+    expect(tree.root.findAllByProps({ testID: 'collab-tab-indicator' })).toHaveLength(0);
+
+    // 2) 同实例 pending: true -> false（空 tab 状态）—— 此前此处触发 Rendered more hooks 崩溃
+    await act(async () => {
+      tree.update(
+        renderInstance({
+          convId: 'conv-hooks-1',
+          layout: EMPTY_COLLAB_LAYOUT,
+          pending: false,
+          workspaceVisible: true,
+        }),
+      );
+    });
+
+    // 3) 同实例切为有 CoBrowser 标签，展开底部三浮岛 -> 进入地址编辑 -> 取消编辑 -> 收起三浮岛
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(tabsConv1, { conversationId: 'conv-hooks-1', remoteSelectedKey: 'shared:t1' }),
+    );
+    await act(async () => {
+      tree.update(
+        renderInstance({
+          convId: 'conv-hooks-1',
+          layout: cobrowserLayout,
+          pending: false,
+          workspaceVisible: true,
+        }),
+      );
+    });
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('none');
+
+    await act(async () => {
+      findPressable(tree, 'collab-tab-pill-cobrowser:shared:t1').props.onPress();
+    });
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('box-none');
+
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-bar').props.onPress();
+    });
+    expect(tree.root.findByProps({ testID: 'cobrowser-address-input' }).props.accessible).toBe(true);
+
+    await act(async () => {
+      findPressable(tree, 'cobrowser-address-cancel-btn').props.onPress();
+    });
+    await act(async () => {
+      findPressable(tree, 'cobrowser-collapse-btn').props.onPress();
+    });
+    expect(
+      tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })[0].props.pointerEvents,
+    ).toBe('none');
+
+    // 4) 同实例收起/重开工作区、切到非浏览器文档页再切回、授权撤销再恢复
+    await act(async () => {
+      tree.update(
+        renderInstance({
+          convId: 'conv-hooks-1',
+          layout: cobrowserLayout,
+          pending: false,
+          workspaceVisible: false,
+        }),
+      );
+    });
+    await act(async () => {
+      tree.update(
+        renderInstance({
+          convId: 'conv-hooks-1',
+          layout: cobrowserLayout,
+          pending: false,
+          workspaceVisible: true,
+        }),
+      );
+    });
+
+    mockUseCobrowserTabs.mockReturnValue(revokedHookState('conv-hooks-1'));
+    await act(async () => {
+      tree.update(
+        renderInstance({
+          convId: 'conv-hooks-1',
+          layout: cobrowserLayout,
+          pending: false,
+          workspaceVisible: true,
+        }),
+      );
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' })).toHaveLength(0);
+
+    // 5) 同实例切会话经历 pending: false -> true -> false 并恢复有授权标签
+    mockUseCobrowserTabs.mockReturnValue(emptyHookState('conv-hooks-2'));
+    await act(async () => {
+      tree.update(
+        renderInstance({
+          convId: 'conv-hooks-2',
+          layout: EMPTY_COLLAB_LAYOUT,
+          pending: true,
+          workspaceVisible: true,
+        }),
+      );
+    });
+    mockUseCobrowserTabs.mockReturnValue(
+      makeHookState(tabsConv2, { conversationId: 'conv-hooks-2', remoteSelectedKey: 'shared:t1' }),
+    );
+    await act(async () => {
+      tree.update(
+        renderInstance({
+          convId: 'conv-hooks-2',
+          layout: cobrowserLayout,
+          pending: false,
+          workspaceVisible: true,
+        }),
+      );
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-bottom-toolbar' }).length).toBeGreaterThan(0);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
 });

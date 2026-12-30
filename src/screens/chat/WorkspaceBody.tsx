@@ -1039,6 +1039,26 @@ export function WorkspaceBody({
     [onCobrowserInputFocusChange],
   );
 
+  const activeCobrowserDockSlot =
+    workspaceVisible &&
+    !pending &&
+    cobrowser.conversationId === (conversationId ?? '') &&
+    selectedTab?.mode === 'cobrowser' &&
+    selectedTab.id &&
+    cobrowserDockSlot &&
+    cobrowserDockSlot.ownerKey === titleOwnerKey &&
+    cobrowserDockSlot.tabKey === selectedTab.id
+      ? cobrowserDockSlot
+      : null;
+  const isCobrowserToolbarOpen = Boolean(activeCobrowserDockSlot?.props.toolbarOpen);
+  const isTabIndicatorHardHidden = isCobrowserAddressEditing || cobrowserChatHidden;
+  useEffect(() => {
+    if (!activeCobrowserDockSlot) {
+      cancelAnimation(cobrowserToolbarProgressSV);
+      cobrowserToolbarProgressSV.value = 0;
+    }
+  }, [activeCobrowserDockSlot, cobrowserToolbarProgressSV]);
+
   /* 数据没到就只画 loading + 那条底部渐变：走马灯、指示器一概不挂 —— 挂了就得先按
      EMPTY_COLLAB_LAYOUT 铺出两个占位 tab，等数据到了再整个换掉，闪一次。 */
   if (pending) {
@@ -1074,26 +1094,6 @@ export function WorkspaceBody({
       </View>
     );
   }
-
-  const activeCobrowserDockSlot =
-    workspaceVisible &&
-    !pending &&
-    cobrowser.conversationId === (conversationId ?? '') &&
-    selectedTab?.mode === 'cobrowser' &&
-    selectedTab.id &&
-    cobrowserDockSlot &&
-    cobrowserDockSlot.ownerKey === titleOwnerKey &&
-    cobrowserDockSlot.tabKey === selectedTab.id
-      ? cobrowserDockSlot
-      : null;
-  const isCobrowserToolbarOpen = Boolean(activeCobrowserDockSlot?.props.toolbarOpen);
-  const isTabIndicatorHardHidden = isCobrowserAddressEditing || cobrowserChatHidden;
-  useEffect(() => {
-    if (!activeCobrowserDockSlot) {
-      cancelAnimation(cobrowserToolbarProgressSV);
-      cobrowserToolbarProgressSV.value = 0;
-    }
-  }, [activeCobrowserDockSlot, cobrowserToolbarProgressSV]);
 
   return (
     <View style={styles.body} onStartShouldSetResponderCapture={handleUserTouch}>
