@@ -5541,8 +5541,8 @@ function CobrowserWebViewPageInner({
                   }
                 : !dismissedContextHint && currentUrlInfo.kind === 'public_http'
                   ? {
-                      tone: 'info',
-                      text: '明文 HTTP 网页，本机独立会话加载（iOS 策略可能限制公网 HTTP）。',
+                      tone: 'warn',
+                      text: '明文 HTTP 网页，传输内容可能被窃听或篡改，请避免输入敏感信息（本机独立会话加载）。',
                     }
                   : null;
 

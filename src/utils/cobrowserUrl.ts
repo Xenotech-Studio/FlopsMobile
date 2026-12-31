@@ -41,7 +41,7 @@ export type CobrowserUrlClassification = {
   canLoadInWebView: boolean;
   /** 是否为桌面端默认新标签页 `flops://newtab`。 */
   isNewtab: boolean;
-  /** 是否为非加密 http:// 地址（iOS ATS 默认限制公网明文 HTTP）。 */
+  /** 是否为非加密 http:// 地址（明文传输，可能被窃听或篡改；旧版未重编 iOS 原生二进制仍可能受 ATS 限制）。 */
   isCleartextHttp: boolean;
   /** 是否包含 query 或 fragment。 */
   hasQueryOrFragment: boolean;
@@ -430,7 +430,7 @@ export function classifyCobrowserUrl(rawUrl: unknown): CobrowserUrlClassificatio
       hasQueryOrFragment,
       badge: 'HTTP',
       explanation:
-        '非加密 HTTP 网页（iOS 系统策略可能拦截公网明文 HTTP）。页面在手机应用内本地加载，使用独立登录态与 Cookie，不附带 Flops 授权，也不改动电脑端标签或 Agent。',
+        '非加密 HTTP 网页，传输内容可能被窃听或篡改，请避免在此输入密码或敏感信息。页面在手机应用内本地加载，使用独立登录态与 Cookie，不附带 Flops 授权，也不改动电脑端标签或 Agent。',
     };
   }
 

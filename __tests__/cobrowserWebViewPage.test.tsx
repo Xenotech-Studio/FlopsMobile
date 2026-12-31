@@ -631,6 +631,45 @@ describe('CobrowserWebViewPage: 安全隔离、导航/弹窗拦截与地址栏',
     }
   });
 
+  test('公网明文 HTTP 网页直接以 http:// 加载不自动改写为 HTTPS，展示可关闭的非阻断明文风险提示', async () => {
+    const tab = makeTab('http://legacy-only.example.com/report?v=1');
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <CobrowserWebViewPage
+          tab={tab}
+          accountKey="u1|https://flops.test"
+          isFocused
+          deviceSummary={ONLINE_SUMMARY}
+          onRefreshTabs={jest.fn()}
+          topInset={80}
+          viewportBottomInset={260}
+        />,
+      );
+    });
+
+    const latestWv = mockWebViewPropsLog[mockWebViewPropsLog.length - 1];
+    expect(latestWv.source).toEqual({ uri: 'http://legacy-only.example.com/report?v=1' });
+
+    const banner = tree.root.findByProps({ testID: 'cobrowser-notice-banner' });
+    const bannerText = banner
+      .findAllByType(Text)
+      .map((n) => (Array.isArray(n.props.children) ? n.props.children.join('') : String(n.props.children ?? '')))
+      .join(' ');
+    expect(bannerText).toContain('明文 HTTP');
+    expect(bannerText).toContain('窃听或篡改');
+
+    const closeBtn = banner.findByProps({ accessibilityLabel: '关闭提示' });
+    act(() => {
+      closeBtn.props.onPress();
+    });
+    expect(tree.root.findAllByProps({ testID: 'cobrowser-notice-banner' })).toHaveLength(0);
+
+    await act(async () => {
+      tree.unmount();
+    });
+  });
+
   test('隐藏态（workspaceVisible=false）收到远端 canonical_url 变更绝不自动重载，尽力暂停顶层音视频；恢复后展示明确同步按钮', async () => {
     const tab1 = makeTab('https://docs.example.com/v1');
     let tree!: TestRenderer.ReactTestRenderer;

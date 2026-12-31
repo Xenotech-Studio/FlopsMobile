@@ -2,6 +2,8 @@
  * CoBrowser 应用内 WebView URL 安全校验、远端网络语义区分、内嵌 userinfo 拦截、
  * 地址栏输入规整、页面内导航/弹窗拦截与 iOS ATS HTTPS 升级测试。
  */
+import fs from 'fs';
+import path from 'path';
 import {
   classifyCobrowserUrl,
   decideWebViewNavigation,
@@ -165,8 +167,18 @@ describe('classifyCobrowserUrl: localhost / 内网相对远端语义', () => {
     expect(httpInfo.kind).toBe('public_http');
     expect(httpInfo.isCleartextHttp).toBe(true);
     expect(httpInfo.canLoadInWebView).toBe(true);
+    expect(httpInfo.loadUrl).toBe('http://example.com/page');
     expect(httpInfo.badge).toBe('HTTP');
-    expect(httpInfo.explanation).toContain('iOS 系统策略');
+    expect(httpInfo.explanation).toContain('非加密 HTTP');
+    expect(httpInfo.explanation).toContain('窃听或篡改');
+    expect(httpInfo.explanation).toContain('独立登录态与 Cookie');
+    expect(httpInfo.explanation).toContain('不附带 Flops 授权');
+
+    // 显式输入 http:// 时不得自动改写为 https://（避免不支持 HTTPS 的站点打不开）
+    const explicitHttp = normalizeAddressBarInput('http://example.com/legacy?a=1');
+    expect(explicitHttp.kind).toBe('public_http');
+    expect(explicitHttp.canLoadInWebView).toBe(true);
+    expect(explicitHttp.loadUrl).toBe('http://example.com/legacy?a=1');
   });
 });
 
@@ -226,5 +238,24 @@ describe('normalizeAddressBarInput & decideWebViewNavigation & upgradeHttpToHttp
     expect(upgradeHttpToHttpsUrl('https://example.com/a')).toBeNull();
     expect(upgradeHttpToHttpsUrl('http://localhost:3000/a')).toBeNull();
     expect(upgradeHttpToHttpsUrl('javascript:alert(1)')).toBeNull();
+  });
+});
+
+describe('iOS Info.plist ATS 最小范围例外回归', () => {
+  test('仅开启 NSAllowsArbitraryLoadsInWebContent，保持 NSAllowsArbitraryLoads=false 与既有例外不变', () => {
+    const plistPath = path.resolve(__dirname, '../ios/FlopsMobile/Info.plist');
+    const plist = fs.readFileSync(plistPath, 'utf8');
+    const atsMatch = plist.match(
+      /<key>NSAppTransportSecurity<\/key>\s*<dict>([\s\S]*?)<\/dict>\s*<key>/,
+    );
+    expect(atsMatch).not.toBeNull();
+    const atsBlock = atsMatch![1];
+
+    expect(atsBlock).toMatch(/<key>NSAllowsArbitraryLoads<\/key>\s*<false\/>/);
+    expect(atsBlock).toMatch(/<key>NSAllowsArbitraryLoadsInWebContent<\/key>\s*<true\/>/);
+    expect(atsBlock).toMatch(/<key>NSAllowsLocalNetworking<\/key>\s*<true\/>/);
+    expect(atsBlock).toMatch(
+      /<key>flops\.xenotech\.studio<\/key>\s*<dict>[\s\S]*?<key>NSExceptionAllowsInsecureHTTPLoads<\/key>\s*<true\/>/,
+    );
   });
 });
