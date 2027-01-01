@@ -15,6 +15,7 @@ import { useSyncExternalStore } from 'react';
 import { AppState, NativeModules, NativeEventEmitter, Platform } from 'react-native';
 import ReactNativeBlobUtil from 'react-native-blob-util';
 import { getCachedKConv, aesGcmDecrypt, base64ToBytes, bytesToBase64 } from '../lib/srp';
+import type { Session, TtsAlignmentManifest, TtsAudioMeta } from '../api';
 import { ensureTtsMixingModeApplied } from './ttsMixingMode';
 import { getBroadcastMode } from './ttsRealtime';
 
@@ -149,6 +150,92 @@ function isCiphertextUrl(url: string): boolean {
 let liveTempFiles: string[] = [];
 let playbackRequest = 0;
 
+const alignmentByKey = new Map<string, TtsAlignmentManifest>();
+const alignmentByUrl = new Map<string, TtsAlignmentManifest>();
+
+let staleCleanupDone = false;
+
+/** 冷启动清扫异常闪退残留的本地解密临时 mp3，防止加密对话明文音频留盘。 */
+export async function cleanupStaleTempAudioFiles(): Promise<void> {
+  if (staleCleanupDone) return;
+  staleCleanupDone = true;
+  try {
+    const fs = ReactNativeBlobUtil?.fs;
+    if (!fs || typeof fs.ls !== 'function') return;
+    const cacheDir = fs.dirs.CacheDir;
+    const files = await fs.ls(cacheDir);
+    for (const name of files) {
+      if (name.startsWith('flops-tts-') && name.endsWith('.mp3')) {
+        try {
+          await fs.unlink(`${cacheDir}/${name}`);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function loadMobileAlignment(
+  key: string,
+  audio: TtsAudioMeta | undefined,
+  convId: string | undefined,
+): Promise<TtsAlignmentManifest | null> {
+  const url = typeof audio?.alignment_url === 'string' ? audio.alignment_url.trim() : '';
+  if (!url) return null;
+  const cached = alignmentByUrl.get(url);
+  if (cached) {
+    alignmentByKey.set(key, cached);
+    return cached;
+  }
+  try {
+    const res = await ReactNativeBlobUtil.fetch('GET', url);
+    const b64 = res.base64();
+    res.flush?.();
+    let bytes = base64ToBytes(b64);
+    const encrypted = Boolean(audio?.encrypted) || isCiphertextUrl(url);
+    if (encrypted) {
+      const kConv = convId ? getCachedKConv(convId) : null;
+      if (!kConv) return null;
+      bytes = aesGcmDecrypt(bytes, kConv);
+    }
+    const text = new TextDecoder().decode(bytes);
+    const manifest = JSON.parse(text) as TtsAlignmentManifest;
+    if (!manifest || !Array.isArray(manifest.units)) return null;
+    alignmentByUrl.set(url, manifest);
+    alignmentByKey.set(key, manifest);
+    return manifest;
+  } catch {
+    return null;
+  }
+}
+
+/** 查当前播放进度对应的原文段落序号（无对齐映射的旧缓存恒返回 null，不编造）。 */
+export function resolveActiveTtsParaIdx(
+  snap: PlaybackSnapshot,
+  key: string,
+  blockIdx: number,
+): number | null {
+  if (snap.key !== key || (snap.state !== 'playing' && snap.state !== 'paused')) return null;
+  const manifest = alignmentByKey.get(key);
+  if (!manifest || !Array.isArray(manifest.units) || manifest.units.length === 0) return null;
+  const tMs = Math.max(0, Math.round((snap.position || 0) * 1000));
+  const seg = snap.index || 0;
+  let lastMatch: number | null = null;
+  for (const u of manifest.units) {
+    if (u.seg !== seg) continue;
+    if (tMs >= u.start_ms && tMs <= u.end_ms) {
+      return u.block_idx === blockIdx ? u.para_idx : null;
+    }
+    if (tMs > u.end_ms && tMs - u.end_ms <= 220 && u.block_idx === blockIdx) {
+      lastMatch = u.para_idx;
+    }
+  }
+  return lastMatch;
+}
+
 function canPlay(): boolean {
   return getBroadcastMode() || AppState.currentState !== 'background';
 }
@@ -264,7 +351,11 @@ export async function stopPlayback(): Promise<void> {
  *  - 若这条已暂停 → 继续
  *  - 否则（在播别的 / 空闲）→ 从头播这条
  */
-export async function togglePlayback(segments: string[], meta: PlaybackMeta): Promise<void> {
+export async function togglePlayback(
+  segments: string[],
+  meta: PlaybackMeta,
+  audio?: TtsAudioMeta,
+): Promise<void> {
   if (!Native) return;
   const isThis = snapshot.key === meta.key;
   if (isThis && snapshot.state === 'playing') {
@@ -273,7 +364,74 @@ export async function togglePlayback(segments: string[], meta: PlaybackMeta): Pr
   if (isThis && snapshot.state === 'paused') {
     return resumePlayback();
   }
+  if (audio?.alignment_url) {
+    void loadMobileAlignment(meta.key, audio, meta.convId);
+  }
   return playSegments(segments, meta);
+}
+
+/**
+ * 历史 AI 回复常驻播放入口：
+ * - 有缓存 segments → 直接播 / 暂停 / 继续，并按需拉取对齐映射；
+ * - 无缓存 → 走 /api/tts/messages/synthesize 按需合成并回调 onAudioCached 复用。
+ */
+export async function synthesizeAndTogglePlayback(params: {
+  session: Session | null;
+  convId: string;
+  msgId?: string;
+  runId?: string;
+  existingAudio?: TtsAudioMeta;
+  meta: PlaybackMeta;
+  onAudioCached?: (audio: TtsAudioMeta) => void;
+}): Promise<void> {
+  if (!Native) return;
+  const { session, convId, msgId, runId, existingAudio, meta, onAudioCached } = params;
+  const existingSegs = existingAudio?.segments;
+  if (Array.isArray(existingSegs) && existingSegs.length > 0) {
+    return togglePlayback(existingSegs, meta, existingAudio);
+  }
+  if (!session || !convId || (!msgId && !runId)) return;
+  if (snapshot.key === meta.key && snapshot.state === 'loading') {
+    return stopPlayback();
+  }
+  const request = ++playbackRequest;
+  setSnapshot({ ...IDLE, key: meta.key, state: 'loading' });
+  try {
+    void cleanupStaleTempAudioFiles();
+    const { synthesizeMessageAudioApi } = require('../api') as typeof import('../api');
+    const res = await synthesizeMessageAudioApi(session, { conversationId: convId, msgId, runId });
+    if (request !== playbackRequest || !canPlay()) return;
+    const audio = res?.audio;
+    const segs = audio?.segments;
+    if (!audio || !Array.isArray(segs) || segs.length === 0) {
+      setSnapshot({ ...IDLE, key: meta.key, state: 'error' });
+      return;
+    }
+    if (res.alignment && audio.alignment_url) {
+      alignmentByUrl.set(audio.alignment_url, res.alignment);
+      alignmentByKey.set(meta.key, res.alignment);
+    } else if (res.alignment_ciphertext_b64 && audio.alignment_url) {
+      const kConv = getCachedKConv(convId);
+      if (kConv) {
+        try {
+          const dec = aesGcmDecrypt(base64ToBytes(res.alignment_ciphertext_b64), kConv);
+          const parsed = JSON.parse(new TextDecoder().decode(dec)) as TtsAlignmentManifest;
+          if (parsed && Array.isArray(parsed.units)) {
+            alignmentByUrl.set(audio.alignment_url, parsed);
+            alignmentByKey.set(meta.key, parsed);
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    onAudioCached?.(audio);
+    await playSegments(segs, meta);
+  } catch {
+    if (request === playbackRequest && canPlay()) {
+      setSnapshot({ ...IDLE, key: meta.key, state: 'error' });
+    }
+  }
 }
 
 // MARK: - React 订阅

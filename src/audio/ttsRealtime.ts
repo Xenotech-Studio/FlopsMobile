@@ -132,7 +132,39 @@ function scheduleJsRetry(): void {
   }, JS_RETRY_DELAY_MS);
 }
 
+const audioSavedListeners = new Set<
+  (e: { conversationId: string; runId: string; audio: Record<string, unknown> }) => void
+>();
+
+/** 订阅原生 onAudioSaved 事件（实时朗读音频落库后即时更新本地消息音频，免刷新）。 */
+export function registerAudioSavedListener(
+  cb: (e: { conversationId: string; runId: string; audio: Record<string, unknown> }) => void,
+): () => void {
+  audioSavedListeners.add(cb);
+  return () => {
+    audioSavedListeners.delete(cb);
+  };
+}
+
 if (emitter) {
+  emitter.addListener(
+    'onAudioSaved',
+    (e: { conversationId?: string; runId?: string; audio?: Record<string, unknown> }) => {
+      if (!e || !e.runId || !e.audio) return;
+      const payload = {
+        conversationId: String(e.conversationId || ''),
+        runId: String(e.runId || ''),
+        audio: e.audio,
+      };
+      audioSavedListeners.forEach((cb) => {
+        try {
+          cb(payload);
+        } catch {
+          /* ignore */
+        }
+      });
+    },
+  );
   emitter.addListener(
     'onRealtimeState',
     (e: { state: RealtimeState; runId?: string; conversationId?: string; error?: string }) => {

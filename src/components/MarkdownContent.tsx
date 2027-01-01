@@ -408,6 +408,8 @@ type Props = {
   suppressCodeRefs?: boolean;
   /** 同一消息前置文本块遗留未闭合 Markdown 代码围栏时，由外层跨工具块传播的围栏续接状态。 */
   initialOpenFence?: OpenFenceState | null;
+  /** 当前 TTS 正在朗读的顶层段落序号（无对齐映射时为 null，不高亮）。 */
+  activeHighlightParaIdx?: number | null;
 };
 
 function MarkdownContentImpl({
@@ -429,6 +431,7 @@ function MarkdownContentImpl({
   isStreaming = false,
   suppressCodeRefs = false,
   initialOpenFence = null,
+  activeHighlightParaIdx = null,
 }: Props) {
   const { colors } = useAppTheme();
   const markdownStyles = useMemo(() => buildMarkdownStyles(colors), [colors]);
@@ -488,11 +491,54 @@ function MarkdownContentImpl({
   const iconMuted = colors.placeholder;
   const iconDefault = colors.textSecondary;
 
+  const renderRules = useMemo(() => {
+    if (activeHighlightParaIdx == null) return MD_RENDER_RULES;
+    const hlIdx = activeHighlightParaIdx;
+    return {
+      ...MD_RENDER_RULES,
+      body: (
+        _node: MdNode,
+        children: React.ReactNode,
+        _parent: unknown,
+        mdStyles: Record<string, unknown>,
+      ) => {
+        const arr = React.Children.toArray(children);
+        let paraCursor = 0;
+        const wrapped = arr.map((child, ci) => {
+          const curIdx = paraCursor++;
+          if (curIdx === hlIdx) {
+            return (
+              <View
+                key={`tts-hl-${ci}`}
+                style={{
+                  backgroundColor: 'rgba(59, 130, 246, 0.14)',
+                  borderLeftWidth: 3,
+                  borderLeftColor: 'rgba(59, 130, 246, 0.8)',
+                  borderRadius: 6,
+                  paddingLeft: 6,
+                  marginLeft: -6,
+                }}
+              >
+                {child}
+              </View>
+            );
+          }
+          return child;
+        });
+        return (
+          <View key="markdown-body" style={mdStyles._VIEW_SAFE_body as ViewStyle}>
+            {wrapped}
+          </View>
+        );
+      },
+    };
+  }, [activeHighlightParaIdx]);
+
   return (
     <View style={styles.wrap}>
       <View style={[styles.content, contentWrapperStyle]}>
         {source ? (
-          <Markdown style={markdownStyles} rules={MD_RENDER_RULES}>
+          <Markdown style={markdownStyles} rules={renderRules}>
             {markdownTree}
           </Markdown>
         ) : showToolbar ? null : (
@@ -625,6 +671,7 @@ function markdownPropsEqual(a: Props, b: Props): boolean {
     a.contentWrapperStyle === b.contentWrapperStyle &&
     Boolean(a.isStreaming) === Boolean(b.isStreaming) &&
     Boolean(a.suppressCodeRefs) === Boolean(b.suppressCodeRefs) &&
+    (a.activeHighlightParaIdx ?? null) === (b.activeHighlightParaIdx ?? null) &&
     sameFence
   );
 }

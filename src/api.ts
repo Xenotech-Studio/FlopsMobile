@@ -4380,3 +4380,102 @@ export async function fetchConversationsByIds(
   if (encryptedTitles.length) await decryptConvListTitles(encryptedTitles, { signal });
   return rows;
 }
+
+export type TtsAudioMeta = {
+  version?: number;
+  format?: string;
+  sample_rate?: number;
+  segments?: string[];
+  encrypted?: boolean;
+  durations_ms?: number[];
+  speaker?: string;
+  speech_rate?: number;
+  has_alignment?: boolean;
+  alignment_url?: string;
+  precision?: string;
+};
+
+export type TtsAlignmentUnit = {
+  u: number;
+  seg: number;
+  block_idx: number;
+  para_idx: number;
+  raw_start: number;
+  raw_end: number;
+  start_ms: number;
+  end_ms: number;
+  precision?: string;
+};
+
+export type TtsAlignmentManifest = {
+  v?: number;
+  precision?: string;
+  total_duration_ms?: number;
+  segments?: Array<{ idx: number; duration_ms: number }>;
+  units: TtsAlignmentUnit[];
+};
+
+export async function synthesizeMessageAudioApi(
+  session: Session,
+  params: { conversationId: string; msgId?: string; runId?: string },
+): Promise<{
+  cached: boolean;
+  audio: TtsAudioMeta;
+  alignment?: TtsAlignmentManifest;
+  alignment_ciphertext_b64?: string;
+}> {
+  const base = ensureSlash(session.server_base_url);
+  const body: Record<string, unknown> = {
+    conversation_id: params.conversationId,
+  };
+  if (params.msgId) body.msg_id = params.msgId;
+  if (params.runId) body.run_id = params.runId;
+  const kConv = getCachedKConv(params.conversationId);
+  if (kConv) {
+    const pub = await getTransportPubkeyMobile(session.server_base_url);
+    body.k_conv_wire = wrapKConvForWire(kConv, pub);
+  }
+  const res = await fetchWithDebugLog(`${base}api/tts/messages/synthesize`, {
+    method: 'POST',
+    headers: { ...authHeaders(session.access_token), 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    let msg = `语音合成失败 (${res.status})`;
+    try {
+      const err = (await res.json()) as { detail?: string };
+      if (err?.detail) msg = String(err.detail);
+    } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+export async function synthesizeSelectionAudioApi(
+  session: Session,
+  params: { conversationId?: string; text: string },
+): Promise<{
+  format: string;
+  sample_rate: number;
+  duration_ms: number;
+  audio_b64: string;
+  alignment?: TtsAlignmentManifest;
+}> {
+  const base = ensureSlash(session.server_base_url);
+  const body: Record<string, unknown> = { text: params.text };
+  if (params.conversationId) body.conversation_id = params.conversationId;
+  const res = await fetchWithDebugLog(`${base}api/tts/selection/synthesize`, {
+    method: 'POST',
+    headers: { ...authHeaders(session.access_token), 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    let msg = `选区朗读失败 (${res.status})`;
+    try {
+      const err = (await res.json()) as { detail?: string };
+      if (err?.detail) msg = String(err.detail);
+    } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  return res.json();
+}

@@ -105,10 +105,16 @@ import { convProfileLog } from '../debug/conversationLoadProfile';
 import { PRESS_SPRING_CONFIG } from '../constants/animation';
 import { useSession } from '../context/SessionContext';
 import { useConversationBackgroundTasks, useConversationsStatus, useManualUnreadHold, useSetActiveConversation, useSubscribeHistoryInvalidation, useUnreadConvMap } from '../context/ConversationContext';
-import { useTtsPlayback, togglePlayback, isTtsPlaybackSupported } from '../audio/ttsPlayer';
+import {
+  useTtsPlayback,
+  synthesizeAndTogglePlayback,
+  resolveActiveTtsParaIdx,
+  isTtsPlaybackSupported,
+} from '../audio/ttsPlayer';
 import {
   setActiveConversation as setRealtimeActiveConversation,
   clearActiveConversation as clearRealtimeActiveConversation,
+  registerAudioSavedListener,
   setTtsDeviceEnabled,
   useTtsDeviceEnabled,
 } from '../audio/ttsRealtime';
@@ -3479,6 +3485,22 @@ export function ChatScreen({
       };
     }, [conversationId, session])
   );
+
+  // 实时朗读落库完成推送：即时给对应 run 的 assistant 消息注入 audio，免刷新点亮缓存状态。
+  useEffect(() => {
+    if (!conversationId) return undefined;
+    return registerAudioSavedListener(({ conversationId: cid, runId, audio }) => {
+      if (cid && cid !== conversationId) return;
+      if (!runId || !audio || !Array.isArray((audio as { segments?: unknown[] }).segments)) return;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m && m.role === 'assistant' && String(m.run_id ?? '') === String(runId)
+            ? { ...m, audio: audio as typeof m.audio }
+            : m,
+        ),
+      );
+    });
+  }, [conversationId]);
 
   /* 向 ConversationContext 上报「当前正打开着的对话」→ 未读闪点守卫：正看着的对话完成时收到的
      unread=true 被就地吞掉，不再「蓝点亮一下又被 mark-read 灭掉」。失焦（返回列表/切页）清 null，
@@ -7730,23 +7752,54 @@ export function ChatScreen({
             b?.status === 'rejected_by_user' ||
             String((b as ToolBlock)?.tool_name || '') === 'ask_user_question')
       );
-    // TTS 语音播放（本条 assistant 消息服务端已合成的 metadata.audio）。
+    // TTS 语音播放：有缓存直接播，无缓存且回复可朗读时常驻按钮并按需合成复用。
     const msgAudio = msg.role === 'assistant' ? msg.audio : undefined;
+    const msgIdStr = msg._msg_id;
+    const msgRunIdStr = msg.role === 'assistant' ? msg.run_id : undefined;
     const audioSegments = msgAudio?.segments;
-    // isTtsPlaybackSupported 门控：原生回放模块缺失的平台（如未 rebuild 的旧包）不渲染死按钮
-    const hasAudio =
+    const hasCachedAudio =
       isTtsPlaybackSupported() && Array.isArray(audioSegments) && audioSegments.length > 0;
+    const hasSpeakableText =
+      msg.role === 'assistant' &&
+      !msgHasAwaitingTool &&
+      !loading &&
+      Boolean((msg.content || '').trim() || (Array.isArray(msg.blocks) && msg.blocks.some((b) => b.type === 'text' && (b.content || '').trim())));
+    const canSynthesizeAudio = Boolean(
+      isTtsPlaybackSupported() &&
+        session &&
+        conversationId &&
+        hasSpeakableText &&
+        (msgIdStr || msgRunIdStr),
+    );
+    const hasAudio = hasCachedAudio || canSynthesizeAudio;
     const audioIsThis = ttsPlayback.key === stableKey;
     const audioIsPlaying = audioIsThis && ttsPlayback.state === 'playing';
     const audioIsLoading = audioIsThis && ttsPlayback.state === 'loading';
     const onPlayAudio = () => {
       if (!hasAudio) return;
-      void togglePlayback(audioSegments as string[], {
-        key: stableKey,
-        title: (msg.content || '').trim().slice(0, 40) || 'Flops 语音',
-        subtitle: composerAgentLabel,
-        // 传 convId：某段是 .mp3.enc 密文时 ttsPlayer 用 getCachedKConv 解密再播（同 Web/Desktop）
-        convId: conversationId ?? undefined,
+      void synthesizeAndTogglePlayback({
+        session,
+        convId: conversationId ?? '',
+        msgId: msgIdStr,
+        runId: msgRunIdStr,
+        existingAudio: msgAudio,
+        meta: {
+          key: stableKey,
+          title: (msg.content || '').trim().slice(0, 40) || 'Flops 语音',
+          subtitle: composerAgentLabel,
+          convId: conversationId ?? undefined,
+        },
+        onAudioCached: (newAudio) => {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m &&
+              m.role === 'assistant' &&
+              ((msgIdStr && m._msg_id === msgIdStr) || (msgRunIdStr && m.run_id === msgRunIdStr))
+                ? { ...m, audio: newAudio as typeof m.audio }
+                : m,
+            ),
+          );
+        },
       });
     };
     const segmentUsage =
@@ -7856,6 +7909,15 @@ export function ChatScreen({
                         isStreaming={msgIsIncomplete}
                         suppressCodeRefs={msgRefScope.suppressByIndex[bi]}
                         initialOpenFence={msgRefScope.initialOpenFenceByIndex[bi]}
+                        activeHighlightParaIdx={
+                          audioIsThis
+                            ? resolveActiveTtsParaIdx(
+                                ttsPlayback,
+                                stableKey,
+                                msg.blocks!.slice(0, bi).filter((b) => b.type === 'text').length,
+                              )
+                            : null
+                        }
                         // 回复结束操作栏（含右侧 token 用量）：挂起(awaiting/confirming 等 msgHasAwaitingTool)
                         // 或流式进行中(loading，含续起 run 流式恢复)都**整行隐藏**（左按钮 + 右 token 一起），
                         // 等流结束才显示——与 Desktop hideStreamToolbar 对齐。
@@ -7974,8 +8036,15 @@ export function ChatScreen({
                 <MarkdownContent
                   text={msg.content}
                   isStreaming={msg.role === 'assistant' && Boolean(msg.incompleteStream)}
+                  activeHighlightParaIdx={
+                    audioIsThis ? resolveActiveTtsParaIdx(ttsPlayback, stableKey, 0) : null
+                  }
                   showCopyButton={isLastAssistant && !loading}
                   showRegenerateButton={!loading}
+                  showPlayButton={hasAudio && !loading}
+                  isPlaying={audioIsPlaying}
+                  isPlayLoading={audioIsLoading}
+                  onPlay={hasAudio && !loading ? onPlayAudio : undefined}
                   onRegenerate={regenerate}
                   regenerateDisabled={!conversationId || loading || conversationHistoryLoading}
                   usageHint={!loading ? segmentUsage : undefined}
@@ -8011,7 +8080,7 @@ export function ChatScreen({
     }
 
     return bubble;
-  }, [composerAgentLabel, contextCompressMessagePercent, contextCompressPlacement, conversationHistoryLoading, conversationId, effectiveSelectedModel, handleRegenerate, lastAssistantIdx, loading, messageWindowMeta?.viewStart, modelPriceReference, visibleMessages, presentUserMessageActions, renderToolBlock, scrollToContextCompressAnchor, serverRawMessages, showTokenUsageInChat, styles.assistantBubble, styles.assistantBubbleWrap, styles.assistantTextBlock, styles.assistantTextBlockCompactAbove, styles.assistantTextBlockTightAfterThinking, styles.bubble, styles.bubbleRole, styles.bubbleWrap, styles.errorText, styles.errorWrap, styles.userBubble, styles.userBubbleWrap, styles.userText, ttsPlayback.key, ttsPlayback.state, usageByAssistantIdx, usageCurrencyDisplay]);
+  }, [composerAgentLabel, contextCompressMessagePercent, contextCompressPlacement, conversationHistoryLoading, conversationId, effectiveSelectedModel, handleRegenerate, lastAssistantIdx, loading, messageWindowMeta?.viewStart, modelPriceReference, visibleMessages, presentUserMessageActions, renderToolBlock, scrollToContextCompressAnchor, serverRawMessages, session, showTokenUsageInChat, styles.assistantBubble, styles.assistantBubbleWrap, styles.assistantTextBlock, styles.assistantTextBlockCompactAbove, styles.assistantTextBlockTightAfterThinking, styles.bubble, styles.bubbleRole, styles.bubbleWrap, styles.errorText, styles.errorWrap, styles.userBubble, styles.userBubbleWrap, styles.userText, ttsPlayback, usageByAssistantIdx, usageCurrencyDisplay]);
 
   /* ── 历史消息整棵子树按引用缓存 ────────────────────────────────────────────
    * live 段最贵的一笔开销：**messages 根本没变**，变的只有流式气泡，但每一帧都要把
